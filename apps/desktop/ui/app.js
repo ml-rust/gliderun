@@ -13,7 +13,9 @@ const settingsBtn = document.getElementById("settings-btn");
 const statusText = document.getElementById("status-text");
 const replyBar = document.getElementById("reply-bar");
 const replyText = document.getElementById("reply-text");
+const newChatBtn = document.getElementById("new-chat-btn");
 const replyClose = document.getElementById("reply-close");
+const sessionTurnsLabel = document.getElementById("session-turns");
 const onboardingCard = document.getElementById("onboarding-card");
 const onboardSettings = document.getElementById("onboard-settings");
 const onboardTry = document.getElementById("onboard-try");
@@ -58,12 +60,21 @@ function loadProviderState() {
   return { providerId: rawProvider || "demo", modelsByProvider: map };
 }
 
+if (localStorage.getItem("gliderun.mode_migrated_v014") !== "1") {
+  const savedMode = localStorage.getItem("gliderun.mode");
+  if (!savedMode || savedMode === "dry_run") {
+    localStorage.setItem("gliderun.mode", "confirm");
+  }
+  localStorage.setItem("gliderun.mode_migrated_v014", "1");
+}
+
 const initialProviderState = loadProviderState();
 let activeProvider = initialProviderState.providerId;
 let modelsByProvider = initialProviderState.modelsByProvider;
 let activeModel = localStorage.getItem("gliderun.model") || "scripted";
-let activeMode = localStorage.getItem("gliderun.mode") || "dry_run";
+let activeMode = localStorage.getItem("gliderun.mode") || "confirm";
 let running = false;
+let sessionTurns = 0;
 
 const MODE_LABELS = {
   dry_run: "Preview",
@@ -93,6 +104,15 @@ function updateSubtitle(extra = activity) {
   modeBadge.dataset.mode = mode;
   providerLabel.textContent = running ? runProvider : activeProvider;
   providerLabel.title = (modelsByProvider[activeProvider] || "").trim() || activeModel;
+  if (sessionTurnsLabel) {
+    if (sessionTurns > 0) {
+      sessionTurnsLabel.textContent = sessionTurns === 1 ? "1 turn" : `${sessionTurns} turns`;
+      sessionTurnsLabel.classList.remove("hidden");
+    } else {
+      sessionTurnsLabel.textContent = "";
+      sessionTurnsLabel.classList.add("hidden");
+    }
+  }
   statusText.textContent = extra || (speechActive ? "Speech detected" : "Ready");
   form.classList.toggle("speech", speechActive && !running);
   form.classList.toggle("busy", running);
@@ -101,6 +121,17 @@ function updateSubtitle(extra = activity) {
   micBtn.title = micPending ? "Requesting microphone access" :
     listeningEnabled ? "Microphone on · Click to turn off" : "Microphone off · Click to turn on";
   orbBtn.title = "Expand Gliderun · " + statusText.textContent + " · " + modeBadge.textContent;
+}
+
+async function refreshSessionTurns() {
+  if (!invoke) return;
+  try {
+    const count = await invoke("session_turn_count");
+    sessionTurns = typeof count === "number" ? count : 0;
+  } catch {
+    // Ignore if unavailable.
+  }
+  updateSubtitle();
 }
 
 function showReply(text) {
@@ -219,6 +250,7 @@ function setRunning(next) {
   running = next;
   runBtn.classList.toggle("hidden", next);
   stopBtn.classList.toggle("hidden", !next);
+  if (newChatBtn) newChatBtn.disabled = next;
   if (!next) hideConfirmBar();
   updateSubtitle(next ? "Working…" : "");
   resizePill();
@@ -309,6 +341,7 @@ if (listen) {
       liveReplyBuf = "";
       liveSessionActive = false;
       disableListening();
+      refreshSessionTurns();
       if (ev.reason) updateSubtitle(`Live closed: ${ev.reason}`);
     }
   });
@@ -357,6 +390,7 @@ form.addEventListener("submit", async (event) => {
     showReply(`Stopped: ${err}`);
   } finally {
     setRunning(false);
+    await refreshSessionTurns();
     input.focus();
   }
 });
@@ -480,11 +514,23 @@ async function flushUtterance(chunks, sampleRate) {
       useDemoBackend: activeProvider === "demo" && activeMode === "dry_run",
     });
     input.value = outcome.prompt || "";
-    finishReply(outcome.done_summary || `Heard: "${outcome.prompt}"`);
+    if (outcome.done_summary) {
+      finishReply(outcome.done_summary);
+    } else if (outcome.steps && outcome.steps.length > 0) {
+      const last = outcome.steps[outcome.steps.length - 1];
+      finishReply(
+        runMode === "dry_run"
+          ? "Preview only (not executed) · " + last.description
+          : last.description
+      );
+    } else {
+      finishReply(`Heard: "${outcome.prompt || ""}"`);
+    }
   } catch (err) {
     showReply(`Voice error: ${err}`);
   } finally {
     setRunning(false);
+    await refreshSessionTurns();
   }
 }
 
@@ -607,6 +653,9 @@ function setCollapsed(next) {
   collapsed = next;
   document.body.classList.toggle("compact", collapsed);
   if (collapsed && onboardingCard) onboardingCard.classList.add("hidden");
+  if (invoke) {
+    invoke("set_pill_collapsed", { collapsed }).catch(() => {});
+  }
   resizePill();
   (collapsed ? orbBtn : input).focus();
 }
@@ -662,6 +711,29 @@ orbBtn.addEventListener("click", (event) => {
   if (event.detail === 0) setCollapsed(false);
 });
 
+if (newChatBtn) {
+  newChatBtn.addEventListener("click", async () => {
+    if (running) return;
+    stopSpeaking();
+    if (invoke) {
+      try {
+        await invoke("reset_session");
+      } catch {
+        // Ignore reset failure.
+      }
+    }
+    sessionTurns = 0;
+    replyBar.classList.add("hidden");
+    steps.replaceChildren();
+    historyPanel.hidden = true;
+    historyPanel.open = false;
+    input.value = "";
+    updateSubtitle("");
+    resizePill();
+    input.focus();
+  });
+}
+
 replyClose.addEventListener("click", () => {
   replyBar.classList.add("hidden");
   resizePill();
@@ -695,6 +767,7 @@ window.addEventListener("storage", () => {
 
 updateSubtitle();
 initProvider();
+refreshSessionTurns();
 if (localStorage.getItem("gliderun.default_mic") !== "0") enableListening();
 function markOnboarded() {
   localStorage.setItem("gliderun.onboarded", "1");

@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
 use gliderun_core::{
-    Action, BackendKind, ConfirmDecision, ConfirmHandler, ConfirmRequest, CustomProviderEntry,
-    CustomVoiceConfig, DesktopBackend, DoctorReport, ExecutionMode, GlideResult, GlideRunner,
-    PlannerRegistry, ProviderApi, ProviderSpec, ProviderStatus, ProvidersConfig, RunEvent,
-    RunOutcome, SpeakOptions, ThinkingLevel, TranscribeRequest, VoiceRegistry, VoiceStatus,
-    default_config_path, detect_voice_engines, fetch_openai_models, install_whisper_tiny,
-    load_providers_config, run_doctor_async_with_registry, save_credential,
+    Action, BackendKind, ConfirmDecision, ConfirmHandler, ConfirmRequest, ConversationSession,
+    CustomProviderEntry, CustomVoiceConfig, DesktopBackend, DoctorReport, ExecutionMode,
+    GlideResult, GlideRunner, PlannerRegistry, ProviderApi, ProviderSpec, ProviderStatus,
+    ProvidersConfig, RunEvent, RunOutcome, SharedSession, SpeakOptions, ThinkingLevel,
+    TranscribeRequest, VoiceRegistry, VoiceStatus, WhisperModelKind, WindowManager,
+    default_config_path, detect_voice_engines, fetch_openai_models, install_whisper_model,
+    is_gliderun_window, load_providers_config, run_doctor_async_with_registry, save_credential,
     save_providers_config,
 };
 use serde::Serialize;
@@ -20,6 +21,10 @@ use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, Position, Size, Sta
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 struct CancelState(Arc<AtomicBool>);
+
+struct PillCollapsed(AtomicBool);
+
+struct LastTargetWindow(std::sync::Mutex<Option<String>>);
 
 type PendingConfirmMap = std::collections::HashMap<String, tokio::sync::oneshot::Sender<ConfirmDecision>>;
 
@@ -65,11 +70,17 @@ impl ConfirmHandler for TauriConfirmHandler {
                 return Err(gliderun_core::GlideError::Cancelled);
             }
             let decision = rx.await.unwrap_or(ConfirmDecision::Deny);
-            if matches!(decision, ConfirmDecision::Approve | ConfirmDecision::ApproveAll)
-                && let Some(win) = self.app.get_webview_window("main")
-            {
-                let _ = win.hide();
-                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            if matches!(decision, ConfirmDecision::Approve | ConfirmDecision::ApproveAll) {
+                let target = self
+                    .app
+                    .try_state::<LastTargetWindow>()
+                    .and_then(|s| s.0.lock().ok().and_then(|g| g.clone()));
+                if let Some(target) = target
+                    && let Ok(backend) = DesktopBackend::resolve(BackendKind::Auto)
+                {
+                    let _ = WindowManager::focus_window(&backend, &target).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                }
             }
             Ok(decision)
         })
@@ -148,10 +159,62 @@ fn action_hud_verb(action: &Action) -> &'static str {
 }
 
 fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: impl Into<String>) {
-    if let Some(win) = app.get_webview_window("overlay")
-        && win.show().is_ok()
-    {
-        let _ = win.set_ignore_cursor_events(true);
+    let is_collapsed = app
+        .try_state::<PillCollapsed>()
+        .is_some_and(|s| s.0.load(Ordering::Relaxed));
+    if !is_collapsed {
+        return;
+    }
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        if let Some(main) = app.get_webview_window("main")
+            && let (Ok(orb_pos), Ok(orb_size)) = (main.outer_position(), main.outer_size())
+        {
+            let monitor = main
+                .current_monitor()
+                .ok()
+                .flatten()
+                .or_else(|| main.primary_monitor().ok().flatten());
+            let scale = monitor
+                .as_ref()
+                .map(|m| m.scale_factor())
+                .or_else(|| main.scale_factor().ok())
+                .unwrap_or(1.0);
+            let ov_size = overlay.outer_size().ok();
+            let ov_w = ov_size
+                .filter(|s| s.width > 0)
+                .map_or_else(|| (420.0 * scale).round() as i32, |s| s.width as i32);
+            let ov_h = ov_size
+                .filter(|s| s.height > 0)
+                .map_or_else(|| (140.0 * scale).round() as i32, |s| s.height as i32);
+            let gap = (8.0 * scale).round() as i32;
+            let raw_x = orb_pos.x + (orb_size.width as i32 - ov_w) / 2;
+            let above_threshold = (150.0 * scale).round() as i32;
+            let (x, y) = if let Some(m) = monitor {
+                let mon_x = m.position().x;
+                let mon_y = m.position().y;
+                let mon_w = m.size().width as i32;
+                let mon_h = m.size().height as i32;
+                let raw_y = if orb_pos.y - mon_y >= above_threshold {
+                    orb_pos.y - ov_h - gap
+                } else {
+                    orb_pos.y + orb_size.height as i32 + gap
+                };
+                let max_x = (mon_x + mon_w - ov_w).max(mon_x);
+                let max_y = (mon_y + mon_h - ov_h).max(mon_y);
+                (raw_x.clamp(mon_x, max_x), raw_y.clamp(mon_y, max_y))
+            } else {
+                let raw_y = if orb_pos.y >= above_threshold {
+                    orb_pos.y - ov_h - gap
+                } else {
+                    orb_pos.y + orb_size.height as i32 + gap
+                };
+                (raw_x.max(0), raw_y.max(0))
+            };
+            let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+        }
+        if overlay.show().is_ok() {
+            let _ = overlay.set_ignore_cursor_events(true);
+        }
     }
     let _ = app.emit(
         "gliderun://overlay",
@@ -162,6 +225,61 @@ fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: 
             clear: false,
         },
     );
+}
+
+async fn capture_last_target_window(app: &tauri::AppHandle, backend: &DesktopBackend) {
+    if let Ok(Some(w)) = gliderun_core::ScreenCapture::active_window(backend).await {
+        let title = w.title.trim();
+        if !is_gliderun_window(&w)
+            && !title.is_empty()
+            && title != "Program Manager"
+            && !matches!(title, "Default IME" | "MSCTFIME UI")
+        {
+            let target = w
+                .window_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(title)
+                .to_string();
+            if let Some(state) = app.try_state::<LastTargetWindow>()
+                && let Ok(mut guard) = state.0.lock()
+            {
+                *guard = Some(target);
+            }
+        }
+    }
+}
+
+fn record_live_turn(
+    app: &tauri::AppHandle,
+    user_prompt: &str,
+    reply: &str,
+    actions: &mut Vec<String>,
+) {
+    let trimmed_reply = reply.trim();
+    if trimmed_reply.is_empty() && actions.is_empty() {
+        return;
+    }
+    let active_app = app
+        .try_state::<LastTargetWindow>()
+        .and_then(|s| s.0.lock().ok().and_then(|g| g.clone()));
+    let assistant_reply = if trimmed_reply.is_empty() {
+        None
+    } else {
+        Some(trimmed_reply.to_string())
+    };
+    let recorded_actions = std::mem::take(actions);
+    if let Some(session) = app.try_state::<SharedSession>()
+        && let Ok(mut guard) = session.lock()
+    {
+        guard.record_turn(
+            user_prompt.to_string(),
+            assistant_reply,
+            recorded_actions,
+            active_app,
+        );
+    }
 }
 
 fn clear_hud_overlay(app: &tauri::AppHandle) {
@@ -339,6 +457,18 @@ async fn execute_live_action(
     action: &Action,
     description: &str,
 ) -> Result<String, String> {
+    if matches!(
+        action,
+        Action::TypeText { .. } | Action::Hotkey { .. } | Action::OpenTarget { .. }
+    ) && let Ok(Some(active)) = gliderun_core::ScreenCapture::active_window(backend).await
+        && is_gliderun_window(&active)
+        && let Some(target) = app
+            .try_state::<LastTargetWindow>()
+            .and_then(|s| s.0.lock().ok().and_then(|g| g.clone()))
+    {
+        let _ = WindowManager::focus_window(backend, &target).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
     match action {
         Action::Click {
             x,
@@ -529,6 +659,7 @@ async fn start_live_session(
         let mut confirm_seq: u64 = 0;
         let mut last_transcript = String::from("live");
         let mut live_reply_buf = String::new();
+        let mut live_actions_buf: Vec<String> = Vec::new();
         loop {
             match session_clone.next_event().await {
                 Ok(Some(gliderun_core::LiveEvent::Actions { actions })) => {
@@ -585,6 +716,9 @@ async fn start_live_session(
                                 Err(err) => (false, format!("error: {err}")),
                             }
                         };
+                        if executed {
+                            live_actions_buf.push(desc.clone());
+                        }
                         let _ = app.emit(
                             "gliderun://run-event",
                             &RunEvent::StepCompleted(gliderun_core::StepReport {
@@ -608,6 +742,12 @@ async fn start_live_session(
                 Ok(Some(ev)) => {
                     match &ev {
                         gliderun_core::LiveEvent::Transcript { text, .. } => {
+                            record_live_turn(
+                                &app,
+                                &last_transcript,
+                                &live_reply_buf,
+                                &mut live_actions_buf,
+                            );
                             last_transcript = text.clone();
                             live_reply_buf.clear();
                             emit_hud_overlay(&app, "Listening", text.clone());
@@ -617,6 +757,13 @@ async fn start_live_session(
                             emit_hud_overlay(&app, "Replying…", live_reply_buf.clone());
                         }
                         gliderun_core::LiveEvent::Closed { .. } => {
+                            record_live_turn(
+                                &app,
+                                &last_transcript,
+                                &live_reply_buf,
+                                &mut live_actions_buf,
+                            );
+                            live_reply_buf.clear();
                             clear_hud_overlay(&app);
                         }
                         _ => {}
@@ -628,10 +775,24 @@ async fn start_live_session(
                     }
                 }
                 Ok(None) => {
+                    record_live_turn(
+                        &app,
+                        &last_transcript,
+                        &live_reply_buf,
+                        &mut live_actions_buf,
+                    );
+                    live_reply_buf.clear();
                     clear_hud_overlay(&app);
                     break;
                 }
                 Err(e) => {
+                    record_live_turn(
+                        &app,
+                        &last_transcript,
+                        &live_reply_buf,
+                        &mut live_actions_buf,
+                    );
+                    live_reply_buf.clear();
                     clear_hud_overlay(&app);
                     let _ = app.emit(
                         "gliderun://live-event",
@@ -1235,12 +1396,50 @@ async fn install_ocr_models() -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn install_whisper_models(warm: State<'_, WarmRegistries>) -> Result<String, String> {
-    let dir = install_whisper_tiny(None)
+async fn install_whisper_models(
+    warm: State<'_, WarmRegistries>,
+    model: Option<String>,
+    target_dir: Option<String>,
+) -> Result<String, String> {
+    let kind = WhisperModelKind::from_str_loose(model.as_deref().unwrap_or("base.en"));
+    let dir_opt = target_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::Path::new);
+    let dir = install_whisper_model(kind, dir_opt)
         .await
         .map_err(|err| err.to_string())?;
     warm.reload_voice();
     Ok(dir.display().to_string())
+}
+
+#[tauri::command]
+fn reset_session(session: State<'_, SharedSession>) -> String {
+    match session.lock() {
+        Ok(mut guard) => guard.reset(),
+        Err(poisoned) => poisoned.into_inner().reset(),
+    }
+}
+
+#[tauri::command]
+fn session_turn_count(session: State<'_, SharedSession>) -> usize {
+    match session.lock() {
+        Ok(guard) => guard.turn_count(),
+        Err(poisoned) => poisoned.into_inner().turn_count(),
+    }
+}
+
+#[tauri::command]
+fn set_pill_collapsed(
+    app: tauri::AppHandle,
+    state: State<'_, PillCollapsed>,
+    collapsed: bool,
+) {
+    state.0.store(collapsed, Ordering::Relaxed);
+    if !collapsed {
+        clear_hud_overlay(&app);
+    }
 }
 
 #[tauri::command]
@@ -1278,6 +1477,8 @@ async fn run_prompt(
     cancel: State<'_, CancelState>,
     confirm: State<'_, ConfirmState>,
     warm: State<'_, WarmRegistries>,
+    session: State<'_, SharedSession>,
+    last_target: State<'_, LastTargetWindow>,
     prompt: String,
     mode: ExecutionMode,
     provider: String,
@@ -1295,6 +1496,7 @@ async fn run_prompt(
         BackendKind::Auto
     };
     let backend = DesktopBackend::resolve(backend_kind).map_err(|err| err.to_string())?;
+    let target_window = last_target.0.lock().ok().and_then(|g| g.clone());
     let runner = GlideRunner::with_registries(
         backend,
         spec,
@@ -1306,22 +1508,10 @@ async fn run_prompt(
     .with_confirm_handler(Arc::new(TauriConfirmHandler {
         app: app.clone(),
         pending: Arc::clone(&confirm.0),
-    }));
-    let was_visible = if !use_demo_backend {
-        if let Some(win) = app.get_webview_window("main") {
-            let vis = win.is_visible().unwrap_or(false);
-            if vis {
-                let _ = win.hide();
-                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            }
-            vis
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    let res = runner
+    }))
+    .with_session(Arc::clone(session.inner()))
+    .with_target_window(target_window);
+    runner
         .run_with_events(&prompt, |ev| {
             let _ = app.emit("gliderun://run-event", ev);
             match ev {
@@ -1348,11 +1538,7 @@ async fn run_prompt(
             }
         })
         .await
-        .map_err(|err| err.to_string());
-    if was_visible && let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-    }
-    res
+        .map_err(|err| err.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1362,6 +1548,8 @@ async fn run_audio(
     cancel: State<'_, CancelState>,
     confirm: State<'_, ConfirmState>,
     warm: State<'_, WarmRegistries>,
+    session: State<'_, SharedSession>,
+    last_target: State<'_, LastTargetWindow>,
     audio_path: String,
     voice_engine: Option<String>,
     model_dir: Option<String>,
@@ -1382,6 +1570,7 @@ async fn run_audio(
         BackendKind::Auto
     };
     let backend = DesktopBackend::resolve(backend_kind).map_err(|err| err.to_string())?;
+    let target_window = last_target.0.lock().ok().and_then(|g| g.clone());
     let runner = GlideRunner::with_registries(
         backend,
         spec,
@@ -1389,29 +1578,17 @@ async fn run_audio(
         warm.planners_snapshot(),
         warm.voice_snapshot(),
     )
-        .with_cancel_flag(Arc::clone(&cancel.0))
-        .with_confirm_handler(Arc::new(TauriConfirmHandler {
-            app: app.clone(),
-            pending: Arc::clone(&confirm.0),
-        }));
+    .with_cancel_flag(Arc::clone(&cancel.0))
+    .with_confirm_handler(Arc::new(TauriConfirmHandler {
+        app: app.clone(),
+        pending: Arc::clone(&confirm.0),
+    }))
+    .with_session(Arc::clone(session.inner()))
+    .with_target_window(target_window);
     let model_dir = model_dir.and_then(|s| {
         let t = s.trim().to_string();
         if t.is_empty() { None } else { Some(t) }
     });
-    let was_visible = if !use_demo_backend {
-        if let Some(win) = app.get_webview_window("main") {
-            let vis = win.is_visible().unwrap_or(false);
-            if vis {
-                let _ = win.hide();
-                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            }
-            vis
-        } else {
-            false
-        }
-    } else {
-        false
-    };
     emit_hud_overlay(&app, "Listening…", "");
     let outcome_res = runner
         .run_audio(
@@ -1423,9 +1600,6 @@ async fn run_audio(
             },
         )
         .await;
-    if was_visible && let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-    }
     let outcome = match outcome_res {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -1434,7 +1608,6 @@ async fn run_audio(
         }
     };
     if let Some(summary) = &outcome.done_summary {
-        emit_overlay(&app, summary.clone(), None);
         emit_hud_overlay(&app, "Done", summary.clone());
     } else if let Some(last) = outcome.steps.last() {
         emit_hud_overlay(&app, action_hud_verb(&last.action), last.description.clone());
@@ -1481,6 +1654,8 @@ async fn run_audio_bytes(
     cancel: State<'_, CancelState>,
     confirm: State<'_, ConfirmState>,
     warm: State<'_, WarmRegistries>,
+    session: State<'_, SharedSession>,
+    last_target: State<'_, LastTargetWindow>,
     wav_base64: String,
     voice_engine: Option<String>,
     model_dir: Option<String>,
@@ -1499,6 +1674,8 @@ async fn run_audio_bytes(
         cancel,
         confirm,
         warm,
+        session,
+        last_target,
         tmp_path.to_string_lossy().into_owned(),
         voice_engine,
         model_dir,
@@ -1523,9 +1700,14 @@ pub fn run() {
         voice: Arc::new(std::sync::RwLock::new(Arc::new(VoiceRegistry::with_defaults()))),
         live: Arc::new(gliderun_core::LiveRegistry::with_defaults()),
     };
+    let shared_session: SharedSession =
+        Arc::new(std::sync::Mutex::new(ConversationSession::new_default()));
 
     let builder = tauri::Builder::default()
         .manage(CancelState(Arc::new(AtomicBool::new(false))))
+        .manage(PillCollapsed(AtomicBool::new(false)))
+        .manage(LastTargetWindow(std::sync::Mutex::new(None)))
+        .manage(shared_session)
         .manage(ConfirmState(Arc::new(std::sync::Mutex::new(
             std::collections::HashMap::new(),
         ))))
@@ -1579,22 +1761,65 @@ pub fn run() {
                         if win.is_visible().unwrap_or(false) {
                             let _ = win.hide();
                         } else {
-                            let _ = win.show();
-                            let _ = win.set_focus();
+                            let app_handle = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Ok(backend) = DesktopBackend::resolve(BackendKind::Auto) {
+                                    capture_last_target_window(&app_handle, &backend).await;
+                                }
+                                if let Some(win) = app_handle.get_webview_window("main") {
+                                    let _ = win.show();
+                                    let _ = win.set_focus();
+                                }
+                            });
                         }
                     }
                 })
                 .build()
         })
         .setup(move |app| {
+            if let Some(main) = app.get_webview_window("main") {
+                let _ = main.set_content_protected(true);
+            }
+            if let Some(overlay) = app.get_webview_window("overlay") {
+                let _ = overlay.set_content_protected(true);
+            }
             let _ = app.global_shortcut().register(shortcut);
             #[cfg(target_os = "linux")]
             enable_linux_media_permissions(app);
             setup_tray(app);
             spawn_loopback_ui_bridge(app.handle().clone());
+            let app_focus = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let Ok(backend) = DesktopBackend::resolve(BackendKind::Auto) else {
+                    return;
+                };
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(600));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    let unfocused = app_focus
+                        .get_webview_window("main")
+                        .is_some_and(|w| matches!(w.is_focused(), Ok(false)));
+                    if !unfocused {
+                        continue;
+                    }
+                    capture_last_target_window(&app_focus, &backend).await;
+                }
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "main"
+                && let tauri::WindowEvent::Focused(false) = event
+            {
+                let app_handle = window.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    if let Ok(backend) = DesktopBackend::resolve(BackendKind::Auto) {
+                        capture_last_target_window(&app_handle, &backend).await;
+                    }
+                });
+            }
             if window.label() == "settings"
                 && let tauri::WindowEvent::CloseRequested { api, .. } = event
             {
@@ -1623,6 +1848,9 @@ pub fn run() {
             open_settings,
             close_settings,
             resize_pill,
+            set_pill_collapsed,
+            reset_session,
+            session_turn_count,
             get_providers_config,
             get_provider_config,
             save_provider_config,

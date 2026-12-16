@@ -17,7 +17,7 @@
         <input id="prompt-input" aria-label="Command" placeholder="Ask Gliderun…" autocomplete="off" autofocus>
         <div class="meta">
           <span id="status-dot"></span><span id="status-text" role="status">Ready</span>
-          <span id="mode"></span><span id="provider"></span>
+          <span id="mode"></span><span id="provider"></span><span id="session-turns" class="hidden"></span>
         </div>
       </div>
       <button class="icon" id="collapse-btn" type="button" title="Collapse" aria-label="Collapse"></button>
@@ -45,7 +45,8 @@
     <section id="reply-bar" class="hidden">
       <div class="result">
         <div id="reply-text" role="status"></div>
-        <button class="icon" id="reply-close" aria-label="Dismiss reply"></button>
+        <button id="new-chat-btn" type="button" title="Start a new conversation">New chat</button>
+        <button class="icon" id="reply-close" type="button" aria-label="Dismiss reply"></button>
       </div>
       <details hidden><summary>Activity</summary><ol></ol></details>
     </section>

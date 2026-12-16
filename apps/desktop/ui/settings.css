@@ -279,8 +279,14 @@ dialog.modal form {
 .setup-row-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
   margin: -4px 0 16px;
+}
+.setup-row-actions select {
+  flex: 1 1 260px;
+  min-width: 0;
+  margin-bottom: 0;
 }
 #whisper-install-status { font-size: 12px; color: var(--muted); }
 a.secondary-btn {

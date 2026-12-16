@@ -23,16 +23,32 @@ for (const button of document.querySelectorAll("[data-page]")) {
   button.onclick = () => show(button.dataset.page, Boolean(button.closest("main")));
 }
 
+if (localStorage.getItem("gliderun.mode_migrated_v014") !== "1") {
+  const savedMode = localStorage.getItem("gliderun.mode");
+  if (!savedMode || savedMode === "dry_run") {
+    localStorage.setItem("gliderun.mode", "confirm");
+  }
+  localStorage.setItem("gliderun.mode_migrated_v014", "1");
+}
+
+const whisperModelSelect = byId("whisper-model-select");
+if (whisperModelSelect) {
+  whisperModelSelect.value = get("whisperModel") || "base.en";
+  if (whisperModelSelect.selectedIndex < 0) whisperModelSelect.value = "base.en";
+  whisperModelSelect.onchange = () => save("whisperModel", whisperModelSelect.value);
+}
+
 async function runInstallWhisper(btn, statusEl) {
   if (installingWhisper || !invoke) return;
+  const model = whisperModelSelect?.value || "base.en";
   installingWhisper = true;
   if (btn) {
     btn.disabled = true;
     btn.textContent = "Downloading…";
   }
-  if (statusEl) statusEl.textContent = "Downloading…";
+  if (statusEl) statusEl.textContent = `Downloading ${model}…`;
   try {
-    const dir = await invoke("install_whisper_models");
+    const dir = await invoke("install_whisper_models", { model });
     installingWhisper = false;
     if (statusEl) statusEl.textContent = "Installed: " + dir;
     await load();
@@ -40,7 +56,7 @@ async function runInstallWhisper(btn, statusEl) {
     installingWhisper = false;
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "Install Local Whisper (~151 MB)";
+      btn.textContent = "Install Local Whisper";
     }
     if (statusEl) statusEl.textContent = String(err);
   }
@@ -48,7 +64,7 @@ async function runInstallWhisper(btn, statusEl) {
 
 for (const radio of document.querySelectorAll("input[type=radio]")) {
   const key = radio.name;
-  radio.checked = radio.value === (get(key) || (key === "theme" ? "system" : "dry_run"));
+  radio.checked = radio.value === (get(key) || (key === "theme" ? "system" : "confirm"));
   function render() {
     if (key === "theme") syncTheme();
     else byId("current-mode").textContent = radio.parentElement.querySelector("b").textContent;
@@ -472,7 +488,7 @@ async function load() {
     setupItems.push(ocrRow);
 
     const whisperRow = row(
-      "Local Offline Whisper (~151 MB)",
+      "Local Offline Whisper",
       whisperOk ? "Local Whisper voice model ready" : "Offline speech-to-text transcription",
       whisperOk ? "Ready" : "Not installed",
       whisperOk
@@ -482,7 +498,7 @@ async function load() {
       btn.type = "button";
       btn.className = "open-settings-btn";
       btn.disabled = installingWhisper;
-      btn.textContent = installingWhisper ? "Downloading…" : "Install Local Whisper (~151 MB)";
+      btn.textContent = installingWhisper ? "Downloading…" : "Install Local Whisper";
       btn.onclick = () => runInstallWhisper(btn, whisperRow.querySelector("small"));
       whisperRow.append(btn);
     }
@@ -516,14 +532,14 @@ async function load() {
         voiceWhisperBtn.disabled = true;
         voiceWhisperBtn.textContent = "Downloading…";
       } else if (whisperOk) {
-        voiceWhisperBtn.disabled = true;
-        voiceWhisperBtn.textContent = "Installed";
+        voiceWhisperBtn.disabled = false;
+        voiceWhisperBtn.textContent = "Install Local Whisper";
         if (voiceWhisperStatus && !voiceWhisperStatus.textContent) {
           voiceWhisperStatus.textContent = "Local Whisper is ready.";
         }
       } else {
         voiceWhisperBtn.disabled = false;
-        voiceWhisperBtn.textContent = "Install Local Whisper (~151 MB)";
+        voiceWhisperBtn.textContent = "Install Local Whisper";
       }
     }
   } catch (err) {

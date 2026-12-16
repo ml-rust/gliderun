@@ -27,6 +27,8 @@ main:focus-within { border-color: color-mix(in srgb, var(--accent) 42%, var(--li
 #mode { font-weight: 600; color: var(--accent); }
 #mode::before { content: "·"; margin-right: 7px; color: var(--muted); }
 #provider::before { content: "·"; margin-right: 7px; }
+#session-turns { flex: none; color: var(--muted); }
+#session-turns::before { content: "·"; margin-right: 7px; }
 #mode[data-mode=live] { color: var(--warn); }
 button { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; color: var(--muted); flex: none; }
 button:hover { color: var(--ink); }
@@ -59,6 +61,23 @@ button:hover { color: var(--ink); }
 section { margin: 0 16px; border-top: 1px solid var(--line); padding: 10px 0; max-height: 230px; overflow: auto; overflow-wrap: anywhere; }
 .result { align-items: start; gap: 10px; }
 #reply-text { flex: 1; white-space: pre-wrap; padding: 3px 0; }
+#new-chat-btn {
+  width: auto;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  background: transparent;
+}
+#new-chat-btn:hover {
+  color: var(--ink);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+}
 #reply-close { --icon: url(icons/close.svg); width: 26px; height: 26px; }
 #reply-close::before { width: 16px; height: 16px; }
 details { color: var(--muted); font-size: 13px; margin-top: 6px; }
