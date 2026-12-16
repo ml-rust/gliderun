@@ -1,69 +1,101 @@
 name: Release
+run-name: Release ${{ inputs.tag }}
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+      build_cli:
+        description: "Build 3-OS CLI binaries"
+        type: boolean
+        default: true
+      build_desktop:
+        description: "Build 3-OS Tauri desktop installers"
+        type: boolean
+        default: true
+      github_release:
+        description: "Publish GitHub Release with SHA256SUMS.txt"
+        type: boolean
+        default: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
+  validate-version:
+    uses: ./.github/workflows/release-validate.yml
+    with:
+      ref: ${{ inputs.tag }}
+
   build-cli:
+    name: Build CLI (${{ matrix.os }})
+    needs: validate-version
+    if: inputs.build_cli
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            artifact: gliderun-cli-linux-x86_64
             ext: ""
           - os: macos-latest
-            target: aarch64-apple-darwin
+            artifact: gliderun-cli-macos-aarch64
             ext: ""
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
+            artifact: gliderun-cli-windows-x86_64
             ext: ".exe"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install Linux D-Bus dev headers
         if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p gliderun-cli
-      - name: Upload CLI binary
-        uses: actions/upload-artifact@v4
+      - name: Stage CLI binary
+        shell: bash
+        run: |
+          mkdir -p dist-cli
+          cp "target/release/gliderun${{ matrix.ext }}" "dist-cli/${{ matrix.artifact }}${{ matrix.ext }}"
+      - uses: actions/upload-artifact@v4
         with:
-          name: gliderun-cli-${{ matrix.target }}
-          path: target/release/gliderun${{ matrix.ext }}
+          name: ${{ matrix.artifact }}
+          path: dist-cli/${{ matrix.artifact }}${{ matrix.ext }}
 
   build-desktop:
+    name: Build Desktop (${{ matrix.os }})
+    needs: validate-version
+    if: inputs.build_desktop
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            args: "--bundles deb,appimage"
-          - os: macos-latest
-            args: "--bundles dmg"
-          - os: windows-latest
-            args: "--bundles nsis,msi"
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
       - name: Install Linux WebKit deps
         if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-      - name: Install frontend dependencies
-        working-directory: apps/desktop
-        run: bun install
-      - name: Generate native icons from Glidewing SVG
-        working-directory: apps/desktop
-        run: bun run icons
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libdbus-1-dev pkg-config
       - name: Build Tauri bundle
         uses: tauri-apps/tauri-action@v0
         env:
@@ -80,29 +112,45 @@ jobs:
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         with:
           projectPath: apps/desktop
-          tagName: ${{ github.ref_name }}
-          releaseName: "Gliderun ${{ github.ref_name }}"
+          tagName: ${{ inputs.tag }}
+          releaseName: "Gliderun ${{ inputs.tag }}"
+          releaseBody: "See CHANGELOG.md for full release notes."
           releaseDraft: true
-          args: ${{ matrix.args }}
+          prerelease: ${{ needs.validate-version.outputs.is_full_release != 'true' }}
 
-  checksums:
-    needs: [build-cli, build-desktop]
+  publish-release:
+    name: Publish GitHub Release & SHA256SUMS
+    needs: [validate-version, build-cli, build-desktop]
+    if: always() && inputs.github_release && needs.validate-version.result == 'success' && (needs.build-cli.result == 'success' || needs.build-cli.result == 'skipped') && (needs.build-desktop.result == 'success' || needs.build-desktop.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Extract release notes from CHANGELOG.md
+        run: bash scripts/ci/changelog_section.sh "${{ needs.validate-version.outputs.base_version }}" > release-notes.md
       - name: Download CLI artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
-      - name: Download draft release desktop assets
+          merge-multiple: true
+      - name: Download draft desktop release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release download "${{ github.ref_name }}" --dir release-assets
+        run: |
+          mkdir -p release-assets
+          gh release download "${{ inputs.tag }}" --dir release-assets --clobber || true
       - name: Generate SHA256SUMS.txt
         run: |
           cd release-assets
-          find . -type f ! -name 'SHA256SUMS.txt' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
-      - name: Upload CLI binaries and SHA256SUMS.txt to draft release
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%P\0' | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          draft: true
+          tag_name: ${{ inputs.tag }}
+          name: "Gliderun ${{ inputs.tag }}"
+          body_path: release-notes.md
+          draft: false
+          prerelease: ${{ needs.validate-version.outputs.is_full_release != 'true' }}
           files: release-assets/*
