@@ -5,13 +5,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axp_cu::reactive::{
-    ActionPolicy, ExecutionTier, LabelMatchPolicy, OcrEngine, PolicyState, QppOcrConfig,
-    QppOcrEngine, QppOcrTier, SceneConfig, SceneInput, TieredConfig, TieredController,
+    ActionCandidate, ActionPolicy, CandidateAction, CandidateSource, ExecutionTier,
+    LabelMatchPolicy, OcrEngine, PolicyState, QppOcrConfig, QppOcrEngine, QppOcrTier, RepeatGuard,
+    RepeatGuardConfig, RepeatVerdict, SceneConfig, SceneInput, TieredConfig, TieredController,
     TieredOutcome, TrajectoryRecord, analyze_scene, candidates_from_a11y, extract_and_merge_ocr,
 };
 use axp_cu::{
-    A11yFilter, A11yReader, CompactA11ySnapshot, InputInjector, RawFrame, ScreenCapture,
-    WindowManager, compact_a11y_snapshot,
+    A11yFilter, A11yReader, CompactA11ySnapshot, CoordSpace, InputInjector, PostActionCheck,
+    ProbeTarget, RawFrame, ScreenCapture, WindowManager, capture_pre_action, compact_a11y_snapshot,
+    verify_post_action,
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -395,9 +397,12 @@ impl GlideRunner {
         let takeover = AtomicBool::new(false);
         let mut last_frame_hash: Option<u64> = None;
         let approve_all = AtomicBool::new(false);
+        let mut repeat_guard = RepeatGuard::new(RepeatGuardConfig::default());
+        let mut repeat_obs_hash: u64 = 1;
 
         for turn in 1..=max_turns {
             if self.cancel.load(Ordering::Relaxed) {
+                let _ = self.backend.release_all_inputs().await;
                 return Err(GlideError::Cancelled);
             }
 
@@ -665,7 +670,24 @@ impl GlideRunner {
                                 history.remove(0);
                             }
                             on_event(&RunEvent::StepCompleted(step.clone()));
+                            let step_action = step.action.clone();
                             steps.push(step);
+
+                            if exec.changed == Some(true) {
+                                repeat_obs_hash = repeat_obs_hash.wrapping_add(1);
+                            }
+                            if let Some(cand) = action_to_candidate(&step_action) {
+                                let (fw, fh) = frame_dims.unwrap_or((1280, 720));
+                                if let RepeatVerdict::Blocked { reason, .. } =
+                                    repeat_guard.check_and_record(&cand, fw, fh, repeat_obs_hash)
+                                {
+                                    done_summary = Some(format!(
+                                        "Stopped due to repeat loop: {reason}. Try a different target or approach."
+                                    ));
+                                    finished = true;
+                                    break;
+                                }
+                            }
                         }
                         Ok::<(), GlideError>(())
                     };
@@ -687,10 +709,13 @@ impl GlideRunner {
                     }
                 };
                 if let Err(err) = inner_res {
-                    if matches!(err, GlideError::Cancelled) && takeover.load(Ordering::Relaxed) {
-                        on_event(&RunEvent::Interrupted {
-                            reason: "user takeover".into(),
-                        });
+                    if matches!(err, GlideError::Cancelled) {
+                        let _ = self.backend.release_all_inputs().await;
+                        if takeover.load(Ordering::Relaxed) {
+                            on_event(&RunEvent::Interrupted {
+                                reason: "user takeover".into(),
+                            });
+                        }
                     }
                     return Err(err);
                 }
@@ -950,6 +975,7 @@ impl GlideRunner {
             if dx * dx + dy * dy > 48 * 48 {
                 takeover.store(true, Ordering::Relaxed);
                 self.cancel.store(true, Ordering::Relaxed);
+                let _ = self.backend.release_all_inputs().await;
                 return Err(GlideError::Cancelled);
             }
         }
@@ -964,6 +990,20 @@ impl GlideRunner {
                     | Action::TypeText { .. }
             ) {
             self.backend.capture_raw().await.ok().flatten()
+        } else {
+            None
+        };
+
+        let post_check = if is_live_os {
+            post_action_check_for(&action)
+        } else {
+            None
+        };
+        let probe = ProbeTarget::new()
+            .with_screen(&self.backend)
+            .with_windows(&self.backend);
+        let pre_snapshot = if let Some(check) = &post_check {
+            capture_pre_action(&probe, check).await.ok()
         } else {
             None
         };
@@ -1024,6 +1064,15 @@ impl GlideRunner {
                 }
             }
         }
+        if changed != Some(true)
+            && let (Some(pre_snap), Some(check)) = (&pre_snapshot, &post_check)
+            && let Ok(outcome) = verify_post_action(&probe, pre_snap, check, 120, 40).await
+            && outcome.passed
+        {
+            changed = Some(true);
+            output.push_str(&format!(" [verified: {}]", outcome.reason));
+        }
+
         if changed == Some(false)
             && matches!(
                 action,
@@ -1252,6 +1301,60 @@ fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+fn action_to_candidate(action: &Action) -> Option<ActionCandidate> {
+    let candidate_action = match action {
+        Action::Click { x, y, .. } => CandidateAction::Click {
+            x: *x as f32,
+            y: *y as f32,
+        },
+        Action::TypeText { text, .. } => CandidateAction::Type {
+            x: 0.0,
+            y: 0.0,
+            text: Some(text.clone()),
+        },
+        Action::Hotkey { keys } => CandidateAction::Hotkey { keys: keys.clone() },
+        Action::Scroll { x, y, clicks } => CandidateAction::Scroll {
+            x: *x as f32,
+            y: *y as f32,
+            dx: 0,
+            dy: *clicks,
+        },
+        Action::OpenTarget { target } => CandidateAction::Semantic {
+            capability: format!("open:{target}"),
+            params: serde_json::Value::Null,
+        },
+        _ => return None,
+    };
+    Some(ActionCandidate {
+        id: String::new(),
+        action: candidate_action,
+        source: CandidateSource::A11y,
+        role: None,
+        label: None,
+        bbox: None,
+        prior_confidence: 1.0,
+    })
+}
+
+fn post_action_check_for(action: &Action) -> Option<PostActionCheck> {
+    match action {
+        Action::OpenTarget { .. } | Action::Hotkey { .. } | Action::TypeText { .. } => {
+            Some(PostActionCheck::ActiveWindowChanged)
+        }
+        Action::Click { x, y, .. } => Some(PostActionCheck::Any(vec![
+            PostActionCheck::ActiveWindowChanged,
+            PostActionCheck::PatchChanged {
+                x: f64::from(*x),
+                y: f64::from(*y),
+                coord_space: CoordSpace::Logical,
+                radius_px: 24,
+                max_diff_ratio: 0.01,
+            },
+        ])),
+        _ => None,
+    }
 }
 
 fn is_gliderun_window(win: &axp_cu::WindowInfo) -> bool {
@@ -2106,5 +2209,80 @@ mod tests {
         assert!(is_gliderun_window(&gliderun_app));
         assert!(!is_gliderun_window(&notepad));
         assert!(!is_gliderun_window(&vscode_gliderun));
+    }
+
+    #[tokio::test]
+    async fn repeat_guard_stops_unchanged_stuck_loop_but_allows_changing_repeats() {
+        let same = solid_frame(42);
+        let backend = ScriptedMockBackend::new(
+            vec![],
+            vec![
+                Some(same.clone()),
+                Some(same.clone()),
+                Some(same.clone()),
+                Some(same.clone()),
+                Some(same.clone()),
+                Some(same.clone()),
+                Some(same.clone()),
+                Some(same.clone()),
+            ],
+            Some(same),
+        );
+        let runner = runner_with_scripted(
+            backend,
+            vec![vec![
+                Action::Click {
+                    x: 100,
+                    y: 100,
+                    button: "left".into(),
+                    double: false,
+                },
+                Action::Click {
+                    x: 100,
+                    y: 100,
+                    button: "left".into(),
+                    double: false,
+                },
+                Action::Click {
+                    x: 100,
+                    y: 100,
+                    button: "left".into(),
+                    double: false,
+                },
+                Action::Click {
+                    x: 100,
+                    y: 100,
+                    button: "left".into(),
+                    double: false,
+                },
+                Action::Click {
+                    x: 100,
+                    y: 100,
+                    button: "left".into(),
+                    double: false,
+                },
+            ]],
+        );
+        let outcome = runner.run("stuck click").await.expect("run completes");
+        let summary = outcome.done_summary.as_deref().unwrap_or("");
+        assert!(
+            summary.contains("Stopped due to repeat loop"),
+            "expected repeat loop summary, got: {summary}"
+        );
+        assert_eq!(outcome.steps.len(), 4);
+
+        let mut guard = RepeatGuard::new(RepeatGuardConfig::default());
+        let scroll = action_to_candidate(&Action::Scroll {
+            x: 200,
+            y: 200,
+            clicks: 3,
+        })
+        .expect("scroll candidate");
+        for obs in 1..=5_u64 {
+            assert_eq!(
+                guard.check_and_record(&scroll, 1280, 720, obs),
+                RepeatVerdict::Allow
+            );
+        }
     }
 }

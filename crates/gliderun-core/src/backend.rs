@@ -562,6 +562,31 @@ impl ScreenCapture for DesktopBackend {
             Self::Demo => Box::pin(async { Ok(None) }),
         }
     }
+
+    fn is_escape_pressed(&self) -> BoxFuture<'_, CuResult<Option<bool>>> {
+        match self {
+            Self::Linux(b) => b.is_escape_pressed(),
+            Self::Macos(b) => b.is_escape_pressed(),
+            Self::Windows(b) => b.is_escape_pressed(),
+            #[cfg(test)]
+            Self::Mock(b) => b.is_escape_pressed(),
+            Self::Demo => Box::pin(async { Ok(None) }),
+        }
+    }
+
+    fn subscribe_physical_input(
+        &self,
+        tx: tokio::sync::mpsc::Sender<axp_cu::PhysicalInputEvent>,
+    ) -> CuResult<Option<axp_cu::PhysicalInputSubscription>> {
+        match self {
+            Self::Linux(b) => b.subscribe_physical_input(tx),
+            Self::Macos(b) => b.subscribe_physical_input(tx),
+            Self::Windows(b) => b.subscribe_physical_input(tx),
+            #[cfg(test)]
+            Self::Mock(b) => b.subscribe_physical_input(tx),
+            Self::Demo => Ok(None),
+        }
+    }
 }
 
 impl InputInjector for DesktopBackend {
@@ -674,6 +699,233 @@ impl InputInjector for DesktopBackend {
                     output: format!(
                         "demo: drag ({from_x}, {from_y}) -> ({to_x}, {to_y}) duration_ms={duration_ms} steps={steps}"
                     ),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            }),
+        }
+    }
+
+    fn mouse_move(&self, x: i32, y: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.mouse_move(x, y),
+            Self::Macos(b) => b.mouse_move(x, y),
+            Self::Windows(b) => b.mouse_move(x, y),
+            #[cfg(test)]
+            Self::Mock(b) => b.mouse_move(x, y),
+            Self::Demo => Box::pin(async move {
+                Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: format!("demo: mouse_move ({x}, {y})"),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            }),
+        }
+    }
+
+    fn mouse_move_rel(&self, dx: i32, dy: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.mouse_move_rel(dx, dy),
+            Self::Macos(b) => b.mouse_move_rel(dx, dy),
+            Self::Windows(b) => b.mouse_move_rel(dx, dy),
+            #[cfg(test)]
+            Self::Mock(b) => b.mouse_move_rel(dx, dy),
+            Self::Demo => Box::pin(async move {
+                Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: format!("demo: mouse_move_rel ({dx}, {dy})"),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            }),
+        }
+    }
+
+    fn mouse_down(
+        &self,
+        x: i32,
+        y: i32,
+        button: ClickButton,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.mouse_down(x, y, button),
+            Self::Macos(b) => b.mouse_down(x, y, button),
+            Self::Windows(b) => b.mouse_down(x, y, button),
+            #[cfg(test)]
+            Self::Mock(b) => b.mouse_down(x, y, button),
+            Self::Demo => Box::pin(async move {
+                Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: format!("demo: mouse_down ({x}, {y})"),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            }),
+        }
+    }
+
+    fn mouse_up(&self, x: i32, y: i32, button: ClickButton) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.mouse_up(x, y, button),
+            Self::Macos(b) => b.mouse_up(x, y, button),
+            Self::Windows(b) => b.mouse_up(x, y, button),
+            #[cfg(test)]
+            Self::Mock(b) => b.mouse_up(x, y, button),
+            Self::Demo => Box::pin(async move {
+                Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: format!("demo: mouse_up ({x}, {y})"),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            }),
+        }
+    }
+
+    fn mouse_up_current(&self, button: ClickButton) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.mouse_up_current(button),
+            Self::Macos(b) => b.mouse_up_current(button),
+            Self::Windows(b) => b.mouse_up_current(button),
+            #[cfg(test)]
+            Self::Mock(b) => b.mouse_up_current(button),
+            Self::Demo => Box::pin(async {
+                Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: "demo: mouse_up_current".to_string(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            }),
+        }
+    }
+
+    fn mouse_drag_path(
+        &self,
+        points: &[(i32, i32)],
+        button: ClickButton,
+        duration_ms: u32,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let points = points.to_vec();
+        Box::pin(async move {
+            match self {
+                Self::Linux(b) => b.mouse_drag_path(&points, button, duration_ms).await,
+                Self::Macos(b) => b.mouse_drag_path(&points, button, duration_ms).await,
+                Self::Windows(b) => b.mouse_drag_path(&points, button, duration_ms).await,
+                #[cfg(test)]
+                Self::Mock(b) => b.mouse_drag_path(&points, button, duration_ms).await,
+                Self::Demo => Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: format!("demo: mouse_drag_path ({} points)", points.len()),
+                    error: String::new(),
+                    returncode: 0,
+                }),
+            }
+        })
+    }
+
+    fn key_press(&self, key: &str, hold_ms: u32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.key_press(key, hold_ms),
+            Self::Macos(b) => b.key_press(key, hold_ms),
+            Self::Windows(b) => b.key_press(key, hold_ms),
+            #[cfg(test)]
+            Self::Mock(b) => b.key_press(key, hold_ms),
+            Self::Demo => {
+                let owned = key.to_string();
+                Box::pin(async move {
+                    Ok(ExecResult {
+                        status: "ok".to_string(),
+                        output: format!("demo: key_press {owned} hold_ms={hold_ms}"),
+                        error: String::new(),
+                        returncode: 0,
+                    })
+                })
+            }
+        }
+    }
+
+    fn key_down(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.key_down(key),
+            Self::Macos(b) => b.key_down(key),
+            Self::Windows(b) => b.key_down(key),
+            #[cfg(test)]
+            Self::Mock(b) => b.key_down(key),
+            Self::Demo => {
+                let owned = key.to_string();
+                Box::pin(async move {
+                    Ok(ExecResult {
+                        status: "ok".to_string(),
+                        output: format!("demo: key_down {owned}"),
+                        error: String::new(),
+                        returncode: 0,
+                    })
+                })
+            }
+        }
+    }
+
+    fn key_up(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.key_up(key),
+            Self::Macos(b) => b.key_up(key),
+            Self::Windows(b) => b.key_up(key),
+            #[cfg(test)]
+            Self::Mock(b) => b.key_up(key),
+            Self::Demo => {
+                let owned = key.to_string();
+                Box::pin(async move {
+                    Ok(ExecResult {
+                        status: "ok".to_string(),
+                        output: format!("demo: key_up {owned}"),
+                        error: String::new(),
+                        returncode: 0,
+                    })
+                })
+            }
+        }
+    }
+
+    fn type_text_with_mode(
+        &self,
+        text: &str,
+        press_enter: bool,
+        mode: axp_cu::TypeMode,
+        restore_clipboard: bool,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.type_text_with_mode(text, press_enter, mode, restore_clipboard),
+            Self::Macos(b) => b.type_text_with_mode(text, press_enter, mode, restore_clipboard),
+            Self::Windows(b) => b.type_text_with_mode(text, press_enter, mode, restore_clipboard),
+            #[cfg(test)]
+            Self::Mock(b) => b.type_text_with_mode(text, press_enter, mode, restore_clipboard),
+            Self::Demo => {
+                let owned = text.to_string();
+                Box::pin(async move {
+                    Ok(ExecResult {
+                        status: "ok".to_string(),
+                        output: format!("demo: type \"{owned}\" enter={press_enter}"),
+                        error: String::new(),
+                        returncode: 0,
+                    })
+                })
+            }
+        }
+    }
+
+    fn release_all_inputs(&self) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.release_all_inputs(),
+            Self::Macos(b) => b.release_all_inputs(),
+            Self::Windows(b) => b.release_all_inputs(),
+            #[cfg(test)]
+            Self::Mock(b) => b.release_all_inputs(),
+            Self::Demo => Box::pin(async {
+                Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: "demo: release_all_inputs".to_string(),
                     error: String::new(),
                     returncode: 0,
                 })

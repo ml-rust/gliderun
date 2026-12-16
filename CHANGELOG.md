@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Windows Codex App binary discovery:** Automatically discovers versioned `codex.exe` installations under `%LOCALAPPDATA%\OpenAI\Codex\bin\` at runtime (while honoring explicit **Binary path** settings first), so Codex works out of the box without launcher workarounds and stays working across Codex updates.
+- **Upgraded desktop automation engine (`axp-cu 0.10`):** Native zero-spawn Windows UI Automation (`uiautomation`), improved physical-vs-synthetic user takeover detection, cancellation-safe input cleanup, and smarter stuck-loop protection.
 
 ## [0.1.2] - 2026-12-16
 
