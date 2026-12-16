@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use base64::Engine;
 use gliderun_core::{
     Action, BackendKind, ConfirmDecision, ConfirmHandler, ConfirmRequest, CustomProviderEntry,
-    DesktopBackend, DoctorReport, ExecutionMode, GlideResult, GlideRunner, PlannerRegistry,
-    ProviderApi, ProviderSpec, ProviderStatus, ProvidersConfig, RunEvent, RunOutcome,
-    SpeakOptions, TranscribeRequest, VoiceRegistry, VoiceStatus, detect_providers,
-    detect_voice_engines, load_providers_config, run_doctor, save_credential,
+    CustomVoiceConfig, DesktopBackend, DoctorReport, ExecutionMode, GlideResult, GlideRunner,
+    PlannerRegistry, ProviderApi, ProviderSpec, ProviderStatus, ProvidersConfig, RunEvent,
+    RunOutcome, SpeakOptions, TranscribeRequest, VoiceRegistry, VoiceStatus, default_config_path,
+    detect_providers, detect_voice_engines, load_providers_config, run_doctor, save_credential,
     save_providers_config,
 };
 use serde::Serialize;
@@ -56,10 +56,21 @@ impl ConfirmHandler for TauriConfirmHandler {
                 id: req.id.clone(),
                 pending: Arc::clone(&self.pending),
             };
+            if let Some(win) = self.app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
             if self.app.emit("gliderun://confirm-request", req).is_err() {
                 return Err(gliderun_core::GlideError::Cancelled);
             }
-            Ok(rx.await.unwrap_or(ConfirmDecision::Deny))
+            let decision = rx.await.unwrap_or(ConfirmDecision::Deny);
+            if matches!(decision, ConfirmDecision::Approve | ConfirmDecision::ApproveAll)
+                && let Some(win) = self.app.get_webview_window("main")
+            {
+                let _ = win.hide();
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+            Ok(decision)
         })
     }
 }
@@ -74,7 +85,7 @@ struct LiveSessionState(Arc<tokio::sync::Mutex<Option<ActiveLiveHandle>>>);
 
 struct WarmRegistries {
     planners: Arc<std::sync::RwLock<Arc<PlannerRegistry>>>,
-    voice: Arc<VoiceRegistry>,
+    voice: Arc<std::sync::RwLock<Arc<VoiceRegistry>>>,
     live: Arc<gliderun_core::LiveRegistry>,
 }
 
@@ -84,6 +95,18 @@ impl WarmRegistries {
             .read()
             .map(|g| Arc::clone(&*g))
             .unwrap_or_else(|e| Arc::clone(&*e.into_inner()))
+    }
+
+    fn voice_snapshot(&self) -> Arc<VoiceRegistry> {
+        self.voice
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_else(|e| Arc::clone(&*e.into_inner()))
+    }
+
+    fn reload_voice(&self) {
+        let mut guard = self.voice.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Arc::new(VoiceRegistry::with_defaults());
     }
 }
 
@@ -384,6 +407,7 @@ async fn start_live_session(
     live_state: State<'_, LiveSessionState>,
     provider: Option<String>,
     model: Option<String>,
+    model_override: Option<String>,
     system_prompt: Option<String>,
     speak_replies: Option<bool>,
     sample_rate_hz: Option<u32>,
@@ -411,8 +435,15 @@ async fn start_live_session(
         BackendKind::Auto
     };
     let backend = Arc::new(DesktopBackend::resolve(backend_kind).map_err(|e| e.to_string())?);
+    let resolved_model = model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(model)
+        .unwrap_or_default();
     let config = gliderun_core::LiveSessionConfig {
-        model: model.unwrap_or_default(),
+        model: resolved_model,
         system_prompt,
         speak_replies: speak_replies.unwrap_or(false),
         sample_rate_hz: sample_rate_hz.unwrap_or(16000),
@@ -732,6 +763,62 @@ fn save_credential_cmd(env_name: String, secret: String) -> Result<(), String> {
         .map_err(|err| err.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn save_voice_provider(
+    warm: State<'_, WarmRegistries>,
+    id: String,
+    endpoint: String,
+    tts_model: String,
+    stt_model: String,
+    default_voice: String,
+    api_key_env: Option<String>,
+    api_key: Option<String>,
+) -> Result<String, String> {
+    let trimmed_id = id.trim().to_string();
+    if trimmed_id.is_empty() {
+        return Err("provider id must not be empty".into());
+    }
+    let trimmed_endpoint = endpoint.trim().to_string();
+    if trimmed_endpoint.is_empty() {
+        return Err("endpoint must not be empty".into());
+    }
+    let api_key_env = api_key_env.and_then(|s| {
+        let t = s.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    });
+    if api_key.as_deref().is_some_and(|s| !s.trim().is_empty()) && api_key_env.is_none() {
+        return Err("API Key Env Var is required to store a secret.".into());
+    }
+
+    let cfg_path = default_config_path();
+    let mut cfg = load_providers_config(cfg_path.as_deref())
+        .map_err(|err| err.to_string())?
+        .unwrap_or_default();
+    let entry = CustomVoiceConfig {
+        id: trimmed_id.clone(),
+        endpoint: trimmed_endpoint,
+        tts_model: tts_model.trim().to_string(),
+        stt_model: stt_model.trim().to_string(),
+        default_voice: default_voice.trim().to_string(),
+        api_key_env: api_key_env.clone(),
+        enabled: true,
+    };
+    if let Some(existing) = cfg.voice_providers.iter_mut().find(|v| v.id == trimmed_id) {
+        *existing = entry;
+    } else {
+        cfg.voice_providers.push(entry);
+    }
+    save_providers_config(&cfg, cfg_path.as_deref()).map_err(|err| err.to_string())?;
+    if let (Some(env_name), Some(secret)) = (api_key_env, api_key)
+        && !secret.trim().is_empty()
+    {
+        save_credential(&env_name, secret.trim(), None).map_err(|err| err.to_string())?;
+    }
+    warm.reload_voice();
+    Ok(trimmed_id)
+}
+
 #[tauri::command]
 async fn test_provider(
     warm: State<'_, WarmRegistries>,
@@ -811,14 +898,28 @@ async fn run_prompt(
         spec,
         mode,
         warm.planners_snapshot(),
-        Arc::clone(&warm.voice),
+        warm.voice_snapshot(),
     )
     .with_cancel_flag(Arc::clone(&cancel.0))
     .with_confirm_handler(Arc::new(TauriConfirmHandler {
         app: app.clone(),
         pending: Arc::clone(&confirm.0),
     }));
-    runner
+    let was_visible = if !use_demo_backend {
+        if let Some(win) = app.get_webview_window("main") {
+            let vis = win.is_visible().unwrap_or(false);
+            if vis {
+                let _ = win.hide();
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+            vis
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let res = runner
         .run_with_events(&prompt, |ev| {
             let _ = app.emit("gliderun://run-event", ev);
             match ev {
@@ -845,7 +946,11 @@ async fn run_prompt(
             }
         })
         .await
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string());
+    if was_visible && let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+    }
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -854,8 +959,10 @@ async fn run_audio(
     app: tauri::AppHandle,
     cancel: State<'_, CancelState>,
     confirm: State<'_, ConfirmState>,
+    warm: State<'_, WarmRegistries>,
     audio_path: String,
     voice_engine: Option<String>,
+    model_dir: Option<String>,
     language: Option<String>,
     mode: ExecutionMode,
     provider: String,
@@ -873,24 +980,51 @@ async fn run_audio(
         BackendKind::Auto
     };
     let backend = DesktopBackend::resolve(backend_kind).map_err(|err| err.to_string())?;
-    let runner = GlideRunner::new(backend, spec, mode)
+    let runner = GlideRunner::with_registries(
+        backend,
+        spec,
+        mode,
+        warm.planners_snapshot(),
+        warm.voice_snapshot(),
+    )
         .with_cancel_flag(Arc::clone(&cancel.0))
         .with_confirm_handler(Arc::new(TauriConfirmHandler {
             app: app.clone(),
             pending: Arc::clone(&confirm.0),
         }));
+    let model_dir = model_dir.and_then(|s| {
+        let t = s.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    });
+    let was_visible = if !use_demo_backend {
+        if let Some(win) = app.get_webview_window("main") {
+            let vis = win.is_visible().unwrap_or(false);
+            if vis {
+                let _ = win.hide();
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+            vis
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     emit_hud_overlay(&app, "Listening…", "");
-    let outcome = match runner
+    let outcome_res = runner
         .run_audio(
             voice_engine.as_deref(),
             &TranscribeRequest {
                 audio_path,
-                model_dir: None,
+                model_dir,
                 language,
             },
         )
-        .await
-    {
+        .await;
+    if was_visible && let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+    }
+    let outcome = match outcome_res {
         Ok(outcome) => outcome,
         Err(err) => {
             clear_hud_overlay(&app);
@@ -917,13 +1051,14 @@ async fn speak_reply(
     style: Option<String>,
     speed: Option<f32>,
 ) -> Result<String, String> {
+    let voice_reg = warm.voice_snapshot();
     let engine = match engine_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(id) => warm.voice.get(id).map_err(|e| e.to_string())?,
-        None => warm.voice.default_engine().map_err(|e| e.to_string())?,
+        Some(id) => voice_reg.get(id).map_err(|e| e.to_string())?,
+        None => voice_reg.default_engine().map_err(|e| e.to_string())?,
     };
     let opts = SpeakOptions {
         voice,
@@ -943,8 +1078,10 @@ async fn run_audio_bytes(
     app: tauri::AppHandle,
     cancel: State<'_, CancelState>,
     confirm: State<'_, ConfirmState>,
+    warm: State<'_, WarmRegistries>,
     wav_base64: String,
     voice_engine: Option<String>,
+    model_dir: Option<String>,
     language: Option<String>,
     mode: ExecutionMode,
     provider: String,
@@ -959,8 +1096,10 @@ async fn run_audio_bytes(
         app,
         cancel,
         confirm,
+        warm,
         tmp_path.to_string_lossy().into_owned(),
         voice_engine,
+        model_dir,
         language,
         mode,
         provider,
@@ -979,7 +1118,7 @@ pub fn run() {
         PlannerRegistry::load_default().unwrap_or_else(|_| PlannerRegistry::with_defaults());
     let warm = WarmRegistries {
         planners: Arc::new(std::sync::RwLock::new(Arc::new(planners))),
-        voice: Arc::new(VoiceRegistry::with_defaults()),
+        voice: Arc::new(std::sync::RwLock::new(Arc::new(VoiceRegistry::with_defaults()))),
         live: Arc::new(gliderun_core::LiveRegistry::with_defaults()),
     };
 
@@ -1083,6 +1222,7 @@ pub fn run() {
             resize_pill,
             get_providers_config,
             save_provider_config,
+            save_voice_provider,
             save_credential_cmd,
             test_provider,
             open_permission_settings,

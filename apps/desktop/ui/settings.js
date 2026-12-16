@@ -73,16 +73,35 @@ if (ttsSpeed) {
   ttsSpeed.onchange = () => save("ttsSpeed", ttsSpeed.value);
 }
 
+const modelOverride = byId("model-override");
+if (modelOverride) {
+  modelOverride.value = get("modelOverride") || "";
+  modelOverride.oninput = () => save("modelOverride", modelOverride.value);
+}
+
+const voiceModelDir = byId("voice-model-dir");
+if (voiceModelDir) {
+  voiceModelDir.value = get("voiceModelDir") || "";
+  voiceModelDir.oninput = () => save("voiceModelDir", voiceModelDir.value);
+}
+
 const voiceLanguage = byId("voice-language");
 if (voiceLanguage) {
   voiceLanguage.value = get("language") || "";
-  voiceLanguage.onchange = () => save("language", voiceLanguage.value);
+  voiceLanguage.oninput = () => save("language", voiceLanguage.value.trim());
+  voiceLanguage.onchange = () => save("language", voiceLanguage.value.trim());
 }
 
 const voiceMode = byId("voice-mode");
 if (voiceMode) {
   voiceMode.value = get("voiceMode") || "stt";
   voiceMode.onchange = () => save("voiceMode", voiceMode.value);
+}
+
+const liveModelOverride = byId("live-model-override");
+if (liveModelOverride) {
+  liveModelOverride.value = get("liveModelOverride") || "";
+  liveModelOverride.oninput = () => save("liveModelOverride", liveModelOverride.value);
 }
 const addressingMode = byId("addressing-mode");
 if (addressingMode) {
@@ -122,8 +141,13 @@ async function load() {
   byId("report").textContent = "Checking this device…";
   try {
     if (!invoke) throw Error("Open Settings in the desktop app.");
-    const report = await invoke("doctor");
-    const { providers, checks, voice_engines: engines } = report;
+    const [report, voiceList, liveList] = await Promise.all([
+      invoke("doctor"),
+      invoke("voice_engines"),
+      invoke("live_providers"),
+    ]);
+    const { providers, checks } = report;
+    const engines = Array.isArray(voiceList) ? voiceList : report.voice_engines;
     provider.replaceChildren();
     for (const item of providers) {
       const option = new Option(item.id, item.id);
@@ -145,6 +169,38 @@ async function load() {
     if (engine.selectedIndex < 0) {
       engine.selectedIndex = 0;
       save("engine", "");
+    }
+    if (ttsEngine) {
+      ttsEngine.replaceChildren(new Option("Browser / OS Speech", "system"));
+      for (const e of engines) {
+        if (e.supports_tts === true) {
+          const label = e.available ? e.id : `${e.id} (unavailable)`;
+          const opt = new Option(label, e.id);
+          opt.disabled = !e.available;
+          ttsEngine.add(opt);
+        }
+      }
+      ttsEngine.value = get("ttsEngine") || "system";
+      if (ttsEngine.selectedIndex < 0) {
+        ttsEngine.value = "system";
+        save("ttsEngine", "system");
+      }
+    }
+    if (voiceMode && Array.isArray(liveList)) {
+      voiceMode.replaceChildren(new Option("Turn-based STT (local Whisper / Gemini)", "stt"));
+      for (const lp of liveList) {
+        const label = lp.available
+          ? `Realtime Live — ${lp.id}`
+          : `Realtime Live — ${lp.id} (unavailable)`;
+        const opt = new Option(label, lp.id);
+        opt.disabled = !lp.available;
+        voiceMode.add(opt);
+      }
+      voiceMode.value = get("voiceMode") || "stt";
+      if (voiceMode.selectedIndex < 0) {
+        voiceMode.value = "stt";
+        save("voiceMode", "stt");
+      }
     }
     byId("engines").replaceChildren(...engines.map(e =>
       row(e.id, e.detail, e.available ? "Ready" : "Unavailable", e.available)));
@@ -242,6 +298,44 @@ byId("provider-form").onsubmit = async (ev) => {
     status.textContent = String(err);
   }
 };
+
+const voiceProviderForm = byId("voice-provider-form");
+if (voiceProviderForm) {
+  voiceProviderForm.onsubmit = async (ev) => {
+    ev.preventDefault();
+    const status = byId("vcfg-save-status");
+    if (!invoke) return;
+    const id = byId("vcfg-id").value.trim();
+    const endpoint = byId("vcfg-endpoint").value.trim();
+    const ttsModel = byId("vcfg-tts-model").value.trim();
+    const sttModel = byId("vcfg-stt-model").value.trim();
+    const defaultVoice = byId("vcfg-voice").value.trim();
+    const apiKeyEnv = byId("vcfg-key-env").value.trim();
+    const secretInput = byId("vcfg-api-key");
+    const apiKey = secretInput.value;
+    status.textContent = "Saving…";
+    try {
+      if (apiKey.trim() && !apiKeyEnv) {
+        throw new Error("API Key Env Var is required to store a secret.");
+      }
+      await invoke("save_voice_provider", {
+        id,
+        endpoint,
+        ttsModel,
+        sttModel,
+        defaultVoice,
+        apiKeyEnv: apiKeyEnv || null,
+        apiKey: apiKey.trim() ? apiKey : null,
+      });
+      secretInput.value = "";
+      status.textContent = "Saved";
+      await load();
+    } catch (err) {
+      secretInput.value = "";
+      status.textContent = String(err);
+    }
+  };
+}
 
 const autostartToggle = byId("autostart-toggle");
 if (autostartToggle && invoke) {

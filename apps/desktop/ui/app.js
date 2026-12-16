@@ -40,6 +40,14 @@ let activity = "";
 let runMode;
 let runProvider;
 
+function effectiveProviderSpec() {
+  const override = (localStorage.getItem("gliderun.modelOverride") || "").trim();
+  if (override && !activeProvider.includes(":")) {
+    return `${activeProvider}:${override}`;
+  }
+  return activeProvider;
+}
+
 function updateSubtitle(extra = activity) {
   activity = extra;
   const mode = running ? runMode : activeMode;
@@ -298,7 +306,7 @@ form.addEventListener("submit", async (event) => {
     const outcome = await invoke("run_prompt", {
       prompt,
       mode: activeMode,
-      provider: activeProvider,
+      provider: effectiveProviderSpec(),
       useDemoBackend: activeProvider === "demo" && activeMode === "dry_run",
     });
     if (outcome.done_summary) {
@@ -427,9 +435,10 @@ async function flushUtterance(chunks, sampleRate) {
     const outcome = await invoke("run_audio_bytes", {
       wavBase64,
       voiceEngine: localStorage.getItem("gliderun.engine") || null,
+      modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
       language: localStorage.getItem("gliderun.language") || null,
       mode: activeMode,
-      provider: activeProvider,
+      provider: effectiveProviderSpec(),
       useDemoBackend: activeProvider === "demo" && activeMode === "dry_run",
     });
     input.value = outcome.prompt || "";
@@ -457,6 +466,7 @@ async function enableListening() {
       await invoke("start_live_session", {
         provider: voiceMode,
         model: null,
+        modelOverride: localStorage.getItem("gliderun.liveModelOverride")?.trim() || null,
         systemPrompt,
         speakReplies: localStorage.getItem("gliderun.speak_replies") === "1",
         sampleRateHz: 16000,

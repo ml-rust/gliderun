@@ -52,6 +52,9 @@
         <span id="test-status"></span>
       </div>
       <p id="model"></p>
+      <div class="group provider-form">
+        <label><b>Model override</b><input id="model-override" type="text" placeholder="Optional — e.g. gpt-5-mini, claude-sonnet-4-5"></label>
+      </div>
       <h2>Provider availability</h2>
       <div class="group" id="providers"></div>
       <h2>Add / Edit Provider &amp; API Key</h2>
@@ -83,7 +86,6 @@
       <h2><label for="tts-engine">Reply speech (TTS) engine</label></h2>
       <select id="tts-engine">
         <option value="system">Browser / OS Speech</option>
-        <option value="gemini-voice">Gemini TTS</option>
       </select>
       <div class="group provider-form">
         <label><b>TTS voice</b><input id="tts-voice" type="text" placeholder="Charon, Fenrir, Kore, Puck..."></label>
@@ -99,29 +101,47 @@
       <h2><label for="voice-mode">Voice mode</label></h2>
       <select id="voice-mode">
         <option value="stt">Turn-based STT (local Whisper / Gemini)</option>
-        <option value="gemini-live">Realtime Live — Gemini Live WS</option>
-        <option value="openai-realtime">Realtime Live — OpenAI Realtime WS</option>
       </select>
+      <div class="group provider-form">
+        <label><b>Live model override</b><input id="live-model-override" type="text" placeholder="Optional — e.g. gemini-2.5-flash-native-audio-preview"></label>
+      </div>
       <h2><label for="engine">Transcription engine</label></h2>
       <select id="engine"><option value="">Automatic</option></select>
+      <div class="group provider-form">
+        <label><b>Local Whisper model directory</b><input id="voice-model-dir" type="text" placeholder="Optional — path to local Whisper GGML/ONNX dir"></label>
+      </div>
       <h2><label for="voice-language">Speech language</label></h2>
-      <select id="voice-language">
-        <option value="">Automatic</option>
-        <option value="en">English (en)</option>
-        <option value="es">Spanish (es)</option>
-        <option value="fr">French (fr)</option>
-        <option value="de">German (de)</option>
-        <option value="ja">Japanese (ja)</option>
-        <option value="zh">Chinese (zh)</option>
-        <option value="ko">Korean (ko)</option>
-        <option value="ms">Malay (ms)</option>
-        <option value="id">Indonesian (id)</option>
-        <option value="pt">Portuguese (pt)</option>
-        <option value="ar">Arabic (ar)</option>
-        <option value="hi">Hindi (hi)</option>
-      </select>
+      <input id="voice-language" list="voice-language-list" placeholder="Automatic (or any BCP-47 code, e.g. en, ms, ja)">
+      <datalist id="voice-language-list">
+        <option value="en">English</option>
+        <option value="es">Spanish</option>
+        <option value="fr">French</option>
+        <option value="de">German</option>
+        <option value="ja">Japanese</option>
+        <option value="zh">Chinese</option>
+        <option value="ko">Korean</option>
+        <option value="ms">Malay</option>
+        <option value="id">Indonesian</option>
+        <option value="pt">Portuguese</option>
+        <option value="ar">Arabic</option>
+        <option value="hi">Hindi</option>
+      </datalist>
       <p>Pause briefly after speaking to submit. Voice commands pause while a task runs.</p>
       <div class="group" id="engines"></div>
+      <h2>Add / Edit Voice / TTS / Whisper Endpoint</h2>
+      <form id="voice-provider-form" class="group provider-form">
+        <label><b>Provider ID</b><input id="vcfg-id" type="text" placeholder="openai-voice or local-kokoro" required></label>
+        <label><b>Base URL</b><input id="vcfg-endpoint" type="url" placeholder="http://127.0.0.1:8880/v1" required></label>
+        <label><b>TTS Model</b><input id="vcfg-tts-model" type="text" placeholder="tts-1"></label>
+        <label><b>STT Model</b><input id="vcfg-stt-model" type="text" placeholder="whisper-1"></label>
+        <label><b>Default Voice</b><input id="vcfg-voice" type="text" placeholder="alloy"></label>
+        <label><b>API Key Env Var</b><input id="vcfg-key-env" type="text" placeholder="OPENAI_API_KEY"></label>
+        <label><b>API Key</b><input id="vcfg-api-key" type="password" autocomplete="off" placeholder="Optional — saved to credentials.env"></label>
+        <div class="form-actions">
+          <button type="submit" id="save-voice-provider">Save Voice Endpoint</button>
+          <span id="vcfg-save-status"></span>
+        </div>
+      </form>
     </section>
     <section id="execution" hidden>
       <h1>Execution</h1>
