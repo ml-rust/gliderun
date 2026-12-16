@@ -1,4 +1,5 @@
 const invoke = window.__TAURI__?.core?.invoke;
+const listen = window.__TAURI__?.event?.listen;
 const byId = id => document.getElementById(id);
 const get = key => localStorage.getItem("gliderun." + key);
 const save = (key, value) => localStorage.setItem("gliderun." + key, value);
@@ -958,6 +959,154 @@ if (installWhisperBtn) {
 
 if (localStorage.getItem("gliderun.onboarded") !== "1") {
   show("setup");
+}
+
+const appVersionEl = byId("app-version");
+const checkUpdateBtn = byId("check-update-btn");
+const autoCheckUpdatesToggle = byId("auto-check-updates");
+const updateBanner = byId("update-banner");
+const updateTitle = byId("update-title");
+const updateBadge = byId("update-badge");
+const updateNotes = byId("update-notes");
+const installUpdateBtn = byId("install-update-btn");
+const openReleasesLink = byId("open-releases-link");
+const updateProgress = byId("update-progress");
+
+if (appVersionEl && invoke) {
+  invoke("app_version")
+    .then(ver => { appVersionEl.textContent = `v${ver}`; })
+    .catch(() => {});
+}
+
+if (autoCheckUpdatesToggle) {
+  autoCheckUpdatesToggle.checked = localStorage.getItem("gliderun.autoCheckUpdates") !== "0";
+  autoCheckUpdatesToggle.onchange = () => {
+    localStorage.setItem("gliderun.autoCheckUpdates", autoCheckUpdatesToggle.checked ? "1" : "0");
+  };
+}
+
+function formatBytesMb(bytes) {
+  return (bytes / (1024 * 1024)).toFixed(1);
+}
+
+function renderUpdateState(info, { silent = false } = {}) {
+  if (!updateBanner || !updateTitle) return;
+  updateBanner.classList.remove("hidden");
+  if (updateProgress) updateProgress.textContent = "";
+
+  if (info.available) {
+    updateTitle.textContent = `Update available: v${info.version}`;
+    if (updateBadge) {
+      updateBadge.classList.toggle("hidden", !silent);
+    }
+    if (updateNotes) {
+      const rawNotes = (info.notes || "").trim();
+      if (rawNotes) {
+        updateNotes.textContent = rawNotes.length > 280 ? rawNotes.slice(0, 277) + "…" : rawNotes;
+        updateNotes.classList.remove("hidden");
+      } else {
+        updateNotes.textContent = "";
+        updateNotes.classList.add("hidden");
+      }
+    }
+    if (info.can_self_update) {
+      if (installUpdateBtn) installUpdateBtn.classList.remove("hidden");
+      if (openReleasesLink) openReleasesLink.classList.add("hidden");
+    } else {
+      if (installUpdateBtn) installUpdateBtn.classList.add("hidden");
+      if (openReleasesLink) {
+        openReleasesLink.href = info.release_url || "https://github.com/ml-rust/gliderun/releases/latest";
+        openReleasesLink.classList.remove("hidden");
+      }
+    }
+  } else {
+    updateTitle.textContent = `You're up to date (v${info.current_version}) ✓`;
+    if (updateBadge) updateBadge.classList.add("hidden");
+    if (updateNotes) {
+      updateNotes.textContent = "";
+      updateNotes.classList.add("hidden");
+    }
+    if (installUpdateBtn) installUpdateBtn.classList.add("hidden");
+    if (openReleasesLink) openReleasesLink.classList.add("hidden");
+  }
+}
+
+async function runUpdateCheck({ silent = false } = {}) {
+  if (!invoke) return;
+  if (!silent && checkUpdateBtn) {
+    checkUpdateBtn.disabled = true;
+    checkUpdateBtn.textContent = "Checking…";
+    if (updateProgress) updateProgress.textContent = "";
+  }
+  try {
+    const info = await invoke("check_update");
+    if (appVersionEl && info?.current_version) {
+      appVersionEl.textContent = `v${info.current_version}`;
+    }
+    if (!silent || info?.available) {
+      renderUpdateState(info, { silent });
+    }
+  } catch (err) {
+    if (!silent && updateBanner && updateTitle) {
+      updateBanner.classList.remove("hidden");
+      updateTitle.textContent = "Unable to check for updates";
+      if (updateBadge) updateBadge.classList.add("hidden");
+      if (updateNotes) updateNotes.classList.add("hidden");
+      if (installUpdateBtn) installUpdateBtn.classList.add("hidden");
+      if (openReleasesLink) openReleasesLink.classList.add("hidden");
+      if (updateProgress) updateProgress.textContent = String(err);
+    }
+  } finally {
+    if (!silent && checkUpdateBtn) {
+      checkUpdateBtn.disabled = false;
+      checkUpdateBtn.textContent = "Check for Updates";
+    }
+  }
+}
+
+if (checkUpdateBtn) {
+  checkUpdateBtn.onclick = () => runUpdateCheck({ silent: false });
+}
+
+if (installUpdateBtn) {
+  installUpdateBtn.onclick = async () => {
+    if (!invoke) return;
+    installUpdateBtn.disabled = true;
+    installUpdateBtn.textContent = "Installing…";
+    if (checkUpdateBtn) checkUpdateBtn.disabled = true;
+    if (updateProgress) updateProgress.textContent = "Starting download…";
+    try {
+      await invoke("install_update");
+    } catch (err) {
+      installUpdateBtn.disabled = false;
+      installUpdateBtn.textContent = "Download & Install";
+      if (checkUpdateBtn) checkUpdateBtn.disabled = false;
+      if (updateProgress) updateProgress.textContent = String(err);
+    }
+  };
+}
+
+if (listen) {
+  listen("gliderun://update-progress", (event) => {
+    if (!updateProgress || !event?.payload) return;
+    const { downloaded, total } = event.payload;
+    if (typeof total === "number" && total > 0) {
+      const pct = Math.min(100, Math.round((downloaded / total) * 100));
+      updateProgress.textContent = `Downloading… ${formatBytesMb(downloaded)} MB / ${formatBytesMb(total)} MB (${pct}%)`;
+    } else if (typeof downloaded === "number") {
+      updateProgress.textContent = `Downloading… ${formatBytesMb(downloaded)} MB`;
+    }
+  });
+
+  listen("gliderun://open-updates", () => {
+    show("general");
+    checkUpdateBtn?.scrollIntoView({ block: "nearest" });
+    runUpdateCheck({ silent: false });
+  });
+}
+
+if (invoke && localStorage.getItem("gliderun.autoCheckUpdates") !== "0") {
+  runUpdateCheck({ silent: true });
 }
 
 refresh.onclick = load;

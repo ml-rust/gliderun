@@ -732,6 +732,147 @@ fn open_settings(app: tauri::AppHandle) {
     open_settings_inner(&app);
 }
 
+fn can_self_update() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("APPIMAGE").is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+#[derive(Serialize)]
+struct UpdateCheckInfo {
+    current_version: String,
+    available: bool,
+    version: Option<String>,
+    notes: Option<String>,
+    can_self_update: bool,
+    release_url: String,
+}
+
+#[derive(Clone, Serialize)]
+struct UpdateProgressPayload {
+    downloaded: u64,
+    total: Option<u64>,
+}
+
+#[tauri::command]
+fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+async fn check_update(app: tauri::AppHandle) -> Result<UpdateCheckInfo, String> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let release_url = "https://github.com/ml-rust/gliderun/releases/latest".to_string();
+    let self_update = can_self_update();
+
+    #[cfg(feature = "updater")]
+    {
+        use tauri_plugin_updater::UpdaterExt;
+        let updater = app.updater().map_err(|e| e.to_string())?;
+        match updater.check().await.map_err(|e| e.to_string())? {
+            Some(update) => Ok(UpdateCheckInfo {
+                current_version,
+                available: true,
+                version: Some(update.version),
+                notes: update.body,
+                can_self_update: self_update,
+                release_url,
+            }),
+            None => Ok(UpdateCheckInfo {
+                current_version,
+                available: false,
+                version: None,
+                notes: None,
+                can_self_update: self_update,
+                release_url,
+            }),
+        }
+    }
+
+    #[cfg(not(feature = "updater"))]
+    {
+        let _ = app;
+        Ok(UpdateCheckInfo {
+            current_version,
+            available: false,
+            version: None,
+            notes: None,
+            can_self_update: false,
+            release_url,
+        })
+    }
+}
+
+#[tauri::command]
+async fn install_update(
+    app: tauri::AppHandle,
+    cancel: State<'_, CancelState>,
+    live_state: State<'_, LiveSessionState>,
+) -> Result<(), String> {
+    if !can_self_update() {
+        return Err(
+            "In-place updates on Linux require the AppImage build. Download the latest .deb/.rpm from GitHub Releases."
+                .into(),
+        );
+    }
+
+    cancel.0.store(true, Ordering::Relaxed);
+    clear_hud_overlay(&app);
+    let handle = live_state.0.lock().await.take();
+    if let Some(handle) = handle {
+        handle.reader.abort();
+        if let Some(ft) = handle.frame_task {
+            ft.abort();
+        }
+        let _ = handle.session.close().await;
+    }
+
+    #[cfg(feature = "updater")]
+    {
+        use std::sync::atomic::AtomicU64;
+        use tauri_plugin_updater::UpdaterExt;
+
+        let updater = app.updater().map_err(|e| e.to_string())?;
+        let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
+
+        let downloaded = Arc::new(AtomicU64::new(0));
+        let app_progress = app.clone();
+        let downloaded_progress = Arc::clone(&downloaded);
+        update
+            .download_and_install(
+                move |chunk_len, content_len| {
+                    let total_downloaded = downloaded_progress
+                        .fetch_add(chunk_len as u64, Ordering::Relaxed)
+                        + chunk_len as u64;
+                    let _ = app_progress.emit(
+                        "gliderun://update-progress",
+                        UpdateProgressPayload {
+                            downloaded: total_downloaded,
+                            total: content_len,
+                        },
+                    );
+                },
+                || {},
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+        app.restart();
+    }
+
+    #[cfg(not(feature = "updater"))]
+    {
+        Err("Updater feature is not enabled in this build.".into())
+    }
+}
+
 #[tauri::command]
 fn get_providers_config() -> Result<ProvidersConfig, String> {
     load_providers_config(None)
@@ -1495,7 +1636,10 @@ pub fn run() {
             install_ocr_models,
             install_whisper_models,
             get_autostart,
-            set_autostart
+            set_autostart,
+            app_version,
+            check_update,
+            install_update
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
@@ -1565,6 +1709,7 @@ fn setup_tray(app: &tauri::App) {
         .text("tray-toggle", "Show / Hide")
         .text("tray-collapse", "Collapse to Orb")
         .text("tray-settings", "Settings")
+        .text("check-updates", "Check for Updates…")
         .text("tray-stop", "Stop Run")
         .separator()
         .text("tray-quit", "Quit")
@@ -1603,6 +1748,10 @@ fn setup_tray(app: &tauri::App) {
             }
             "tray-settings" => {
                 open_settings_inner(app);
+            }
+            "check-updates" => {
+                open_settings_inner(app);
+                let _ = app.emit_to("settings", "gliderun://open-updates", ());
             }
             "tray-stop" => {
                 let cancel = app.state::<CancelState>();

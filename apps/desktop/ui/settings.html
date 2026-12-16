@@ -51,6 +51,29 @@
         <label><b>Start Gliderun at login</b><input type="checkbox" id="autostart-toggle"></label>
         <label><b>Show live status &amp; reply HUD</b><input type="checkbox" id="hud-captions-toggle"></label>
       </div>
+      <h2>Updates</h2>
+      <div class="group">
+        <div>
+          <div>
+            <b>Gliderun version</b>
+            <small id="app-version">v…</small>
+          </div>
+          <button type="button" id="check-update-btn" class="secondary-btn">Check for Updates</button>
+        </div>
+        <label><b>Check for updates on launch</b><input id="auto-check-updates" type="checkbox" checked></label>
+      </div>
+      <div id="update-banner" class="update-banner hidden" role="status">
+        <div class="update-banner-head">
+          <b id="update-title"></b>
+          <span id="update-badge" class="nav-badge hidden">Update</span>
+        </div>
+        <p id="update-notes" class="update-notes hidden"></p>
+        <div class="update-actions">
+          <button type="button" id="install-update-btn" class="primary-btn hidden">Download &amp; Install</button>
+          <a id="open-releases-link" class="secondary-btn hidden" href="https://github.com/ml-rust/gliderun/releases/latest" target="_blank" rel="noopener noreferrer">Open Releases Page</a>
+          <span id="update-progress" class="update-progress"></span>
+        </div>
+      </div>
       <p>Try “label Hello” in Preview to see a planned action.</p>
     </section>
     <section id="connection" hidden>

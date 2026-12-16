@@ -283,3 +283,40 @@ dialog.modal form {
   margin: -4px 0 16px;
 }
 #whisper-install-status { font-size: 12px; color: var(--muted); }
+a.secondary-btn {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+.update-banner {
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--surface);
+  padding: 14px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.update-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.update-notes {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: pre-line;
+}
+.update-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.update-progress {
+  font-size: 12px;
+  color: var(--muted);
+}

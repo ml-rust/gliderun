@@ -103,6 +103,8 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/desktop
           tagName: ${{ inputs.tag }}
@@ -110,6 +112,7 @@ jobs:
           releaseBody: ""
           releaseDraft: true
           prerelease: ${{ needs.validate-version.outputs.is_full_release != 'true' }}
+          includeUpdaterJson: false
 
   publish-release:
     name: Publish GitHub Release & SHA256SUMS
@@ -133,6 +136,71 @@ jobs:
         run: |
           mkdir -p release-assets
           gh release download "${{ inputs.tag }}" --dir release-assets --clobber || true
+      - name: Generate latest.json updater manifest
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          BASE_VERSION: ${{ needs.validate-version.outputs.base_version }}
+          BUILD_DESKTOP: ${{ inputs.build_desktop }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import glob
+          import json
+          import os
+          import sys
+
+          assets_dir = "release-assets"
+          tag = os.environ["RELEASE_TAG"]
+          version = os.environ["BASE_VERSION"]
+          build_desktop = os.environ.get("BUILD_DESKTOP") == "true"
+
+          notes = ""
+          if os.path.exists("release-notes.md"):
+              with open("release-notes.md", "r", encoding="utf-8") as f:
+                  notes = f.read().strip()
+
+          patterns = {
+              "windows-x86_64": "*x64-setup.exe",
+              "darwin-aarch64": "*.app.tar.gz",
+              "linux-x86_64": "*_amd64.AppImage",
+          }
+
+          platforms = {}
+          for target, pat in patterns.items():
+              matches = sorted(
+                  p for p in glob.glob(os.path.join(assets_dir, pat))
+                  if not p.endswith(".sig")
+              )
+              for bundle_path in matches:
+                  sig_path = f"{bundle_path}.sig"
+                  if os.path.exists(sig_path):
+                      with open(sig_path, "r", encoding="utf-8") as sf:
+                          signature = sf.read().strip()
+                      filename = os.path.basename(bundle_path)
+                      platforms[target] = {
+                          "signature": signature,
+                          "url": f"https://github.com/ml-rust/gliderun/releases/download/{tag}/{filename}",
+                      }
+                      break
+
+          if build_desktop and not platforms:
+              sys.exit("No updater platform bundles with matching .sig files found in release-assets/")
+
+          if platforms:
+              manifest = {
+                  "version": version,
+                  "notes": notes,
+                  "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "platforms": platforms,
+              }
+              out_path = os.path.join(assets_dir, "latest.json")
+              with open(out_path, "w", encoding="utf-8") as f:
+                  json.dump(manifest, f, indent=2)
+                  f.write("\n")
+              print(f"Generated {out_path} with platforms: {list(platforms.keys())}")
+          else:
+              print("Skipping latest.json (no desktop updater bundles present)")
+          PY
       - name: Generate SHA256SUMS.txt
         run: |
           cd release-assets
