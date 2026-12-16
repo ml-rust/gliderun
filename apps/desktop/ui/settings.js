@@ -186,8 +186,35 @@ async function load() {
       || providers.find(p => p.available);
     provider.value = choice?.id || "";
     showProvider();
-    byId("providers").replaceChildren(...providers.map(p =>
-      row(p.id, p.default_model, p.available ? "Ready" : "Unavailable", p.available)));
+    const providerDefaults = {
+      ollama: { api: "openai_compatible", endpoint: "http://127.0.0.1:11434/v1/chat/completions", model: "llama3.2", keyEnv: "" },
+      blazr: { api: "openai_compatible", endpoint: "http://127.0.0.1:8080/v1/chat/completions", model: "default", keyEnv: "" },
+      openai: { api: "openai_compatible", endpoint: "https://api.openai.com/v1/chat/completions", model: "gpt-4o-mini", keyEnv: "OPENAI_API_KEY" },
+      openrouter: { api: "openai_compatible", endpoint: "https://openrouter.ai/api/v1/chat/completions", model: "openai/gpt-4o-mini", keyEnv: "OPENROUTER_API_KEY" },
+      gemini: { api: "gemini", endpoint: "https://generativelanguage.googleapis.com/v1beta/models", model: "gemini-2.5-flash", keyEnv: "GEMINI_API_KEY" },
+      anthropic: { api: "anthropic", endpoint: "https://api.anthropic.com/v1/messages", model: "claude-sonnet-4-5", keyEnv: "ANTHROPIC_API_KEY" },
+    };
+    byId("providers").replaceChildren(...providers.map(p => {
+      const detail = p.source ? `${p.source} · ${p.default_model}` : p.default_model;
+      const r = row(p.id, detail, p.available ? "Ready" : "Unavailable", p.available);
+      r.classList.add("provider-item");
+      r.title = `Click to configure ${p.id}`;
+      r.onclick = () => {
+        const defaults = providerDefaults[p.id];
+        byId("cfg-id").value = p.id;
+        if (defaults) {
+          byId("cfg-api").value = defaults.api;
+          byId("cfg-endpoint").value = defaults.endpoint;
+          byId("cfg-model").value = p.default_model || defaults.model;
+          byId("cfg-key-env").value = defaults.keyEnv;
+        } else {
+          byId("cfg-model").value = p.default_model || "";
+        }
+        const form = byId("provider-form");
+        if (form) form.scrollIntoView({ behavior: "smooth", block: "center" });
+      };
+      return r;
+    }));
     engine.replaceChildren(new Option("Automatic", ""));
     for (const item of engines) {
       if (item.available) engine.add(new Option(item.id, item.id));
@@ -428,6 +455,36 @@ byId("test-provider").onclick = async () => {
     status.textContent = String(err);
   }
 };
+
+const fetchModelsBtn = byId("fetch-models-btn");
+if (fetchModelsBtn) {
+  fetchModelsBtn.onclick = async () => {
+    const status = byId("model-fetch-status");
+    const list = byId("model-suggestions");
+    if (!invoke || !provider.value) return;
+    fetchModelsBtn.disabled = true;
+    if (status) status.textContent = "Fetching models…";
+    try {
+      const models = await invoke("list_provider_models", { providerId: provider.value });
+      if (list) {
+        list.replaceChildren(...models.map(m => {
+          const opt = document.createElement("option");
+          opt.value = m;
+          return opt;
+        }));
+      }
+      if (status) {
+        status.textContent = models.length
+          ? `Loaded ${models.length} model${models.length === 1 ? "" : "s"}`
+          : "No models returned by endpoint";
+      }
+    } catch (err) {
+      if (status) status.textContent = String(err);
+    } finally {
+      fetchModelsBtn.disabled = false;
+    }
+  };
+}
 
 byId("provider-form").onsubmit = async (ev) => {
   ev.preventDefault();

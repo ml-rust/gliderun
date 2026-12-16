@@ -46,7 +46,7 @@ pub use ocr_install::{install_ocr_dir, install_tiny_ocr_models};
 pub use provider::{
     AnthropicPlanner, CodexPlanner, DemoPlanner, GeminiPlanner, Observation,
     OpenAiCompatiblePlanner, PlanContext, Planner, PlannerRegistry, ProviderSpec, ProviderStatus,
-    ThinkingLevel, detect_providers, parse_action_plan,
+    ThinkingLevel, detect_providers, fetch_openai_models, parse_action_plan,
 };
 pub use router::{
     AddressingMode, IntentKind, RouteDecision, RouteTier, classify_intent,

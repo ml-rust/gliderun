@@ -56,16 +56,20 @@
     <section id="connection" hidden>
       <h1>Connection</h1>
       <p>Choose how Gliderun plans desktop actions.</p>
-      <h2><label for="provider-select">Model provider</label></h2>
+      <h2><label for="provider-select">Provider</label></h2>
       <div class="provider-row">
         <select id="provider-select"></select>
         <button id="test-provider" type="button">Test Connection</button>
         <span id="test-status"></span>
       </div>
       <p id="model"></p>
-      <div class="group provider-form">
-        <label><b>Model override</b><input id="model-override" type="text" placeholder="Optional — e.g. gpt-5-mini, claude-sonnet-4-5"></label>
+      <h2><label for="model-override">Model</label></h2>
+      <div class="provider-row">
+        <input id="model-override" type="text" list="model-suggestions" placeholder="Default for provider (or enter / fetch any model ID)">
+        <datalist id="model-suggestions"></datalist>
+        <button type="button" id="fetch-models-btn">Fetch Models</button>
       </div>
+      <p id="model-fetch-status" class="hint-line"></p>
       <h2>Provider availability</h2>
       <div class="group" id="providers"></div>
       <h2>Add / Edit Provider &amp; API Key</h2>

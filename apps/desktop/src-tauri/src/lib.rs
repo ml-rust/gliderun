@@ -9,8 +9,8 @@ use gliderun_core::{
     CustomVoiceConfig, DesktopBackend, DoctorReport, ExecutionMode, GlideResult, GlideRunner,
     PlannerRegistry, ProviderApi, ProviderSpec, ProviderStatus, ProvidersConfig, RunEvent,
     RunOutcome, SpeakOptions, TranscribeRequest, VoiceRegistry, VoiceStatus, default_config_path,
-    detect_providers, detect_voice_engines, install_whisper_tiny, load_providers_config,
-    run_doctor, save_credential, save_providers_config,
+    detect_providers, detect_voice_engines, fetch_openai_models, install_whisper_tiny,
+    load_providers_config, run_doctor, save_credential, save_providers_config,
 };
 use serde::Serialize;
 use tauri::menu::MenuBuilder;
@@ -832,6 +832,64 @@ fn save_voice_provider(
 }
 
 #[tauri::command]
+async fn list_provider_models(
+    provider_id: String,
+    endpoint: Option<String>,
+    api_key_env: Option<String>,
+) -> Result<Vec<String>, String> {
+    let trimmed_id = provider_id.trim();
+    let cfg = load_providers_config(None)
+        .map_err(|err| err.to_string())?
+        .unwrap_or_default();
+    let entry = cfg.providers.get(trimmed_id);
+
+    let resolved_endpoint = endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            entry
+                .map(|e| e.endpoint_url.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| match trimmed_id {
+            "openai" => Some("https://api.openai.com/v1".to_string()),
+            "openrouter" => Some("https://openrouter.ai/api/v1".to_string()),
+            "ollama" => Some("http://127.0.0.1:11434/v1".to_string()),
+            "blazr" => Some("http://127.0.0.1:8080/v1".to_string()),
+            _ => None,
+        })
+        .ok_or_else(|| format!("no models endpoint known for provider '{trimmed_id}'"))?;
+
+    let resolved_env = api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            entry
+                .and_then(|e| e.api_key_env.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| match trimmed_id {
+            "openai" => Some("OPENAI_API_KEY".to_string()),
+            "openrouter" => Some("OPENROUTER_API_KEY".to_string()),
+            _ => None,
+        });
+
+    let api_key = resolved_env
+        .as_deref()
+        .and_then(gliderun_core::config::resolve_secret);
+
+    fetch_openai_models(&resolved_endpoint, api_key.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn test_provider(
     warm: State<'_, WarmRegistries>,
     provider: String,
@@ -1247,6 +1305,7 @@ pub fn run() {
             save_voice_provider,
             save_credential_cmd,
             test_provider,
+            list_provider_models,
             open_permission_settings,
             install_ocr_models,
             install_whisper_models,

@@ -235,6 +235,11 @@ pub trait Planner: Send + Sync {
     /// Reports current availability without leaking credentials.
     fn status(&self) -> ProviderStatus;
 
+    /// Returns `(endpoint_url, api_key_env)` if this planner supports OpenAI-compatible `/models` listing.
+    fn models_endpoint(&self) -> Option<(String, Option<String>)> {
+        None
+    }
+
     /// Plans desktop actions for `ctx` using `model`.
     fn plan<'a>(
         &'a self,
@@ -513,17 +518,32 @@ impl Planner for OpenAiCompatiblePlanner {
     }
 
     fn status(&self) -> ProviderStatus {
-        let available = match &self.api_key_env {
-            Some(env_name) => env_present(env_name),
-            None => true,
+        let (available, source) = match &self.api_key_env {
+            Some(env_name) => (env_present(env_name), self.source_hint.clone()),
+            None => {
+                let reachable = is_local_endpoint_reachable(&self.endpoint_url);
+                let src = if reachable {
+                    format!("local endpoint ({})", self.endpoint_url)
+                } else {
+                    format!(
+                        "not running at {} — start server or configure endpoint",
+                        self.endpoint_url
+                    )
+                };
+                (reachable, src)
+            }
         };
         ProviderStatus {
             id: self.id.clone(),
             aliases: self.aliases.iter().map(|s| (*s).to_string()).collect(),
             default_model: self.default_model.clone(),
             available,
-            source: self.source_hint.clone(),
+            source,
         }
+    }
+
+    fn models_endpoint(&self) -> Option<(String, Option<String>)> {
+        Some((self.endpoint_url.clone(), self.api_key_env.clone()))
     }
 
     fn plan<'a>(
@@ -1214,19 +1234,16 @@ impl Planner for CodexPlanner {
     }
 
     fn status(&self) -> ProviderStatus {
-        let binary_found = resolve_codex_binary(&self.binary).is_some();
-        let auth_file = codex_auth_path().is_some_and(|p| p.exists());
+        let resolved = resolve_codex_binary(&self.binary);
+        let binary_found = resolved.is_some();
+        let auth_file = codex_auth_path().is_some();
         let api_key = crate::config::resolve_secret("OPENAI_API_KEY").is_some();
         let auth_present = auth_file || api_key;
         let available = binary_found && auth_present;
-        let source = if !binary_found {
-            "codex CLI not found on PATH".into()
-        } else if auth_file {
-            "official Codex CLI (~/.codex/auth.json)".into()
-        } else if api_key {
-            "official Codex CLI (OPENAI_API_KEY)".into()
-        } else {
-            "sign in with `codex login`".into()
+        let source = match (resolved, auth_present) {
+            (Some(path), true) => format!("official Codex CLI ({})", path.display()),
+            (None, _) => "codex CLI not found (install @openai/codex or set CODEX_BIN)".into(),
+            (Some(_), false) => "codex CLI found — run `codex login` to sign in".into(),
         };
         ProviderStatus {
             id: self.id().into(),
@@ -1510,31 +1527,151 @@ fn read_env(key: &str) -> GlideResult<String> {
         .ok_or_else(|| GlideError::Provider(format!("{key} is not set")))
 }
 
-fn codex_auth_path_from(
+fn is_local_endpoint_reachable(endpoint: &str) -> bool {
+    let (default_port, rest) = if let Some(r) = endpoint.strip_prefix("http://") {
+        (80u16, r)
+    } else if let Some(r) = endpoint.strip_prefix("https://") {
+        (443u16, r)
+    } else {
+        return true;
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port) = if let Some(bracket_rest) = authority.strip_prefix('[') {
+        if let Some((h, after)) = bracket_rest.split_once(']') {
+            let p = after
+                .strip_prefix(':')
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(default_port);
+            (h, p)
+        } else {
+            return false;
+        }
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p = p_str.parse::<u16>().unwrap_or(default_port);
+        (h, p)
+    } else {
+        (authority, default_port)
+    };
+
+    let is_loopback =
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+    if !is_loopback {
+        return true;
+    }
+
+    let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) else {
+        return false;
+    };
+    let timeout = std::time::Duration::from_millis(120);
+    for addr in addrs {
+        if std::net::TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fetches available model IDs from an OpenAI-compatible `/models` endpoint (with Ollama `/models` fallback).
+pub async fn fetch_openai_models(
+    endpoint: &str,
+    api_key: Option<&str>,
+) -> GlideResult<Vec<String>> {
+    let url = format!("{}/models", endpoint.trim_end_matches('/'));
+    let client = http_client()?;
+    let mut req = client.get(&url).timeout(std::time::Duration::from_secs(5));
+    if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| GlideError::Provider(format!("GET {url} failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(GlideError::Provider(format!(
+            "GET {url} returned HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| GlideError::Provider(format!("invalid JSON from {url}: {e}")))?;
+
+    let mut models: Vec<String> = json
+        .get("data")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("id").and_then(|v| v.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if models.is_empty() {
+        models = json
+            .get("models")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item.get("name")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+
+    models.sort();
+    models.dedup();
+    Ok(models)
+}
+
+fn codex_auth_candidates(
     codex_home: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
     userprofile: Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
+    home: Option<std::ffi::OsString>,
+    appdata: Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
     if let Some(ch) = codex_home.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(ch).join("auth.json"));
+        out.push(PathBuf::from(ch).join("auth.json"));
+    }
+    if let Some(up) = userprofile.filter(|v| !v.is_empty()) {
+        out.push(PathBuf::from(up).join(".codex").join("auth.json"));
     }
     if let Some(h) = home.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(h).join(".codex").join("auth.json"));
+        out.push(PathBuf::from(h).join(".codex").join("auth.json"));
     }
-    userprofile
-        .filter(|v| !v.is_empty())
-        .map(|h| PathBuf::from(h).join(".codex").join("auth.json"))
+    if let Some(ad) = appdata.filter(|v| !v.is_empty()) {
+        out.push(PathBuf::from(ad).join("codex").join("auth.json"));
+    }
+    out
 }
 
 fn codex_auth_path() -> Option<PathBuf> {
-    codex_auth_path_from(
+    codex_auth_candidates(
         std::env::var_os("CODEX_HOME"),
-        std::env::var_os("HOME"),
         std::env::var_os("USERPROFILE"),
+        std::env::var_os("HOME"),
+        std::env::var_os("APPDATA"),
     )
+    .into_iter()
+    .find(|p| p.is_file())
 }
 
 fn resolve_codex_binary(binary: &str) -> Option<PathBuf> {
+    if let Some(env_bin) = std::env::var_os("CODEX_BIN").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
     if binary.contains('/') || binary.contains('\\') {
         let p = PathBuf::from(binary);
         return p.is_file().then_some(p);
@@ -1570,23 +1707,55 @@ fn resolve_codex_binary(binary: &str) -> Option<PathBuf> {
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+
+        let mut dirs: Vec<PathBuf> = Vec::new();
         if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-            let npm_dir = PathBuf::from(appdata).join("npm");
-            for name in ["codex.cmd", "codex.exe"] {
-                let p = npm_dir.join(name);
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(localappdata) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let local = PathBuf::from(localappdata);
+            dirs.push(local.join("pnpm"));
+            dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
+            dirs.push(local.join("Programs").join("codex"));
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            let profile_dir = PathBuf::from(profile);
+            dirs.push(profile_dir.join(".bun").join("bin"));
+            dirs.push(profile_dir.join(".cargo").join("bin"));
+            dirs.push(profile_dir.join(".volta").join("bin"));
+            dirs.push(profile_dir.join("scoop").join("shims"));
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(program_files).join("nodejs"));
+        }
+
+        for dir in dirs {
+            for ext in ["exe", "cmd", "bat"] {
+                let p = dir.join(format!("codex.{ext}"));
                 if p.is_file() {
                     return Some(p);
                 }
             }
         }
-        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-            let profile_dir = PathBuf::from(profile);
-            for p in [
-                profile_dir.join(".bun").join("bin").join("codex.exe"),
-                profile_dir.join(".cargo").join("bin").join("codex.exe"),
-            ] {
-                if p.is_file() {
-                    return Some(p);
+
+        if let Ok(output) = std::process::Command::new("where.exe")
+            .arg(binary)
+            .creation_flags(0x0800_0000)
+            .output()
+            && output.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                let trimmed = line.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if (lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat"))
+                    && !trimmed.is_empty()
+                {
+                    let p = PathBuf::from(trimmed);
+                    if p.is_file() {
+                        return Some(p);
+                    }
                 }
             }
         }
@@ -1830,37 +1999,33 @@ mod tests {
     }
 
     #[test]
-    fn codex_auth_path_supports_userprofile_and_codex_home() {
+    fn codex_auth_candidates_collects_all_in_priority_order() {
         use std::ffi::OsString;
 
-        assert_eq!(
-            codex_auth_path_from(
-                Some(OsString::from("/custom/codex")),
-                Some(OsString::from("/home/user")),
-                Some(OsString::from("C:\\Users\\user")),
-            ),
-            Some(PathBuf::from("/custom/codex").join("auth.json"))
+        let candidates = codex_auth_candidates(
+            Some(OsString::from("/custom/codex")),
+            Some(OsString::from("C:\\Users\\user")),
+            Some(OsString::from("/home/user")),
+            Some(OsString::from("C:\\Users\\user\\AppData\\Roaming")),
         );
         assert_eq!(
-            codex_auth_path_from(
-                Some(OsString::from("")),
-                Some(OsString::from("/home/user")),
-                Some(OsString::from("C:\\Users\\user")),
-            ),
-            Some(PathBuf::from("/home/user").join(".codex").join("auth.json"))
-        );
-        assert_eq!(
-            codex_auth_path_from(
-                None,
-                Some(OsString::from("")),
-                Some(OsString::from("C:\\Users\\user")),
-            ),
-            Some(
+            candidates,
+            vec![
+                PathBuf::from("/custom/codex").join("auth.json"),
                 PathBuf::from("C:\\Users\\user")
                     .join(".codex")
-                    .join("auth.json")
-            )
+                    .join("auth.json"),
+                PathBuf::from("/home/user").join(".codex").join("auth.json"),
+                PathBuf::from("C:\\Users\\user\\AppData\\Roaming")
+                    .join("codex")
+                    .join("auth.json"),
+            ]
         );
-        assert_eq!(codex_auth_path_from(None, None, None), None);
+        assert!(codex_auth_candidates(None, None, None, None).is_empty());
+    }
+
+    #[test]
+    fn is_local_endpoint_reachable_returns_false_for_closed_port() {
+        assert!(!is_local_endpoint_reachable("http://127.0.0.1:1/v1"));
     }
 }
