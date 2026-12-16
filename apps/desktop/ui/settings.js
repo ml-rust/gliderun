@@ -523,12 +523,9 @@ const setupFinish = byId("setup-finish");
 if (setupFinish) {
   setupFinish.onclick = async () => {
     localStorage.setItem("gliderun.onboarded", "1");
-    try {
-      const win = window.__TAURI__?.window?.getCurrentWindow?.();
-      if (win?.hide) await win.hide();
-      else if (win?.close) await win.close();
-      else window.close();
-    } catch {
+    if (invoke) {
+      await invoke("close_settings").catch(() => {});
+    } else {
       window.close();
     }
   };

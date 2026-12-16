@@ -270,6 +270,18 @@ fn open_settings_inner(app: &tauri::AppHandle) {
 }
 
 #[tauri::command]
+fn close_settings(app: tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.hide();
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.set_always_on_top(true);
+        let _ = main.show();
+        let _ = main.set_focus();
+    }
+}
+
+#[tauri::command]
 fn stop_run(
     app: tauri::AppHandle,
     cancel: State<'_, CancelState>,
@@ -1228,6 +1240,7 @@ pub fn run() {
             stop_run,
             clear_overlay,
             open_settings,
+            close_settings,
             resize_pill,
             get_providers_config,
             save_provider_config,

@@ -646,6 +646,10 @@ window.addEventListener("storage", () => {
   activeProvider = localStorage.getItem("gliderun.provider") || activeProvider;
   activeModel = localStorage.getItem("gliderun.model") || activeModel;
   activeMode = localStorage.getItem("gliderun.mode") || activeMode;
+  if (onboardingCard && localStorage.getItem("gliderun.onboarded") === "1") {
+    onboardingCard.classList.add("hidden");
+    resizePill();
+  }
   updateSubtitle();
 });
 
