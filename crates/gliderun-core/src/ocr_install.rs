@@ -238,6 +238,10 @@ pub async fn install_tiny_ocr_models(dest: Option<&Path>) -> GlideResult<PathBuf
             (stg_yml, tiny_dir.join("inference.yml")),
             (stg_dict, models_dir.join("dict.txt")),
         ] {
+            #[cfg(windows)]
+            if dst.exists() {
+                let _ = std::fs::remove_file(&dst);
+            }
             std::fs::rename(&src, &dst).map_err(|err| {
                 GlideError::Provider(format!(
                     "failed to move {} to {}: {err}",

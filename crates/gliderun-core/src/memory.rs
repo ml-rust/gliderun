@@ -44,7 +44,11 @@ pub fn default_trajectory_path() -> Option<PathBuf> {
             );
         }
     }
-    std::env::var("HOME").ok().map(|home| {
+    #[cfg(windows)]
+    let home_var = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
+    #[cfg(not(windows))]
+    let home_var = std::env::var("HOME");
+    home_var.ok().map(|home| {
         PathBuf::from(home)
             .join(".local")
             .join("share")

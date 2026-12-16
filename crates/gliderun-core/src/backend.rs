@@ -244,16 +244,20 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
         }
 
         if let Some(lnk_path) = find_windows_shortcut_in_dirs(name, &dirs) {
-            std::process::Command::new("cmd")
-                .args(["/C", "start", ""])
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(["/C", "start", ""])
                 .arg(&lnk_path)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|err| {
-                    CuError::Backend(format!("failed to launch `{}`: {err}", lnk_path.display()))
-                })?;
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            cmd.spawn().map_err(|err| {
+                CuError::Backend(format!("failed to launch `{}`: {err}", lnk_path.display()))
+            })?;
             let hint = lnk_path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -270,8 +274,23 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
             && !name.contains('\\')
             && let Some(exe_path) = which_in_path(name)
         {
-            std::process::Command::new(&exe_path)
-                .stdin(std::process::Stdio::null())
+            let is_batch = exe_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+            let mut cmd = if is_batch {
+                let mut c = std::process::Command::new("cmd");
+                c.arg("/C").arg(&exe_path);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    c.creation_flags(0x0800_0000);
+                }
+                c
+            } else {
+                std::process::Command::new(&exe_path)
+            };
+            cmd.stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -386,7 +405,7 @@ fn which_in_path(bin: &str) -> Option<std::path::PathBuf> {
         }
         #[cfg(target_os = "windows")]
         if std::path::Path::new(bin).extension().is_none() {
-            for ext in ["exe", "cmd"] {
+            for ext in ["exe", "cmd", "bat"] {
                 let with_ext = dir.join(format!("{bin}.{ext}"));
                 if with_ext.is_file() {
                     return Some(with_ext);

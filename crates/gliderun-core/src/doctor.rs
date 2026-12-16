@@ -66,12 +66,18 @@ pub fn run_doctor() -> DoctorReport {
             detail: dir.display().to_string(),
             settings_uri: None,
         }),
-        None => checks.push(DoctorCheck {
-            name: "local OCR (qppocr)".into(),
-            status: CheckStatus::Warn,
-            detail: "PP-OCRv6 model weights not found; set AXP_CU_OCR_MODELS_DIR or place models in ~/.local/share/gliderun/ocr".into(),
-            settings_uri: None,
-        }),
+        None => {
+            #[cfg(windows)]
+            let detail = "PP-OCRv6 model weights not found; set AXP_CU_OCR_MODELS_DIR or place models in %LOCALAPPDATA%\\gliderun\\ocr";
+            #[cfg(not(windows))]
+            let detail = "PP-OCRv6 model weights not found; set AXP_CU_OCR_MODELS_DIR or place models in ~/.local/share/gliderun/ocr";
+            checks.push(DoctorCheck {
+                name: "local OCR (qppocr)".into(),
+                status: CheckStatus::Warn,
+                detail: detail.into(),
+                settings_uri: None,
+            });
+        }
     }
 
     if host_os == "linux" {
@@ -273,13 +279,17 @@ pub fn run_doctor() -> DoctorReport {
 }
 
 fn command_succeeds(program: &str, args: &[&str]) -> bool {
-    std::process::Command::new(program)
-        .args(args)
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.status().is_ok_and(|s| s.success())
 }
 
 #[cfg(test)]

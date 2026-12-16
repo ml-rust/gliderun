@@ -231,9 +231,11 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             force,
         } => {
             if init {
-                let target = path
-                    .or_else(default_config_path)
-                    .ok_or("could not determine default config path (set HOME or --path)")?;
+                #[cfg(windows)]
+                let hint = "could not determine default config path (set %APPDATA% or --path)";
+                #[cfg(not(windows))]
+                let hint = "could not determine default config path (set HOME or --path)";
+                let target = path.or_else(default_config_path).ok_or(hint)?;
                 if target.exists() && !force {
                     return Err(format!(
                         "`{}` already exists (pass --force to overwrite)",
