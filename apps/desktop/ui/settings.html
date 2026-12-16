@@ -11,6 +11,7 @@
   <aside>
     <header><img src="icons/app.svg" width="32" height="32" alt="">Gliderun</header>
     <nav aria-label="Settings">
+      <button class="icon" data-page="setup">Setup <span id="setup-nav-badge" class="nav-badge hidden"></span></button>
       <button class="icon" data-page="general" aria-current="page">General</button>
       <button class="icon" data-page="connection">Connection</button>
       <button class="icon" data-page="voice">Voice</button>
@@ -21,6 +22,15 @@
     <footer role="status">Changes save automatically</footer>
   </aside>
   <main>
+    <section id="setup" hidden>
+      <h1>Welcome to Gliderun</h1>
+      <p id="setup-summary">Checking your desktop setup…</p>
+      <div class="group" id="setup-checklist"></div>
+      <div class="setup-footer">
+        <button type="button" id="setup-recheck">Recheck All</button>
+        <button type="button" id="setup-finish" class="primary-btn">Start Using Gliderun</button>
+      </div>
+    </section>
     <section id="general">
       <h1>General</h1>
       <p>Make Gliderun feel at home on your desktop.</p>
@@ -32,6 +42,7 @@
       </div>
       <h2>Quick setup</h2>
       <div class="group">
+        <button data-page="setup"><b>Setup checklist</b><span id="setup-quick-status">Checking…</span></button>
         <button data-page="connection"><b>Model provider</b><span id="current-provider">Checking…</span></button>
         <button data-page="execution"><b>Execution mode</b><span id="current-mode"></span></button>
         <button data-page="access"><b>System checks</b><span id="health">Checking…</span></button>
@@ -109,6 +120,10 @@
       <select id="engine"><option value="">Automatic</option></select>
       <div class="group provider-form">
         <label><b>Local Whisper model directory</b><input id="voice-model-dir" type="text" placeholder="Optional — path to local Whisper GGML/ONNX dir"></label>
+      </div>
+      <div class="setup-row-actions">
+        <button type="button" id="install-whisper-btn" class="primary-btn">Install Local Whisper (~151 MB)</button>
+        <span id="whisper-install-status"></span>
       </div>
       <h2><label for="voice-language">Speech language</label></h2>
       <input id="voice-language" type="text" list="voice-language-list" placeholder="Automatic (or any BCP-47 code, e.g. en, ms, ja)">

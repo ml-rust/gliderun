@@ -6,6 +6,7 @@ nav button { padding: 11px 12px; border-radius: 10px; margin-bottom: 4px; color:
 nav button:hover { background: var(--surface); }
 nav [aria-current] { background: var(--tint); color: var(--accent); }
 nav .icon::before { width: 18px; height: 18px; }
+[data-page=setup] { --icon: url(icons/run.svg); }
 [data-page=general] { --icon: url(icons/settings.svg); }
 [data-page=connection] { --icon: url(icons/screen.svg); }
 [data-page=voice] { --icon: url(icons/microphone.svg); }
@@ -90,3 +91,44 @@ input[type=checkbox], input[type=radio] { width: 17px; height: 17px; flex: none;
 .provider-form select { cursor: pointer; }
 .form-actions { display: flex; align-items: center; gap: 12px; }
 #test-status, #save-status, #vcfg-save-status { font-size: 12px; color: var(--muted); }
+.hidden { display: none !important; }
+.nav-badge {
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--tint);
+  color: var(--accent);
+}
+.primary-btn {
+  background: var(--primary);
+  color: white;
+  font-weight: 600;
+  border-radius: 9px;
+  padding: 8px 14px;
+  white-space: nowrap;
+}
+.primary-btn:disabled { opacity: .6; cursor: default; }
+.setup-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 18px;
+}
+#setup-recheck {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 8px 14px;
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 550;
+}
+.setup-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: -4px 0 16px;
+}
+#whisper-install-status { font-size: 12px; color: var(--muted); }

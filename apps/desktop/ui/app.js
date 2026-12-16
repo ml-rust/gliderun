@@ -684,4 +684,8 @@ if (onboardSkip) {
 if (onboardingCard && localStorage.getItem("gliderun.onboarded") !== "1" && !collapsed) {
   onboardingCard.classList.remove("hidden");
   resizePill();
+  if (invoke && sessionStorage.getItem("gliderun.setupOpened") !== "1") {
+    sessionStorage.setItem("gliderun.setupOpened", "1");
+    invoke("open_settings").catch(() => {});
+  }
 }

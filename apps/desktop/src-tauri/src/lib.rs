@@ -9,8 +9,8 @@ use gliderun_core::{
     CustomVoiceConfig, DesktopBackend, DoctorReport, ExecutionMode, GlideResult, GlideRunner,
     PlannerRegistry, ProviderApi, ProviderSpec, ProviderStatus, ProvidersConfig, RunEvent,
     RunOutcome, SpeakOptions, TranscribeRequest, VoiceRegistry, VoiceStatus, default_config_path,
-    detect_providers, detect_voice_engines, load_providers_config, run_doctor, save_credential,
-    save_providers_config,
+    detect_providers, detect_voice_engines, install_whisper_tiny, load_providers_config,
+    run_doctor, save_credential, save_providers_config,
 };
 use serde::Serialize;
 use tauri::menu::MenuBuilder;
@@ -842,6 +842,15 @@ async fn install_ocr_models() -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn install_whisper_models(warm: State<'_, WarmRegistries>) -> Result<String, String> {
+    let dir = install_whisper_tiny(None)
+        .await
+        .map_err(|err| err.to_string())?;
+    warm.reload_voice();
+    Ok(dir.display().to_string())
+}
+
+#[tauri::command]
 fn open_permission_settings(uri: String) -> Result<(), String> {
     if !uri.starts_with("x-apple.systempreferences:") && !uri.starts_with("ms-settings:") {
         return Err("unsupported settings URI scheme".into());
@@ -1227,6 +1236,7 @@ pub fn run() {
             test_provider,
             open_permission_settings,
             install_ocr_models,
+            install_whisper_models,
             get_autostart,
             set_autostart
         ]);

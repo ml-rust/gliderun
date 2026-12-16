@@ -6,16 +6,43 @@ const provider = byId("provider-select");
 const engine = byId("engine");
 const refresh = byId("refresh");
 let installingOcr = false;
+let installingWhisper = false;
+
+function show(page, focusNav = false) {
+  const current = document.querySelector("[aria-current]");
+  if (current) current.removeAttribute("aria-current");
+  const navBtn = document.querySelector('nav [data-page="' + page + '"]');
+  if (navBtn) navBtn.setAttribute("aria-current", "page");
+  for (const panel of document.querySelectorAll("section")) panel.hidden = panel.id !== page;
+  document.querySelector("main").scrollTop = 0;
+  if (focusNav && navBtn) navBtn.focus();
+}
 
 for (const button of document.querySelectorAll("[data-page]")) {
-  button.onclick = () => {
-    const page = button.dataset.page;
-    document.querySelector("[aria-current]").removeAttribute("aria-current");
-    document.querySelector('nav [data-page="' + page + '"]').setAttribute("aria-current", "page");
-    for (const panel of document.querySelectorAll("section")) panel.hidden = panel.id !== page;
-    document.querySelector("main").scrollTop = 0;
-    if (button.closest("main")) document.querySelector("[aria-current]").focus();
-  };
+  button.onclick = () => show(button.dataset.page, Boolean(button.closest("main")));
+}
+
+async function runInstallWhisper(btn, statusEl) {
+  if (installingWhisper || !invoke) return;
+  installingWhisper = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Downloading…";
+  }
+  if (statusEl) statusEl.textContent = "Downloading…";
+  try {
+    const dir = await invoke("install_whisper_models");
+    installingWhisper = false;
+    if (statusEl) statusEl.textContent = "Installed: " + dir;
+    await load();
+  } catch (err) {
+    installingWhisper = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Install Local Whisper (~151 MB)";
+    }
+    if (statusEl) statusEl.textContent = String(err);
+  }
 }
 
 for (const radio of document.querySelectorAll("input[type=radio]")) {
@@ -243,6 +270,145 @@ async function load() {
     const issues = checks.filter(c => c.status !== "ok").length;
     byId("health").textContent = issues ? issues + " to review" : "All clear";
     byId("report").textContent = report.host_os + " · " + report.backend;
+
+    const permChecks = checks.filter(
+      c => !c.name.toLowerCase().includes("ocr") && !c.name.toLowerCase().includes("whisper")
+    );
+    const missingPerms = permChecks.filter(c => c.status !== "ok").length;
+    const permOk = missingPerms === 0;
+
+    const readyProvider = providers.find(p => p.id !== "demo" && p.available === true);
+    const providerOk = Boolean(readyProvider);
+
+    const ocrCheck = checks.find(c => c.name.toLowerCase().includes("ocr"));
+    const ocrOk = ocrCheck?.status === "ok";
+
+    const whisperCheck = checks.find(c => c.name.toLowerCase().includes("whisper"));
+    const whisperVoice = engines.find(e => e.id === "axp-voice");
+    const whisperOk = whisperCheck?.status === "ok" || whisperVoice?.available === true;
+
+    const setupItems = [];
+
+    const permRow = row(
+      "System Permissions",
+      permOk ? "All required OS permissions granted" : `${missingPerms} permission${missingPerms === 1 ? "" : "s"} missing`,
+      permOk ? "Ready" : "Action needed",
+      permOk
+    );
+    if (!permOk) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "open-settings-btn";
+      btn.textContent = "Open Permissions →";
+      btn.onclick = () => show("access");
+      permRow.append(btn);
+    }
+    setupItems.push(permRow);
+
+    const provRow = row(
+      "AI Provider",
+      providerOk ? `Ready (${readyProvider.id})` : "Recommended — connect an AI provider",
+      providerOk ? "Ready" : "Recommended",
+      providerOk
+    );
+    if (!providerOk) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "open-settings-btn";
+      btn.textContent = "Connect Provider →";
+      btn.onclick = () => show("connection");
+      provRow.append(btn);
+    }
+    setupItems.push(provRow);
+
+    const ocrRow = row(
+      "Local OCR (6.2 MB)",
+      ocrOk ? "Local OCR models installed" : "Offline screen text recognition",
+      ocrOk ? "Ready" : "Not installed",
+      ocrOk
+    );
+    if (!ocrOk) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "open-settings-btn";
+      btn.disabled = installingOcr;
+      btn.textContent = installingOcr ? "Downloading…" : "Install Local OCR (6.2 MB)";
+      btn.onclick = async () => {
+        if (installingOcr) return;
+        installingOcr = true;
+        btn.disabled = true;
+        btn.textContent = "Downloading…";
+        try {
+          await invoke("install_ocr_models");
+          installingOcr = false;
+          await load();
+        } catch (err) {
+          installingOcr = false;
+          btn.disabled = false;
+          btn.textContent = "Install Local OCR (6.2 MB)";
+          const small = ocrRow.querySelector("small");
+          if (small) small.textContent = String(err);
+        }
+      };
+      ocrRow.append(btn);
+    }
+    setupItems.push(ocrRow);
+
+    const whisperRow = row(
+      "Local Offline Whisper (~151 MB)",
+      whisperOk ? "Local Whisper voice model ready" : "Offline speech-to-text transcription",
+      whisperOk ? "Ready" : "Not installed",
+      whisperOk
+    );
+    if (!whisperOk) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "open-settings-btn";
+      btn.disabled = installingWhisper;
+      btn.textContent = installingWhisper ? "Downloading…" : "Install Local Whisper (~151 MB)";
+      btn.onclick = () => runInstallWhisper(btn, whisperRow.querySelector("small"));
+      whisperRow.append(btn);
+    }
+    setupItems.push(whisperRow);
+
+    const checklistEl = byId("setup-checklist");
+    if (checklistEl) checklistEl.replaceChildren(...setupItems);
+
+    const readyCount = [permOk, providerOk, ocrOk, whisperOk].filter(Boolean).length;
+    const remainingCount = 4 - readyCount;
+    const summaryEl = byId("setup-summary");
+    if (summaryEl) {
+      summaryEl.textContent = remainingCount === 0
+        ? "All 4 steps ready — you're good to go!"
+        : `${readyCount} of 4 ready — ${remainingCount} step${remainingCount === 1 ? "" : "s"} remaining`;
+    }
+    const navBadge = byId("setup-nav-badge");
+    if (navBadge) {
+      navBadge.textContent = remainingCount > 0 ? `${remainingCount} left` : "";
+      navBadge.classList.toggle("hidden", remainingCount === 0);
+    }
+    const quickSetupStatus = byId("setup-quick-status");
+    if (quickSetupStatus) {
+      quickSetupStatus.textContent = remainingCount === 0 ? "All 4 ready ✓" : `${readyCount} of 4 ready`;
+    }
+
+    const voiceWhisperBtn = byId("install-whisper-btn");
+    const voiceWhisperStatus = byId("whisper-install-status");
+    if (voiceWhisperBtn) {
+      if (installingWhisper) {
+        voiceWhisperBtn.disabled = true;
+        voiceWhisperBtn.textContent = "Downloading…";
+      } else if (whisperOk) {
+        voiceWhisperBtn.disabled = true;
+        voiceWhisperBtn.textContent = "Installed";
+        if (voiceWhisperStatus && !voiceWhisperStatus.textContent) {
+          voiceWhisperStatus.textContent = "Local Whisper is ready.";
+        }
+      } else {
+        voiceWhisperBtn.disabled = false;
+        voiceWhisperBtn.textContent = "Install Local Whisper (~151 MB)";
+      }
+    }
   } catch (err) {
     byId("report").textContent = String(err);
     byId("health").textContent = "Retry checks";
@@ -350,5 +516,32 @@ if (autostartToggle && invoke) {
     }
   };
 }
+const setupRecheck = byId("setup-recheck");
+if (setupRecheck) setupRecheck.onclick = load;
+
+const setupFinish = byId("setup-finish");
+if (setupFinish) {
+  setupFinish.onclick = async () => {
+    localStorage.setItem("gliderun.onboarded", "1");
+    try {
+      const win = window.__TAURI__?.window?.getCurrentWindow?.();
+      if (win?.hide) await win.hide();
+      else if (win?.close) await win.close();
+      else window.close();
+    } catch {
+      window.close();
+    }
+  };
+}
+
+const installWhisperBtn = byId("install-whisper-btn");
+if (installWhisperBtn) {
+  installWhisperBtn.onclick = () => runInstallWhisper(installWhisperBtn, byId("whisper-install-status"));
+}
+
+if (localStorage.getItem("gliderun.onboarded") !== "1") {
+  show("setup");
+}
+
 refresh.onclick = load;
 load();
