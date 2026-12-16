@@ -11,7 +11,7 @@ use axp_cu::reactive::{
 };
 use axp_cu::{
     A11yFilter, A11yReader, CompactA11ySnapshot, InputInjector, RawFrame, ScreenCapture,
-    compact_a11y_snapshot,
+    WindowManager, compact_a11y_snapshot,
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -1049,6 +1049,33 @@ impl GlideRunner {
         })
     }
 
+    async fn ensure_non_gliderun_focus(&self) -> GlideResult<()> {
+        if let Ok(Some(active)) = self.backend.active_window().await
+            && is_gliderun_window(&active)
+        {
+            if let Ok(windows) = self.backend.list_windows().await
+                && let Some(target) = windows
+                    .into_iter()
+                    .find(|w| !is_gliderun_window(w) && !w.title.trim().is_empty())
+            {
+                let _ = self
+                    .backend
+                    .focus_window(target.window_id.as_deref().unwrap_or(&target.title))
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+            if let Ok(Some(still_active)) = self.backend.active_window().await
+                && is_gliderun_window(&still_active)
+            {
+                return Err(GlideError::Blocked(
+                    "refused to send input to Gliderun's own window — focus a target app first"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     async fn execute_action(&self, action: &Action) -> GlideResult<String> {
         match action {
             Action::Click {
@@ -1086,14 +1113,23 @@ impl GlideRunner {
                 Ok(res.output)
             }
             Action::TypeText { text, press_enter } => {
+                if self.mode != ExecutionMode::DryRun {
+                    self.ensure_non_gliderun_focus().await?;
+                }
                 let res = self.backend.type_text(text, *press_enter).await?;
                 Ok(res.output)
             }
             Action::Hotkey { keys } => {
+                if self.mode != ExecutionMode::DryRun {
+                    self.ensure_non_gliderun_focus().await?;
+                }
                 let res = self.backend.hotkey(keys).await?;
                 Ok(res.output)
             }
             Action::Scroll { x, y, clicks } => {
+                if self.mode != ExecutionMode::DryRun {
+                    self.ensure_non_gliderun_focus().await?;
+                }
                 let res = self.backend.scroll(*x, *y, *clicks).await?;
                 Ok(res.output)
             }
@@ -1144,7 +1180,11 @@ pub fn default_ocr_models_dir() -> Option<std::path::PathBuf> {
             );
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
+    #[cfg(windows)]
+    let home_var = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
+    #[cfg(not(windows))]
+    let home_var = std::env::var("HOME");
+    if let Ok(home) = home_var {
         let trimmed = home.trim();
         if !trimmed.is_empty() {
             let home_path = std::path::PathBuf::from(trimmed);
@@ -1214,6 +1254,21 @@ fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+fn is_gliderun_window(win: &axp_cu::WindowInfo) -> bool {
+    let app_matches = win
+        .app_name
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("gliderun");
+    let title_lower = win.title.trim().to_ascii_lowercase();
+    let title_matches = matches!(
+        title_lower.as_str(),
+        "gliderun" | "gliderun settings" | "gliderun overlay"
+    );
+    app_matches || title_matches
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1266,6 +1321,7 @@ mod tests {
                 id: "static-voice".into(),
                 available: true,
                 detail: "test".into(),
+                supports_tts: false,
             }
         }
 
@@ -2003,5 +2059,49 @@ mod tests {
         );
         assert_eq!(expected_cursor, Some((420, 200)));
         assert!(!takeover.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn is_gliderun_window_detects_gliderun_titles_and_apps() {
+        let gliderun_title = axp_cu::WindowInfo {
+            title: "Gliderun Settings".into(),
+            bounds: None,
+            focused: false,
+            coord_space: Default::default(),
+            window_id: Some("1".into()),
+            app_name: Some("WebView2".into()),
+            pid: Some(1),
+        };
+        let gliderun_app = axp_cu::WindowInfo {
+            title: "Main".into(),
+            bounds: None,
+            focused: false,
+            coord_space: Default::default(),
+            window_id: Some("2".into()),
+            app_name: Some("gliderun-desktop".into()),
+            pid: Some(2),
+        };
+        let notepad = axp_cu::WindowInfo {
+            title: "Untitled - Notepad".into(),
+            bounds: None,
+            focused: false,
+            coord_space: Default::default(),
+            window_id: Some("3".into()),
+            app_name: Some("notepad.exe".into()),
+            pid: Some(3),
+        };
+        let vscode_gliderun = axp_cu::WindowInfo {
+            title: "gliderun - Visual Studio Code".into(),
+            bounds: None,
+            focused: false,
+            coord_space: Default::default(),
+            window_id: Some("4".into()),
+            app_name: Some("code.exe".into()),
+            pid: Some(4),
+        };
+        assert!(is_gliderun_window(&gliderun_title));
+        assert!(is_gliderun_window(&gliderun_app));
+        assert!(!is_gliderun_window(&notepad));
+        assert!(!is_gliderun_window(&vscode_gliderun));
     }
 }

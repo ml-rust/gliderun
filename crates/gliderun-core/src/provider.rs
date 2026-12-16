@@ -1214,17 +1214,26 @@ impl Planner for CodexPlanner {
     }
 
     fn status(&self) -> ProviderStatus {
-        let auth_present = codex_auth_path().is_some_and(|p| p.exists());
+        let binary_found = resolve_codex_binary(&self.binary).is_some();
+        let auth_file = codex_auth_path().is_some_and(|p| p.exists());
+        let api_key = crate::config::resolve_secret("OPENAI_API_KEY").is_some();
+        let auth_present = auth_file || api_key;
+        let available = binary_found && auth_present;
+        let source = if !binary_found {
+            "codex CLI not found on PATH".into()
+        } else if auth_file {
+            "official Codex CLI (~/.codex/auth.json)".into()
+        } else if api_key {
+            "official Codex CLI (OPENAI_API_KEY)".into()
+        } else {
+            "sign in with `codex login`".into()
+        };
         ProviderStatus {
             id: self.id().into(),
             aliases: vec![],
             default_model: self.default_model.clone(),
-            available: auth_present,
-            source: if auth_present {
-                "official Codex CLI (~/.codex/auth.json)".into()
-            } else {
-                "sign in with `codex login`".into()
-            },
+            available,
+            source,
         }
     }
 
@@ -1236,9 +1245,34 @@ impl Planner for CodexPlanner {
         let binary = self.binary.clone();
         let model = model.to_string();
         let combined_prompt = format!("{PLANNER_SYSTEM_PROMPT}\n\n{}", ctx.render_user_text());
+        let screen_b64 = ctx.observation.screen_base64.clone();
+        let screen_mime = ctx.observation.screen_mime.clone();
 
         Box::pin(async move {
-            let mut cmd = tokio::process::Command::new(&binary);
+            let resolved = resolve_codex_binary(&binary).unwrap_or_else(|| PathBuf::from(&binary));
+
+            #[cfg(windows)]
+            let mut cmd = {
+                let is_batch = resolved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")
+                    });
+                let mut c = if is_batch {
+                    let mut c = tokio::process::Command::new("cmd");
+                    c.arg("/C").arg(&resolved);
+                    c
+                } else {
+                    tokio::process::Command::new(&resolved)
+                };
+                c.creation_flags(0x0800_0000);
+                c
+            };
+
+            #[cfg(not(windows))]
+            let mut cmd = tokio::process::Command::new(&resolved);
+
             cmd.arg("exec")
                 .arg("--skip-git-repo-check")
                 .arg("--sandbox")
@@ -1247,9 +1281,47 @@ impl Planner for CodexPlanner {
             if !model.is_empty() && model != "default" {
                 cmd.arg("--model").arg(&model);
             }
+
+            struct TempFileGuard(Option<PathBuf>);
+            impl Drop for TempFileGuard {
+                fn drop(&mut self) {
+                    if let Some(p) = self.0.take() {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+            let mut _temp_img_guard = TempFileGuard(None);
+            if let Some(b64) = &screen_b64 {
+                use base64::Engine as _;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|err| {
+                        GlideError::Provider(format!("invalid screenshot base64: {err}"))
+                    })?;
+                let ext = if screen_mime.as_deref().is_some_and(|m| m.contains("png")) {
+                    "png"
+                } else {
+                    "jpg"
+                };
+                static TEMP_COUNTER: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("gliderun-codex-{}-{n}.{ext}", std::process::id()));
+                tokio::fs::write(&path, &bytes).await.map_err(|err| {
+                    GlideError::Provider(format!("failed to write codex temp image: {err}"))
+                })?;
+                cmd.arg("-i").arg(&path);
+                _temp_img_guard.0 = Some(path);
+            }
+
             cmd.arg(&combined_prompt);
 
-            let output = cmd.output().await.map_err(|err| {
+            let output_res = cmd.output().await;
+            if let Some(path) = _temp_img_guard.0.take() {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+            let output = output_res.map_err(|err| {
                 GlideError::Provider(format!("failed to invoke `{binary} exec`: {err}"))
             })?;
 
@@ -1438,11 +1510,89 @@ fn read_env(key: &str) -> GlideResult<String> {
         .ok_or_else(|| GlideError::Provider(format!("{key} is not set")))
 }
 
-fn codex_auth_path() -> Option<PathBuf> {
-    if let Some(codex_home) = std::env::var_os("CODEX_HOME") {
-        return Some(PathBuf::from(codex_home).join("auth.json"));
+fn codex_auth_path_from(
+    codex_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(ch) = codex_home.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(ch).join("auth.json"));
     }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex/auth.json"))
+    if let Some(h) = home.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(h).join(".codex").join("auth.json"));
+    }
+    userprofile
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".codex").join("auth.json"))
+}
+
+fn codex_auth_path() -> Option<PathBuf> {
+    codex_auth_path_from(
+        std::env::var_os("CODEX_HOME"),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+    )
+}
+
+fn resolve_codex_binary(binary: &str) -> Option<PathBuf> {
+    if binary.contains('/') || binary.contains('\\') {
+        let p = PathBuf::from(binary);
+        return p.is_file().then_some(p);
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            #[cfg(windows)]
+            {
+                for ext in ["exe", "cmd", "bat"] {
+                    let candidate = dir.join(format!("{binary}.{ext}"));
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+                let lower = binary.to_ascii_lowercase();
+                if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
+                    let candidate = dir.join(binary);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let candidate = dir.join(binary);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            let npm_dir = PathBuf::from(appdata).join("npm");
+            for name in ["codex.cmd", "codex.exe"] {
+                let p = npm_dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            let profile_dir = PathBuf::from(profile);
+            for p in [
+                profile_dir.join(".bun").join("bin").join("codex.exe"),
+                profile_dir.join(".cargo").join("bin").join("codex.exe"),
+            ] {
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1677,5 +1827,40 @@ mod tests {
                 duration_ms: 250,
             }
         );
+    }
+
+    #[test]
+    fn codex_auth_path_supports_userprofile_and_codex_home() {
+        use std::ffi::OsString;
+
+        assert_eq!(
+            codex_auth_path_from(
+                Some(OsString::from("/custom/codex")),
+                Some(OsString::from("/home/user")),
+                Some(OsString::from("C:\\Users\\user")),
+            ),
+            Some(PathBuf::from("/custom/codex").join("auth.json"))
+        );
+        assert_eq!(
+            codex_auth_path_from(
+                Some(OsString::from("")),
+                Some(OsString::from("/home/user")),
+                Some(OsString::from("C:\\Users\\user")),
+            ),
+            Some(PathBuf::from("/home/user").join(".codex").join("auth.json"))
+        );
+        assert_eq!(
+            codex_auth_path_from(
+                None,
+                Some(OsString::from("")),
+                Some(OsString::from("C:\\Users\\user")),
+            ),
+            Some(
+                PathBuf::from("C:\\Users\\user")
+                    .join(".codex")
+                    .join("auth.json")
+            )
+        );
+        assert_eq!(codex_auth_path_from(None, None, None), None);
     }
 }

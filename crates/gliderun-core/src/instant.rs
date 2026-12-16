@@ -193,7 +193,21 @@ pub fn parse_instant_for_os(input: &str, host_os: &str) -> Option<Action> {
         let has_nl_noun = [" words", " lines", " paragraph", " sentence"]
             .iter()
             .any(|s| rest_lower.contains(s));
-        if is_nl_prefix || has_nl_noun {
+        let has_nl_clause = [
+            " into ",
+            " in the ",
+            " in ",
+            " on the ",
+            " inside ",
+            " to the ",
+            " then ",
+            " do not ",
+            " don't ",
+            " without ",
+        ]
+        .iter()
+        .any(|s| rest_lower.contains(s));
+        if is_nl_prefix || has_nl_noun || has_nl_clause {
             return None;
         }
         return Some(Action::TypeText {
@@ -399,6 +413,21 @@ mod tests {
             parse_instant_for_os("press ctrl+shift+p", "linux"),
             Some(Action::Hotkey {
                 keys: vec!["ctrl".into(), "shift".into(), "p".into()]
+            })
+        );
+    }
+
+    #[test]
+    fn type_instruction_with_target_clause_routes_to_llm_but_quoted_stays_instant() {
+        assert_eq!(
+            parse_instant("Type GLIDERUN731 into the active blank Notepad document."),
+            None
+        );
+        assert_eq!(
+            parse_instant("Type \"GLIDERUN731\""),
+            Some(Action::TypeText {
+                text: "GLIDERUN731".into(),
+                press_enter: false,
             })
         );
     }
