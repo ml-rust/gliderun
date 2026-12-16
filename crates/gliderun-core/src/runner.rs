@@ -179,6 +179,8 @@ pub struct GlideRunner {
     ocr: Option<Arc<dyn OcrEngine>>,
     trajectory_logger: Option<TrajectoryLogger>,
     confirm_handler: Option<Arc<dyn ConfirmHandler>>,
+    session: Option<crate::session::SharedSession>,
+    preferred_target_window: Option<String>,
 }
 
 impl GlideRunner {
@@ -224,12 +226,28 @@ impl GlideRunner {
             ocr: default_ocr_engine_from_env(),
             trajectory_logger,
             confirm_handler: None,
+            session: None,
+            preferred_target_window: None,
         }
     }
 
     /// Attaches an interactive [`ConfirmHandler`] for `ExecutionMode::Confirm`.
     pub fn with_confirm_handler(mut self, handler: Arc<dyn ConfirmHandler>) -> Self {
         self.confirm_handler = Some(handler);
+        self
+    }
+
+    /// Attaches a shared [`crate::session::ConversationSession`] for multi-turn memory.
+    #[must_use]
+    pub fn with_session(mut self, session: crate::session::SharedSession) -> Self {
+        self.session = Some(session);
+        self
+    }
+
+    /// Sets a preferred target window title or ID to focus before falling back to window enumeration.
+    #[must_use]
+    pub fn with_target_window(mut self, target: Option<String>) -> Self {
+        self.preferred_target_window = target;
         self
     }
 
@@ -355,6 +373,8 @@ impl GlideRunner {
                 .await?
                 .step;
             on_event(&RunEvent::StepCompleted(step.clone()));
+            self.record_session_turn(trimmed, None, vec![step.description.clone()])
+                .await;
             on_event(&RunEvent::Finished {
                 turns: 1,
                 summary: None,
@@ -601,9 +621,16 @@ impl GlideRunner {
                     });
                 }
             } else {
+                let conversation_history = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.lock().ok())
+                    .map(|g| g.recent_turns(8))
+                    .unwrap_or_default();
                 let ctx = PlanContext {
                     prompt: trimmed.to_string(),
                     observation,
+                    conversation_history,
                 };
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
                 let started = std::time::Instant::now();
@@ -753,6 +780,10 @@ impl GlideRunner {
             }
         }
 
+        let step_descriptions: Vec<String> = steps.iter().map(|s| s.description.clone()).collect();
+        self.record_session_turn(trimmed, done_summary.clone(), step_descriptions)
+            .await;
+
         on_event(&RunEvent::Finished {
             turns: turns_completed,
             summary: done_summary.clone(),
@@ -767,6 +798,36 @@ impl GlideRunner {
             done_summary,
             steps,
         })
+    }
+
+    async fn record_session_turn(
+        &self,
+        prompt: &str,
+        assistant_reply: Option<String>,
+        actions: Vec<String>,
+    ) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let active_app = self
+            .backend
+            .active_window()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|w| {
+                w.app_name.or_else(|| {
+                    let t = w.title.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    }
+                })
+            });
+        if let Ok(mut guard) = session.lock() {
+            guard.record_turn(prompt.to_string(), assistant_reply, actions, active_app);
+        }
     }
 
     async fn observe(
@@ -1102,24 +1163,43 @@ impl GlideRunner {
         if let Ok(Some(active)) = self.backend.active_window().await
             && is_gliderun_window(&active)
         {
-            if let Ok(windows) = self.backend.list_windows().await
-                && let Some(target) = windows
-                    .into_iter()
-                    .find(|w| !is_gliderun_window(w) && !w.title.trim().is_empty())
+            let mut focused = false;
+            if let Some(target) = &self.preferred_target_window {
+                let trimmed = target.trim();
+                if !trimmed.is_empty() && self.backend.focus_window(trimmed).await.is_ok() {
+                    focused = true;
+                }
+            }
+            if !focused
+                && let Ok(windows) = self.backend.list_windows().await
+                && let Some(target) = windows.into_iter().find(|w| {
+                    let title = w.title.trim();
+                    !is_gliderun_window(w)
+                        && !title.is_empty()
+                        && !matches!(title, "Program Manager" | "Default IME" | "MSCTFIME UI")
+                })
             {
                 let _ = self
                     .backend
                     .focus_window(target.window_id.as_deref().unwrap_or(&target.title))
                     .await;
+                focused = true;
+            }
+            if focused {
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             }
             if let Ok(Some(still_active)) = self.backend.active_window().await
                 && is_gliderun_window(&still_active)
             {
-                return Err(GlideError::Blocked(
-                    "refused to send input to Gliderun's own window — focus a target app first"
-                        .into(),
-                ));
+                tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+                if let Ok(Some(still_active_retry)) = self.backend.active_window().await
+                    && is_gliderun_window(&still_active_retry)
+                {
+                    return Err(GlideError::Blocked(
+                        "refused to send input to Gliderun's own window — focus a target app first"
+                            .into(),
+                    ));
+                }
             }
         }
         Ok(())
@@ -1357,7 +1437,8 @@ fn post_action_check_for(action: &Action) -> Option<PostActionCheck> {
     }
 }
 
-fn is_gliderun_window(win: &axp_cu::WindowInfo) -> bool {
+/// Returns `true` if `win` belongs to Gliderun itself (floating bar, overlay, or settings).
+pub fn is_gliderun_window(win: &axp_cu::WindowInfo) -> bool {
     let app_matches = win
         .app_name
         .as_deref()
@@ -1401,6 +1482,7 @@ mod tests {
                 modal_detected: true,
                 ..Observation::default()
             },
+            conversation_history: Vec::new(),
         };
         let rendered = ctx.render_user_text();
         assert!(rendered.contains("Foreground modal detected"));

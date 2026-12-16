@@ -23,11 +23,14 @@ pub mod provider;
 pub mod router;
 pub mod runner;
 pub mod safety;
+pub mod session;
 pub mod voice;
 pub mod whisper_install;
 
 pub use action::{Action, ActionKind};
-pub use axp_cu::{BoxFuture, InputInjector, ScreenCapture, capture_jpeg, open_target};
+pub use axp_cu::{
+    BoxFuture, InputInjector, ScreenCapture, WindowManager, capture_jpeg, open_target,
+};
 pub use backend::{BackendKind, DesktopBackend};
 pub use config::{
     CustomProviderEntry, CustomVoiceConfig, ProviderApi, ProvidersConfig, default_config_path,
@@ -57,9 +60,10 @@ pub use router::{
 };
 pub use runner::{
     ConfirmDecision, ConfirmHandler, ConfirmRequest, ExecutionMode, GlideRunner, RunConfig,
-    RunEvent, RunOutcome, StepReport,
+    RunEvent, RunOutcome, StepReport, is_gliderun_window,
 };
 pub use safety::{RiskLevel, SafetyDecision, evaluate_action};
+pub use session::{ConversationSession, ConversationTurn, SharedSession};
 #[cfg(feature = "plugin-voice")]
 pub use voice::{AxpVoicePluginProvider, register_axp_voice_plugin};
 pub use voice::{
@@ -68,5 +72,6 @@ pub use voice::{
     detect_voice_engines,
 };
 pub use whisper_install::{
-    default_whisper_models_dir, has_whisper_models, install_whisper_dir, install_whisper_tiny,
+    WhisperModelKind, default_whisper_models_dir, has_whisper_models, install_whisper_dir,
+    install_whisper_dir_for, install_whisper_model, install_whisper_tiny,
 };

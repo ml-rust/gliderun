@@ -105,6 +105,8 @@ pub struct Observation {
 pub struct PlanContext {
     pub prompt: String,
     pub observation: Observation,
+    #[serde(default)]
+    pub conversation_history: Vec<crate::session::ConversationTurn>,
 }
 
 impl PlanContext {
@@ -116,50 +118,73 @@ impl PlanContext {
                 turn: 1,
                 ..Observation::default()
             },
+            conversation_history: Vec::new(),
         }
     }
 
-    /// Formats the user prompt, screen resolution, prior step history, and compact accessibility tree as text.
+    /// Formats the user prompt, recent session history, screen resolution, prior step history,
+    /// and compact accessibility tree as text.
     pub fn render_user_text(&self) -> String {
-        let mut out = format!("Goal: {}\nTurn: {}", self.prompt, self.observation.turn);
-        if let (Some(w), Some(h)) = (
-            self.observation.screen_width,
-            self.observation.screen_height,
-        ) {
-            out.push_str(&format!("\nScreen: {w}x{h} pixels"));
-        }
-        if !self.observation.history.is_empty() {
-            out.push_str("\n\nPrevious steps:\n");
-            for (idx, item) in self.observation.history.iter().enumerate() {
-                out.push_str(&format!("{}. {item}\n", idx + 1));
+        build_planner_user_prompt(self)
+    }
+}
+
+/// Formats the shared planner user prompt across all model adapters (Codex, Gemini,
+/// Anthropic, OpenAI-compatible), prepending recent session conversation history when present.
+pub fn build_planner_user_prompt(ctx: &PlanContext) -> String {
+    let mut out = String::new();
+    if !ctx.conversation_history.is_empty() {
+        out.push_str("Recent conversation (this session):\n");
+        for turn in &ctx.conversation_history {
+            out.push_str(&format!("- User: {}\n", turn.user_prompt));
+            if !turn.actions.is_empty() {
+                out.push_str(&format!("  Actions: {}\n", turn.actions.join("; ")));
+            }
+            if let Some(reply) = &turn.assistant_reply
+                && !reply.trim().is_empty()
+            {
+                out.push_str(&format!("  Assistant: {}\n", reply.trim()));
             }
         }
-        if self.observation.screen_unchanged {
-            out.push_str(
-                "\nWARNING: Screen pixels did NOT change after the previous turn. \
-                 Do NOT repeat the same click or key; adapt with a different target, shortcut, or recovery step.\n",
-            );
-        }
-        if self.observation.modal_detected {
-            out.push_str(
-                "\nForeground modal detected: prioritize dismissing or answering it first.\n",
-            );
-        }
-        if let Some(scene) = &self.observation.scene_lines
-            && !scene.trim().is_empty()
-        {
-            out.push_str("\nUI Scene compartments:\n");
-            out.push_str(scene);
-            out.push('\n');
-        }
-        if let Some(a11y) = &self.observation.a11y_json
-            && !a11y.trim().is_empty()
-        {
-            out.push_str("\nCompact accessibility tree (JSON):\n");
-            out.push_str(a11y);
-        }
-        out
+        out.push_str("\nUser request:\n");
     }
+
+    out.push_str(&format!(
+        "Goal: {}\nTurn: {}",
+        ctx.prompt, ctx.observation.turn
+    ));
+    if let (Some(w), Some(h)) = (ctx.observation.screen_width, ctx.observation.screen_height) {
+        out.push_str(&format!("\nScreen: {w}x{h} pixels"));
+    }
+    if !ctx.observation.history.is_empty() {
+        out.push_str("\n\nPrevious steps:\n");
+        for (idx, item) in ctx.observation.history.iter().enumerate() {
+            out.push_str(&format!("{}. {item}\n", idx + 1));
+        }
+    }
+    if ctx.observation.screen_unchanged {
+        out.push_str(
+            "\nWARNING: Screen pixels did NOT change after the previous turn. \
+             Do NOT repeat the same click or key; adapt with a different target, shortcut, or recovery step.\n",
+        );
+    }
+    if ctx.observation.modal_detected {
+        out.push_str("\nForeground modal detected: prioritize dismissing or answering it first.\n");
+    }
+    if let Some(scene) = &ctx.observation.scene_lines
+        && !scene.trim().is_empty()
+    {
+        out.push_str("\nUI Scene compartments:\n");
+        out.push_str(scene);
+        out.push('\n');
+    }
+    if let Some(a11y) = &ctx.observation.a11y_json
+        && !a11y.trim().is_empty()
+    {
+        out.push_str("\nCompact accessibility tree (JSON):\n");
+        out.push_str(a11y);
+    }
+    out
 }
 
 /// Open-ended `provider[:model]` specification.
@@ -2102,6 +2127,7 @@ mod tests {
                 screen_unchanged: false,
                 ..Observation::default()
             },
+            conversation_history: Vec::new(),
         };
 
         let openai = build_openai_payload("gpt-5-mini", &ctx);
@@ -2312,5 +2338,30 @@ mod tests {
         assert!(is_valid_codex_auth_file(&valid));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_planner_user_prompt_includes_recent_conversation_history() {
+        let ctx = PlanContext {
+            prompt: "type hello".into(),
+            observation: Observation {
+                turn: 1,
+                ..Observation::default()
+            },
+            conversation_history: vec![crate::session::ConversationTurn {
+                timestamp_secs: 1_700_000_000,
+                user_prompt: "open notes".into(),
+                assistant_reply: Some("Opened Notes.".into()),
+                actions: vec!["open_target Notes".into()],
+                active_app: Some("Notes".into()),
+            }],
+        };
+
+        let prompt = build_planner_user_prompt(&ctx);
+        assert!(prompt.contains("Recent conversation (this session):"));
+        assert!(prompt.contains("User: open notes"));
+        assert!(prompt.contains("Actions: open_target Notes"));
+        assert!(prompt.contains("Assistant: Opened Notes."));
+        assert!(prompt.contains("User request:\nGoal: type hello"));
     }
 }
