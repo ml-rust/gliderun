@@ -1,0 +1,64 @@
+//! Core runtime for Gliderun, built on `axp-cu` 0.8.
+//!
+//! Gliderun provides an extensible desktop-automation harness:
+//! - [`backend`]: Native `axp-cu` 0.8 backends (`linux`, `macos`, `windows`) + offline `Demo`.
+//! - [`instant`]: Zero-API-key local command grammar.
+//! - [`safety`]: Default-safe action gate (`Safe`, `Confirm`, `Blocked`).
+//! - [`provider`]: Pluggable [`Planner`] trait and [`PlannerRegistry`] (official API keys,
+//!   local endpoints, and official CLIs only — no consumer subscription scraping).
+//! - [`voice`]: Pluggable [`VoiceProvider`] trait and [`VoiceRegistry`] (loopback Whisper HTTP
+//!   and optional in-process `axp-cu-plugin-voice`).
+//! - [`runner`]: End-to-end [`GlideRunner`] orchestrating voice/text -> instant/planner -> safety -> `axp-cu`.
+
+pub mod action;
+pub mod backend;
+pub mod config;
+pub mod doctor;
+pub mod error;
+pub mod instant;
+pub mod live;
+pub mod memory;
+pub mod ocr_install;
+pub mod provider;
+pub mod router;
+pub mod runner;
+pub mod safety;
+pub mod voice;
+
+pub use action::{Action, ActionKind};
+pub use axp_cu::{BoxFuture, InputInjector, ScreenCapture, capture_jpeg, open_target};
+pub use backend::{BackendKind, DesktopBackend};
+pub use config::{
+    CustomProviderEntry, ProviderApi, ProvidersConfig, default_config_path,
+    default_credentials_path, load_credentials_map, load_providers_config, sample_providers_toml,
+    save_credential, save_providers_config,
+};
+pub use doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
+pub use error::{GlideError, GlideResult};
+pub use instant::parse_instant;
+pub use live::{
+    GeminiLiveProvider, LiveEvent, LiveProvider, LiveRegistry, LiveSession, LiveSessionConfig,
+    OpenAiRealtimeProvider,
+};
+pub use memory::{TrajectoryLogger, candidate_to_action, default_trajectory_path};
+pub use ocr_install::{install_ocr_dir, install_tiny_ocr_models};
+pub use provider::{
+    AnthropicPlanner, CodexPlanner, DemoPlanner, GeminiPlanner, Observation,
+    OpenAiCompatiblePlanner, PlanContext, Planner, PlannerRegistry, ProviderSpec, ProviderStatus,
+    ThinkingLevel, detect_providers, parse_action_plan,
+};
+pub use router::{
+    AddressingMode, IntentKind, RouteDecision, RouteTier, classify_intent,
+    filter_addressed_utterance,
+};
+pub use runner::{
+    ConfirmDecision, ConfirmHandler, ConfirmRequest, ExecutionMode, GlideRunner, RunConfig,
+    RunEvent, RunOutcome, StepReport,
+};
+pub use safety::{RiskLevel, SafetyDecision, evaluate_action};
+#[cfg(feature = "plugin-voice")]
+pub use voice::{AxpVoicePluginProvider, register_axp_voice_plugin};
+pub use voice::{
+    GeminiVoiceProvider, SpeakOptions, TranscribeRequest, TranscribeResult, VoiceProvider,
+    VoiceRegistry, VoiceStatus, WhisperHttpVoiceProvider, detect_voice_engines,
+};

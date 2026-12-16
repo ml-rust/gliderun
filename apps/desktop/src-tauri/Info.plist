@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Gliderun uses the microphone for push-to-talk and realtime voice commands.</string>
+	<key>NSAccessibilityUsageDescription</key>
+	<string>Gliderun reads the accessibility tree and injects desktop actions on your behalf.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Gliderun captures screen frames to ground UI targets and verify actions.</string>
+</dict>
+</plist>

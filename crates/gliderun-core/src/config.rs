@@ -1,0 +1,617 @@
+//! User-extensible provider configuration (`~/.config/gliderun/providers.toml`).
+//!
+//! Allows users to add any OpenAI-compatible, Gemini, or Anthropic endpoint,
+//! customize local servers (`blazr`, `ollama`, `lm-studio`, `vllm`), or disable
+//! built-in providers without modifying code. Credentials are referenced by
+//! environment-variable name only (`api_key_env`), never plaintext keys.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{GlideError, GlideResult};
+use crate::provider::{
+    AnthropicPlanner, GeminiPlanner, OpenAiCompatiblePlanner, Planner, PlannerRegistry,
+    ThinkingLevel,
+};
+
+/// Wire API format supported by custom provider entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderApi {
+    #[default]
+    OpenaiCompatible,
+    Gemini,
+    Anthropic,
+}
+
+/// One custom or overridden provider entry in `providers.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomProviderEntry {
+    /// Wire protocol (`openai_compatible`, `gemini`, or `anthropic`).
+    #[serde(default)]
+    pub api: ProviderApi,
+    /// Full endpoint URL (or base URL for `gemini`).
+    pub endpoint_url: String,
+    /// Default model ID when the caller omits `:model`.
+    pub default_model: String,
+    /// Environment variable name holding the API key (omit for keyless local servers).
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// Optional per-provider thinking level (`off|minimal|low|medium|high|default`).
+    #[serde(default)]
+    pub thinking: Option<ThinkingLevel>,
+}
+
+/// Top-level `providers.toml` schema.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvidersConfig {
+    /// Optional default `provider[:model]` used when CLI/UI does not override it.
+    #[serde(default)]
+    pub default_provider: Option<String>,
+    /// Optional global default thinking level (`off|minimal|low|medium|high|default`).
+    #[serde(default)]
+    pub thinking: Option<ThinkingLevel>,
+    /// Provider IDs to remove from availability even if credentials exist.
+    #[serde(default)]
+    pub disabled_providers: Vec<String>,
+    /// Named custom or overridden provider entries (`[providers.<id>]`).
+    #[serde(default)]
+    pub providers: BTreeMap<String, CustomProviderEntry>,
+}
+
+impl ProvidersConfig {
+    /// Parses and validates a `providers.toml` string.
+    pub fn from_toml(raw: &str) -> GlideResult<Self> {
+        let cfg: Self = toml::from_str(raw)
+            .map_err(|err| GlideError::InvalidInput(format!("invalid providers.toml: {err}")))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates all entries against Gliderun's safe-auth rules.
+    pub fn validate(&self) -> GlideResult<()> {
+        for (id, entry) in &self.providers {
+            if id.trim().is_empty() {
+                return Err(GlideError::InvalidInput(
+                    "provider id in providers.toml cannot be empty".into(),
+                ));
+            }
+            if entry.endpoint_url.trim().is_empty() {
+                return Err(GlideError::InvalidInput(format!(
+                    "provider `{id}` requires a non-empty endpoint_url"
+                )));
+            }
+            if entry.default_model.trim().is_empty() {
+                return Err(GlideError::InvalidInput(format!(
+                    "provider `{id}` requires a non-empty default_model"
+                )));
+            }
+            if let Some(env_name) = &entry.api_key_env {
+                validate_env_var_name(id, env_name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies this config onto a [`PlannerRegistry`]: registers custom/overridden
+    /// providers and drops any `disabled_providers`.
+    pub fn apply_to(&self, registry: &mut PlannerRegistry) -> GlideResult<()> {
+        self.validate()?;
+        for (id, entry) in &self.providers {
+            let planner = build_planner_from_entry(id, entry, self.thinking)?;
+            registry.register(planner);
+        }
+        for disabled in &self.disabled_providers {
+            registry.unregister(disabled);
+        }
+        Ok(())
+    }
+}
+
+fn validate_env_var_name(provider_id: &str, env_name: &str) -> GlideResult<()> {
+    let trimmed = env_name.trim();
+    if trimmed.is_empty() {
+        return Err(GlideError::InvalidInput(format!(
+            "provider `{provider_id}` has empty api_key_env (omit the field for keyless local servers)"
+        )));
+    }
+    let looks_like_secret = trimmed.starts_with("sk-")
+        || trimmed.starts_with("AIza")
+        || trimmed.starts_with("gsk_")
+        || trimmed.starts_with("xai-");
+    let valid_ident = trimmed
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+
+    if looks_like_secret || !valid_ident {
+        return Err(GlideError::InvalidInput(format!(
+            "provider `{provider_id}` api_key_env must be an uppercase env var name (e.g. GROQ_API_KEY), never a raw key: `{trimmed}`"
+        )));
+    }
+    Ok(())
+}
+
+fn build_planner_from_entry(
+    id: &str,
+    entry: &CustomProviderEntry,
+    default_thinking: Option<ThinkingLevel>,
+) -> GlideResult<Arc<dyn Planner>> {
+    let thinking = entry.thinking.or(default_thinking);
+    match entry.api {
+        ProviderApi::OpenaiCompatible => Ok(Arc::new(
+            OpenAiCompatiblePlanner::custom(
+                id,
+                entry.endpoint_url.trim(),
+                entry.default_model.trim(),
+                entry.api_key_env.clone(),
+            )
+            .with_thinking(thinking),
+        )),
+        ProviderApi::Gemini => Ok(Arc::new(
+            GeminiPlanner::custom(
+                id,
+                entry.endpoint_url.trim(),
+                entry.default_model.trim(),
+                entry.api_key_env.clone(),
+            )
+            .with_thinking(thinking),
+        )),
+        ProviderApi::Anthropic => Ok(Arc::new(AnthropicPlanner::custom(
+            id,
+            entry.endpoint_url.trim(),
+            entry.default_model.trim(),
+            entry.api_key_env.clone(),
+        ))),
+    }
+}
+
+/// Resolves the default `providers.toml` path (`GLIDERUN_CONFIG`, else XDG/HOME config dir).
+pub fn default_config_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("GLIDERUN_CONFIG")
+        && !explicit.is_empty()
+    {
+        return Some(PathBuf::from(explicit));
+    }
+    if cfg!(windows)
+        && let Some(appdata) = std::env::var_os("APPDATA")
+    {
+        return Some(
+            PathBuf::from(appdata)
+                .join("gliderun")
+                .join("providers.toml"),
+        );
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("gliderun").join("providers.toml"));
+    }
+    std::env::var_os("HOME").map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join("gliderun")
+            .join("providers.toml")
+    })
+}
+
+/// Loads `providers.toml` from `path` (or [`default_config_path`]).
+///
+/// Returns `Ok(None)` when no config file exists.
+pub fn load_providers_config(path: Option<&Path>) -> GlideResult<Option<ProvidersConfig>> {
+    let resolved = match path {
+        Some(p) => p.to_path_buf(),
+        None => match default_config_path() {
+            Some(p) => p,
+            None => return Ok(None),
+        },
+    };
+    if !resolved.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&resolved).map_err(|err| {
+        GlideError::InvalidInput(format!("failed to read `{}`: {err}", resolved.display()))
+    })?;
+    let cfg = ProvidersConfig::from_toml(&raw)?;
+    Ok(Some(cfg))
+}
+
+/// Resolves the default `credentials.env` path (`GLIDERUN_CREDENTIALS`, else OS config dir).
+pub fn default_credentials_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("GLIDERUN_CREDENTIALS")
+        && !explicit.is_empty()
+    {
+        return Some(PathBuf::from(explicit));
+    }
+    if cfg!(windows)
+        && let Some(appdata) = std::env::var_os("APPDATA")
+    {
+        return Some(
+            PathBuf::from(appdata)
+                .join("gliderun")
+                .join("credentials.env"),
+        );
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("gliderun").join("credentials.env"));
+    }
+    std::env::var_os("HOME").map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join("gliderun")
+            .join("credentials.env")
+    })
+}
+
+/// Loads `KEY=VALUE` pairs from `credentials.env` (or [`default_credentials_path`]).
+///
+/// Returns an empty map if the file does not exist or cannot be read.
+pub fn load_credentials_map(path: Option<&Path>) -> BTreeMap<String, String> {
+    let resolved = match path {
+        Some(p) => p.to_path_buf(),
+        None => match default_credentials_path() {
+            Some(p) => p,
+            None => return BTreeMap::new(),
+        },
+    };
+    let Ok(raw) = std::fs::read_to_string(&resolved) else {
+        return BTreeMap::new();
+    };
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        let val = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(val);
+        if !key.is_empty() && !val.is_empty() {
+            map.insert(key.to_string(), val.to_string());
+        }
+    }
+    map
+}
+
+fn keyring_get(env_name: &str) -> Option<String> {
+    let entry = keyring::Entry::new("gliderun", env_name).ok()?;
+    let secret = entry.get_password().ok()?;
+    if secret.trim().is_empty() {
+        None
+    } else {
+        Some(secret)
+    }
+}
+
+fn keyring_set(env_name: &str, secret: &str) -> bool {
+    let Ok(entry) = keyring::Entry::new("gliderun", env_name) else {
+        return false;
+    };
+    entry.set_password(secret).is_ok()
+}
+
+fn keyring_delete(env_name: &str) {
+    if let Ok(entry) = keyring::Entry::new("gliderun", env_name) {
+        let _ = entry.delete_credential();
+    }
+}
+
+fn remove_from_credentials_file(env_name: &str, path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let mut map = load_credentials_map(Some(path));
+    if map.remove(env_name).is_none() {
+        return;
+    }
+    let mut body = String::from("# Gliderun local credentials (0600)\n");
+    for (k, v) in &map {
+        body.push_str(k);
+        body.push('=');
+        body.push_str(v);
+        body.push('\n');
+    }
+    let _ = std::fs::write(path, body);
+}
+
+/// Saves `env_name=secret` into the OS keyring (falling back to `0600` `credentials.env`
+/// when `path` is `None` and no OS keyring is available).
+pub fn save_credential(env_name: &str, secret: &str, path: Option<&Path>) -> GlideResult<PathBuf> {
+    let env_name = env_name.trim();
+    validate_env_var_name("credential", env_name)?;
+
+    if path.is_none() && secret.trim().is_empty() {
+        keyring_delete(env_name);
+        if let Some(cred_path) = default_credentials_path() {
+            remove_from_credentials_file(env_name, &cred_path);
+            return Ok(cred_path);
+        }
+        return Ok(PathBuf::from("keyring://gliderun"));
+    }
+
+    if secret.trim().is_empty() {
+        return Err(GlideError::InvalidInput(
+            "secret value must not be empty".into(),
+        ));
+    }
+    if secret.contains('\n') || secret.contains('\r') {
+        return Err(GlideError::InvalidInput(
+            "secret value must not contain newlines".into(),
+        ));
+    }
+
+    if path.is_none() && keyring_set(env_name, secret) {
+        if let Some(cred_path) = default_credentials_path() {
+            remove_from_credentials_file(env_name, &cred_path);
+            return Ok(cred_path);
+        }
+        return Ok(PathBuf::from("keyring://gliderun"));
+    }
+
+    let resolved = match path {
+        Some(p) => p.to_path_buf(),
+        None => default_credentials_path().ok_or_else(|| {
+            GlideError::InvalidInput("cannot resolve default credentials.env path".into())
+        })?,
+    };
+    if let Some(parent) = resolved.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            GlideError::InvalidInput(format!(
+                "failed to create directory `{}`: {err}",
+                parent.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let mut map = load_credentials_map(Some(&resolved));
+    map.insert(env_name.to_string(), secret.to_string());
+
+    let mut body = String::from("# Gliderun local credentials (0600)\n");
+    for (k, v) in &map {
+        body.push_str(k);
+        body.push('=');
+        body.push_str(v);
+        body.push('\n');
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&resolved)
+            .map_err(|err| {
+                GlideError::InvalidInput(format!("failed to write `{}`: {err}", resolved.display()))
+            })?;
+        file.write_all(body.as_bytes()).map_err(|err| {
+            GlideError::InvalidInput(format!("failed to write `{}`: {err}", resolved.display()))
+        })?;
+        std::fs::set_permissions(&resolved, std::fs::Permissions::from_mode(0o600)).map_err(
+            |err| {
+                GlideError::InvalidInput(format!(
+                    "failed to set 0600 permissions on `{}`: {err}",
+                    resolved.display()
+                ))
+            },
+        )?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&resolved, body).map_err(|err| {
+            GlideError::InvalidInput(format!("failed to write `{}`: {err}", resolved.display()))
+        })?;
+    }
+
+    Ok(resolved)
+}
+
+/// Validates and writes `providers.toml` to `path` (or [`default_config_path`]).
+pub fn save_providers_config(cfg: &ProvidersConfig, path: Option<&Path>) -> GlideResult<PathBuf> {
+    cfg.validate()?;
+    let resolved = match path {
+        Some(p) => p.to_path_buf(),
+        None => default_config_path().ok_or_else(|| {
+            GlideError::InvalidInput("cannot resolve default providers.toml path".into())
+        })?,
+    };
+    if let Some(parent) = resolved.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            GlideError::InvalidInput(format!(
+                "failed to create directory `{}`: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    let toml_str = toml::to_string_pretty(cfg).map_err(|err| {
+        GlideError::InvalidInput(format!("failed to serialize providers.toml: {err}"))
+    })?;
+    std::fs::write(&resolved, toml_str).map_err(|err| {
+        GlideError::InvalidInput(format!("failed to write `{}`: {err}", resolved.display()))
+    })?;
+    Ok(resolved)
+}
+
+/// Resolves a secret by checking process environment first, then OS keyring, then `credentials.env`.
+pub fn resolve_secret(key: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(key)
+        && !v.trim().is_empty()
+    {
+        return Some(v);
+    }
+    if let Some(v) = keyring_get(key) {
+        return Some(v);
+    }
+    load_credentials_map(None)
+        .get(key)
+        .filter(|v| !v.trim().is_empty())
+        .cloned()
+}
+
+/// Returns `true` if `key` is set and non-empty in env or `credentials.env`.
+pub fn secret_present(key: &str) -> bool {
+    resolve_secret(key).is_some()
+}
+
+/// Starter `providers.toml` written by `gliderun providers init`.
+pub fn sample_providers_toml() -> &'static str {
+    r#"# Gliderun provider configuration (~/.config/gliderun/providers.toml)
+# Credentials are referenced by environment-variable name only (never raw keys).
+
+# default_provider = "blazr:default"
+# disabled_providers = []
+
+[providers.lmstudio]
+api = "openai_compatible"
+endpoint_url = "http://127.0.0.1:1234/v1/chat/completions"
+default_model = "qwen2.5-vl-7b"
+
+[providers.groq]
+api = "openai_compatible"
+endpoint_url = "https://api.groq.com/openai/v1/chat/completions"
+default_model = "meta-llama/llama-4-scout-17b-16e-instruct"
+api_key_env = "GROQ_API_KEY"
+"#
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::ProviderSpec;
+
+    #[test]
+    fn starter_template_parses_and_applies() {
+        let cfg = ProvidersConfig::from_toml(sample_providers_toml()).expect("valid starter");
+        let mut reg = PlannerRegistry::with_defaults();
+        cfg.apply_to(&mut reg).expect("apply starter");
+
+        assert_eq!(
+            reg.resolve(&ProviderSpec::parse("lmstudio").expect("spec"))
+                .expect("lmstudio")
+                .0
+                .id(),
+            "lmstudio"
+        );
+        assert_eq!(
+            reg.resolve(&ProviderSpec::parse("groq").expect("spec"))
+                .expect("groq")
+                .0
+                .id(),
+            "groq"
+        );
+    }
+
+    #[test]
+    fn disabled_providers_are_removed_from_registry() {
+        let raw = r#"
+disabled_providers = ["codex", "openrouter"]
+"#;
+        let cfg = ProvidersConfig::from_toml(raw).expect("parse");
+        let mut reg = PlannerRegistry::with_defaults();
+        cfg.apply_to(&mut reg).expect("apply");
+
+        assert!(
+            reg.resolve(&ProviderSpec::parse("codex").expect("spec"))
+                .is_err()
+        );
+        assert!(
+            reg.resolve(&ProviderSpec::parse("openrouter").expect("spec"))
+                .is_err()
+        );
+        assert!(
+            reg.resolve(&ProviderSpec::parse("blazr").expect("spec"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_raw_api_key_in_api_key_env() {
+        let raw = r#"
+[providers.bad]
+api = "openai_compatible"
+endpoint_url = "https://example.com/v1/chat/completions"
+default_model = "test"
+api_key_env = "sk-live-secret-12345"
+"#;
+        let err = ProvidersConfig::from_toml(raw).expect_err("must reject raw key");
+        assert!(matches!(err, GlideError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn credential_store_round_trip_and_unix_mode_0600() {
+        let dir = std::env::temp_dir().join(format!("gliderun-cred-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cred_path = dir.join("credentials.env");
+
+        save_credential("GROQ_API_KEY", "gsk_test_12345", Some(&cred_path))
+            .expect("save credential");
+        let loaded = load_credentials_map(Some(&cred_path));
+        assert_eq!(
+            loaded.get("GROQ_API_KEY").map(String::as_str),
+            Some("gsk_test_12345")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cred_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_and_reload_providers_toml() {
+        let dir = std::env::temp_dir().join(format!("gliderun-cfg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("providers.toml");
+
+        let mut cfg = ProvidersConfig {
+            default_provider: Some("groq:default".into()),
+            ..Default::default()
+        };
+        cfg.providers.insert(
+            "groq".into(),
+            CustomProviderEntry {
+                api: ProviderApi::OpenaiCompatible,
+                endpoint_url: "https://api.groq.com/openai/v1/chat/completions".into(),
+                default_model: "llama-4-scout".into(),
+                api_key_env: Some("GROQ_API_KEY".into()),
+                thinking: None,
+            },
+        );
+
+        save_providers_config(&cfg, Some(&cfg_path)).expect("save providers.toml");
+        let reloaded = load_providers_config(Some(&cfg_path))
+            .expect("load")
+            .expect("some");
+        assert_eq!(reloaded.default_provider.as_deref(), Some("groq:default"));
+        assert!(reloaded.providers.contains_key("groq"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

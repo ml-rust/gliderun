@@ -1,0 +1,1681 @@
+//! Pluggable model planner harness and built-in provider adapters.
+//!
+//! Gliderun owns the harness (`Planner` trait + `PlannerRegistry`) rather than
+//! hardcoding a closed list of vendors. Any caller or plugin can register
+//! additional planners at runtime via [`PlannerRegistry::register`].
+
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use axp_cu::BoxFuture;
+use serde::{Deserialize, Serialize};
+
+use crate::action::Action;
+use crate::error::{GlideError, GlideResult};
+
+const PLANNER_SYSTEM_PROMPT: &str = "You ARE Gliderun, a fully autonomous desktop agent. Own the ENTIRE user goal end-to-end: NEVER stop right after opening a URL or ask the user to handle popups, cookie banners, tutorials, error overlays, confirmation modals, or resets — dismiss, accept, reload, or reset them yourself and keep going until the final goal is visibly achieved on screen. NEVER click or type into the Gliderun floating bar or orb at the bottom center. Use open_target with a URL (\"https://...\") or desktop app name (\"Notes\", \"Google Chrome\") to open sites or apps directly. NEVER emit capture — a fresh screenshot is already provided every turn. Batch multiple safe actions in one turn whenever possible (e.g. dismiss modal + focus + 8-12 game moves, or type a full visible line of words with trailing space). If the observation warns that the screen did NOT change after your last turn, DO NOT repeat the same click or key — adapt immediately. Use ask_user ONLY if genuinely blocked on missing user info. Return ONLY a valid JSON object {\"actions\": [...]} with no prose or markdown. Valid actions: {\"kind\":\"click\",\"x\":int,\"y\":int}, {\"kind\":\"drag\",\"from_x\":0,\"from_y\":0,\"to_x\":0,\"to_y\":0} (for sliders, scrollbars, window resizing, drag-and-drop), {\"kind\":\"type_text\",\"text\":\"...\",\"press_enter\":bool}, {\"kind\":\"hotkey\",\"keys\":[\"Right\"]}, {\"kind\":\"scroll\",\"x\":int,\"y\":int,\"clicks\":int}, {\"kind\":\"open_target\",\"target\":\"...\"}, {\"kind\":\"label\",\"text\":\"...\"}, {\"kind\":\"ask_user\",\"question\":\"...\"}, {\"kind\":\"done\",\"summary\":\"...\"}. Before emitting done, inspect the final screenshot from the user's perspective: ensure the result is clearly visible and not scrolled or clipped off-screen (e.g. press Home, scroll, or toggle word wrap if text is cut off), and show any downloaded or created file.";
+
+/// User-configurable reasoning/thinking budget for any planner provider.
+///
+/// Defaults to [`ThinkingLevel::Low`] for responsive desktop control loops; users can
+/// override globally via `GLIDERUN_THINKING` (`off|minimal|low|medium|high|default`)
+/// or per provider in `~/.config/gliderun/providers.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingLevel {
+    /// Disable reasoning/thinking tokens where supported.
+    Off,
+    /// Lowest non-zero thinking tier where supported.
+    Minimal,
+    /// Low latency control-loop default.
+    #[default]
+    Low,
+    /// Balanced reasoning.
+    Medium,
+    /// Deep reasoning for complex multi-step tasks.
+    High,
+    /// Omit any thinking/reasoning parameter and use the upstream model's default.
+    Default,
+}
+
+impl ThinkingLevel {
+    /// Resolves `GLIDERUN_THINKING` from the environment, defaulting to [`ThinkingLevel::Low`].
+    #[must_use]
+    pub fn from_env() -> Self {
+        match std::env::var("GLIDERUN_THINKING")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("off" | "none" | "0" | "false") => Self::Off,
+            Some("minimal") => Self::Minimal,
+            Some("low") => Self::Low,
+            Some("medium") => Self::Medium,
+            Some("high") => Self::High,
+            Some("default" | "auto") => Self::Default,
+            _ => Self::Low,
+        }
+    }
+
+    #[must_use]
+    fn as_openai_effort(self) -> Option<&'static str> {
+        match self {
+            Self::Off => Some("none"),
+            Self::Minimal => Some("minimal"),
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::Default => None,
+        }
+    }
+
+    #[must_use]
+    fn as_gemini_config(self) -> Option<serde_json::Value> {
+        match self {
+            Self::Off => Some(serde_json::json!({ "thinkingBudget": 0 })),
+            Self::Minimal => Some(serde_json::json!({ "thinkingLevel": "minimal" })),
+            Self::Low => Some(serde_json::json!({ "thinkingLevel": "low" })),
+            Self::Medium => Some(serde_json::json!({ "thinkingLevel": "medium" })),
+            Self::High => Some(serde_json::json!({ "thinkingLevel": "high" })),
+            Self::Default => None,
+        }
+    }
+}
+
+/// Live desktop observation passed into a [`Planner`] on each turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observation {
+    pub turn: usize,
+    pub screen_width: Option<u32>,
+    pub screen_height: Option<u32>,
+    pub screen_mime: Option<String>,
+    pub screen_base64: Option<String>,
+    pub a11y_json: Option<String>,
+    pub scene_lines: Option<String>,
+    pub modal_detected: bool,
+    pub history: Vec<String>,
+    pub screen_unchanged: bool,
+}
+
+/// Complete planning input for a single turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanContext {
+    pub prompt: String,
+    pub observation: Observation,
+}
+
+impl PlanContext {
+    /// Creates a text-only planning context for turn 1.
+    pub fn text_only(prompt: impl Into<String>) -> Self {
+        Self {
+            prompt: prompt.into(),
+            observation: Observation {
+                turn: 1,
+                ..Observation::default()
+            },
+        }
+    }
+
+    /// Formats the user prompt, screen resolution, prior step history, and compact accessibility tree as text.
+    pub fn render_user_text(&self) -> String {
+        let mut out = format!("Goal: {}\nTurn: {}", self.prompt, self.observation.turn);
+        if let (Some(w), Some(h)) = (
+            self.observation.screen_width,
+            self.observation.screen_height,
+        ) {
+            out.push_str(&format!("\nScreen: {w}x{h} pixels"));
+        }
+        if !self.observation.history.is_empty() {
+            out.push_str("\n\nPrevious steps:\n");
+            for (idx, item) in self.observation.history.iter().enumerate() {
+                out.push_str(&format!("{}. {item}\n", idx + 1));
+            }
+        }
+        if self.observation.screen_unchanged {
+            out.push_str(
+                "\nWARNING: Screen pixels did NOT change after the previous turn. \
+                 Do NOT repeat the same click or key; adapt with a different target, shortcut, or recovery step.\n",
+            );
+        }
+        if self.observation.modal_detected {
+            out.push_str(
+                "\nForeground modal detected: prioritize dismissing or answering it first.\n",
+            );
+        }
+        if let Some(scene) = &self.observation.scene_lines
+            && !scene.trim().is_empty()
+        {
+            out.push_str("\nUI Scene compartments:\n");
+            out.push_str(scene);
+            out.push('\n');
+        }
+        if let Some(a11y) = &self.observation.a11y_json
+            && !a11y.trim().is_empty()
+        {
+            out.push_str("\nCompact accessibility tree (JSON):\n");
+            out.push_str(a11y);
+        }
+        out
+    }
+}
+
+/// Open-ended `provider[:model]` specification.
+///
+/// Any provider registered in a [`PlannerRegistry`] is accepted without changing
+/// `gliderun-core`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSpec {
+    pub provider: String,
+    pub model: Option<String>,
+}
+
+impl ProviderSpec {
+    /// Offline zero-key demo provider.
+    pub fn demo() -> Self {
+        Self {
+            provider: "demo".to_string(),
+            model: Some("scripted".to_string()),
+        }
+    }
+
+    /// Parses strings like `"demo"`, `"gemini:gemini-2.5-flash"`, `"anthropic"`, `"codex"`,
+    /// or any custom registered provider `"vllm:qwen2.5vl"`.
+    pub fn parse(raw: &str) -> GlideResult<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(GlideError::InvalidInput(
+                "provider spec cannot be empty".into(),
+            ));
+        }
+
+        let (provider, model) = match trimmed.split_once(':') {
+            Some((p, m)) => (
+                p.trim().to_ascii_lowercase(),
+                Some(m.trim().to_string()).filter(|s| !s.is_empty()),
+            ),
+            None => (trimmed.to_ascii_lowercase(), None),
+        };
+
+        if provider.is_empty() {
+            return Err(GlideError::InvalidInput(
+                "provider name cannot be empty".into(),
+            ));
+        }
+
+        Ok(Self { provider, model })
+    }
+}
+
+/// Availability status for a registered planner (env var names only — never secret values).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStatus {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub default_model: String,
+    pub available: bool,
+    pub source: String,
+}
+
+/// Extensible planner trait implemented by built-in and third-party model adapters.
+pub trait Planner: Send + Sync {
+    /// Canonical provider identifier (e.g. `"gemini"`, `"anthropic"`, `"codex"`).
+    fn id(&self) -> &str;
+
+    /// Optional lookup aliases (e.g. `["google"]` for `"gemini"`).
+    fn aliases(&self) -> &[&str] {
+        &[]
+    }
+
+    /// Default model used when the caller omits `:model`.
+    fn default_model(&self) -> &str;
+
+    /// Reports current availability without leaking credentials.
+    fn status(&self) -> ProviderStatus;
+
+    /// Plans desktop actions for `ctx` using `model`.
+    fn plan<'a>(
+        &'a self,
+        model: &'a str,
+        ctx: &'a PlanContext,
+    ) -> BoxFuture<'a, GlideResult<Vec<Action>>>;
+
+    /// Streams [`Action`]s incrementally as chunks arrive, invoking `on_action` as soon
+    /// as each complete action object is parsed. Defaults to batch [`Planner::plan`].
+    fn plan_stream<'a>(
+        &'a self,
+        model: &'a str,
+        ctx: &'a PlanContext,
+        on_action: &'a mut (dyn FnMut(Action) + Send),
+    ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+        Box::pin(async move {
+            let actions = self.plan(model, ctx).await?;
+            for act in &actions {
+                on_action(act.clone());
+            }
+            Ok(actions)
+        })
+    }
+}
+
+/// Dynamic registry of [`Planner`] implementations.
+#[derive(Default)]
+pub struct PlannerRegistry {
+    planners: Vec<Arc<dyn Planner>>,
+}
+
+impl PlannerRegistry {
+    /// Creates an empty planner registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a registry populated with all built-in safe Gliderun adapters.
+    pub fn with_defaults() -> Self {
+        let mut reg = Self::new();
+        reg.register(Arc::new(DemoPlanner));
+        reg.register(Arc::new(CodexPlanner::new()));
+        reg.register(Arc::new(GeminiPlanner::new()));
+        reg.register(Arc::new(AnthropicPlanner::new()));
+        reg.register(Arc::new(OpenAiCompatiblePlanner::openai()));
+        reg.register(Arc::new(OpenAiCompatiblePlanner::openrouter()));
+        reg.register(Arc::new(OpenAiCompatiblePlanner::ollama()));
+        reg.register(Arc::new(OpenAiCompatiblePlanner::blazr()));
+        reg
+    }
+
+    /// Loads default built-in adapters and overlays `~/.config/gliderun/providers.toml` if present.
+    pub fn load_default() -> GlideResult<Self> {
+        let mut reg = Self::with_defaults();
+        if let Some(cfg) = crate::config::load_providers_config(None)? {
+            cfg.apply_to(&mut reg)?;
+        }
+        Ok(reg)
+    }
+
+    /// Registers a new planner adapter (replaces any existing adapter with the same `id`).
+    pub fn register(&mut self, planner: Arc<dyn Planner>) {
+        self.planners.retain(|p| p.id() != planner.id());
+        self.planners.push(planner);
+    }
+
+    /// Removes a planner adapter by `id` (case-insensitive).
+    pub fn unregister(&mut self, id: &str) {
+        self.planners.retain(|p| !p.id().eq_ignore_ascii_case(id));
+    }
+
+    /// Tests a provider connection with a minimal 10s-bounded prompt and returns elapsed ms.
+    pub async fn test_provider(&self, spec: &ProviderSpec) -> GlideResult<u128> {
+        let (planner, model) = self.resolve(spec)?;
+        let started = std::time::Instant::now();
+        let ctx = PlanContext::text_only("Reply with ok");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            planner.plan(&model, &ctx),
+        )
+        .await
+        .map_err(|_| GlideError::Provider("provider test timed out after 10s".into()))??;
+        Ok(started.elapsed().as_millis())
+    }
+
+    /// Resolves a [`ProviderSpec`] to a registered [`Planner`] and concrete model string.
+    pub fn resolve(&self, spec: &ProviderSpec) -> GlideResult<(Arc<dyn Planner>, String)> {
+        let needle = spec.provider.to_ascii_lowercase();
+        let found = self.planners.iter().find(|p| {
+            p.id().eq_ignore_ascii_case(&needle)
+                || p.aliases().iter().any(|a| a.eq_ignore_ascii_case(&needle))
+        });
+
+        let Some(planner) = found else {
+            let known: Vec<&str> = self.planners.iter().map(|p| p.id()).collect();
+            return Err(GlideError::InvalidInput(format!(
+                "unknown provider `{}`; registered providers: {}",
+                spec.provider,
+                known.join(", ")
+            )));
+        };
+
+        let model = spec
+            .model
+            .clone()
+            .unwrap_or_else(|| planner.default_model().to_string());
+        Ok((Arc::clone(planner), model))
+    }
+
+    /// Returns status entries for all registered planners.
+    pub fn statuses(&self) -> Vec<ProviderStatus> {
+        self.planners.iter().map(|p| p.status()).collect()
+    }
+
+    /// Convenience helper to resolve and execute a plan in one call.
+    pub async fn plan(&self, spec: &ProviderSpec, ctx: &PlanContext) -> GlideResult<Vec<Action>> {
+        let (planner, model) = self.resolve(spec)?;
+        planner.plan(&model, ctx).await
+    }
+}
+
+/// Inspects availability of all registered providers (built-ins + `providers.toml`).
+pub fn detect_providers() -> Vec<ProviderStatus> {
+    PlannerRegistry::load_default()
+        .unwrap_or_else(|_| PlannerRegistry::with_defaults())
+        .statuses()
+}
+
+/// Offline zero-key scripted demo planner.
+pub struct DemoPlanner;
+
+impl Planner for DemoPlanner {
+    fn id(&self) -> &str {
+        "demo"
+    }
+
+    fn aliases(&self) -> &[&str] {
+        &["fake"]
+    }
+
+    fn default_model(&self) -> &str {
+        "scripted"
+    }
+
+    fn status(&self) -> ProviderStatus {
+        ProviderStatus {
+            id: self.id().into(),
+            aliases: vec!["fake".into()],
+            default_model: self.default_model().into(),
+            available: true,
+            source: "built-in (no key required)".into(),
+        }
+    }
+
+    fn plan<'a>(
+        &'a self,
+        _model: &'a str,
+        ctx: &'a PlanContext,
+    ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+        let text = format!("Gliderun demo: {}", ctx.prompt);
+        let summary = format!("Demo completed for \"{}\"", ctx.prompt);
+        Box::pin(async move { Ok(vec![Action::Label { text }, Action::Done { summary }]) })
+    }
+}
+
+/// Reusable adapter for any OpenAI-compatible Chat Completions endpoint
+/// (OpenAI, OpenRouter, Ollama, Blazr, vLLM, LM Studio, custom gateways).
+pub struct OpenAiCompatiblePlanner {
+    id: String,
+    aliases: Vec<&'static str>,
+    endpoint_url: String,
+    default_model: String,
+    api_key_env: Option<String>,
+    source_hint: String,
+    thinking: Option<ThinkingLevel>,
+}
+
+impl OpenAiCompatiblePlanner {
+    /// Creates a custom OpenAI-compatible planner for any gateway URL.
+    pub fn custom(
+        id: impl Into<String>,
+        endpoint_url: impl Into<String>,
+        default_model: impl Into<String>,
+        api_key_env: Option<String>,
+    ) -> Self {
+        let url = endpoint_url.into();
+        let source_hint = api_key_env
+            .clone()
+            .unwrap_or_else(|| format!("endpoint ({url})"));
+        Self {
+            id: id.into(),
+            aliases: Vec::new(),
+            endpoint_url: url,
+            default_model: default_model.into(),
+            api_key_env,
+            source_hint,
+            thinking: None,
+        }
+    }
+
+    /// Sets an explicit [`ThinkingLevel`] override from `providers.toml`.
+    #[must_use]
+    pub fn with_thinking(mut self, thinking: Option<ThinkingLevel>) -> Self {
+        self.thinking = thinking;
+        self
+    }
+
+    /// Standard OpenAI Chat Completions adapter.
+    pub fn openai() -> Self {
+        Self::custom(
+            "openai",
+            "https://api.openai.com/v1/chat/completions",
+            "gpt-5-mini",
+            Some("OPENAI_API_KEY".into()),
+        )
+    }
+
+    /// OpenRouter Chat Completions adapter.
+    pub fn openrouter() -> Self {
+        Self::custom(
+            "openrouter",
+            "https://openrouter.ai/api/v1/chat/completions",
+            "openai/gpt-5-mini",
+            Some("OPENROUTER_API_KEY".into()),
+        )
+    }
+
+    /// Local Ollama OpenAI-compatible endpoint adapter.
+    pub fn ollama() -> Self {
+        let base = std::env::var("OLLAMA_HOST")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+        let endpoint = format!("{}/v1/chat/completions", base.trim_end_matches('/'));
+        Self {
+            id: "ollama".into(),
+            aliases: vec!["local"],
+            endpoint_url: endpoint,
+            default_model: "qwen2.5vl".into(),
+            api_key_env: None,
+            source_hint: format!("local endpoint ({base})"),
+            thinking: None,
+        }
+    }
+
+    /// Local Blazr (`ml-rust`) OpenAI-compatible server adapter.
+    pub fn blazr() -> Self {
+        let base = std::env::var("BLAZR_HOST")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+        let endpoint = format!("{}/v1/chat/completions", base.trim_end_matches('/'));
+        Self {
+            id: "blazr".into(),
+            aliases: vec![],
+            endpoint_url: endpoint,
+            default_model: "default".into(),
+            api_key_env: None,
+            source_hint: format!("local ml-rust blazr ({base})"),
+            thinking: None,
+        }
+    }
+}
+
+impl Planner for OpenAiCompatiblePlanner {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn aliases(&self) -> &[&str] {
+        &self.aliases
+    }
+
+    fn default_model(&self) -> &str {
+        &self.default_model
+    }
+
+    fn status(&self) -> ProviderStatus {
+        let available = match &self.api_key_env {
+            Some(env_name) => env_present(env_name),
+            None => true,
+        };
+        ProviderStatus {
+            id: self.id.clone(),
+            aliases: self.aliases.iter().map(|s| (*s).to_string()).collect(),
+            default_model: self.default_model.clone(),
+            available,
+            source: self.source_hint.clone(),
+        }
+    }
+
+    fn plan<'a>(
+        &'a self,
+        model: &'a str,
+        ctx: &'a PlanContext,
+    ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+        let url = self.endpoint_url.clone();
+        let api_key_env = self.api_key_env.clone();
+        let thinking = self.thinking.unwrap_or_else(ThinkingLevel::from_env);
+        let mut body = build_openai_payload(model, ctx);
+        if let Some(effort) = thinking.as_openai_effort()
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("reasoning_effort".to_string(), serde_json::json!(effort));
+        }
+
+        Box::pin(async move {
+            let api_key = match api_key_env {
+                Some(env_name) => Some(read_env(&env_name)?),
+                None => None,
+            };
+
+            let client = http_client()?;
+            let mut req = client.post(&url).json(&body);
+            if let Some(key) = api_key {
+                req = req.bearer_auth(key);
+            }
+
+            let payload = send_json_request(req, &url).await?;
+            let content = payload
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| GlideError::Provider("missing choices[0].message.content".into()))?;
+
+            parse_action_plan(content)
+        })
+    }
+
+    fn plan_stream<'a>(
+        &'a self,
+        model: &'a str,
+        ctx: &'a PlanContext,
+        on_action: &'a mut (dyn FnMut(Action) + Send),
+    ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+        let url = self.endpoint_url.clone();
+        let api_key_env = self.api_key_env.clone();
+        let thinking = self.thinking.unwrap_or_else(ThinkingLevel::from_env);
+        let mut body = build_openai_payload(model, ctx);
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("stream".to_string(), serde_json::json!(true));
+            if let Some(effort) = thinking.as_openai_effort() {
+                obj.insert("reasoning_effort".to_string(), serde_json::json!(effort));
+            }
+        }
+
+        Box::pin(async move {
+            let api_key = match api_key_env {
+                Some(env_name) => Some(read_env(&env_name)?),
+                None => None,
+            };
+
+            let client = http_client()?;
+            let mut req = client.post(&url).json(&body);
+            if let Some(key) = api_key {
+                req = req.bearer_auth(key);
+            }
+
+            let mut resp = req
+                .send()
+                .await
+                .map_err(|err| GlideError::Provider(format!("request to {url} failed: {err}")))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_body = resp.text().await.unwrap_or_default();
+                return Err(GlideError::Provider(format!(
+                    "{url} returned HTTP {status}: {}",
+                    truncate_error(&err_body)
+                )));
+            }
+
+            let mut sse_buf = String::new();
+            let mut parser = StreamingActionParser::new();
+            let mut all_actions = Vec::new();
+            let mut raw_text = String::new();
+
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|err| GlideError::Provider(format!("stream read failed: {err}")))?
+            {
+                sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(pos) = sse_buf.find('\n') {
+                    let line = sse_buf[..pos].trim().to_string();
+                    sse_buf.drain(..=pos);
+                    let Some(data) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let data = data.trim();
+                    if data.is_empty() || data == "[DONE]" {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
+                        && let Some(delta) = val
+                            .pointer("/choices/0/delta/content")
+                            .and_then(|v| v.as_str())
+                    {
+                        raw_text.push_str(delta);
+                        for act in parser.push(delta) {
+                            on_action(act.clone());
+                            all_actions.push(act);
+                        }
+                    }
+                }
+            }
+
+            if all_actions.is_empty() && !raw_text.trim().is_empty() {
+                let fallback_actions = parse_action_plan(&raw_text)?;
+                for act in &fallback_actions {
+                    on_action(act.clone());
+                }
+                return Ok(fallback_actions);
+            }
+            Ok(all_actions)
+        })
+    }
+}
+
+/// Builds an OpenAI-compatible multimodal Chat Completions payload.
+pub fn build_openai_payload(model: &str, ctx: &PlanContext) -> serde_json::Value {
+    let text = ctx.render_user_text();
+    let user_content = match (
+        ctx.observation.screen_mime.as_deref(),
+        ctx.observation.screen_base64.as_deref(),
+    ) {
+        (Some(mime), Some(b64)) if !b64.is_empty() => serde_json::json!([
+            { "type": "text", "text": text },
+            {
+                "type": "image_url",
+                "image_url": { "url": format!("data:{mime};base64,{b64}") }
+            }
+        ]),
+        _ => serde_json::Value::String(text),
+    };
+
+    serde_json::json!({
+        "model": model,
+        "response_format": { "type": "json_object" },
+        "messages": [
+            { "role": "system", "content": PLANNER_SYSTEM_PROMPT },
+            { "role": "user", "content": user_content }
+        ]
+    })
+}
+
+/// Live Google Gemini REST API adapter (`generateContent`).
+pub struct GeminiPlanner {
+    id: String,
+    aliases: Vec<&'static str>,
+    base_url: String,
+    default_model: String,
+    api_key_env: Option<String>,
+    thinking: Option<ThinkingLevel>,
+}
+
+impl GeminiPlanner {
+    /// Creates a Gemini adapter targeting the official Generative Language API.
+    pub fn new() -> Self {
+        Self {
+            id: "gemini".to_string(),
+            aliases: vec!["google"],
+            base_url: "https://generativelanguage.googleapis.com/v1beta/models".to_string(),
+            default_model: "gemini-4-hydrogen".to_string(),
+            api_key_env: None,
+            thinking: None,
+        }
+    }
+
+    /// Creates a custom Gemini-protocol adapter (e.g. from `providers.toml`).
+    pub fn custom(
+        id: impl Into<String>,
+        base_url: impl Into<String>,
+        default_model: impl Into<String>,
+        api_key_env: Option<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            aliases: Vec::new(),
+            base_url: base_url.into(),
+            default_model: default_model.into(),
+            api_key_env,
+            thinking: None,
+        }
+    }
+
+    /// Sets an explicit [`ThinkingLevel`] override from `providers.toml`.
+    #[must_use]
+    pub fn with_thinking(mut self, thinking: Option<ThinkingLevel>) -> Self {
+        self.thinking = thinking;
+        self
+    }
+}
+
+impl Default for GeminiPlanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Planner for GeminiPlanner {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn aliases(&self) -> &[&str] {
+        &self.aliases
+    }
+
+    fn default_model(&self) -> &str {
+        &self.default_model
+    }
+
+    fn status(&self) -> ProviderStatus {
+        let (available, source) = match &self.api_key_env {
+            Some(env_name) => (env_present(env_name), env_name.clone()),
+            None => (
+                env_present("GEMINI_API_KEY") || env_present("GOOGLE_API_KEY"),
+                "GEMINI_API_KEY or GOOGLE_API_KEY".into(),
+            ),
+        };
+        ProviderStatus {
+            id: self.id.clone(),
+            aliases: self.aliases.iter().map(|s| (*s).to_string()).collect(),
+            default_model: self.default_model.clone(),
+            available,
+            source,
+        }
+    }
+
+    fn plan<'a>(
+        &'a self,
+        model: &'a str,
+        ctx: &'a PlanContext,
+    ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+        let url = format!(
+            "{}/{}:generateContent",
+            self.base_url.trim_end_matches('/'),
+            model
+        );
+        let api_key_env = self.api_key_env.clone();
+        let screen_dims = (ctx.observation.screen_width, ctx.observation.screen_height);
+        let thinking = self.thinking.unwrap_or_else(ThinkingLevel::from_env);
+        let body = build_gemini_payload_with_thinking(ctx, thinking);
+
+        Box::pin(async move {
+            let api_key = match api_key_env {
+                Some(env_name) => read_env(&env_name)?,
+                None => read_env("GEMINI_API_KEY")
+                    .or_else(|_| read_env("GOOGLE_API_KEY"))
+                    .map_err(|_| {
+                        GlideError::Provider("GEMINI_API_KEY (or GOOGLE_API_KEY) is not set".into())
+                    })?,
+            };
+
+            let client = http_client()?;
+            let req = client
+                .post(&url)
+                .header("x-goog-api-key", &api_key)
+                .json(&body);
+
+            let payload = match send_json_request(req, &url).await {
+                Ok(p) => p,
+                Err(GlideError::Provider(msg))
+                    if thinking != ThinkingLevel::Default && msg.contains("HTTP 400") =>
+                {
+                    let mut fallback = body;
+                    if let Some(gen_cfg) = fallback
+                        .get_mut("generationConfig")
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        gen_cfg.remove("thinkingConfig");
+                    }
+                    let retry = client
+                        .post(&url)
+                        .header("x-goog-api-key", &api_key)
+                        .json(&fallback);
+                    send_json_request(retry, &url).await?
+                }
+                Err(err) => return Err(err),
+            };
+            let text = payload
+                .pointer("/candidates/0/content/parts/0/text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    GlideError::Provider(
+                        "missing candidates[0].content.parts[0].text in Gemini response".into(),
+                    )
+                })?;
+
+            let mut actions = parse_action_plan(text)?;
+            if let (Some(w), Some(h)) = screen_dims {
+                rescale_normalized_actions(&mut actions, w, h);
+            }
+            Ok(actions)
+        })
+    }
+
+    fn plan_stream<'a>(
+        &'a self,
+        model: &'a str,
+        ctx: &'a PlanContext,
+        on_action: &'a mut (dyn FnMut(Action) + Send),
+    ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+        let url = format!(
+            "{}/{}:streamGenerateContent?alt=sse",
+            self.base_url.trim_end_matches('/'),
+            model
+        );
+        let api_key_env = self.api_key_env.clone();
+        let screen_dims = (ctx.observation.screen_width, ctx.observation.screen_height);
+        let thinking = self.thinking.unwrap_or_else(ThinkingLevel::from_env);
+        let body = build_gemini_payload_with_thinking(ctx, thinking);
+
+        Box::pin(async move {
+            let api_key = match api_key_env {
+                Some(env_name) => read_env(&env_name)?,
+                None => read_env("GEMINI_API_KEY")
+                    .or_else(|_| read_env("GOOGLE_API_KEY"))
+                    .map_err(|_| {
+                        GlideError::Provider("GEMINI_API_KEY (or GOOGLE_API_KEY) is not set".into())
+                    })?,
+            };
+
+            let client = http_client()?;
+            let mut resp = client
+                .post(&url)
+                .header("x-goog-api-key", &api_key)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|err| GlideError::Provider(format!("request to {url} failed: {err}")))?;
+
+            if resp.status() == reqwest::StatusCode::BAD_REQUEST
+                && thinking != ThinkingLevel::Default
+            {
+                let mut fallback = body;
+                if let Some(gen_cfg) = fallback
+                    .get_mut("generationConfig")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    gen_cfg.remove("thinkingConfig");
+                }
+                resp = client
+                    .post(&url)
+                    .header("x-goog-api-key", &api_key)
+                    .json(&fallback)
+                    .send()
+                    .await
+                    .map_err(|err| {
+                        GlideError::Provider(format!("request to {url} failed: {err}"))
+                    })?;
+            }
+
+            let status = resp.status();
+            if !status.is_success() {
+                let err_body = resp.text().await.unwrap_or_default();
+                return Err(GlideError::Provider(format!(
+                    "{url} returned HTTP {status}: {}",
+                    truncate_error(&err_body)
+                )));
+            }
+
+            let mut sse_buf = String::new();
+            let mut parser = StreamingActionParser::new();
+            let mut all_actions = Vec::new();
+            let mut raw_text = String::new();
+
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|err| GlideError::Provider(format!("stream read failed: {err}")))?
+            {
+                sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(pos) = sse_buf.find('\n') {
+                    let line = sse_buf[..pos].trim().to_string();
+                    sse_buf.drain(..=pos);
+                    let Some(data) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let data = data.trim();
+                    if data.is_empty() || data == "[DONE]" {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
+                        && let Some(delta) = val
+                            .pointer("/candidates/0/content/parts/0/text")
+                            .and_then(|v| v.as_str())
+                    {
+                        raw_text.push_str(delta);
+                        for mut act in parser.push(delta) {
+                            if let (Some(w), Some(h)) = screen_dims {
+                                rescale_normalized_actions(std::slice::from_mut(&mut act), w, h);
+                            }
+                            on_action(act.clone());
+                            all_actions.push(act);
+                        }
+                    }
+                }
+            }
+
+            if all_actions.is_empty() && !raw_text.trim().is_empty() {
+                let mut fallback_actions = parse_action_plan(&raw_text)?;
+                if let (Some(w), Some(h)) = screen_dims {
+                    rescale_normalized_actions(&mut fallback_actions, w, h);
+                }
+                for act in &fallback_actions {
+                    on_action(act.clone());
+                }
+                return Ok(fallback_actions);
+            }
+            Ok(all_actions)
+        })
+    }
+}
+
+/// Rescales Gemini's native `0..=1000` normalized coordinates to exact screen pixels.
+pub fn rescale_normalized_actions(actions: &mut [Action], width: u32, height: u32) {
+    let w = i64::from(width);
+    let h = i64::from(height);
+    for action in actions {
+        match action {
+            Action::Click { x, y, .. } | Action::Scroll { x, y, .. }
+                if (0..=1000).contains(x) && (0..=1000).contains(y) =>
+            {
+                *x = ((i64::from(*x) * w + 500) / 1000) as i32;
+                *y = ((i64::from(*y) * h + 500) / 1000) as i32;
+            }
+            Action::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                ..
+            } if (0..=1000).contains(from_x)
+                && (0..=1000).contains(from_y)
+                && (0..=1000).contains(to_x)
+                && (0..=1000).contains(to_y) =>
+            {
+                *from_x = ((i64::from(*from_x) * w + 500) / 1000) as i32;
+                *from_y = ((i64::from(*from_y) * h + 500) / 1000) as i32;
+                *to_x = ((i64::from(*to_x) * w + 500) / 1000) as i32;
+                *to_y = ((i64::from(*to_y) * h + 500) / 1000) as i32;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Builds a Gemini `generateContent` multimodal JSON payload using default thinking settings.
+pub fn build_gemini_payload(ctx: &PlanContext) -> serde_json::Value {
+    build_gemini_payload_with_thinking(ctx, ThinkingLevel::Default)
+}
+
+/// Builds a Gemini `generateContent` multimodal JSON payload with an explicit [`ThinkingLevel`].
+pub fn build_gemini_payload_with_thinking(
+    ctx: &PlanContext,
+    thinking: ThinkingLevel,
+) -> serde_json::Value {
+    let user_text = format!(
+        "{}\n\nIMPORTANT: For click, drag, and scroll actions, output coordinates (x/y, from_x/from_y/to_x/to_y) in normalized 0..1000 coordinates (0=left/top, 1000=right/bottom).",
+        ctx.render_user_text()
+    );
+    let mut parts = vec![serde_json::json!({ "text": user_text })];
+    if let (Some(mime), Some(b64)) = (
+        ctx.observation.screen_mime.as_deref(),
+        ctx.observation.screen_base64.as_deref(),
+    ) && !b64.is_empty()
+    {
+        parts.push(serde_json::json!({
+            "inlineData": {
+                "mimeType": mime,
+                "data": b64
+            }
+        }));
+    }
+
+    let mut gen_cfg = serde_json::json!({
+        "responseMimeType": "application/json"
+    });
+    if let Some(tc) = thinking.as_gemini_config()
+        && let Some(obj) = gen_cfg.as_object_mut()
+    {
+        obj.insert("thinkingConfig".to_string(), tc);
+    }
+
+    serde_json::json!({
+        "systemInstruction": {
+            "parts": [{ "text": PLANNER_SYSTEM_PROMPT }]
+        },
+        "contents": [{
+            "role": "user",
+            "parts": parts
+        }],
+        "generationConfig": gen_cfg
+    })
+}
+
+/// Live Anthropic Messages API adapter.
+pub struct AnthropicPlanner {
+    id: String,
+    aliases: Vec<&'static str>,
+    endpoint_url: String,
+    default_model: String,
+    api_key_env: String,
+}
+
+impl AnthropicPlanner {
+    /// Creates an Anthropic adapter targeting `https://api.anthropic.com/v1/messages`.
+    pub fn new() -> Self {
+        Self {
+            id: "anthropic".to_string(),
+            aliases: vec!["claude"],
+            endpoint_url: "https://api.anthropic.com/v1/messages".to_string(),
+            default_model: "claude-sonnet-4-5".to_string(),
+            api_key_env: "ANTHROPIC_API_KEY".to_string(),
+        }
+    }
+
+    /// Creates a custom Anthropic-protocol adapter (e.g. from `providers.toml`).
+    pub fn custom(
+        id: impl Into<String>,
+        endpoint_url: impl Into<String>,
+        default_model: impl Into<String>,
+        api_key_env: Option<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            aliases: Vec::new(),
+            endpoint_url: endpoint_url.into(),
+            default_model: default_model.into(),
+            api_key_env: api_key_env.unwrap_or_else(|| "ANTHROPIC_API_KEY".to_string()),
+        }
+    }
+}
+
+impl Default for AnthropicPlanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Planner for AnthropicPlanner {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn aliases(&self) -> &[&str] {
+        &self.aliases
+    }
+
+    fn default_model(&self) -> &str {
+        &self.default_model
+    }
+
+    fn status(&self) -> ProviderStatus {
+        ProviderStatus {
+            id: self.id.clone(),
+            aliases: self.aliases.iter().map(|s| (*s).to_string()).collect(),
+            default_model: self.default_model.clone(),
+            available: env_present(&self.api_key_env),
+            source: self.api_key_env.clone(),
+        }
+    }
+
+    fn plan<'a>(
+        &'a self,
+        model: &'a str,
+        ctx: &'a PlanContext,
+    ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+        let url = self.endpoint_url.clone();
+        let api_key_env = self.api_key_env.clone();
+        let body = build_anthropic_payload(model, ctx);
+
+        Box::pin(async move {
+            let api_key = read_env(&api_key_env)?;
+            let client = http_client()?;
+            let req = client
+                .post(&url)
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&body);
+
+            let payload = send_json_request(req, &url).await?;
+            let text = payload
+                .get("content")
+                .and_then(|v| v.as_array())
+                .and_then(|blocks| {
+                    blocks.iter().find_map(|block| {
+                        (block.get("type").and_then(|t| t.as_str()) == Some("text"))
+                            .then(|| block.get("text").and_then(|t| t.as_str()))
+                            .flatten()
+                    })
+                })
+                .ok_or_else(|| {
+                    GlideError::Provider("missing text content block in Anthropic response".into())
+                })?;
+
+            parse_action_plan(text)
+        })
+    }
+}
+
+/// Builds an Anthropic Messages API multimodal JSON payload.
+pub fn build_anthropic_payload(model: &str, ctx: &PlanContext) -> serde_json::Value {
+    let mut blocks = vec![serde_json::json!({
+        "type": "text",
+        "text": ctx.render_user_text()
+    })];
+    if let (Some(mime), Some(b64)) = (
+        ctx.observation.screen_mime.as_deref(),
+        ctx.observation.screen_base64.as_deref(),
+    ) && !b64.is_empty()
+    {
+        blocks.push(serde_json::json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": mime,
+                "data": b64
+            }
+        }));
+    }
+
+    serde_json::json!({
+        "model": model,
+        "max_tokens": 1024,
+        "system": PLANNER_SYSTEM_PROMPT,
+        "messages": [
+            { "role": "user", "content": blocks }
+        ]
+    })
+}
+
+/// Official Codex CLI adapter (`codex exec --sandbox read-only`).
+///
+/// Invokes the user's installed `codex` CLI binary directly; Gliderun never
+/// scrapes consumer subscription tokens or impersonates third-party OAuth flows.
+pub struct CodexPlanner {
+    binary: String,
+    default_model: String,
+}
+
+impl CodexPlanner {
+    /// Creates a Codex CLI planner using `codex` on `PATH`.
+    pub fn new() -> Self {
+        Self {
+            binary: "codex".to_string(),
+            default_model: "default".to_string(),
+        }
+    }
+
+    /// Creates a Codex CLI planner with a custom binary path.
+    pub fn with_binary(binary: impl Into<String>) -> Self {
+        Self {
+            binary: binary.into(),
+            default_model: "default".to_string(),
+        }
+    }
+}
+
+impl Default for CodexPlanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Planner for CodexPlanner {
+    fn id(&self) -> &str {
+        "codex"
+    }
+
+    fn aliases(&self) -> &[&str] {
+        &[]
+    }
+
+    fn default_model(&self) -> &str {
+        &self.default_model
+    }
+
+    fn status(&self) -> ProviderStatus {
+        let auth_present = codex_auth_path().is_some_and(|p| p.exists());
+        ProviderStatus {
+            id: self.id().into(),
+            aliases: vec![],
+            default_model: self.default_model.clone(),
+            available: auth_present,
+            source: if auth_present {
+                "official Codex CLI (~/.codex/auth.json)".into()
+            } else {
+                "sign in with `codex login`".into()
+            },
+        }
+    }
+
+    fn plan<'a>(
+        &'a self,
+        model: &'a str,
+        ctx: &'a PlanContext,
+    ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+        let binary = self.binary.clone();
+        let model = model.to_string();
+        let combined_prompt = format!("{PLANNER_SYSTEM_PROMPT}\n\n{}", ctx.render_user_text());
+
+        Box::pin(async move {
+            let mut cmd = tokio::process::Command::new(&binary);
+            cmd.arg("exec")
+                .arg("--skip-git-repo-check")
+                .arg("--sandbox")
+                .arg("read-only");
+
+            if !model.is_empty() && model != "default" {
+                cmd.arg("--model").arg(&model);
+            }
+            cmd.arg(&combined_prompt);
+
+            let output = cmd.output().await.map_err(|err| {
+                GlideError::Provider(format!("failed to invoke `{binary} exec`: {err}"))
+            })?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(GlideError::Provider(format!(
+                    "`{binary} exec` exited with {}: {}",
+                    output.status,
+                    stderr.trim()
+                )));
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_action_plan(&stdout)
+        })
+    }
+}
+
+fn truncate_error(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.len() <= 240 {
+        trimmed.to_string()
+    } else {
+        format!("{}…", trimmed.chars().take(240).collect::<String>())
+    }
+}
+
+/// Incremental parser that extracts complete [`Action`] JSON objects from a
+/// streaming response (`{"actions":[{...},{...}]}` or NDJSON) as chunks arrive.
+#[derive(Debug, Default)]
+pub struct StreamingActionParser {
+    buf: String,
+    in_string: bool,
+    escape: bool,
+    depth: usize,
+    action_start: Option<usize>,
+    wrapped_root: Option<bool>,
+}
+
+impl StreamingActionParser {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds the next text delta and returns any newly completed [`Action`]s.
+    pub fn push(&mut self, delta: &str) -> Vec<Action> {
+        let mut out = Vec::new();
+        for ch in delta.chars() {
+            let idx = self.buf.len();
+            self.buf.push(ch);
+
+            if self.in_string {
+                if self.escape {
+                    self.escape = false;
+                } else if ch == '\\' {
+                    self.escape = true;
+                } else if ch == '"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+
+            match ch {
+                '"' => self.in_string = true,
+                '{' => {
+                    self.depth += 1;
+                    if self.depth == 1 && self.wrapped_root.is_none() {
+                        self.action_start = Some(idx);
+                    } else if self.depth == 2 && self.wrapped_root != Some(false) {
+                        self.wrapped_root = Some(true);
+                        self.action_start = Some(idx);
+                    }
+                }
+                '}' => {
+                    let target_depth = if self.wrapped_root == Some(true) {
+                        2
+                    } else {
+                        1
+                    };
+                    if self.depth == target_depth
+                        && let Some(start) = self.action_start.take()
+                    {
+                        let slice = &self.buf[start..];
+                        if let Ok(action) = serde_json::from_str::<Action>(slice) {
+                            if target_depth == 1 {
+                                self.wrapped_root = Some(false);
+                            }
+                            out.push(action);
+                        }
+                    }
+                    self.depth = self.depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Parses a JSON action plan (`{"actions": [...]}`) or NDJSON (one action JSON object per line),
+/// stripping optional markdown fences.
+pub fn parse_action_plan(raw: &str) -> GlideResult<Vec<Action>> {
+    #[derive(Deserialize)]
+    struct PlanEnvelope {
+        actions: Vec<Action>,
+    }
+
+    let trimmed = raw.trim();
+    if let Ok(envelope) = serde_json::from_str::<PlanEnvelope>(trimmed) {
+        return Ok(envelope.actions);
+    }
+
+    // Try line-by-line NDJSON (one Action JSON object per line, e.g. from local blazr/ollama).
+    let mut ndjson_actions = Vec::new();
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("```") {
+            continue;
+        }
+        if let Ok(action) = serde_json::from_str::<Action>(line) {
+            ndjson_actions.push(action);
+        }
+    }
+    if !ndjson_actions.is_empty() {
+        return Ok(ndjson_actions);
+    }
+
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && start < end
+    {
+        let slice = &trimmed[start..=end];
+        if let Ok(envelope) = serde_json::from_str::<PlanEnvelope>(slice) {
+            return Ok(envelope.actions);
+        }
+    }
+
+    Err(GlideError::Provider(format!(
+        "failed to parse JSON action plan from model output: {}",
+        trimmed.chars().take(160).collect::<String>()
+    )))
+}
+
+static HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent("gliderun/0.1")
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|err| format!("http client init failed: {err}"))
+});
+
+/// Shared keep-alive HTTP client (avoids per-turn DNS + TLS handshakes).
+pub(crate) fn http_client() -> GlideResult<reqwest::Client> {
+    HTTP_CLIENT.clone().map_err(GlideError::Provider)
+}
+
+async fn send_json_request(
+    req: reqwest::RequestBuilder,
+    url: &str,
+) -> GlideResult<serde_json::Value> {
+    let resp = req
+        .send()
+        .await
+        .map_err(|err| GlideError::Provider(format!("request to {url} failed: {err}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(GlideError::Provider(format!(
+            "provider returned HTTP {status}: {text}"
+        )));
+    }
+
+    resp.json()
+        .await
+        .map_err(|err| GlideError::Provider(format!("invalid JSON response from {url}: {err}")))
+}
+
+fn env_present(key: &str) -> bool {
+    crate::config::secret_present(key)
+}
+
+fn read_env(key: &str) -> GlideResult<String> {
+    crate::config::resolve_secret(key)
+        .ok_or_else(|| GlideError::Provider(format!("{key} is not set")))
+}
+
+fn codex_auth_path() -> Option<PathBuf> {
+    if let Some(codex_home) = std::env::var_os("CODEX_HOME") {
+        return Some(PathBuf::from(codex_home).join("auth.json"));
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex/auth.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CustomEchoPlanner;
+
+    impl Planner for CustomEchoPlanner {
+        fn id(&self) -> &str {
+            "custom-echo"
+        }
+
+        fn default_model(&self) -> &str {
+            "v1"
+        }
+
+        fn status(&self) -> ProviderStatus {
+            ProviderStatus {
+                id: "custom-echo".into(),
+                aliases: vec![],
+                default_model: "v1".into(),
+                available: true,
+                source: "test".into(),
+            }
+        }
+
+        fn plan<'a>(
+            &'a self,
+            model: &'a str,
+            ctx: &'a PlanContext,
+        ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+            let text = format!("{model}:{}", ctx.prompt);
+            Box::pin(async move {
+                Ok(vec![
+                    Action::Label { text },
+                    Action::Done {
+                        summary: "ok".into(),
+                    },
+                ])
+            })
+        }
+    }
+
+    #[test]
+    fn parses_open_ended_provider_specs() {
+        assert_eq!(
+            ProviderSpec::parse("gemini:gemini-2.5-pro").ok(),
+            Some(ProviderSpec {
+                provider: "gemini".into(),
+                model: Some("gemini-2.5-pro".into()),
+            })
+        );
+        assert_eq!(
+            ProviderSpec::parse("custom-echo").ok(),
+            Some(ProviderSpec {
+                provider: "custom-echo".into(),
+                model: None,
+            })
+        );
+        assert!(ProviderSpec::parse("").is_err());
+    }
+
+    #[tokio::test]
+    async fn registry_supports_runtime_custom_planners() {
+        let mut reg = PlannerRegistry::with_defaults();
+        reg.register(Arc::new(CustomEchoPlanner));
+
+        let spec = ProviderSpec::parse("custom-echo:v2").expect("spec");
+        let actions = reg
+            .plan(&spec, &PlanContext::text_only("hello"))
+            .await
+            .expect("plan");
+        assert_eq!(
+            actions,
+            vec![
+                Action::Label {
+                    text: "v2:hello".into()
+                },
+                Action::Done {
+                    summary: "ok".into()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn registry_resolves_aliases_for_gemini_anthropic_codex() {
+        let reg = PlannerRegistry::with_defaults();
+        assert_eq!(
+            reg.resolve(&ProviderSpec::parse("google").expect("spec"))
+                .expect("resolve")
+                .0
+                .id(),
+            "gemini"
+        );
+        assert_eq!(
+            reg.resolve(&ProviderSpec::parse("claude").expect("spec"))
+                .expect("resolve")
+                .0
+                .id(),
+            "anthropic"
+        );
+        assert_eq!(
+            reg.resolve(&ProviderSpec::parse("codex").expect("spec"))
+                .expect("resolve")
+                .0
+                .id(),
+            "codex"
+        );
+    }
+
+    #[test]
+    fn multimodal_payload_builders_include_image_and_a11y() {
+        let ctx = PlanContext {
+            prompt: "click Save".into(),
+            observation: Observation {
+                turn: 2,
+                screen_width: Some(1280),
+                screen_height: Some(720),
+                screen_mime: Some("image/jpeg".into()),
+                screen_base64: Some("QUJD".into()),
+                a11y_json: Some(r#"{"nodes":[{"id":"n1","role":"button","name":"Save"}]}"#.into()),
+                history: vec!["opened dialog".into()],
+                screen_unchanged: false,
+                ..Observation::default()
+            },
+        };
+
+        let openai = build_openai_payload("gpt-5-mini", &ctx);
+        assert_eq!(
+            openai.pointer("/messages/1/content/1/image_url/url"),
+            Some(&serde_json::json!("data:image/jpeg;base64,QUJD"))
+        );
+
+        let gemini = build_gemini_payload(&ctx);
+        assert_eq!(
+            gemini.pointer("/contents/0/parts/1/inlineData/data"),
+            Some(&serde_json::json!("QUJD"))
+        );
+
+        let anthropic = build_anthropic_payload("claude-sonnet-4-5", &ctx);
+        assert_eq!(
+            anthropic.pointer("/messages/0/content/1/source/data"),
+            Some(&serde_json::json!("QUJD"))
+        );
+    }
+
+    #[test]
+    fn parses_raw_and_fenced_action_plans() {
+        let raw =
+            r#"{"actions":[{"kind":"label","text":"ok"},{"kind":"done","summary":"finished"}]}"#;
+        assert_eq!(
+            parse_action_plan(raw).expect("raw"),
+            vec![
+                Action::Label { text: "ok".into() },
+                Action::Done {
+                    summary: "finished".into()
+                }
+            ]
+        );
+
+        let fenced = "Here is the plan:\n```json\n{\"actions\":[{\"kind\":\"capture\"}]}\n```";
+        assert_eq!(
+            parse_action_plan(fenced).expect("fenced"),
+            vec![Action::Capture]
+        );
+
+        let ndjson =
+            "{\"kind\":\"hotkey\",\"keys\":[\"Right\"]}\n{\"kind\":\"done\",\"summary\":\"moved\"}";
+        assert_eq!(
+            parse_action_plan(ndjson).expect("ndjson"),
+            vec![
+                Action::Hotkey {
+                    keys: vec!["Right".into()]
+                },
+                Action::Done {
+                    summary: "moved".into()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn streaming_action_parser_yields_actions_incrementally() {
+        let mut p = StreamingActionParser::new();
+        assert!(p.push(r#"{"actions":[{"kind":"click","#).is_empty());
+        let first = p.push(r#""x":10,"y":20},{"kind":"hot"#);
+        assert_eq!(first.len(), 1);
+        assert!(matches!(first[0], Action::Click { x: 10, y: 20, .. }));
+        let second = p.push(r#"key","keys":["Right"]}]}"#);
+        assert_eq!(second.len(), 1);
+        assert!(matches!(second[0], Action::Hotkey { .. }));
+    }
+
+    #[test]
+    fn rescales_gemini_normalized_coordinates_to_screen_pixels() {
+        let mut actions = vec![
+            Action::Click {
+                x: 625,
+                y: 114,
+                button: "left".into(),
+                double: false,
+            },
+            Action::Drag {
+                from_x: 250,
+                from_y: 500,
+                to_x: 750,
+                to_y: 1000,
+                button: "left".into(),
+                duration_ms: 250,
+            },
+        ];
+        rescale_normalized_actions(&mut actions, 1280, 720);
+        assert_eq!(
+            actions[0],
+            Action::Click {
+                x: 800,
+                y: 82,
+                button: "left".into(),
+                double: false,
+            }
+        );
+        assert_eq!(
+            actions[1],
+            Action::Drag {
+                from_x: 320,
+                from_y: 360,
+                to_x: 960,
+                to_y: 720,
+                button: "left".into(),
+                duration_ms: 250,
+            }
+        );
+    }
+}

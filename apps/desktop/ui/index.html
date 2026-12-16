@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Gliderun</title>
+  <link rel="icon" href="icons/app.svg">
+  <script src="theme.js"></script>
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main>
+    <form id="prompt-form">
+      <img class="brand" data-tauri-drag-region src="icons/app.svg" width="38" height="38" alt="Gliderun" title="Drag to move">
+      <button id="orb-btn" type="button" title="Expand Gliderun" aria-label="Expand Gliderun"><img src="icons/app.svg" width="36" height="36" alt=""></button>
+      <div class="entry">
+        <input id="prompt-input" aria-label="Command" placeholder="Ask Gliderun…" autocomplete="off" autofocus>
+        <div class="meta">
+          <span id="status-dot"></span><span id="status-text" role="status">Ready</span>
+          <span id="mode"></span><span id="provider"></span>
+        </div>
+      </div>
+      <button class="icon" id="collapse-btn" type="button" title="Collapse" aria-label="Collapse"></button>
+      <button class="icon" id="settings-btn" type="button" title="Settings" aria-label="Settings"></button>
+      <button class="icon" id="mic-btn" type="button" title="Microphone off" aria-label="Microphone" aria-pressed="false"></button>
+      <button class="icon hidden" id="stop-btn" type="button" title="Stop (Esc)" aria-label="Stop"></button>
+      <button class="icon" id="run-btn" type="submit" title="Run (Enter)" aria-label="Run"></button>
+    </form>
+    <section id="onboarding-card" class="hidden">
+      <div class="onboarding-header">Welcome to Gliderun</div>
+      <div class="onboarding-actions">
+        <button id="onboard-settings" type="button">Configure Provider</button>
+        <button id="onboard-try" type="button">Try <code>label Hello</code></button>
+        <button id="onboard-skip" type="button">Skip for now</button>
+      </div>
+    </section>
+    <section id="confirm-bar" class="hidden">
+      <div id="confirm-text" role="alert"></div>
+      <div class="confirm-actions">
+        <button id="confirm-allow" type="button">Allow</button>
+        <button id="confirm-allow-all" type="button">Allow All</button>
+        <button id="confirm-deny" type="button">Cancel</button>
+      </div>
+    </section>
+    <section id="reply-bar" class="hidden">
+      <div class="result">
+        <div id="reply-text" role="status"></div>
+        <button class="icon" id="reply-close" aria-label="Dismiss reply"></button>
+      </div>
+      <details hidden><summary>Activity</summary><ol></ol></details>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

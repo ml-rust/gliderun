@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Gliderun Overlay</title>
+    <script src="theme.js"></script>
+    <link rel="stylesheet" href="theme.css">
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: transparent;
+        overflow: hidden;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        pointer-events: none;
+        user-select: none;
+      }
+
+      .hud {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        margin: 12px;
+        padding: 10px 14px;
+        border-radius: 12px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        color: var(--ink);
+        font-size: 14px;
+        font-weight: 500;
+        max-width: calc(100% - 24px);
+        max-height: 112px;
+        overflow: hidden;
+        overflow-wrap: anywhere;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      }
+
+      .event-icon {
+        --icon: url("icons/label.svg");
+        width: 20px;
+        height: 20px;
+        -webkit-mask: var(--icon) center / contain no-repeat;
+        mask: var(--icon) center / contain no-repeat;
+        background: var(--accent);
+        flex-shrink: 0;
+      }
+
+      [data-click] .event-icon {
+        --icon: url("icons/click.svg");
+      }
+
+      [data-click]::after {
+        content: "";
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #3465ff;
+        border: 2px solid white;
+        box-shadow: 0 0 0 4px #3465ff44;
+      }
+
+      .hud-stack {
+        position: fixed;
+        top: 12px;
+        left: 50%;
+        transform: translateX(-50%);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 6px;
+        max-width: calc(100vw - 24px);
+        pointer-events: none;
+      }
+
+      .hud-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        padding: 5px 12px;
+        border-radius: 999px;
+        background: rgba(15, 20, 30, 0.88);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        color: #f4f7fb;
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.01em;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+        white-space: nowrap;
+      }
+
+      .hud-chip::before {
+        content: "";
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--accent, #38caff);
+        flex-shrink: 0;
+      }
+
+      .hud-caption {
+        padding: 7px 14px;
+        border-radius: 12px;
+        background: rgba(15, 20, 30, 0.9);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        color: #e8eef7;
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1.35;
+        max-width: min(380px, calc(100vw - 24px));
+        text-align: center;
+        overflow-wrap: anywhere;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+      }
+
+      .hidden {
+        display: none !important;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="hud-stack" class="hud-stack">
+      <div id="hud-chip" class="hud-chip hidden"></div>
+      <div id="hud-caption" class="hud-caption hidden"></div>
+    </div>
+    <div id="hud" class="hud hidden">
+      <span class="event-icon" aria-hidden="true"></span>
+      <span id="hud-text"></span>
+    </div>
+    <script src="overlay.js"></script>
+  </body>
+</html>

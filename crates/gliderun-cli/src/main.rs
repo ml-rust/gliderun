@@ -1,0 +1,478 @@
+//! `gliderun` CLI binary.
+
+use clap::{Parser, Subcommand, ValueEnum};
+use gliderun_core::{
+    BackendKind, CheckStatus, ConfirmDecision, ConfirmHandler, ConfirmRequest, DesktopBackend,
+    ExecutionMode, GlideError, GlideResult, GlideRunner, ProviderSpec, RunConfig,
+    TranscribeRequest, VoiceRegistry, default_config_path, detect_providers, detect_voice_engines,
+    install_ocr_dir, install_tiny_ocr_models, run_doctor, sample_providers_toml,
+};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "gliderun",
+    version,
+    about = "Native desktop agent harness powered by axp-cu 0.8"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Check host OS backend, display session, providers, and voice engines
+    Doctor {
+        /// Output machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// List registered model providers or initialize providers.toml
+    Providers {
+        /// Output machine-readable JSON (when listing)
+        #[arg(long, default_value_t = false)]
+        json: bool,
+
+        /// Write a starter providers.toml to ~/.config/gliderun/providers.toml (or --path)
+        #[arg(long, default_value_t = false)]
+        init: bool,
+
+        /// Explicit config path for --init
+        #[arg(long)]
+        path: Option<std::path::PathBuf>,
+
+        /// Overwrite existing config file when used with --init
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// List, inspect, or transcribe audio using registered voice engines
+    Voice {
+        #[command(subcommand)]
+        action: VoiceCommand,
+    },
+    /// Check or install local PP-OCRv6 Tiny OCR models
+    Ocr {
+        #[command(subcommand)]
+        command: OcrCommand,
+    },
+    /// Run a zero-API-key dry-run demo on the offline backend
+    Demo {
+        /// Optional prompt to test in demo mode
+        #[arg(default_value = "label Hello from Gliderun")]
+        prompt: String,
+    },
+    /// Run a text command, natural-language request, or audio file
+    Run {
+        /// Prompt or instant local command (omit if passing --voice-file)
+        prompt: Option<String>,
+
+        /// Audio file to transcribe and execute via the voice harness
+        #[arg(long)]
+        voice_file: Option<String>,
+
+        /// Voice engine ID (e.g. "axp-voice" or "whisper-http")
+        #[arg(long)]
+        voice_engine: Option<String>,
+
+        /// Optional local speech model directory (for axp-voice)
+        #[arg(long)]
+        voice_model_dir: Option<String>,
+
+        /// Optional BCP-47 speech language code (e.g. "en", "es")
+        #[arg(long)]
+        voice_language: Option<String>,
+
+        /// Execution safety mode
+        #[arg(long, value_enum, default_value_t = ModeArg::DryRun)]
+        mode: ModeArg,
+
+        /// Planner provider spec (demo, gemini[:model], anthropic[:model], codex[:model], openai[:model], openrouter[:model], ollama[:model])
+        #[arg(long, default_value = "demo")]
+        provider: String,
+
+        /// Desktop backend override
+        #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+        backend: BackendArg,
+
+        /// Maximum observe -> plan -> act turns for multi-turn prompts
+        #[arg(long, default_value_t = 15)]
+        max_turns: usize,
+
+        /// Automatically approve Confirm-risk actions without prompting
+        #[arg(short = 'y', long, default_value_t = false)]
+        yes: bool,
+
+        /// Output machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum OcrCommand {
+    /// Show resolved local OCR model directory or installation hint
+    Status,
+    /// Download and verify PP-OCRv6 Tiny ONNX models
+    Install {
+        /// Optional target directory (defaults to ~/.local/share/gliderun/ocr)
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum VoiceCommand {
+    /// List registered voice engines
+    List {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Inspect an audio file (requires an engine with audio inspection, e.g. axp-voice)
+    Inspect {
+        path: String,
+        #[arg(long, default_value = "axp-voice")]
+        engine: String,
+    },
+    /// Transcribe an audio file to text
+    Transcribe {
+        path: String,
+        #[arg(long)]
+        engine: Option<String>,
+        #[arg(long)]
+        model_dir: Option<String>,
+        #[arg(long)]
+        language: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Synthesize text to a WAV file using a voice engine (e.g. gemini-voice)
+    Speak {
+        text: String,
+        #[arg(long)]
+        out: String,
+        #[arg(long, default_value = "gemini-voice")]
+        engine: String,
+        #[arg(long)]
+        voice: Option<String>,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum ModeArg {
+    DryRun,
+    Confirm,
+    Live,
+}
+
+impl From<ModeArg> for ExecutionMode {
+    fn from(value: ModeArg) -> Self {
+        match value {
+            ModeArg::DryRun => Self::DryRun,
+            ModeArg::Confirm => Self::Confirm,
+            ModeArg::Live => Self::Live,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum BackendArg {
+    Auto,
+    Linux,
+    Macos,
+    Windows,
+    Demo,
+}
+
+impl From<BackendArg> for BackendKind {
+    fn from(value: BackendArg) -> Self {
+        match value {
+            BackendArg::Auto => Self::Auto,
+            BackendArg::Linux => Self::Linux,
+            BackendArg::Macos => Self::Macos,
+            BackendArg::Windows => Self::Windows,
+            BackendArg::Demo => Self::Demo,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(err) = run_cli().await {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Doctor { json } => {
+            let report = run_doctor();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("Gliderun doctor ({})", report.host_os);
+                println!("Backend: {}", report.backend);
+                for check in &report.checks {
+                    let badge = match check.status {
+                        CheckStatus::Ok => "OK  ",
+                        CheckStatus::Warn => "WARN",
+                        CheckStatus::Error => "ERR ",
+                    };
+                    println!("  [{badge}] {}: {}", check.name, check.detail);
+                }
+            }
+        }
+        Commands::Providers {
+            json,
+            init,
+            path,
+            force,
+        } => {
+            if init {
+                let target = path
+                    .or_else(default_config_path)
+                    .ok_or("could not determine default config path (set HOME or --path)")?;
+                if target.exists() && !force {
+                    return Err(format!(
+                        "`{}` already exists (pass --force to overwrite)",
+                        target.display()
+                    )
+                    .into());
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&target, sample_providers_toml())?;
+                println!("Wrote starter config to {}", target.display());
+                return Ok(());
+            }
+
+            let providers = detect_providers();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&providers)?);
+            } else {
+                if let Some(cfg_path) = default_config_path() {
+                    let state = if cfg_path.exists() {
+                        "loaded"
+                    } else {
+                        "not created — run `gliderun providers --init`"
+                    };
+                    println!("Config: {} ({state})", cfg_path.display());
+                }
+                for p in &providers {
+                    let status = if p.available { "ready" } else { "missing" };
+                    println!(
+                        "  {:<12} [{:<7}] default={:<20} {}",
+                        p.id, status, p.default_model, p.source
+                    );
+                }
+            }
+        }
+        Commands::Voice { action } => match action {
+            VoiceCommand::List { json } => {
+                let engines = detect_voice_engines();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&engines)?);
+                } else {
+                    for e in &engines {
+                        let status = if e.available { "ready" } else { "off" };
+                        println!("  {:<14} [{:<5}] {}", e.id, status, e.detail);
+                    }
+                }
+            }
+            VoiceCommand::Inspect { path, engine } => {
+                let reg = VoiceRegistry::with_defaults();
+                let provider = reg.get(&engine)?;
+                let info = provider.inspect_audio(&path).await?;
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            }
+            VoiceCommand::Transcribe {
+                path,
+                engine,
+                model_dir,
+                language,
+                json,
+            } => {
+                let reg = VoiceRegistry::with_defaults();
+                let provider = match engine {
+                    Some(id) => reg.get(&id)?,
+                    None => reg.default_engine()?,
+                };
+                let res = provider
+                    .transcribe(&TranscribeRequest {
+                        audio_path: path,
+                        model_dir,
+                        language,
+                    })
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("[{}] {}", res.engine, res.text);
+                }
+            }
+            VoiceCommand::Speak {
+                text,
+                out,
+                engine,
+                voice,
+            } => {
+                let reg = VoiceRegistry::with_defaults();
+                let provider = reg.get(&engine)?;
+                let written = provider.speak(&text, voice.as_deref(), &out).await?;
+                println!("Wrote speech WAV to {written}");
+            }
+        },
+        Commands::Ocr { command } => match command {
+            OcrCommand::Status => {
+                if let Some(dir) = gliderun_core::runner::default_ocr_models_dir() {
+                    println!("Local OCR models installed at {}", dir.display());
+                } else {
+                    let hint = install_ocr_dir()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_else(|_| "~/.local/share/gliderun/ocr".to_string());
+                    println!(
+                        "Local OCR models not installed (expected in {hint}). Run `gliderun ocr install`."
+                    );
+                }
+            }
+            OcrCommand::Install { dir } => {
+                let installed = install_tiny_ocr_models(dir.as_deref()).await?;
+                println!(
+                    "Installed PP-OCRv6 Tiny OCR models to {}",
+                    installed.display()
+                );
+            }
+        },
+        Commands::Demo { prompt } => {
+            let runner = GlideRunner::new(
+                DesktopBackend::Demo,
+                ProviderSpec::demo(),
+                ExecutionMode::DryRun,
+            );
+            let outcome = runner.run(&prompt).await?;
+            print_outcome(&outcome);
+        }
+        Commands::Run {
+            prompt,
+            voice_file,
+            voice_engine,
+            voice_model_dir,
+            voice_language,
+            mode,
+            provider,
+            backend,
+            max_turns,
+            json,
+            yes,
+        } => {
+            let spec = ProviderSpec::parse(&provider)?;
+            let resolved_backend = DesktopBackend::resolve(backend.into())?;
+            let runner = GlideRunner::new(resolved_backend, spec, mode.into())
+                .with_config(RunConfig {
+                    max_turns,
+                    ..RunConfig::default()
+                })
+                .with_confirm_handler(std::sync::Arc::new(CliConfirmHandler { auto_yes: yes }));
+
+            let outcome = if let Some(audio_path) = voice_file {
+                runner
+                    .run_audio(
+                        voice_engine.as_deref(),
+                        &TranscribeRequest {
+                            audio_path,
+                            model_dir: voice_model_dir,
+                            language: voice_language,
+                        },
+                    )
+                    .await?
+            } else if let Some(text) = prompt {
+                runner.run(&text).await?
+            } else {
+                return Err("provide either <PROMPT> or --voice-file <PATH>".into());
+            };
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                print_outcome(&outcome);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+struct CliConfirmHandler {
+    auto_yes: bool,
+}
+
+impl ConfirmHandler for CliConfirmHandler {
+    fn confirm<'a>(
+        &'a self,
+        req: &'a ConfirmRequest,
+    ) -> gliderun_core::BoxFuture<'a, GlideResult<ConfirmDecision>> {
+        Box::pin(async move {
+            use std::io::{IsTerminal, Write};
+
+            if self.auto_yes {
+                return Ok(ConfirmDecision::Approve);
+            }
+            if !std::io::stdin().is_terminal() {
+                return Err(GlideError::ConfirmationRequired(format!(
+                    "{}: {} (non-TTY; pass --yes to approve)",
+                    req.description, req.safety.reason
+                )));
+            }
+
+            let desc = req.description.clone();
+            let reason = req.safety.reason.clone();
+            let turn = req.turn;
+            let decision = tokio::task::spawn_blocking(move || {
+                let mut stderr = std::io::stderr();
+                let _ = write!(
+                    stderr,
+                    "[turn {turn}] Confirm action: {desc} ({reason}) [y/N/a(ll)]: "
+                );
+                let _ = stderr.flush();
+                let mut line = String::new();
+                if std::io::stdin().read_line(&mut line).is_err() {
+                    return ConfirmDecision::Deny;
+                }
+                match line.trim().to_ascii_lowercase().as_str() {
+                    "y" | "yes" => ConfirmDecision::Approve,
+                    "a" | "all" => ConfirmDecision::ApproveAll,
+                    _ => ConfirmDecision::Deny,
+                }
+            })
+            .await
+            .unwrap_or(ConfirmDecision::Deny);
+
+            Ok(decision)
+        })
+    }
+}
+
+fn print_outcome(outcome: &gliderun_core::RunOutcome) {
+    println!(
+        "Gliderun [{:?}] via {} on {} ({} turn(s))",
+        outcome.mode, outcome.source, outcome.backend, outcome.turns
+    );
+    for (idx, step) in outcome.steps.iter().enumerate() {
+        let state = if step.executed { "exec" } else { "plan" };
+        println!(
+            "  {}. [t{} | {} | {:?}] {} -> {}",
+            idx + 1,
+            step.turn,
+            state,
+            step.safety.risk,
+            step.description,
+            step.output
+        );
+    }
+    if let Some(summary) = &outcome.done_summary {
+        println!("Summary: {summary}");
+    }
+}

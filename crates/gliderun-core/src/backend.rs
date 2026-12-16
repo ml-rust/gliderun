@@ -1,0 +1,833 @@
+//! Platform desktop backend wrapper built on `axp-cu` 0.4.
+
+use axp_cu::linux::LinuxBackend;
+use axp_cu::macos::MacOsBackend;
+use axp_cu::windows::WindowsBackend;
+use axp_cu::{
+    A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, ExecResult,
+    InputInjector, RawFrame, ScreenCapture, Screenshot, ShellExecutor, WindowInfo, WindowManager,
+};
+use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::sync::Arc;
+
+/// Selected computer-use backend kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendKind {
+    /// Detect native backend from host OS (`linux`, `macos`, `windows`).
+    Auto,
+    /// Linux X11/Wayland backend (`axp_cu::linux::LinuxBackend`).
+    Linux,
+    /// macOS CoreGraphics/Accessibility backend (`axp_cu::macos::MacOsBackend`).
+    Macos,
+    /// Windows Win32/UI Automation backend (`axp_cu::windows::WindowsBackend`).
+    Windows,
+    /// Offline scripted demo backend (requires zero OS permissions).
+    Demo,
+}
+
+#[cfg(test)]
+pub trait MockBackend:
+    ScreenCapture + InputInjector + A11yReader + ShellExecutor + Clipboard + WindowManager + Send + Sync
+{
+}
+
+#[cfg(test)]
+impl<T> MockBackend for T where
+    T: ScreenCapture
+        + InputInjector
+        + A11yReader
+        + ShellExecutor
+        + Clipboard
+        + WindowManager
+        + Send
+        + Sync
+{
+}
+
+/// Unified desktop backend delegating to `axp-cu` 0.4 or an offline demo stub.
+pub enum DesktopBackend {
+    Linux(LinuxBackend),
+    Macos(MacOsBackend),
+    Windows(WindowsBackend),
+    Demo,
+    #[cfg(test)]
+    Mock(Arc<dyn MockBackend>),
+}
+
+impl DesktopBackend {
+    /// Resolves a [`BackendKind`] for the current host OS.
+    pub fn resolve(kind: BackendKind) -> CuResult<Self> {
+        Self::resolve_for_os(kind, std::env::consts::OS)
+    }
+
+    /// Resolves a [`BackendKind`] for an explicit OS identifier (`"linux"`, `"macos"`, `"windows"`).
+    pub fn resolve_for_os(kind: BackendKind, host_os: &str) -> CuResult<Self> {
+        match kind {
+            BackendKind::Demo => Ok(Self::Demo),
+            BackendKind::Linux => Ok(Self::Linux(LinuxBackend::new())),
+            BackendKind::Macos => Ok(Self::Macos(MacOsBackend::new())),
+            BackendKind::Windows => Ok(Self::Windows(WindowsBackend::new())),
+            BackendKind::Auto => match host_os {
+                "linux" => Ok(Self::Linux(LinuxBackend::new())),
+                "macos" => Ok(Self::Macos(MacOsBackend::new())),
+                "windows" => Ok(Self::Windows(WindowsBackend::new())),
+                other => Err(CuError::Backend(format!(
+                    "unsupported host OS for native backend: {other}"
+                ))),
+            },
+        }
+    }
+
+    /// Short human-readable label for this backend.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Linux(_) => "linux (axp-cu 0.8)",
+            Self::Macos(_) => "macos (axp-cu 0.8)",
+            Self::Windows(_) => "windows (axp-cu 0.8)",
+            Self::Demo => "demo (offline)",
+            #[cfg(test)]
+            Self::Mock(_) => "mock (test)",
+        }
+    }
+
+    /// Launches a local application, folder, or URL using the native OS opener.
+    pub async fn open_target(&self, target: &str) -> CuResult<ExecResult> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err(CuError::InvalidInput("open target cannot be empty".into()));
+        }
+        if matches!(self, Self::Demo) {
+            return Ok(ExecResult {
+                status: "ok".to_string(),
+                output: format!("demo: opened {trimmed}"),
+                error: String::new(),
+                returncode: 0,
+            });
+        }
+
+        let is_url_or_path = trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.starts_with("file://")
+            || trimmed.starts_with("mailto:")
+            || trimmed.starts_with('/')
+            || trimmed.starts_with("~/")
+            || trimmed.starts_with("./")
+            || (trimmed.len() >= 3 && trimmed.as_bytes()[1] == b':');
+
+        if !is_url_or_path {
+            // If an existing window already matches this app name, focus it immediately via axp-cu 0.8 WindowManager.
+            if let Ok(win) = self.focus_window(trimmed).await {
+                return Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: format!("focused existing window `{}`", win.title),
+                    error: String::new(),
+                    returncode: 0,
+                });
+            }
+            if let Some((launched, focus_hint)) = try_launch_app_by_name(trimmed)? {
+                // Poll axp-cu 0.8 WindowManager up to ~2.4s to bring the newly launched window to the foreground.
+                for _ in 0..20 {
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    if self.focus_window(trimmed).await.is_ok()
+                        || self.focus_window(&focus_hint).await.is_ok()
+                    {
+                        break;
+                    }
+                }
+                return Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: launched,
+                    error: String::new(),
+                    returncode: 0,
+                });
+            }
+        }
+
+        axp_cu::open_target(trimmed)?;
+
+        Ok(ExecResult {
+            status: "ok".to_string(),
+            output: format!("launched {trimmed} via axp-cu"),
+            error: String::new(),
+            returncode: 0,
+        })
+    }
+}
+
+/// Attempts to launch an installed desktop application by display name (e.g. `"Notes"`,
+/// `"Google Chrome"`, `"Calculator"`) using native OS app metadata rather than hardcoded lists.
+fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
+    if name.starts_with('-') || name.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(CuError::InvalidInput(format!(
+            "invalid application name: `{name}`"
+        )));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .args(["-a", name])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if matches!(status, Ok(s) if s.success()) {
+            return Ok(Some((
+                format!("launched app `{name}` via open -a"),
+                name.to_string(),
+            )));
+        }
+        return Ok(None);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some((cmd, args)) = find_linux_desktop_exec(name) {
+            std::process::Command::new(&cmd)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|err| CuError::Backend(format!("failed to launch `{cmd}`: {err}")))?;
+            let hint = std::path::Path::new(&cmd)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&cmd)
+                .to_string();
+            return Ok(Some((format!("launched app `{name}` ({cmd})"), hint)));
+        }
+
+        // Single-token executable directly on PATH (e.g. "mousepad", "firefox").
+        if !name.contains(char::is_whitespace)
+            && !name.contains('/')
+            && which_in_path(name).is_some()
+        {
+            std::process::Command::new(name)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|err| CuError::Backend(format!("failed to launch `{name}`: {err}")))?;
+            return Ok(Some((
+                format!("launched executable `{name}`"),
+                name.to_string(),
+            )));
+        }
+        Ok(None)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        validate_windows_app_name(name)?;
+
+        let mut dirs = Vec::new();
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            dirs.push(
+                std::path::PathBuf::from(appdata)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs"),
+            );
+        }
+        if let Some(programdata) = std::env::var_os("PROGRAMDATA") {
+            dirs.push(
+                std::path::PathBuf::from(programdata)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs"),
+            );
+        }
+
+        if let Some(lnk_path) = find_windows_shortcut_in_dirs(name, &dirs) {
+            std::process::Command::new("cmd")
+                .args(["/C", "start", ""])
+                .arg(&lnk_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|err| {
+                    CuError::Backend(format!("failed to launch `{}`: {err}", lnk_path.display()))
+                })?;
+            let hint = lnk_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(name)
+                .to_string();
+            return Ok(Some((
+                format!("launched app `{name}` ({})", lnk_path.display()),
+                hint,
+            )));
+        }
+
+        if !name.contains(char::is_whitespace)
+            && !name.contains('/')
+            && !name.contains('\\')
+            && let Some(exe_path) = which_in_path(name)
+        {
+            std::process::Command::new(&exe_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|err| CuError::Backend(format!("failed to launch `{name}`: {err}")))?;
+            return Ok(Some((
+                format!("launched executable `{name}`"),
+                name.to_string(),
+            )));
+        }
+        Ok(None)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = name;
+        Ok(None)
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn validate_windows_app_name(name: &str) -> CuResult<()> {
+    if name.trim().is_empty()
+        || name.starts_with('-')
+        || name.chars().any(|c| {
+            c.is_control()
+                || c == '\0'
+                || matches!(
+                    c,
+                    '&' | '|' | ';' | '<' | '>' | '^' | '%' | '`' | '$' | '"' | '\'' | '\n' | '\r'
+                )
+        })
+    {
+        return Err(CuError::InvalidInput(format!(
+            "invalid Windows application name: `{name}`"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn find_windows_shortcut_in_dirs(
+    name: &str,
+    dirs: &[std::path::PathBuf],
+) -> Option<std::path::PathBuf> {
+    let needle = name.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+
+    let mut substring_match: Option<std::path::PathBuf> = None;
+    for dir in dirs {
+        if let Some(exact) = scan_windows_shortcuts_recursive(dir, &needle, 0, &mut substring_match)
+        {
+            return Some(exact);
+        }
+    }
+    substring_match
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn scan_windows_shortcuts_recursive(
+    dir: &std::path::Path,
+    needle: &str,
+    depth: usize,
+    substring_match: &mut Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    if depth > 4 {
+        return None;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            if depth < 4
+                && let Some(exact) =
+                    scan_windows_shortcuts_recursive(&path, needle, depth + 1, substring_match)
+            {
+                return Some(exact);
+            }
+            continue;
+        }
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let stem_lower = stem.to_ascii_lowercase();
+        if stem_lower == needle {
+            return Some(path);
+        }
+        if substring_match.is_none() && stem_lower.contains(needle) {
+            *substring_match = Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn which_in_path(bin: &str) -> Option<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(target_os = "windows")]
+        if std::path::Path::new(bin).extension().is_none() {
+            for ext in ["exe", "cmd"] {
+                let with_ext = dir.join(format!("{bin}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_linux_desktop_exec(query: &str) -> Option<(String, Vec<String>)> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let mut dirs = Vec::new();
+    if let Some(h) = &home {
+        dirs.push(h.join("Desktop"));
+        dirs.push(h.join(".local/share/applications"));
+    }
+    dirs.push(std::path::PathBuf::from("/usr/local/share/applications"));
+    dirs.push(std::path::PathBuf::from("/usr/share/applications"));
+
+    let needle = query.trim().to_ascii_lowercase();
+    let mut prefix_match: Option<(String, Vec<String>)> = None;
+
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some((entry_name, exec_line)) = parse_desktop_entry(&content) else {
+                continue;
+            };
+            let lower_name = entry_name.to_ascii_lowercase();
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if lower_name == needle || stem == needle {
+                return split_desktop_exec(&exec_line);
+            }
+            if prefix_match.is_none()
+                && (lower_name.starts_with(&needle) || stem.starts_with(&needle))
+            {
+                prefix_match = split_desktop_exec(&exec_line);
+            }
+        }
+    }
+    prefix_match
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_desktop_entry(content: &str) -> Option<(String, String)> {
+    let mut in_main = false;
+    let mut name = None;
+    let mut exec = None;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_main = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_main {
+            continue;
+        }
+        if name.is_none()
+            && let Some(val) = line.strip_prefix("Name=")
+        {
+            name = Some(val.trim().to_string());
+        } else if exec.is_none()
+            && let Some(val) = line.strip_prefix("Exec=")
+        {
+            exec = Some(val.trim().to_string());
+        }
+    }
+    Some((name?, exec?))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn split_desktop_exec(exec_line: &str) -> Option<(String, Vec<String>)> {
+    let mut parts = Vec::new();
+    for token in exec_line.split_whitespace() {
+        let clean = token.trim_matches('"');
+        // Strip freedesktop field codes (%u, %U, %f, %F, %i, %c, %k).
+        if clean.starts_with('%') && clean.len() == 2 {
+            continue;
+        }
+        if !clean.is_empty() {
+            parts.push(clean.to_string());
+        }
+    }
+    let cmd = parts.first()?.clone();
+    Some((cmd, parts.into_iter().skip(1).collect()))
+}
+
+impl ScreenCapture for DesktopBackend {
+    fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
+        match self {
+            Self::Linux(b) => b.capture_screen(),
+            Self::Macos(b) => b.capture_screen(),
+            Self::Windows(b) => b.capture_screen(),
+            #[cfg(test)]
+            Self::Mock(b) => b.capture_screen(),
+            Self::Demo => Box::pin(async {
+                Ok(Screenshot {
+                    bytes: Vec::new(),
+                    mime_type: "image/jpeg".to_string(),
+                    width: Some(1280),
+                    height: Some(720),
+                })
+            }),
+        }
+    }
+
+    fn capture_raw(&self) -> BoxFuture<'_, CuResult<Option<RawFrame>>> {
+        match self {
+            Self::Linux(b) => b.capture_raw(),
+            Self::Macos(b) => b.capture_raw(),
+            Self::Windows(b) => b.capture_raw(),
+            #[cfg(test)]
+            Self::Mock(b) => b.capture_raw(),
+            Self::Demo => Box::pin(async { Ok(None) }),
+        }
+    }
+
+    fn cursor_state(&self) -> BoxFuture<'_, CuResult<Option<axp_cu::CursorState>>> {
+        match self {
+            Self::Linux(b) => b.cursor_state(),
+            Self::Macos(b) => b.cursor_state(),
+            Self::Windows(b) => b.cursor_state(),
+            #[cfg(test)]
+            Self::Mock(b) => b.cursor_state(),
+            Self::Demo => Box::pin(async { Ok(None) }),
+        }
+    }
+
+    fn active_window(&self) -> BoxFuture<'_, CuResult<Option<WindowInfo>>> {
+        match self {
+            Self::Linux(b) => b.active_window(),
+            Self::Macos(b) => b.active_window(),
+            Self::Windows(b) => b.active_window(),
+            #[cfg(test)]
+            Self::Mock(b) => b.active_window(),
+            Self::Demo => Box::pin(async { Ok(None) }),
+        }
+    }
+}
+
+impl InputInjector for DesktopBackend {
+    fn click(
+        &self,
+        x: i32,
+        y: i32,
+        button: ClickButton,
+        double: bool,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.click(x, y, button, double),
+            Self::Macos(b) => b.click(x, y, button, double),
+            Self::Windows(b) => b.click(x, y, button, double),
+            #[cfg(test)]
+            Self::Mock(b) => b.click(x, y, button, double),
+            Self::Demo => Box::pin(async move {
+                Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: format!("demo: click ({x}, {y}) double={double}"),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            }),
+        }
+    }
+
+    fn type_text(&self, text: &str, press_enter: bool) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.type_text(text, press_enter),
+            Self::Macos(b) => b.type_text(text, press_enter),
+            Self::Windows(b) => b.type_text(text, press_enter),
+            #[cfg(test)]
+            Self::Mock(b) => b.type_text(text, press_enter),
+            Self::Demo => {
+                let owned = text.to_string();
+                Box::pin(async move {
+                    Ok(ExecResult {
+                        status: "ok".to_string(),
+                        output: format!("demo: type \"{owned}\" enter={press_enter}"),
+                        error: String::new(),
+                        returncode: 0,
+                    })
+                })
+            }
+        }
+    }
+
+    fn hotkey(&self, keys: &[String]) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.hotkey(keys),
+            Self::Macos(b) => b.hotkey(keys),
+            Self::Windows(b) => b.hotkey(keys),
+            #[cfg(test)]
+            Self::Mock(b) => b.hotkey(keys),
+            Self::Demo => {
+                let joined = keys.join("+");
+                Box::pin(async move {
+                    Ok(ExecResult {
+                        status: "ok".to_string(),
+                        output: format!("demo: hotkey {joined}"),
+                        error: String::new(),
+                        returncode: 0,
+                    })
+                })
+            }
+        }
+    }
+
+    fn scroll(&self, x: i32, y: i32, clicks: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.scroll(x, y, clicks),
+            Self::Macos(b) => b.scroll(x, y, clicks),
+            Self::Windows(b) => b.scroll(x, y, clicks),
+            #[cfg(test)]
+            Self::Mock(b) => b.scroll(x, y, clicks),
+            Self::Demo => Box::pin(async move {
+                Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: format!("demo: scroll {clicks} at ({x}, {y})"),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mouse_drag(
+        &self,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        button: ClickButton,
+        duration_ms: u32,
+        steps: u16,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.mouse_drag(from_x, from_y, to_x, to_y, button, duration_ms, steps),
+            Self::Macos(b) => b.mouse_drag(from_x, from_y, to_x, to_y, button, duration_ms, steps),
+            Self::Windows(b) => {
+                b.mouse_drag(from_x, from_y, to_x, to_y, button, duration_ms, steps)
+            }
+            #[cfg(test)]
+            Self::Mock(b) => b.mouse_drag(from_x, from_y, to_x, to_y, button, duration_ms, steps),
+            Self::Demo => Box::pin(async move {
+                Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: format!(
+                        "demo: drag ({from_x}, {from_y}) -> ({to_x}, {to_y}) duration_ms={duration_ms} steps={steps}"
+                    ),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            }),
+        }
+    }
+}
+
+impl A11yReader for DesktopBackend {
+    fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>> {
+        match self {
+            Self::Linux(b) => b.read_a11y(),
+            Self::Macos(b) => b.read_a11y(),
+            Self::Windows(b) => b.read_a11y(),
+            #[cfg(test)]
+            Self::Mock(b) => b.read_a11y(),
+            Self::Demo => Box::pin(async {
+                Ok(A11ySnapshot {
+                    nodes: Vec::new(),
+                    truncated: false,
+                })
+            }),
+        }
+    }
+}
+
+impl ShellExecutor for DesktopBackend {
+    fn exec_shell(&self, command: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::Linux(b) => b.exec_shell(command),
+            Self::Macos(b) => b.exec_shell(command),
+            Self::Windows(b) => b.exec_shell(command),
+            #[cfg(test)]
+            Self::Mock(b) => b.exec_shell(command),
+            Self::Demo => {
+                let cmd = command.to_string();
+                Box::pin(async move {
+                    Ok(ExecResult {
+                        status: "ok".to_string(),
+                        output: format!("demo: shell `{cmd}`"),
+                        error: String::new(),
+                        returncode: 0,
+                    })
+                })
+            }
+        }
+    }
+}
+
+impl Clipboard for DesktopBackend {
+    fn read_clipboard(&self) -> BoxFuture<'_, CuResult<Option<String>>> {
+        match self {
+            Self::Linux(b) => b.read_clipboard(),
+            Self::Macos(b) => b.read_clipboard(),
+            Self::Windows(b) => b.read_clipboard(),
+            #[cfg(test)]
+            Self::Mock(b) => b.read_clipboard(),
+            Self::Demo => Box::pin(async { Ok(None) }),
+        }
+    }
+
+    fn write_clipboard<'a>(&'a self, text: &'a str) -> BoxFuture<'a, CuResult<()>> {
+        match self {
+            Self::Linux(b) => b.write_clipboard(text),
+            Self::Macos(b) => b.write_clipboard(text),
+            Self::Windows(b) => b.write_clipboard(text),
+            #[cfg(test)]
+            Self::Mock(b) => b.write_clipboard(text),
+            Self::Demo => Box::pin(async { Ok(()) }),
+        }
+    }
+}
+
+impl WindowManager for DesktopBackend {
+    fn list_windows(&self) -> BoxFuture<'_, CuResult<Vec<WindowInfo>>> {
+        match self {
+            Self::Linux(b) => b.list_windows(),
+            Self::Macos(b) => b.list_windows(),
+            Self::Windows(b) => b.list_windows(),
+            #[cfg(test)]
+            Self::Mock(b) => b.list_windows(),
+            Self::Demo => Box::pin(async { Ok(Vec::new()) }),
+        }
+    }
+
+    fn focus_window<'a>(&'a self, id_or_title: &'a str) -> BoxFuture<'a, CuResult<WindowInfo>> {
+        match self {
+            Self::Linux(b) => b.focus_window(id_or_title),
+            Self::Macos(b) => b.focus_window(id_or_title),
+            Self::Windows(b) => b.focus_window(id_or_title),
+            #[cfg(test)]
+            Self::Mock(b) => b.focus_window(id_or_title),
+            Self::Demo => Box::pin(async {
+                Err(CuError::Unsupported(
+                    "demo backend has no window manager".into(),
+                ))
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_desktop_entry_name_and_exec() {
+        let content = "[Desktop Entry]\nType=Application\nName=Notes\nExec=mousepad --new-window %F\n[Desktop Action New]\nName=Other\nExec=other\n";
+        let (name, exec) = parse_desktop_entry(content).expect("desktop entry");
+        assert_eq!(name, "Notes");
+        assert_eq!(exec, "mousepad --new-window %F");
+        let (cmd, args) = split_desktop_exec(&exec).expect("split exec");
+        assert_eq!(cmd, "mousepad");
+        assert_eq!(args, vec!["--new-window"]);
+    }
+
+    #[test]
+    fn rejects_flag_injection_in_app_name() {
+        assert!(try_launch_app_by_name("--evil").is_err());
+        assert!(try_launch_app_by_name("Notes\nrm -rf /").is_err());
+    }
+
+    #[test]
+    fn rejects_windows_shell_metacharacters_in_app_name() {
+        for bad in [
+            "calc & whoami",
+            "calc | more",
+            "calc;dir",
+            "calc<in",
+            "calc>out",
+            "calc^2",
+            "%COMSPEC%",
+            "calc`id",
+            "$env:PATH",
+            "\"calc\"",
+            "'calc'",
+            "calc\nwhoami",
+            "calc\rwhoami",
+        ] {
+            assert!(
+                validate_windows_app_name(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+        assert!(validate_windows_app_name("Google Chrome").is_ok());
+    }
+
+    #[test]
+    fn finds_windows_start_menu_shortcut_by_display_name() {
+        let root =
+            std::env::temp_dir().join(format!("gliderun-win-lnk-test-{}", std::process::id()));
+        let nested = root.join("Google");
+        std::fs::create_dir_all(&nested).expect("create temp start menu dir");
+        let chrome_lnk = nested.join("Google Chrome.lnk");
+        let notepad_lnk = root.join("Notepad.lnk");
+        std::fs::write(&chrome_lnk, b"").expect("write chrome lnk");
+        std::fs::write(&notepad_lnk, b"").expect("write notepad lnk");
+
+        let dirs = vec![root.clone()];
+        assert_eq!(
+            find_windows_shortcut_in_dirs("notepad", &dirs),
+            Some(notepad_lnk)
+        );
+        assert_eq!(
+            find_windows_shortcut_in_dirs("Google Chrome", &dirs),
+            Some(chrome_lnk.clone())
+        );
+        assert_eq!(
+            find_windows_shortcut_in_dirs("chrome", &dirs),
+            Some(chrome_lnk)
+        );
+        assert_eq!(find_windows_shortcut_in_dirs("nonexistent", &dirs), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

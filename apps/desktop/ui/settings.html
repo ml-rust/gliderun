@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Gliderun Settings</title>
+  <script src="theme.js"></script>
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="settings.css">
+</head>
+<body>
+  <aside>
+    <header><img src="icons/app.svg" width="32" height="32" alt="">Gliderun</header>
+    <nav aria-label="Settings">
+      <button class="icon" data-page="general" aria-current="page">General</button>
+      <button class="icon" data-page="connection">Connection</button>
+      <button class="icon" data-page="voice">Voice</button>
+      <button class="icon" data-page="execution">Execution</button>
+      <button class="icon" data-page="access">Permissions</button>
+      <button class="icon" data-page="shortcuts">Shortcuts</button>
+    </nav>
+    <footer role="status">Changes save automatically</footer>
+  </aside>
+  <main>
+    <section id="general">
+      <h1>General</h1>
+      <p>Make Gliderun feel at home on your desktop.</p>
+      <h2>Appearance</h2>
+      <div class="themes">
+        <label><input type="radio" name="theme" value="system"><span></span>System</label>
+        <label><input type="radio" name="theme" value="light"><span></span>Light</label>
+        <label><input type="radio" name="theme" value="dark"><span></span>Dark</label>
+      </div>
+      <h2>Quick setup</h2>
+      <div class="group">
+        <button data-page="connection"><b>Model provider</b><span id="current-provider">Checking…</span></button>
+        <button data-page="execution"><b>Execution mode</b><span id="current-mode"></span></button>
+        <button data-page="access"><b>System checks</b><span id="health">Checking…</span></button>
+      </div>
+      <div class="group">
+        <label><b>Start Gliderun at login</b><input type="checkbox" id="autostart-toggle"></label>
+        <label><b>Show live status &amp; reply HUD</b><input type="checkbox" id="hud-captions-toggle"></label>
+      </div>
+      <p>Try “label Hello” in Preview to see a planned action.</p>
+    </section>
+    <section id="connection" hidden>
+      <h1>Connection</h1>
+      <p>Choose how Gliderun plans desktop actions.</p>
+      <h2><label for="provider-select">Model provider</label></h2>
+      <div class="provider-row">
+        <select id="provider-select"></select>
+        <button id="test-provider" type="button">Test Connection</button>
+        <span id="test-status"></span>
+      </div>
+      <p id="model"></p>
+      <h2>Provider availability</h2>
+      <div class="group" id="providers"></div>
+      <h2>Add / Edit Provider &amp; API Key</h2>
+      <form id="provider-form" class="group provider-form">
+        <label><b>Provider ID</b><input id="cfg-id" type="text" placeholder="groq" required></label>
+        <label><b>API</b><select id="cfg-api">
+          <option value="openai_compatible">openai_compatible</option>
+          <option value="anthropic">anthropic</option>
+          <option value="gemini">gemini</option>
+        </select></label>
+        <label><b>Endpoint URL</b><input id="cfg-endpoint" type="url" placeholder="https://api.groq.com/openai/v1/chat/completions" required></label>
+        <label><b>Default Model</b><input id="cfg-model" type="text" placeholder="meta-llama/llama-4-scout-17b-16e-instruct" required></label>
+        <label><b>API Key Env Var</b><input id="cfg-key-env" type="text" placeholder="GROQ_API_KEY"></label>
+        <label><b>API Key (stored 0600)</b><input id="api-key" type="password" autocomplete="off" placeholder="Optional — saved to credentials.env"></label>
+        <div class="form-actions">
+          <button type="submit" id="save-provider">Save Provider &amp; Key</button>
+          <span id="save-status"></span>
+        </div>
+      </form>
+      <p>Demo works offline. Secrets are stored in <code>0600</code> <code>credentials.env</code>, never in <code>providers.toml</code>.</p>
+    </section>
+    <section id="voice" hidden>
+      <h1>Voice</h1>
+      <p>The microphone switch on the bar controls the current session.</p>
+      <div class="group">
+        <label><b>Turn on microphone at launch</b><input type="checkbox" id="default-mic"></label>
+        <label><b>Read replies aloud</b><input type="checkbox" id="speak-replies"></label>
+      </div>
+      <h2><label for="tts-engine">Reply speech (TTS) engine</label></h2>
+      <select id="tts-engine">
+        <option value="system">Browser / OS Speech</option>
+        <option value="gemini-voice">Gemini TTS</option>
+      </select>
+      <div class="group provider-form">
+        <label><b>TTS voice</b><input id="tts-voice" type="text" placeholder="Charon, Fenrir, Kore, Puck..."></label>
+        <label><b>TTS style</b><input id="tts-style" type="text" placeholder="warm, calm, concise"></label>
+        <label><b>TTS speed</b><input id="tts-speed" type="number" min="0.5" max="2.0" step="0.05" value="1.0" style="width: 55%; height: auto; padding: 7px 10px; border-radius: 8px; cursor: text;"></label>
+      </div>
+      <h2><label for="addressing-mode">Voice addressing</label></h2>
+      <select id="addressing-mode">
+        <option value="always">Always respond</option>
+        <option value="smart">Smart (ignore side-talk)</option>
+        <option value="wake_word">Wake word only (Hey Gliderun / Computer)</option>
+      </select>
+      <h2><label for="voice-mode">Voice mode</label></h2>
+      <select id="voice-mode">
+        <option value="stt">Turn-based STT (local Whisper / Gemini)</option>
+        <option value="gemini-live">Realtime Live — Gemini Live WS</option>
+        <option value="openai-realtime">Realtime Live — OpenAI Realtime WS</option>
+      </select>
+      <h2><label for="engine">Transcription engine</label></h2>
+      <select id="engine"><option value="">Automatic</option></select>
+      <h2><label for="voice-language">Speech language</label></h2>
+      <select id="voice-language">
+        <option value="">Automatic</option>
+        <option value="en">English (en)</option>
+        <option value="es">Spanish (es)</option>
+        <option value="fr">French (fr)</option>
+        <option value="de">German (de)</option>
+        <option value="ja">Japanese (ja)</option>
+        <option value="zh">Chinese (zh)</option>
+        <option value="ko">Korean (ko)</option>
+        <option value="ms">Malay (ms)</option>
+        <option value="id">Indonesian (id)</option>
+        <option value="pt">Portuguese (pt)</option>
+        <option value="ar">Arabic (ar)</option>
+        <option value="hi">Hindi (hi)</option>
+      </select>
+      <p>Pause briefly after speaking to submit. Voice commands pause while a task runs.</p>
+      <div class="group" id="engines"></div>
+    </section>
+    <section id="execution" hidden>
+      <h1>Execution</h1>
+      <p>Choose what Gliderun can do on the next run.</p>
+      <div class="group modes">
+        <label><input name="mode" type="radio" value="dry_run"><span><b>Preview</b>Plan the first turn without sending clicks or keystrokes.</span></label>
+        <label><input name="mode" type="radio" value="confirm"><span><b>Confirm</b>Run safe actions and stop when approval is required.</span></label>
+        <label><input name="mode" type="radio" value="live"><span><b>Live</b>Run permitted actions immediately, including actions that usually require confirmation.</span></label>
+      </div>
+      <p>Blocked actions stay blocked in every mode.</p>
+    </section>
+    <section id="access" hidden>
+      <h1>Permissions</h1>
+      <p>Check which desktop services are available to Gliderun.</p>
+      <button id="refresh">Run checks again</button>
+      <p id="report" role="status"></p>
+      <div class="group" id="checks"></div>
+      <p>Review denied access in your system privacy settings, then run the checks again.</p>
+    </section>
+    <section id="shortcuts" hidden>
+      <h1>Shortcuts</h1>
+      <p>Use the command bar from your keyboard.</p>
+      <div class="group">
+        <div>Show or hide Gliderun <kbd>Ctrl + Space</kbd></div>
+        <div>Submit command <kbd>Enter</kbd></div>
+        <div>Stop task or turn off idle mic <kbd>Esc</kbd></div>
+      </div>
+      <p>Enter and Esc work when the command bar has focus.</p>
+    </section>
+  </main>
+  <script src="settings.js"></script>
+</body>
+</html>

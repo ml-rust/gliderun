@@ -1,0 +1,2007 @@
+//! End-to-end multi-turn execution loop connecting voice, instant commands,
+//! `axp-cu` vision + accessibility observation, pluggable planners, and the safety gate.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use axp_cu::reactive::{
+    ActionPolicy, ExecutionTier, LabelMatchPolicy, OcrEngine, PolicyState, QppOcrConfig,
+    QppOcrEngine, QppOcrTier, SceneConfig, SceneInput, TieredConfig, TieredController,
+    TieredOutcome, TrajectoryRecord, analyze_scene, candidates_from_a11y, extract_and_merge_ocr,
+};
+use axp_cu::{
+    A11yFilter, A11yReader, CompactA11ySnapshot, InputInjector, RawFrame, ScreenCapture,
+    compact_a11y_snapshot,
+};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+
+use crate::action::Action;
+use crate::backend::DesktopBackend;
+use crate::error::{GlideError, GlideResult};
+use crate::memory::{TrajectoryLogger, candidate_to_action};
+use crate::provider::{Observation, PlanContext, PlannerRegistry, ProviderSpec};
+use crate::router::{RouteTier, classify_intent};
+use crate::safety::{RiskLevel, SafetyDecision, evaluate_action};
+use crate::voice::{TranscribeRequest, VoiceRegistry};
+
+/// Controls how actions execute after passing the safety gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    /// Plan and evaluate actions without injecting OS events (stops after turn 1).
+    DryRun,
+    /// Execute `Safe` actions immediately; pause on `Confirm` actions.
+    Confirm,
+    /// Execute both `Safe` and `Confirm` actions (`Blocked` actions are still refused).
+    Live,
+}
+
+/// Decision returned by a [`ConfirmHandler`] for a `Confirm`-risk action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmDecision {
+    /// Execute this action.
+    Approve,
+    /// Skip this action without aborting the run.
+    Deny,
+    /// Execute this action and automatically approve all remaining `Confirm` actions in this run.
+    ApproveAll,
+}
+
+/// Request payload passed to [`ConfirmHandler::confirm`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfirmRequest {
+    pub id: String,
+    pub turn: usize,
+    pub action: Action,
+    pub description: String,
+    pub safety: SafetyDecision,
+}
+
+/// Interactive confirmation callback for `ExecutionMode::Confirm`.
+pub trait ConfirmHandler: Send + Sync {
+    fn confirm<'a>(
+        &'a self,
+        req: &'a ConfirmRequest,
+    ) -> axp_cu::BoxFuture<'a, GlideResult<ConfirmDecision>>;
+}
+
+/// Runtime parameters controlling the multi-turn observation loop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunConfig {
+    /// Maximum observe -> plan -> act iterations before stopping.
+    pub max_turns: usize,
+    /// Capture JPEG screenshots via `axp-cu` before planning.
+    pub observe_screen: bool,
+    /// Capture compact accessibility snapshots via `axp-cu` before planning.
+    pub observe_a11y: bool,
+    /// Upper bound on interactive accessibility nodes included per turn.
+    pub max_a11y_nodes: usize,
+    /// Optional spoken TTS replies (off by default).
+    pub speak_replies: bool,
+    /// When true and compact a11y nodes are available, skip uploading the screenshot
+    /// on turn 1 to cut latency and token cost (falls back to vision automatically if a11y is empty).
+    pub a11y_first: bool,
+    /// Optional fast local System-1 provider id (e.g. `"blazr"` or `"ollama"`)
+    /// used for quick questions and ambiguous prompt triage before System 2.
+    pub system1_provider: Option<String>,
+    /// Record compact [`TrajectoryRecord`] entries to local JSONL for offline System-1 training.
+    pub record_trajectories: bool,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            max_turns: 15,
+            observe_screen: true,
+            observe_a11y: true,
+            max_a11y_nodes: 80,
+            speak_replies: false,
+            a11y_first: false,
+            system1_provider: std::env::var("GLIDERUN_SYSTEM1")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            record_trajectories: std::env::var("GLIDERUN_RECORD_TRAJECTORIES")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes")),
+        }
+    }
+}
+
+/// Outcome of a single planned step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepReport {
+    pub turn: usize,
+    pub action: Action,
+    pub description: String,
+    pub safety: SafetyDecision,
+    pub executed: bool,
+    pub output: String,
+}
+
+/// Streaming event emitted during a run (shared by CLI and Tauri UI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RunEvent {
+    TurnStarted {
+        turn: usize,
+        has_screen: bool,
+        a11y_nodes: usize,
+    },
+    Planned {
+        turn: usize,
+        source: String,
+        count: usize,
+    },
+    StepCompleted(StepReport),
+    Interrupted {
+        reason: String,
+    },
+    Finished {
+        turns: usize,
+        summary: Option<String>,
+    },
+}
+
+struct StepExec {
+    step: StepReport,
+    changed: Option<bool>,
+    changed_ratio: Option<f32>,
+}
+
+/// Final result of running a user prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOutcome {
+    pub prompt: String,
+    pub source: String,
+    pub mode: ExecutionMode,
+    pub backend: String,
+    pub turns: usize,
+    pub done_summary: Option<String>,
+    pub steps: Vec<StepReport>,
+}
+
+/// Orchestrates Gliderun prompt execution against a [`DesktopBackend`] using
+/// pluggable [`PlannerRegistry`] and [`VoiceRegistry`] harnesses.
+pub struct GlideRunner {
+    backend: DesktopBackend,
+    provider: ProviderSpec,
+    mode: ExecutionMode,
+    config: RunConfig,
+    planners: Arc<PlannerRegistry>,
+    voice: Arc<VoiceRegistry>,
+    cancel: Arc<AtomicBool>,
+    tiered: Option<TieredController>,
+    ocr: Option<Arc<dyn OcrEngine>>,
+    trajectory_logger: Option<TrajectoryLogger>,
+    confirm_handler: Option<Arc<dyn ConfirmHandler>>,
+}
+
+impl GlideRunner {
+    /// Creates a runner using built-in planners plus `~/.config/gliderun/providers.toml` if present.
+    pub fn new(backend: DesktopBackend, provider: ProviderSpec, mode: ExecutionMode) -> Self {
+        let planners =
+            PlannerRegistry::load_default().unwrap_or_else(|_| PlannerRegistry::with_defaults());
+        Self::with_registries(
+            backend,
+            provider,
+            mode,
+            Arc::new(planners),
+            Arc::new(VoiceRegistry::with_defaults()),
+        )
+    }
+
+    /// Creates a runner with caller-supplied planner and voice registries.
+    pub fn with_registries(
+        backend: DesktopBackend,
+        provider: ProviderSpec,
+        mode: ExecutionMode,
+        planners: Arc<PlannerRegistry>,
+        voice: Arc<VoiceRegistry>,
+    ) -> Self {
+        let config = RunConfig::default();
+        let trajectory_logger = if config.record_trajectories {
+            TrajectoryLogger::default_location()
+        } else {
+            None
+        };
+        Self {
+            backend,
+            provider,
+            mode,
+            config,
+            planners,
+            voice,
+            cancel: Arc::new(AtomicBool::new(false)),
+            tiered: Some(
+                TieredController::new(TieredConfig::default())
+                    .with_tier0(Arc::new(LabelMatchPolicy)),
+            ),
+            ocr: default_ocr_engine_from_env(),
+            trajectory_logger,
+            confirm_handler: None,
+        }
+    }
+
+    /// Attaches an interactive [`ConfirmHandler`] for `ExecutionMode::Confirm`.
+    pub fn with_confirm_handler(mut self, handler: Arc<dyn ConfirmHandler>) -> Self {
+        self.confirm_handler = Some(handler);
+        self
+    }
+
+    /// Attaches a custom local [`OcrEngine`] (e.g. [`QppOcrEngine`] or a test mock)
+    /// for visual text extraction when accessibility trees are sparse.
+    #[must_use]
+    pub fn with_ocr_engine(mut self, engine: Arc<dyn OcrEngine>) -> Self {
+        self.ocr = Some(engine);
+        self
+    }
+
+    /// Overrides the multi-turn [`RunConfig`].
+    #[must_use]
+    pub fn with_config(mut self, config: RunConfig) -> Self {
+        if config.record_trajectories && self.trajectory_logger.is_none() {
+            self.trajectory_logger = TrajectoryLogger::default_location();
+        }
+        self.config = config;
+        self
+    }
+
+    /// Attaches a model-agnostic `axp-cu-reactive` System-1 [`ActionPolicy`]
+    /// (e.g. a local JEPA / typed-decision model or [`axp_cu::reactive::LabelMatchPolicy`]).
+    #[must_use]
+    pub fn with_system1_policy(mut self, policy: Arc<dyn ActionPolicy>) -> Self {
+        self.tiered = Some(
+            TieredController::new(TieredConfig::default())
+                .with_tier0(Arc::new(LabelMatchPolicy))
+                .with_tier1(policy),
+        );
+        self
+    }
+
+    /// Attaches a custom [`TieredController`] (Tier-0 + Tier-1 policies and thresholds).
+    #[must_use]
+    pub fn with_tiered_controller(mut self, controller: TieredController) -> Self {
+        self.tiered = Some(controller);
+        self
+    }
+
+    /// Attaches a local JSONL [`TrajectoryLogger`] for offline System-1 dataset collection.
+    #[must_use]
+    pub fn with_trajectory_logger(mut self, logger: TrajectoryLogger) -> Self {
+        self.trajectory_logger = Some(logger);
+        self
+    }
+
+    /// Attaches an external cancellation flag (e.g. wired to `Esc` or Stop button).
+    #[must_use]
+    pub fn with_cancel_flag(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Returns a clone of the runner's cancellation handle.
+    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    /// Transcribes an audio file with the chosen voice engine and executes the resulting prompt.
+    pub async fn run_audio(
+        &self,
+        voice_engine_id: Option<&str>,
+        req: &TranscribeRequest,
+    ) -> GlideResult<RunOutcome> {
+        let engine = match voice_engine_id {
+            Some(id) => self.voice.get(id)?,
+            None => self.voice.default_engine()?,
+        };
+        let transcript = engine.transcribe(req).await?;
+        if transcript.text.trim().is_empty() {
+            return Err(GlideError::InvalidInput(format!(
+                "voice engine `{}` returned an empty transcript",
+                transcript.engine
+            )));
+        }
+        self.run(&transcript.text).await
+    }
+
+    /// Runs a single prompt end-to-end without an event callback.
+    pub async fn run(&self, prompt: &str) -> GlideResult<RunOutcome> {
+        self.run_with_events(prompt, |_| {}).await
+    }
+
+    /// Runs a prompt through instant parsing or the multi-turn observe -> plan -> act loop,
+    /// streaming [`RunEvent`]s to `on_event`.
+    pub async fn run_with_events<F>(&self, prompt: &str, mut on_event: F) -> GlideResult<RunOutcome>
+    where
+        F: FnMut(&RunEvent),
+    {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return Err(GlideError::InvalidInput("prompt cannot be empty".into()));
+        }
+
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(GlideError::Cancelled);
+        }
+
+        // Tier-0 deterministic intent classification (<1ms, zero LLM).
+        let route = classify_intent(trimmed);
+        if route.tier == RouteTier::Rule
+            && let Some(instant_action) = route.instant_action
+        {
+            let source = "instant (tier0)".to_string();
+            on_event(&RunEvent::Planned {
+                turn: 1,
+                source: source.clone(),
+                count: 1,
+            });
+            let approve_all = AtomicBool::new(false);
+            let mut expected_cursor: Option<(i32, i32)> = None;
+            let takeover = AtomicBool::new(false);
+            let step = self
+                .run_step(
+                    1,
+                    trimmed,
+                    instant_action,
+                    &approve_all,
+                    &mut expected_cursor,
+                    &takeover,
+                )
+                .await?
+                .step;
+            on_event(&RunEvent::StepCompleted(step.clone()));
+            on_event(&RunEvent::Finished {
+                turns: 1,
+                summary: None,
+            });
+            return Ok(RunOutcome {
+                prompt: trimmed.to_string(),
+                source,
+                mode: self.mode,
+                backend: self.backend.label().to_string(),
+                turns: 1,
+                done_summary: None,
+                steps: vec![step],
+            });
+        }
+
+        // Tier-1 optional fast local System-1 model (e.g. blazr / ollama) for questions & triage.
+        let system1_resolved = if route.tier == RouteTier::System1 {
+            self.config
+                .system1_provider
+                .as_deref()
+                .and_then(|id| ProviderSpec::parse(id).ok())
+                .and_then(|spec| self.planners.resolve(&spec).ok())
+        } else {
+            None
+        };
+        let (planner, model, tier_tag) = if let Some((p, m)) = system1_resolved {
+            (p, m, "system1")
+        } else {
+            let (p, m) = self.planners.resolve(&self.provider)?;
+            (p, m, "provider")
+        };
+        let source = format!("{tier_tag} ({}:{model})", planner.id());
+        let max_turns = self.config.max_turns.max(1);
+
+        let mut steps = Vec::new();
+        let mut history = Vec::new();
+        let mut done_summary = None;
+        let mut turns_completed = 0;
+        let mut expected_cursor: Option<(i32, i32)> = None;
+        let takeover = AtomicBool::new(false);
+        let mut last_frame_hash: Option<u64> = None;
+        let approve_all = AtomicBool::new(false);
+
+        for turn in 1..=max_turns {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(GlideError::Cancelled);
+            }
+
+            let (mut observation, a11y_count, frame_hash, compact_a11y, raw_frame) =
+                self.observe(turn, &history, last_frame_hash).await;
+            last_frame_hash = frame_hash;
+            let has_screen = observation.screen_base64.is_some();
+            let frame_dims = observation.screen_width.zip(observation.screen_height);
+            on_event(&RunEvent::TurnStarted {
+                turn,
+                has_screen,
+                a11y_nodes: a11y_count,
+            });
+
+            // Build ActionCandidates from a11y + optional pure-Rust local OCR (axp-cu 0.8).
+            let mut candidates = compact_a11y
+                .as_ref()
+                .map(|snap| candidates_from_a11y(snap, None))
+                .unwrap_or_default();
+            if let (Some(ocr), Some(raw)) = (&self.ocr, raw_frame.as_ref())
+                && let Ok(merged) =
+                    extract_and_merge_ocr(ocr.as_ref(), raw, candidates.clone(), 0.5).await
+            {
+                candidates = merged;
+            }
+
+            // Universal <100us UI scene compartmentalization (ForegroundModal / Primary / Chrome / Peripheral).
+            if raw_frame.is_some() || !candidates.is_empty() {
+                let (active_win, cursor_st) =
+                    tokio::join!(self.backend.active_window(), self.backend.cursor_state());
+                let active_win = active_win.ok().flatten();
+                let cursor_st = cursor_st.ok().flatten();
+                let scene_input = SceneInput {
+                    frame: raw_frame.as_ref(),
+                    active_window: active_win.as_ref(),
+                    cursor: cursor_st.as_ref(),
+                    dirty_rects: &[],
+                };
+                let scene = analyze_scene(&scene_input, candidates, &SceneConfig::default());
+                let compact_scene = scene.to_compact_lines(8);
+                if !compact_scene.is_empty() {
+                    observation.scene_lines = Some(compact_scene);
+                }
+                observation.modal_detected = scene.modal_detected;
+                candidates = scene.candidates;
+            }
+
+            // Non-autoregressive System-1 policy evaluation via axp-cu-reactive TieredController.
+            let mut system1_actions = None;
+            if let Some(controller) = &self.tiered
+                && !candidates.is_empty()
+            {
+                let mut policy_state = PolicyState::new(trimmed);
+                if let Some(snap) = compact_a11y.as_ref() {
+                    policy_state = policy_state.with_a11y(snap);
+                }
+                if let Ok(outcome) = controller.step(&policy_state, &candidates).await {
+                    match outcome {
+                        TieredOutcome::Act {
+                            tier,
+                            candidate,
+                            decision,
+                            ..
+                        } => {
+                            if let Some(act) = candidate_to_action(&candidate) {
+                                system1_actions = Some((
+                                    vec![act],
+                                    format!("system1-policy ({tier:?})"),
+                                    tier,
+                                    Some(candidate.id),
+                                    decision.latency_ms,
+                                ));
+                            }
+                        }
+                        TieredOutcome::Done { tier, decision, .. } => {
+                            system1_actions = Some((
+                                vec![Action::Done {
+                                    summary: "goal completed by System-1 policy".into(),
+                                }],
+                                format!("system1-policy ({tier:?})"),
+                                tier,
+                                None,
+                                decision.latency_ms,
+                            ));
+                        }
+                        TieredOutcome::Escalate { .. } => {}
+                    }
+                }
+            }
+
+            turns_completed = turn;
+            let mut finished = false;
+
+            if let Some((actions, step_source, tier_used, chosen_id, latency_ms)) = system1_actions
+            {
+                on_event(&RunEvent::Planned {
+                    turn,
+                    source: step_source,
+                    count: actions.len(),
+                });
+
+                if actions.is_empty() {
+                    if let Some(logger) = &self.trajectory_logger {
+                        let _ = logger.append(&TrajectoryRecord {
+                            step: turn as u64,
+                            goal: trimmed.to_string(),
+                            frame_hash,
+                            frame_dims,
+                            candidates,
+                            chosen_id,
+                            tier: tier_used,
+                            escalated: false,
+                            changed: None,
+                            changed_ratio: None,
+                            latency_ms,
+                        });
+                    }
+                    break;
+                }
+
+                let mut turn_changed: Option<bool> = None;
+                let mut turn_changed_ratio: Option<f32> = None;
+
+                for action in actions {
+                    if self.cancel.load(Ordering::Relaxed) {
+                        return Err(GlideError::Cancelled);
+                    }
+
+                    if let Action::Done { summary: text } | Action::AskUser { question: text } =
+                        &action
+                    {
+                        let step = StepReport {
+                            turn,
+                            description: action.describe(),
+                            safety: evaluate_action(&action, trimmed),
+                            executed: self.mode != ExecutionMode::DryRun,
+                            output: text.clone(),
+                            action: action.clone(),
+                        };
+                        done_summary = Some(text.clone());
+                        on_event(&RunEvent::StepCompleted(step.clone()));
+                        steps.push(step);
+                        finished = true;
+                        break;
+                    }
+
+                    let exec = match self
+                        .run_step(
+                            turn,
+                            trimmed,
+                            action,
+                            &approve_all,
+                            &mut expected_cursor,
+                            &takeover,
+                        )
+                        .await
+                    {
+                        Ok(exec) => exec,
+                        Err(GlideError::Cancelled) if takeover.load(Ordering::Relaxed) => {
+                            on_event(&RunEvent::Interrupted {
+                                reason: "user takeover".into(),
+                            });
+                            return Err(GlideError::Cancelled);
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if let Some(c) = exec.changed {
+                        turn_changed = Some(turn_changed.unwrap_or(false) || c);
+                    }
+                    if let Some(r) = exec.changed_ratio {
+                        turn_changed_ratio = Some(turn_changed_ratio.map_or(r, |prev| prev.max(r)));
+                    }
+                    let step = exec.step;
+                    let out_preview: String = step.output.chars().take(100).collect();
+                    history.push(format!("{} => {out_preview}", step.description));
+                    if history.len() > 20 {
+                        history.remove(0);
+                    }
+                    on_event(&RunEvent::StepCompleted(step.clone()));
+                    steps.push(step);
+                }
+
+                if let Some(logger) = &self.trajectory_logger {
+                    let _ = logger.append(&TrajectoryRecord {
+                        step: turn as u64,
+                        goal: trimmed.to_string(),
+                        frame_hash,
+                        frame_dims,
+                        candidates,
+                        chosen_id,
+                        tier: tier_used,
+                        escalated: false,
+                        changed: turn_changed,
+                        changed_ratio: turn_changed_ratio,
+                        latency_ms,
+                    });
+                }
+            } else {
+                let ctx = PlanContext {
+                    prompt: trimmed.to_string(),
+                    observation,
+                };
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
+                let started = std::time::Instant::now();
+                let plan_fut = async {
+                    let tx = tx;
+                    let res = planner
+                        .plan_stream(&model, &ctx, &mut |act| {
+                            let _ = tx.send(act);
+                        })
+                        .await;
+                    drop(tx);
+                    res
+                };
+                let mut count = 0usize;
+                let mut turn_changed: Option<bool> = None;
+                let mut turn_changed_ratio: Option<f32> = None;
+                let inner_res: GlideResult<()> = {
+                    let exec_fut = async {
+                        while let Some(action) = rx.recv().await {
+                            if self.cancel.load(Ordering::Relaxed) {
+                                return Err(GlideError::Cancelled);
+                            }
+                            count += 1;
+
+                            if let Action::Done { summary: text }
+                            | Action::AskUser { question: text } = &action
+                            {
+                                let step = StepReport {
+                                    turn,
+                                    description: action.describe(),
+                                    safety: evaluate_action(&action, trimmed),
+                                    executed: self.mode != ExecutionMode::DryRun,
+                                    output: text.clone(),
+                                    action: action.clone(),
+                                };
+                                done_summary = Some(text.clone());
+                                on_event(&RunEvent::StepCompleted(step.clone()));
+                                steps.push(step);
+                                finished = true;
+                                break;
+                            }
+
+                            let exec = self
+                                .run_step(
+                                    turn,
+                                    trimmed,
+                                    action,
+                                    &approve_all,
+                                    &mut expected_cursor,
+                                    &takeover,
+                                )
+                                .await?;
+                            if let Some(c) = exec.changed {
+                                turn_changed = Some(turn_changed.unwrap_or(false) || c);
+                            }
+                            if let Some(r) = exec.changed_ratio {
+                                turn_changed_ratio =
+                                    Some(turn_changed_ratio.map_or(r, |prev| prev.max(r)));
+                            }
+                            let step = exec.step;
+                            let out_preview: String = step.output.chars().take(100).collect();
+                            history.push(format!("{} => {out_preview}", step.description));
+                            if history.len() > 20 {
+                                history.remove(0);
+                            }
+                            on_event(&RunEvent::StepCompleted(step.clone()));
+                            steps.push(step);
+                        }
+                        Ok::<(), GlideError>(())
+                    };
+                    tokio::pin!(plan_fut);
+                    tokio::pin!(exec_fut);
+                    let mut plan_done = false;
+                    loop {
+                        tokio::select! {
+                            res = &mut plan_fut, if !plan_done => {
+                                if let Err(err) = res {
+                                    break Err(err);
+                                }
+                                plan_done = true;
+                            }
+                            res = &mut exec_fut => {
+                                break res;
+                            }
+                        }
+                    }
+                };
+                if let Err(err) = inner_res {
+                    if matches!(err, GlideError::Cancelled) && takeover.load(Ordering::Relaxed) {
+                        on_event(&RunEvent::Interrupted {
+                            reason: "user takeover".into(),
+                        });
+                    }
+                    return Err(err);
+                }
+                let latency_ms = started.elapsed().as_millis() as u64;
+
+                if let Some(logger) = &self.trajectory_logger {
+                    let _ = logger.append(&TrajectoryRecord {
+                        step: turn as u64,
+                        goal: trimmed.to_string(),
+                        frame_hash,
+                        frame_dims,
+                        candidates,
+                        chosen_id: None,
+                        tier: ExecutionTier::Tier2Escalate,
+                        escalated: true,
+                        changed: turn_changed,
+                        changed_ratio: turn_changed_ratio,
+                        latency_ms,
+                    });
+                }
+
+                on_event(&RunEvent::Planned {
+                    turn,
+                    source: source.clone(),
+                    count,
+                });
+
+                if count == 0 {
+                    break;
+                }
+            }
+
+            if finished || self.mode == ExecutionMode::DryRun {
+                break;
+            }
+        }
+
+        on_event(&RunEvent::Finished {
+            turns: turns_completed,
+            summary: done_summary.clone(),
+        });
+
+        Ok(RunOutcome {
+            prompt: trimmed.to_string(),
+            source,
+            mode: self.mode,
+            backend: self.backend.label().to_string(),
+            turns: turns_completed,
+            done_summary,
+            steps,
+        })
+    }
+
+    async fn observe(
+        &self,
+        turn: usize,
+        history: &[String],
+        prev_frame_hash: Option<u64>,
+    ) -> (
+        Observation,
+        usize,
+        Option<u64>,
+        Option<CompactA11ySnapshot>,
+        Option<RawFrame>,
+    ) {
+        let mut a11y_json = None;
+        let mut a11y_count = 0;
+        let mut compact_a11y = None;
+        if self.config.observe_a11y
+            && let Ok(raw_a11y) = self.backend.read_a11y().await
+        {
+            let compact = compact_a11y_snapshot(
+                &raw_a11y,
+                A11yFilter {
+                    interactive_only: true,
+                    drop_empty_labels: true,
+                    max_text_len: 120,
+                    max_nodes: Some(self.config.max_a11y_nodes),
+                },
+            );
+            a11y_count = compact.nodes.len();
+            if a11y_count > 0
+                && let Ok(serialized) = serde_json::to_string(&compact)
+            {
+                a11y_json = Some(serialized);
+            }
+            compact_a11y = Some(compact);
+        }
+
+        let skip_vision = self.config.a11y_first && turn == 1 && a11y_count > 0;
+        let mut screen_width = None;
+        let mut screen_height = None;
+        let mut screen_mime = None;
+        let mut screen_base64 = None;
+        let mut frame_hash = None;
+        let mut screen_unchanged = false;
+        let mut raw_frame: Option<RawFrame> = None;
+        if self.config.observe_screen && !skip_vision {
+            if let Ok(Some(raw)) = self.backend.capture_raw().await {
+                if let Ok(encoded) = axp_cu::encode_resized_jpeg(&raw, 1280, 75)
+                    && !encoded.bytes.is_empty()
+                {
+                    let h_val = fnv1a_hash(&encoded.bytes);
+                    frame_hash = Some(h_val);
+                    if prev_frame_hash == Some(h_val) && !history.is_empty() {
+                        screen_unchanged = true;
+                    }
+                    screen_width = Some(encoded.source_width);
+                    screen_height = Some(encoded.source_height);
+                    screen_mime = Some(encoded.mime_type);
+                    screen_base64 =
+                        Some(base64::engine::general_purpose::STANDARD.encode(&encoded.bytes));
+                }
+                raw_frame = Some(raw);
+            } else if let Ok(encoded) = axp_cu::capture_jpeg(&self.backend, 1280, 75).await
+                && !encoded.bytes.is_empty()
+            {
+                let h_val = fnv1a_hash(&encoded.bytes);
+                frame_hash = Some(h_val);
+                if prev_frame_hash == Some(h_val) && !history.is_empty() {
+                    screen_unchanged = true;
+                }
+                screen_width = Some(encoded.source_width);
+                screen_height = Some(encoded.source_height);
+                screen_mime = Some(encoded.mime_type);
+                screen_base64 =
+                    Some(base64::engine::general_purpose::STANDARD.encode(&encoded.bytes));
+            } else if let Ok(shot) = self.backend.capture_screen().await
+                && !shot.bytes.is_empty()
+            {
+                let h_val = fnv1a_hash(&shot.bytes);
+                frame_hash = Some(h_val);
+                if prev_frame_hash == Some(h_val) && !history.is_empty() {
+                    screen_unchanged = true;
+                }
+                if let (Some(w), Some(h)) = (shot.width, shot.height) {
+                    screen_width = Some(w);
+                    screen_height = Some(h);
+                } else if let Some((w, h)) = image_dimensions(&shot.bytes) {
+                    screen_width = Some(w);
+                    screen_height = Some(h);
+                }
+                screen_mime = Some(shot.mime_type);
+                screen_base64 = Some(base64::engine::general_purpose::STANDARD.encode(&shot.bytes));
+            }
+        }
+
+        (
+            Observation {
+                turn,
+                screen_width,
+                screen_height,
+                screen_mime,
+                screen_base64,
+                a11y_json,
+                scene_lines: None,
+                modal_detected: false,
+                history: history.to_vec(),
+                screen_unchanged,
+            },
+            a11y_count,
+            frame_hash,
+            compact_a11y,
+            raw_frame,
+        )
+    }
+
+    async fn run_step(
+        &self,
+        turn: usize,
+        prompt_context: &str,
+        action: Action,
+        approve_all: &AtomicBool,
+        expected_cursor: &mut Option<(i32, i32)>,
+        takeover: &AtomicBool,
+    ) -> GlideResult<StepExec> {
+        let safety = evaluate_action(&action, prompt_context);
+        let description = action.describe();
+
+        if safety.risk == RiskLevel::Blocked {
+            return Err(GlideError::Blocked(format!(
+                "{description}: {}",
+                safety.reason
+            )));
+        }
+
+        if self.mode == ExecutionMode::DryRun {
+            return Ok(StepExec {
+                step: StepReport {
+                    turn,
+                    action,
+                    description,
+                    safety,
+                    executed: false,
+                    output: "dry-run (not executed)".into(),
+                },
+                changed: None,
+                changed_ratio: None,
+            });
+        }
+
+        if self.mode == ExecutionMode::Confirm
+            && safety.risk == RiskLevel::Confirm
+            && !approve_all.load(Ordering::Relaxed)
+        {
+            let Some(handler) = &self.confirm_handler else {
+                return Err(GlideError::ConfirmationRequired(format!(
+                    "{description}: {}",
+                    safety.reason
+                )));
+            };
+            static CONFIRM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let req = ConfirmRequest {
+                id: format!("confirm-{}", CONFIRM_SEQ.fetch_add(1, Ordering::Relaxed)),
+                turn,
+                action: action.clone(),
+                description: description.clone(),
+                safety: safety.clone(),
+            };
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(GlideError::Cancelled);
+            }
+            *expected_cursor = None;
+            let decision = handler.confirm(&req).await?;
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(GlideError::Cancelled);
+            }
+            match decision {
+                ConfirmDecision::Approve => {}
+                ConfirmDecision::ApproveAll => {
+                    approve_all.store(true, Ordering::Relaxed);
+                }
+                ConfirmDecision::Deny => {
+                    return Ok(StepExec {
+                        step: StepReport {
+                            turn,
+                            action,
+                            description,
+                            safety,
+                            executed: false,
+                            output: "denied by user".into(),
+                        },
+                        changed: None,
+                        changed_ratio: None,
+                    });
+                }
+            }
+        }
+
+        let is_live_os = !matches!(self.backend, DesktopBackend::Demo);
+        if is_live_os
+            && let Some((ex, ey)) = *expected_cursor
+            && let Ok(Some(cur)) = self.backend.cursor_state().await
+        {
+            let dx = i64::from(cur.x) - i64::from(ex);
+            let dy = i64::from(cur.y) - i64::from(ey);
+            if dx * dx + dy * dy > 48 * 48 {
+                takeover.store(true, Ordering::Relaxed);
+                self.cancel.store(true, Ordering::Relaxed);
+                return Err(GlideError::Cancelled);
+            }
+        }
+
+        let pre_frame = if is_live_os
+            && matches!(
+                action,
+                Action::OpenTarget { .. }
+                    | Action::Click { .. }
+                    | Action::Drag { .. }
+                    | Action::Scroll { .. }
+                    | Action::TypeText { .. }
+            ) {
+            self.backend.capture_raw().await.ok().flatten()
+        } else {
+            None
+        };
+
+        let mut output = self.execute_action(&action).await?;
+        if let Some(fallback_xy) = match &action {
+            Action::Click { x, y, .. } | Action::Scroll { x, y, .. } => Some((*x, *y)),
+            Action::Drag { to_x, to_y, .. } => Some((*to_x, *to_y)),
+            _ => None,
+        } {
+            let pos = if is_live_os {
+                self.backend
+                    .cursor_state()
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|c| (c.x, c.y))
+                    .unwrap_or(fallback_xy)
+            } else {
+                fallback_xy
+            };
+            *expected_cursor = Some(pos);
+        }
+
+        let mut changed = None;
+        let mut changed_ratio = None;
+        if is_live_os {
+            if let Some(pre) = pre_frame {
+                let max_wait_ms = match &action {
+                    Action::OpenTarget { .. } => 2200,
+                    Action::Click { .. }
+                    | Action::Drag { .. }
+                    | Action::Scroll { .. }
+                    | Action::TypeText { .. } => 450,
+                    _ => 200,
+                };
+                let opts = axp_cu::SettleOptions {
+                    initial_delay_ms: 40,
+                    poll_interval_ms: 60,
+                    max_wait_ms,
+                    stable_polls: 1,
+                    ..axp_cu::SettleOptions::default()
+                };
+                if let Ok(outcome) = axp_cu::wait_for_frame_settle(&self.backend, &pre, opts).await
+                {
+                    changed = Some(outcome.changed);
+                    changed_ratio = Some(outcome.diff.changed_ratio);
+                }
+            } else {
+                let settle_ms = match &action {
+                    Action::OpenTarget { .. } => 1800,
+                    Action::Click { .. } | Action::Drag { .. } | Action::TypeText { .. } => 150,
+                    Action::Hotkey { .. } => 60,
+                    _ => 0,
+                };
+                if settle_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
+                }
+            }
+        }
+        if changed == Some(false)
+            && matches!(
+                action,
+                Action::Click { .. }
+                    | Action::Drag { .. }
+                    | Action::Scroll { .. }
+                    | Action::TypeText { .. }
+            )
+        {
+            output.push_str(" [no visual change detected]");
+        }
+        Ok(StepExec {
+            step: StepReport {
+                turn,
+                action,
+                description,
+                safety,
+                executed: true,
+                output,
+            },
+            changed,
+            changed_ratio,
+        })
+    }
+
+    async fn execute_action(&self, action: &Action) -> GlideResult<String> {
+        match action {
+            Action::Click {
+                x,
+                y,
+                button,
+                double,
+            } => {
+                let res = self
+                    .backend
+                    .click(*x, *y, Action::click_button(button), *double)
+                    .await?;
+                Ok(res.output)
+            }
+            Action::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                button,
+                duration_ms,
+            } => {
+                let res = self
+                    .backend
+                    .mouse_drag(
+                        *from_x,
+                        *from_y,
+                        *to_x,
+                        *to_y,
+                        Action::click_button(button),
+                        (*duration_ms).clamp(50, 3000),
+                        12,
+                    )
+                    .await?;
+                Ok(res.output)
+            }
+            Action::TypeText { text, press_enter } => {
+                let res = self.backend.type_text(text, *press_enter).await?;
+                Ok(res.output)
+            }
+            Action::Hotkey { keys } => {
+                let res = self.backend.hotkey(keys).await?;
+                Ok(res.output)
+            }
+            Action::Scroll { x, y, clicks } => {
+                let res = self.backend.scroll(*x, *y, *clicks).await?;
+                Ok(res.output)
+            }
+            Action::OpenTarget { target } => {
+                let res = self.backend.open_target(target).await?;
+                Ok(res.output)
+            }
+            Action::Label { text } => Ok(format!("label displayed: {text}")),
+            Action::Capture => {
+                let shot = self.backend.capture_screen().await?;
+                Ok(format!(
+                    "captured {} ({} bytes)",
+                    shot.mime_type,
+                    shot.bytes.len()
+                ))
+            }
+            Action::AskUser { question } => Ok(question.clone()),
+            Action::Done { summary } => Ok(summary.clone()),
+        }
+    }
+}
+
+fn has_ocr_det_model(dir: &std::path::Path) -> bool {
+    dir.is_dir()
+        && (dir.join("tiny/det.onnx").is_file()
+            || dir.join("small/det.onnx").is_file()
+            || dir.join("det.onnx").is_file())
+}
+
+pub fn default_ocr_models_dir() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for var in ["AXP_CU_OCR_MODELS_DIR", "GLIDERUN_OCR_MODELS_DIR"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                candidates.push(std::path::PathBuf::from(trimmed));
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            candidates.push(
+                std::path::PathBuf::from(trimmed)
+                    .join("gliderun")
+                    .join("ocr"),
+            );
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            let home_path = std::path::PathBuf::from(trimmed);
+            #[cfg(not(windows))]
+            candidates.push(home_path.join(".local/share/gliderun/ocr"));
+            candidates.push(home_path.join(".cache/qppocr"));
+            candidates.push(home_path.join(".local/share/axp-cu/ocr"));
+        }
+    }
+    candidates.into_iter().find(|p| has_ocr_det_model(p))
+}
+
+fn default_ocr_engine_from_env() -> Option<Arc<dyn OcrEngine>> {
+    let path = default_ocr_models_dir()?;
+    let tier = if !path.join("tiny/det.onnx").is_file() && path.join("small/det.onnx").is_file() {
+        QppOcrTier::Small
+    } else {
+        QppOcrTier::Tiny
+    };
+    let cfg = QppOcrConfig {
+        models_dir: path,
+        tier,
+        ..QppOcrConfig::default()
+    };
+    QppOcrEngine::new(cfg)
+        .ok()
+        .map(|e| Arc::new(e) as Arc<dyn OcrEngine>)
+}
+
+fn fnv1a_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + 4-byte length + "IHDR" + 4-byte width + 4-byte height.
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some((w, h));
+    }
+    // JPEG: scan SOF0..SOF3 markers (0xFFC0..=0xFFC3).
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2;
+        while i + 9 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let marker = bytes[i + 1];
+            let seg_len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+            if matches!(marker, 0xC0..=0xC3) {
+                let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
+                return Some((w, h));
+            }
+            if seg_len < 2 {
+                break;
+            }
+            i += 2 + seg_len;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn scene_and_ocr_candidates_render_into_plan_context() {
+        use axp_cu::reactive::{BoundingBox, OcrBox, candidates_from_ocr};
+
+        let boxes = vec![OcrBox {
+            text: "Start New Game".to_string(),
+            bbox: BoundingBox {
+                x: 500.0,
+                y: 420.0,
+                width: 180.0,
+                height: 44.0,
+            },
+            confidence: 0.96,
+        }];
+        let cands = candidates_from_ocr(&boxes, None);
+        let scene = analyze_scene(&SceneInput::default(), cands, &SceneConfig::default());
+        let compact = scene.to_compact_lines(8);
+        assert!(compact.contains("Start New Game"));
+
+        let ctx = PlanContext {
+            prompt: "Click Start New Game".to_string(),
+            observation: Observation {
+                turn: 1,
+                scene_lines: Some(compact),
+                modal_detected: true,
+                ..Observation::default()
+            },
+        };
+        let rendered = ctx.render_user_text();
+        assert!(rendered.contains("Foreground modal detected"));
+        assert!(rendered.contains("UI Scene compartments:"));
+        assert!(rendered.contains("Start New Game"));
+    }
+    use super::*;
+    use crate::provider::{Planner, ProviderStatus};
+    use crate::voice::{TranscribeResult, VoiceProvider, VoiceStatus};
+    use axp_cu::BoxFuture;
+
+    struct StaticVoice;
+
+    impl VoiceProvider for StaticVoice {
+        fn id(&self) -> &str {
+            "static-voice"
+        }
+
+        fn status(&self) -> VoiceStatus {
+            VoiceStatus {
+                id: "static-voice".into(),
+                available: true,
+                detail: "test".into(),
+            }
+        }
+
+        fn transcribe<'a>(
+            &'a self,
+            _req: &'a TranscribeRequest,
+        ) -> BoxFuture<'a, GlideResult<TranscribeResult>> {
+            Box::pin(async {
+                Ok(TranscribeResult {
+                    engine: "static-voice".into(),
+                    text: "scroll down".into(),
+                    raw: serde_json::json!({}),
+                })
+            })
+        }
+    }
+
+    struct TwoTurnPlanner;
+
+    impl Planner for TwoTurnPlanner {
+        fn id(&self) -> &str {
+            "two-turn"
+        }
+
+        fn default_model(&self) -> &str {
+            "mock"
+        }
+
+        fn status(&self) -> ProviderStatus {
+            ProviderStatus {
+                id: "two-turn".into(),
+                aliases: vec![],
+                default_model: "mock".into(),
+                available: true,
+                source: "test".into(),
+            }
+        }
+
+        fn plan<'a>(
+            &'a self,
+            _model: &'a str,
+            ctx: &'a PlanContext,
+        ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+            let turn = ctx.observation.turn;
+            let history_len = ctx.observation.history.len();
+            Box::pin(async move {
+                if turn == 1 {
+                    Ok(vec![Action::Click {
+                        x: 100,
+                        y: 200,
+                        button: "left".into(),
+                        double: false,
+                    }])
+                } else {
+                    Ok(vec![Action::Done {
+                        summary: format!("completed on turn {turn} after {history_len} step(s)"),
+                    }])
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn instant_command_runs_without_provider_or_network() {
+        let runner = GlideRunner::new(
+            DesktopBackend::Demo,
+            ProviderSpec::demo(),
+            ExecutionMode::Confirm,
+        );
+        let outcome = runner.run("scroll down").await.expect("scroll down");
+        assert_eq!(outcome.source, "instant (tier0)");
+        assert_eq!(outcome.turns, 1);
+        assert_eq!(outcome.steps.len(), 1);
+        assert!(outcome.steps[0].executed);
+    }
+
+    #[tokio::test]
+    async fn demo_provider_runs_open_ended_prompt_offline() {
+        let runner = GlideRunner::new(
+            DesktopBackend::Demo,
+            ProviderSpec::demo(),
+            ExecutionMode::DryRun,
+        );
+        let outcome = runner
+            .run("summarize my open window")
+            .await
+            .expect("demo run");
+        assert_eq!(outcome.turns, 1);
+        assert_eq!(outcome.steps.len(), 2);
+        assert!(!outcome.steps[0].executed);
+        assert!(outcome.done_summary.is_some());
+    }
+
+    #[tokio::test]
+    async fn multi_turn_loop_passes_history_and_emits_events() {
+        let mut planners = PlannerRegistry::new();
+        planners.register(Arc::new(TwoTurnPlanner));
+        let runner = GlideRunner::with_registries(
+            DesktopBackend::Demo,
+            ProviderSpec::parse("two-turn").expect("spec"),
+            ExecutionMode::Confirm,
+            Arc::new(planners),
+            Arc::new(VoiceRegistry::new()),
+        );
+
+        let mut events = Vec::new();
+        let outcome = runner
+            .run_with_events("find and enable dark mode in settings", |ev| {
+                events.push(ev.clone())
+            })
+            .await
+            .expect("two-turn run");
+
+        assert_eq!(outcome.turns, 2);
+        assert_eq!(outcome.steps.len(), 2);
+        assert_eq!(
+            outcome.done_summary.as_deref(),
+            Some("completed on turn 2 after 1 step(s)")
+        );
+        assert!(matches!(
+            events.first(),
+            Some(RunEvent::TurnStarted { turn: 1, .. })
+        ));
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished { turns: 2, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancel_flag_aborts_run() {
+        let runner = GlideRunner::new(
+            DesktopBackend::Demo,
+            ProviderSpec::demo(),
+            ExecutionMode::Confirm,
+        );
+        runner.cancel_handle().store(true, Ordering::Relaxed);
+        let err = runner.run("scroll down").await.expect_err("must cancel");
+        assert!(matches!(err, GlideError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn confirm_mode_pauses_on_risky_hotkey() {
+        let runner = GlideRunner::new(
+            DesktopBackend::Demo,
+            ProviderSpec::demo(),
+            ExecutionMode::Confirm,
+        );
+        let err = runner.run("press cmd+q").await.expect_err("must pause");
+        assert!(matches!(err, GlideError::ConfirmationRequired(_)));
+    }
+
+    #[tokio::test]
+    async fn voice_input_flows_into_runner() {
+        let mut voice = VoiceRegistry::new();
+        voice.register(Arc::new(StaticVoice));
+        let runner = GlideRunner::with_registries(
+            DesktopBackend::Demo,
+            ProviderSpec::demo(),
+            ExecutionMode::Confirm,
+            Arc::new(PlannerRegistry::with_defaults()),
+            Arc::new(voice),
+        );
+        let outcome = runner
+            .run_audio(
+                Some("static-voice"),
+                &TranscribeRequest {
+                    audio_path: "dummy.wav".into(),
+                    model_dir: None,
+                    language: None,
+                },
+            )
+            .await
+            .expect("audio run");
+        assert_eq!(outcome.prompt, "scroll down");
+        assert!(outcome.steps[0].executed);
+    }
+
+    struct SlowStreamingPlanner {
+        stream_finished_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    }
+
+    impl Planner for SlowStreamingPlanner {
+        fn id(&self) -> &str {
+            "slow-stream"
+        }
+
+        fn default_model(&self) -> &str {
+            "mock"
+        }
+
+        fn status(&self) -> ProviderStatus {
+            ProviderStatus {
+                id: "slow-stream".into(),
+                aliases: vec![],
+                default_model: "mock".into(),
+                available: true,
+                source: "test".into(),
+            }
+        }
+
+        fn plan<'a>(
+            &'a self,
+            _model: &'a str,
+            _ctx: &'a PlanContext,
+        ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+            Box::pin(async move { Ok(vec![]) })
+        }
+
+        fn plan_stream<'a>(
+            &'a self,
+            _model: &'a str,
+            _ctx: &'a PlanContext,
+            on_action: &'a mut (dyn FnMut(Action) + Send),
+        ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+            Box::pin(async move {
+                let a1 = Action::Scroll {
+                    x: 0,
+                    y: 0,
+                    clicks: -1,
+                };
+                on_action(a1.clone());
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                let a2 = Action::Done {
+                    summary: "done streaming".into(),
+                };
+                if let Ok(mut guard) = self.stream_finished_at.lock() {
+                    *guard = Some(std::time::Instant::now());
+                }
+                on_action(a2.clone());
+                Ok(vec![a1, a2])
+            })
+        }
+    }
+
+    struct FixedConfirmHandler(ConfirmDecision);
+
+    impl ConfirmHandler for FixedConfirmHandler {
+        fn confirm<'a>(
+            &'a self,
+            _req: &'a ConfirmRequest,
+        ) -> BoxFuture<'a, GlideResult<ConfirmDecision>> {
+            let decision = self.0;
+            Box::pin(async move { Ok(decision) })
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_dispatch_executes_first_action_before_stream_completes() {
+        let stream_finished_at = Arc::new(std::sync::Mutex::new(None));
+        let mut planners = PlannerRegistry::new();
+        planners.register(Arc::new(SlowStreamingPlanner {
+            stream_finished_at: Arc::clone(&stream_finished_at),
+        }));
+        let runner = GlideRunner::with_registries(
+            DesktopBackend::Demo,
+            ProviderSpec {
+                provider: "slow-stream".into(),
+                model: Some("mock".into()),
+            },
+            ExecutionMode::Confirm,
+            Arc::new(planners),
+            Arc::new(VoiceRegistry::with_defaults()),
+        );
+        let first_step_at = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let first_step_at_cb = Arc::clone(&first_step_at);
+        let outcome = runner
+            .run_with_events("complex multi-step task", move |ev| {
+                if let RunEvent::StepCompleted(step) = ev
+                    && matches!(step.action, Action::Scroll { .. })
+                    && let Ok(mut guard) = first_step_at_cb.lock()
+                    && guard.is_none()
+                {
+                    *guard = Some(std::time::Instant::now());
+                }
+            })
+            .await
+            .expect("streaming run");
+        assert_eq!(outcome.steps.len(), 2);
+        let step_t = first_step_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .expect("first step timestamp");
+        let stream_t = stream_finished_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .expect("stream finish timestamp");
+        assert!(
+            step_t < stream_t,
+            "expected first action to execute ({step_t:?}) before stream finished ({stream_t:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_handler_approve_executes_and_continues() {
+        let runner = GlideRunner::new(
+            DesktopBackend::Demo,
+            ProviderSpec::demo(),
+            ExecutionMode::Confirm,
+        )
+        .with_confirm_handler(Arc::new(FixedConfirmHandler(ConfirmDecision::Approve)));
+        let outcome = runner.run("press cmd+q").await.expect("approved run");
+        assert_eq!(outcome.steps.len(), 1);
+        assert!(outcome.steps[0].executed);
+    }
+
+    #[tokio::test]
+    async fn confirm_handler_deny_skips_cleanly() {
+        let runner = GlideRunner::new(
+            DesktopBackend::Demo,
+            ProviderSpec::demo(),
+            ExecutionMode::Confirm,
+        )
+        .with_confirm_handler(Arc::new(FixedConfirmHandler(ConfirmDecision::Deny)));
+        let outcome = runner.run("press cmd+q").await.expect("denied run");
+        assert_eq!(outcome.steps.len(), 1);
+        assert!(!outcome.steps[0].executed);
+        assert_eq!(outcome.steps[0].output, "denied by user");
+    }
+
+    #[tokio::test]
+    async fn blocked_action_refused_even_with_approve_all() {
+        let runner = GlideRunner::new(
+            DesktopBackend::Demo,
+            ProviderSpec::demo(),
+            ExecutionMode::Confirm,
+        )
+        .with_confirm_handler(Arc::new(FixedConfirmHandler(ConfirmDecision::ApproveAll)));
+        let err = runner
+            .run("type rm -rf /")
+            .await
+            .expect_err("blocked action must be refused");
+        assert!(matches!(err, GlideError::Blocked(_)));
+    }
+
+    struct ScriptedMockBackend {
+        cursors: std::sync::Mutex<std::collections::VecDeque<Option<(i32, i32)>>>,
+        frames: std::sync::Mutex<std::collections::VecDeque<Option<axp_cu::RawFrame>>>,
+        default_frame: Option<axp_cu::RawFrame>,
+    }
+
+    impl ScriptedMockBackend {
+        fn new(
+            cursors: Vec<Option<(i32, i32)>>,
+            frames: Vec<Option<axp_cu::RawFrame>>,
+            default_frame: Option<axp_cu::RawFrame>,
+        ) -> Self {
+            Self {
+                cursors: std::sync::Mutex::new(cursors.into()),
+                frames: std::sync::Mutex::new(frames.into()),
+                default_frame,
+            }
+        }
+    }
+
+    fn solid_frame(val: u8) -> axp_cu::RawFrame {
+        axp_cu::RawFrame {
+            width: 4,
+            height: 4,
+            format: axp_cu::PixelFormat::Rgba8,
+            bytes: vec![val; 4 * 4 * 4],
+            display: None,
+        }
+    }
+
+    impl axp_cu::ScreenCapture for ScriptedMockBackend {
+        fn capture_screen(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::Screenshot>> {
+            Box::pin(async {
+                Ok(axp_cu::Screenshot {
+                    bytes: Vec::new(),
+                    mime_type: "image/jpeg".to_string(),
+                    width: Some(4),
+                    height: Some(4),
+                })
+            })
+        }
+
+        fn capture_raw(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<axp_cu::RawFrame>>> {
+            let next = self
+                .frames
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or_else(|| self.default_frame.clone());
+            Box::pin(async move { Ok(next) })
+        }
+
+        fn cursor_state(
+            &self,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<axp_cu::CursorState>>> {
+            let next = self
+                .cursors
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .flatten()
+                .map(|(x, y)| axp_cu::CursorState {
+                    x,
+                    y,
+                    coord_space: axp_cu::InputCoordSpace::PhysicalPixels,
+                    shape: None,
+                });
+            Box::pin(async move { Ok(next) })
+        }
+    }
+
+    impl axp_cu::InputInjector for ScriptedMockBackend {
+        fn click(
+            &self,
+            x: i32,
+            y: i32,
+            _button: axp_cu::ClickButton,
+            _double: bool,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async move {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: format!("mock: click ({x}, {y})"),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn type_text(
+            &self,
+            _text: &str,
+            _press_enter: bool,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: "mock: type".to_string(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn hotkey(
+            &self,
+            _keys: &[String],
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: "mock: hotkey".to_string(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn scroll(
+            &self,
+            x: i32,
+            y: i32,
+            clicks: i32,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async move {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: format!("mock: scroll {clicks} at ({x}, {y})"),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::A11yReader for ScriptedMockBackend {
+        fn read_a11y(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::A11ySnapshot>> {
+            Box::pin(async {
+                Ok(axp_cu::A11ySnapshot {
+                    nodes: Vec::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::ShellExecutor for ScriptedMockBackend {
+        fn exec_shell(
+            &self,
+            _command: &str,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::Clipboard for ScriptedMockBackend {
+        fn read_clipboard(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<String>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn write_clipboard(&self, _text: &str) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl axp_cu::WindowManager for ScriptedMockBackend {
+        fn list_windows(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Vec<axp_cu::WindowInfo>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn focus_window<'a>(
+            &'a self,
+            _id_or_title: &'a str,
+        ) -> axp_cu::BoxFuture<'a, axp_cu::CuResult<axp_cu::WindowInfo>> {
+            Box::pin(async { Err(axp_cu::CuError::Unsupported("mock".into())) })
+        }
+    }
+
+    struct ScriptedPlanner {
+        turns: std::sync::Mutex<std::collections::VecDeque<Vec<Action>>>,
+    }
+
+    impl ScriptedPlanner {
+        fn new(turns: Vec<Vec<Action>>) -> Self {
+            Self {
+                turns: std::sync::Mutex::new(turns.into()),
+            }
+        }
+    }
+
+    impl crate::provider::Planner for ScriptedPlanner {
+        fn id(&self) -> &'static str {
+            "scripted"
+        }
+
+        fn default_model(&self) -> &str {
+            "test"
+        }
+
+        fn status(&self) -> ProviderStatus {
+            ProviderStatus {
+                id: "scripted".into(),
+                aliases: vec![],
+                default_model: "test".into(),
+                available: true,
+                source: "test".into(),
+            }
+        }
+
+        fn plan<'a>(
+            &'a self,
+            _model: &'a str,
+            _ctx: &'a crate::provider::PlanContext,
+        ) -> axp_cu::BoxFuture<'a, GlideResult<Vec<Action>>> {
+            let actions = self
+                .turns
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or_default();
+            Box::pin(async move { Ok(actions) })
+        }
+    }
+
+    fn runner_with_scripted(backend: ScriptedMockBackend, turns: Vec<Vec<Action>>) -> GlideRunner {
+        let mut planners = crate::provider::PlannerRegistry::new();
+        planners.register(Arc::new(ScriptedPlanner::new(turns)));
+        let spec = ProviderSpec::parse("scripted:test").expect("valid scripted spec");
+        GlideRunner::with_registries(
+            DesktopBackend::Mock(Arc::new(backend)),
+            spec,
+            ExecutionMode::Live,
+            Arc::new(planners),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+        )
+    }
+
+    #[tokio::test]
+    async fn pointer_takeover_cancels_run_and_emits_interrupted() {
+        let backend = ScriptedMockBackend::new(
+            // 1st cursor_state after Click(100,100) -> (100,100);
+            // 2nd cursor_state before Click(200,200) -> (300,300) (>48px away)
+            vec![Some((100, 100)), Some((300, 300))],
+            vec![],
+            None,
+        );
+        let runner = runner_with_scripted(
+            backend,
+            vec![vec![
+                Action::Click {
+                    x: 100,
+                    y: 100,
+                    button: "left".to_string(),
+                    double: false,
+                },
+                Action::Click {
+                    x: 200,
+                    y: 200,
+                    button: "left".to_string(),
+                    double: false,
+                },
+            ]],
+        );
+        let mut events = Vec::new();
+        let err = runner
+            .run_with_events("click twice", |ev| events.push(ev.clone()))
+            .await
+            .expect_err("pointer takeover must cancel run");
+        assert!(matches!(err, GlideError::Cancelled));
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                RunEvent::Interrupted { reason } if reason == "user takeover"
+            )),
+            "expected Interrupted(user takeover), got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn trajectory_record_populates_changed_and_changed_ratio() {
+        let backend = ScriptedMockBackend::new(
+            vec![Some((100, 100))],
+            vec![
+                Some(solid_frame(10)),
+                Some(solid_frame(10)),
+                Some(solid_frame(200)),
+                Some(solid_frame(200)),
+            ],
+            Some(solid_frame(200)),
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "gliderun-traj-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let log_path = dir.join("traj.jsonl");
+        let runner = runner_with_scripted(
+            backend,
+            vec![
+                vec![Action::Click {
+                    x: 100,
+                    y: 100,
+                    button: "left".to_string(),
+                    double: false,
+                }],
+                vec![Action::Done {
+                    summary: "done".into(),
+                }],
+            ],
+        )
+        .with_trajectory_logger(TrajectoryLogger::new(&log_path));
+        let _ = runner.run("click button").await.expect("run succeeds");
+        let content = std::fs::read_to_string(&log_path).expect("trajectory file written");
+        let first_line = content.lines().next().expect("at least one record");
+        let rec: TrajectoryRecord =
+            serde_json::from_str(first_line).expect("valid TrajectoryRecord");
+        assert_eq!(rec.changed, Some(true));
+        assert!(rec.changed_ratio.is_some_and(|r| r > 0.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn silent_noop_click_flagged_in_step_output() {
+        let same = solid_frame(42);
+        let backend = ScriptedMockBackend::new(
+            vec![Some((100, 100))],
+            vec![Some(same.clone()), Some(same.clone())],
+            Some(same),
+        );
+        let runner = runner_with_scripted(
+            backend,
+            vec![
+                vec![Action::Click {
+                    x: 100,
+                    y: 100,
+                    button: "left".to_string(),
+                    double: false,
+                }],
+                vec![Action::Done {
+                    summary: "done".into(),
+                }],
+            ],
+        );
+        let outcome = runner.run("click noop").await.expect("run succeeds");
+        assert!(
+            outcome.steps[0]
+                .output
+                .contains("[no visual change detected]"),
+            "expected noop flag in output, got: {}",
+            outcome.steps[0].output
+        );
+    }
+
+    #[tokio::test]
+    async fn drag_executes_on_demo_backend_and_updates_expected_cursor() {
+        let runner = GlideRunner::new(
+            DesktopBackend::Demo,
+            ProviderSpec::demo(),
+            ExecutionMode::Live,
+        );
+        let approve_all = AtomicBool::new(false);
+        let mut expected_cursor: Option<(i32, i32)> = None;
+        let takeover = AtomicBool::new(false);
+        let exec = runner
+            .run_step(
+                1,
+                "drag slider",
+                Action::Drag {
+                    from_x: 100,
+                    from_y: 200,
+                    to_x: 420,
+                    to_y: 200,
+                    button: "left".to_string(),
+                    duration_ms: 250,
+                },
+                &approve_all,
+                &mut expected_cursor,
+                &takeover,
+            )
+            .await
+            .expect("drag step executes on demo backend");
+        assert!(exec.step.executed);
+        assert!(
+            exec.step
+                .output
+                .contains("demo: drag (100, 200) -> (420, 200)"),
+            "unexpected drag output: {}",
+            exec.step.output
+        );
+        assert_eq!(expected_cursor, Some((420, 200)));
+        assert!(!takeover.load(Ordering::Relaxed));
+    }
+}

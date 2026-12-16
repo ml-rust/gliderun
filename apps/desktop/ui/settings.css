@@ -1,0 +1,71 @@
+body { display: grid; grid-template-columns: clamp(158px, 26%, 212px) 1fr; height: 100vh; background: var(--surface); }
+aside { display: flex; flex-direction: column; background: var(--base); padding: 22px 12px; border-right: 1px solid var(--line); overflow: auto; }
+header, nav button { display: flex; align-items: center; gap: 10px; }
+header { font-size: 18px; font-weight: 700; letter-spacing: -.5px; padding: 0 8px 26px; }
+nav button { padding: 11px 12px; border-radius: 10px; margin-bottom: 4px; color: var(--muted); width: 100%; font-weight: 550; }
+nav button:hover { background: var(--surface); }
+nav [aria-current] { background: var(--tint); color: var(--accent); }
+nav .icon::before { width: 18px; height: 18px; }
+[data-page=general] { --icon: url(icons/settings.svg); }
+[data-page=connection] { --icon: url(icons/screen.svg); }
+[data-page=voice] { --icon: url(icons/microphone.svg); }
+[data-page=execution] { --icon: url(icons/confirm.svg); }
+[data-page=access] { --icon: url(icons/doctor.svg); }
+[data-page=shortcuts] { --icon: url(icons/keyboard.svg); }
+footer { margin-top: auto; padding: 20px 10px 0; color: var(--muted); font-size: 12px; }
+main { overflow: auto; padding: 30px clamp(20px, 4vw, 52px); }
+section { max-width: 660px; margin: auto; }
+h1 { margin: 0; font-size: 25px; letter-spacing: -.7px; }
+h2 { font-size: 14px; margin: 25px 0 10px; }
+p { color: var(--muted); margin: 6px 0 20px; font-size: 13px; }
+.group, select, kbd { border: 1px solid var(--line); border-radius: 13px; background: var(--surface); }
+.group, select { margin-bottom: 14px; }
+.group:empty { display: none; }
+.group > * { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 14px; width: 100%; text-align: left; }
+.group > :first-child { border-radius: 12px 12px 0 0; }
+.group > :last-child { border-radius: 0 0 12px 12px; }
+.group > * + * { border-top: 1px solid var(--line); }
+.group > button::after { content: "›"; color: var(--muted); font-size: 18px; }
+.group > button span { margin-left: auto; color: var(--accent); }
+b { display: block; font-weight: 600; color: var(--ink); }
+small, .modes span { color: var(--muted); overflow-wrap: anywhere; }
+small { font-size: 12px; }
+em { font: 600 12px system-ui; color: var(--good); white-space: nowrap; }
+em.warn { color: var(--warn); }
+select { width: 100%; padding: 10px; border-radius: 9px; }
+kbd { padding: 3px 8px; background: var(--base); border-radius: 6px; white-space: nowrap; }
+label, input { cursor: pointer; }
+input { width: 17px; height: 17px; flex: none; }
+.modes label { justify-content: start; padding-block: 18px; }
+.modes label:has(:checked) { background: var(--tint); }
+#refresh { background: var(--primary); color: white; font-weight: 600; border-radius: 9px; padding: 9px 14px; }
+.themes { display: flex; gap: 14px; }
+.themes label { flex: 1; position: relative; text-align: center; font-size: 13px; font-weight: 550; }
+.themes input { position: absolute; opacity: 0; }
+.themes span {
+  display: grid; place-items: center; height: 82px; border-radius: 12px; margin-bottom: 8px;
+  background: linear-gradient(135deg,#d4e8ff,#93aef9 50%,#3554b9 50%,#171c48);
+}
+.themes span::before {
+  content: ""; width: 78%; height: 29px; border-radius: 12px;
+  background: url(icons/app.svg) left 6px center / 17px no-repeat,
+    radial-gradient(circle at calc(100% - 13px) 50%,#4174ff 6px,transparent 7px),
+    linear-gradient(#a1b4ce,#a1b4ce) center / 30% 3px no-repeat, var(--sample,linear-gradient(110deg,white 50%,#1d2437 50%));
+  box-shadow: 0 3px 8px #11235940;
+}
+[value=light] + span { background: linear-gradient(135deg,#dbf1ff,#9ebafd); --sample: white; }
+[value=dark] + span { background: linear-gradient(135deg,#4267d1,#171c48); --sample: #1d2437; }
+.themes :checked + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+.themes :focus-visible + span { outline: 3px dashed var(--accent); }
+.themes label:has(:checked) { color: var(--accent); }
+.provider-row { display: flex; align-items: center; gap: 10px; }
+.provider-row select { flex: 1; margin-bottom: 0; }
+
+.provider-row button, .open-settings-btn, #save-provider {
+  background: var(--primary); color: white; font-weight: 600; border-radius: 9px; padding: 8px 12px; white-space: nowrap;
+}
+.provider-form input[type=text], .provider-form input[type=url], .provider-form input[type=password], .provider-form select {
+  width: 55%; height: auto; padding: 7px 10px; border-radius: 8px; cursor: text;
+}
+.form-actions { display: flex; align-items: center; gap: 12px; }
+#test-status, #save-status { font-size: 12px; opacity: 0.85; }

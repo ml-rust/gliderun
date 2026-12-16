@@ -1,0 +1,10 @@
+/target
+apps/desktop/src-tauri/target
+apps/desktop/node_modules
+apps/desktop/dist
+.agents/
+docs/demo/archive/
+docs/demo/gliderun-launch-demo.*
+docs/demo/gliderun-human-e2e.*
+.DS_Store
+*.log

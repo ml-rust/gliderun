@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Gliderun design studies</title>
+<style>
+  body { margin: 48px auto; padding: 0 24px; max-width: 960px; font: 15px/1.5 system-ui; color: #162139; background: #f3f5fa; }
+  section { display: flex; flex-wrap: wrap; gap: 24px; }
+  figure { margin: 0; padding: 20px; border-radius: 18px; background: white; }
+  img { margin-right: 16px; }
+  h2 { margin-top: 36px; font-size: 18px; }
+  iframe { border: 0; max-width: 100%; }
+</style>
+<h1>Gliderun</h1>
+<h2>Icon studies at 96, 32 and 16 pixels</h2>
+<section></section>
+<p>Glidewing carries the same swept silhouette into the compact bar. Its two folds remain separate at small sizes.</p>
+<h2>Command bar</h2>
+<iframe title="Command bar" src="../../apps/desktop/ui/index.html" width="560" height="105" sandbox="allow-scripts allow-same-origin"></iframe>
+<h2>Settings</h2>
+<p>Open the desktop app for live provider and system checks.</p>
+<iframe title="Settings" src="../../apps/desktop/ui/settings.html" width="760" height="570"></iframe>
+<script>
+for(const [name,path] of [["Glidewing · Selected","../../apps/desktop/ui/icons/app.svg"],["Swift","swift.svg"],["Slipstream","slipstream.svg"]]) {
+  const figure = document.createElement("figure");
+  for(const size of [96,32,16]) {
+    const icon = new Image(size,size);
+    icon.src = path;
+    figure.append(icon);
+  }
+  const caption = document.createElement("figcaption");
+  caption.textContent = name;
+  figure.append(caption);
+  document.querySelector("section").append(figure);
+}
+</script>
+</html>

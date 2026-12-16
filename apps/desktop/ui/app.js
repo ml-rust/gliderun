@@ -1,0 +1,677 @@
+const invoke = window.__TAURI__?.core?.invoke;
+const listen = window.__TAURI__?.event?.listen;
+const getCurrentWindow = window.__TAURI__?.window?.getCurrentWindow;
+
+const form = document.getElementById("prompt-form");
+const input = document.getElementById("prompt-input");
+const runBtn = document.getElementById("run-btn");
+const stopBtn = document.getElementById("stop-btn");
+const micBtn = document.getElementById("mic-btn");
+const collapseBtn = document.getElementById("collapse-btn");
+const orbBtn = document.getElementById("orb-btn");
+const settingsBtn = document.getElementById("settings-btn");
+const statusText = document.getElementById("status-text");
+const replyBar = document.getElementById("reply-bar");
+const replyText = document.getElementById("reply-text");
+const replyClose = document.getElementById("reply-close");
+const onboardingCard = document.getElementById("onboarding-card");
+const onboardSettings = document.getElementById("onboard-settings");
+const onboardTry = document.getElementById("onboard-try");
+const onboardSkip = document.getElementById("onboard-skip");
+
+let activeProvider = localStorage.getItem("gliderun.provider") || "demo";
+let activeModel = localStorage.getItem("gliderun.model") || "scripted";
+let activeMode = localStorage.getItem("gliderun.mode") || "dry_run";
+let running = false;
+
+const MODE_LABELS = {
+  dry_run: "Preview",
+  confirm: "Confirm",
+  live: "Live",
+};
+
+const historyPanel = document.querySelector("details");
+const steps = historyPanel.querySelector("ol");
+const modeBadge = document.getElementById("mode");
+const providerLabel = document.getElementById("provider");
+let collapsed = false;
+let micPending = false;
+let activity = "";
+let runMode;
+let runProvider;
+
+function updateSubtitle(extra = activity) {
+  activity = extra;
+  const mode = running ? runMode : activeMode;
+  modeBadge.textContent = MODE_LABELS[mode] || mode;
+  modeBadge.dataset.mode = mode;
+  providerLabel.textContent = running ? runProvider : activeProvider;
+  providerLabel.title = activeModel;
+  statusText.textContent = extra || (speechActive ? "Speech detected" : "Ready");
+  form.classList.toggle("speech", speechActive && !running);
+  form.classList.toggle("busy", running);
+  micBtn.disabled = micPending;
+  micBtn.setAttribute("aria-pressed", String(listeningEnabled));
+  micBtn.title = micPending ? "Requesting microphone access" :
+    listeningEnabled ? "Microphone on · Click to turn off" : "Microphone off · Click to turn on";
+  orbBtn.title = "Expand Gliderun · " + statusText.textContent + " · " + modeBadge.textContent;
+}
+
+function showReply(text) {
+  replyText.textContent = text;
+  replyBar.classList.remove("hidden");
+  replyBar.scrollTop = 0;
+  if (collapsed && !running) setCollapsed(false);
+  resizePill();
+}
+
+let activeReplyAudio = null;
+let activeReplyAudioUrl = null;
+
+let speakSeq = 0;
+
+function stopSpeaking() {
+  speakSeq += 1;
+  window.speechSynthesis?.cancel();
+  if (activeReplyAudio) {
+    activeReplyAudio.onended = null;
+    activeReplyAudio.onerror = null;
+    activeReplyAudio.pause();
+    activeReplyAudio = null;
+  }
+  if (activeReplyAudioUrl) {
+    URL.revokeObjectURL(activeReplyAudioUrl);
+    activeReplyAudioUrl = null;
+  }
+}
+
+function speakWithBrowser(text, speed) {
+  if (!window.speechSynthesis) return;
+  window.speechSynthesis.cancel();
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.rate = speed;
+  window.speechSynthesis.speak(utterance);
+}
+
+async function speak(text) {
+  const enabled =
+    localStorage.getItem("gliderun.speak") === "1" ||
+    localStorage.getItem("gliderun.speak_replies") === "1";
+  if (!enabled || !text) return;
+
+  stopSpeaking();
+  const seq = ++speakSeq;
+
+  const rawSpeed = parseFloat(localStorage.getItem("gliderun.ttsSpeed") || "1.0");
+  const speed = Number.isFinite(rawSpeed) ? Math.min(2.0, Math.max(0.5, rawSpeed)) : 1.0;
+  const ttsEngine = (localStorage.getItem("gliderun.ttsEngine") || "system").trim();
+
+  if (ttsEngine && ttsEngine !== "system" && invoke) {
+    let cleanup = null;
+    try {
+      const voice = localStorage.getItem("gliderun.ttsVoice")?.trim() || null;
+      const style = localStorage.getItem("gliderun.ttsStyle")?.trim() || null;
+      const b64 = await invoke("speak_reply", {
+        engineId: ttsEngine,
+        text,
+        voice,
+        style,
+        speed,
+      });
+      if (seq !== speakSeq) return;
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: "audio/wav" });
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.playbackRate = speed;
+      activeReplyAudio = audio;
+      activeReplyAudioUrl = url;
+      cleanup = () => {
+        audio.onended = null;
+        audio.onerror = null;
+        if (activeReplyAudio === audio) activeReplyAudio = null;
+        if (activeReplyAudioUrl === url) activeReplyAudioUrl = null;
+        URL.revokeObjectURL(url);
+      };
+      audio.onended = cleanup;
+      audio.onerror = () => {
+        cleanup();
+        speakWithBrowser(text, speed);
+      };
+      await audio.play();
+      return;
+    } catch {
+      cleanup?.();
+      speakWithBrowser(text, speed);
+      return;
+    }
+  }
+
+  speakWithBrowser(text, speed);
+}
+
+function finishReply(text) {
+  showReply(text);
+  speak(text);
+}
+
+function setRunning(next) {
+  if (next && !running) {
+    stopSpeaking();
+    runMode = activeMode;
+    runProvider = activeProvider;
+    speechActive = false;
+    pcmChunks = [];
+    silenceMs = 0;
+    steps.replaceChildren();
+    historyPanel.hidden = true;
+    historyPanel.open = false;
+    replyBar.classList.add("hidden");
+  }
+  running = next;
+  runBtn.classList.toggle("hidden", next);
+  stopBtn.classList.toggle("hidden", !next);
+  if (!next) hideConfirmBar();
+  updateSubtitle(next ? "Working…" : "");
+  resizePill();
+}
+
+const confirmBar = document.getElementById("confirm-bar");
+const confirmText = document.getElementById("confirm-text");
+const confirmAllow = document.getElementById("confirm-allow");
+const confirmAllowAll = document.getElementById("confirm-allow-all");
+const confirmDeny = document.getElementById("confirm-deny");
+let pendingConfirmId = null;
+
+function hideConfirmBar() {
+  pendingConfirmId = null;
+  confirmBar.classList.add("hidden");
+  resizePill();
+}
+
+async function sendConfirmDecision(decision) {
+  const id = pendingConfirmId;
+  hideConfirmBar();
+  if (!id) return;
+  await invoke("respond_confirm", { id, decision });
+}
+
+confirmAllow.addEventListener("click", () => sendConfirmDecision("approve"));
+confirmAllowAll.addEventListener("click", () => sendConfirmDecision("approve_all"));
+confirmDeny.addEventListener("click", () => sendConfirmDecision("deny"));
+
+async function initProvider() {
+  if (!invoke) return;
+  try {
+    const list = await invoke("providers");
+    const saved = list.find((p) => p.id === activeProvider && p.available);
+    const chosen = saved || list.find((p) => p.available);
+    if (chosen) {
+      activeProvider = chosen.id;
+      activeModel = chosen.default_model;
+      updateSubtitle();
+    }
+  } catch {
+    updateSubtitle();
+  }
+}
+
+if (listen) {
+  listen("gliderun://confirm-request", (event) => {
+    const req = event.payload;
+    if (!req) return;
+    if (document.body.classList.contains("compact")) {
+      setCollapsed(false);
+    }
+    pendingConfirmId = req.id;
+    confirmText.textContent = `${req.description} — ${req.safety?.reason || "Confirm action"}`;
+    confirmBar.classList.remove("hidden");
+    resizePill();
+  });
+
+  listen("gliderun://run-event", (event) => {
+    const ev = event.payload;
+    if (!ev) return;
+    if (ev.type === "turn_started") {
+      updateSubtitle(`Turn ${ev.turn}…`);
+    } else if (ev.type === "step_completed") {
+      const item = document.createElement("li");
+      item.textContent = ev.description;
+      steps.append(item);
+      historyPanel.hidden = false;
+      showReply(ev.description);
+    } else if (ev.type === "interrupted") {
+      showReply(`Interrupted: ${ev.reason}`);
+      setRunning(false);
+    } else if (ev.type === "finished" && ev.summary) {
+      showReply(ev.summary);
+    }
+  });
+  let liveReplyBuf = "";
+  listen("gliderun://live-event", (event) => {
+    const ev = event.payload;
+    if (!ev) return;
+    if (ev.type === "transcript" && typeof ev.text === "string") {
+      liveReplyBuf = "";
+      input.value = ev.text;
+    } else if (ev.type === "reply_text" && typeof ev.text === "string") {
+      liveReplyBuf += ev.text;
+      showReply(liveReplyBuf);
+    } else if (ev.type === "closed") {
+      liveReplyBuf = "";
+      liveSessionActive = false;
+      disableListening();
+      if (ev.reason) updateSubtitle(`Live closed: ${ev.reason}`);
+    }
+  });
+  listen("gliderun://ui-state", (event) => {
+    const st = event.payload;
+    if (!st) return;
+    const mode = st.state || "idle";
+    if (typeof st.prompt === "string") input.value = st.prompt;
+    if (typeof st.mic_on === "boolean" || mode === "listening") {
+      const active = typeof st.mic_on === "boolean" ? st.mic_on : true;
+      document.body.classList.toggle("listening", active);
+      micBtn.setAttribute("aria-pressed", active ? "true" : "false");
+      micBtn.title = active ? "Listening — click to disable voice input" : "Microphone off";
+    }
+    if (st.state) setRunning(mode === "running");
+    if (st.subtitle) updateSubtitle(st.subtitle);
+    else if (mode === "listening") updateSubtitle("Voice session");
+    if (typeof st.collapsed === "boolean") {
+      setCollapsed(st.collapsed);
+    }
+    if (st.reply) showReply(st.reply);
+  });
+}
+
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const prompt = input.value.trim();
+  if (!prompt || !invoke || running) return;
+  if (onboardingCard) onboardingCard.classList.add("hidden");
+
+  setRunning(true);
+  try {
+    const outcome = await invoke("run_prompt", {
+      prompt,
+      mode: activeMode,
+      provider: activeProvider,
+      useDemoBackend: activeProvider === "demo" && activeMode === "dry_run",
+    });
+    if (outcome.done_summary) {
+      finishReply(outcome.done_summary);
+    } else if (outcome.steps?.length) {
+      const last = outcome.steps[outcome.steps.length - 1];
+      finishReply(runMode === "dry_run" ? "Preview only · " + last.description : last.description);
+    }
+  } catch (err) {
+    showReply(`Stopped: ${err}`);
+  } finally {
+    setRunning(false);
+    input.focus();
+  }
+});
+
+stopBtn.addEventListener("click", async () => {
+  if (!invoke) return;
+  if (liveSessionActive) {
+    liveSessionActive = false;
+    invoke("stop_live_session").catch(() => {});
+  }
+  await invoke("stop_run");
+  showReply("Stop requested.");
+});
+
+settingsBtn.addEventListener("click", async () => {
+  if (!invoke) return;
+  await invoke("open_settings");
+});
+
+let audioCtx = null;
+let micStream = null;
+let micProcessor = null;
+let pcmChunks = [];
+let livePcmBuf = [];
+let livePcmSamples = 0;
+let liveSessionActive = false;
+let listeningEnabled = false;
+let speechActive = false;
+let silenceMs = 0;
+
+const VAD_RMS_THRESHOLD = 0.018;
+const VAD_END_SILENCE_MS = 1100;
+
+function encodeWav16k(chunks, sampleRate) {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const merged = new Float32Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.length;
+  }
+  const buffer = new ArrayBuffer(44 + merged.length * 2);
+  const view = new DataView(buffer);
+  const writeStr = (off, s) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + merged.length * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, merged.length * 2, true);
+  let idx = 44;
+  for (let i = 0; i < merged.length; i++) {
+    const s = Math.max(-1, Math.min(1, merged[i]));
+    view.setInt16(idx, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    idx += 2;
+  }
+  const bytes = new Uint8Array(buffer);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function encodePcm16B64(chunks, totalSamples) {
+  const bytes = new Uint8Array(totalSamples * 2);
+  const view = new DataView(bytes.buffer);
+  let idx = 0;
+  for (const chunk of chunks) {
+    for (let i = 0; i < chunk.length; i++) {
+      const s = Math.max(-1, Math.min(1, chunk[i]));
+      view.setInt16(idx, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      idx += 2;
+    }
+  }
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+async function disableListening() {
+  listeningEnabled = false;
+  speechActive = false;
+  silenceMs = 0;
+  pcmChunks = [];
+  livePcmBuf = [];
+  livePcmSamples = 0;
+  if (liveSessionActive && invoke) {
+    liveSessionActive = false;
+    invoke("stop_live_session").catch(() => {});
+  }
+  micProcessor?.disconnect();
+  micStream?.getTracks().forEach(track => track.stop());
+  const context = audioCtx;
+  micProcessor = micStream = audioCtx = null;
+  updateSubtitle();
+  if (context) await context.close();
+}
+
+async function flushUtterance(chunks, sampleRate) {
+  if (!invoke || running || !chunks.length) return;
+  const wavBase64 = encodeWav16k(chunks, sampleRate);
+  setRunning(true);
+  updateSubtitle("Transcribing voice…");
+  try {
+    const outcome = await invoke("run_audio_bytes", {
+      wavBase64,
+      voiceEngine: localStorage.getItem("gliderun.engine") || null,
+      language: localStorage.getItem("gliderun.language") || null,
+      mode: activeMode,
+      provider: activeProvider,
+      useDemoBackend: activeProvider === "demo" && activeMode === "dry_run",
+    });
+    input.value = outcome.prompt || "";
+    finishReply(outcome.done_summary || `Heard: "${outcome.prompt}"`);
+  } catch (err) {
+    showReply(`Voice error: ${err}`);
+  } finally {
+    setRunning(false);
+  }
+}
+
+async function enableListening() {
+  if (!invoke || micPending || listeningEnabled) return;
+  micPending = true;
+  updateSubtitle();
+  try {
+    const voiceMode = localStorage.getItem("gliderun.voiceMode") || "stt";
+    const isLive = voiceMode !== "stt";
+    if (isLive) {
+      const addressingMode = localStorage.getItem("gliderun.addressingMode") || "always";
+      const systemPrompt =
+        addressingMode === "smart" || addressingMode === "wake_word"
+          ? "Ignore side-conversations and background chatter; respond only when directly addressed."
+          : null;
+      await invoke("start_live_session", {
+        provider: voiceMode,
+        model: null,
+        systemPrompt,
+        speakReplies: localStorage.getItem("gliderun.speak_replies") === "1",
+        sampleRateHz: 16000,
+        mode: activeMode,
+        useDemoBackend: false,
+      });
+      liveSessionActive = true;
+    }
+
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioCtx = new AudioContext({ sampleRate: 16000 });
+    const src = audioCtx.createMediaStreamSource(micStream);
+    micProcessor = audioCtx.createScriptProcessor(4096, 1, 1);
+    pcmChunks = [];
+    livePcmBuf = [];
+    livePcmSamples = 0;
+    speechActive = false;
+    silenceMs = 0;
+    micStream.getAudioTracks()[0].onended = () => {
+      disableListening();
+      showReply("Microphone disconnected. Check your input device and try again.");
+    };
+
+    micProcessor.onaudioprocess = (ev) => {
+      if (!listeningEnabled || running || window.speechSynthesis?.speaking) return;
+      const samples = new Float32Array(ev.inputBuffer.getChannelData(0));
+
+      if (liveSessionActive) {
+        livePcmBuf.push(samples);
+        livePcmSamples += samples.length;
+        if (livePcmSamples >= 3200) {
+          const pcm16B64 = encodePcm16B64(livePcmBuf, livePcmSamples);
+          livePcmBuf = [];
+          livePcmSamples = 0;
+          invoke("send_live_audio", { pcm16B64 }).catch(() => {});
+        }
+        return;
+      }
+
+      let sumSq = 0;
+      for (let i = 0; i < samples.length; i++) sumSq += samples[i] * samples[i];
+      const rms = Math.sqrt(sumSq / samples.length);
+      const chunkMs = (samples.length / (audioCtx?.sampleRate || 16000)) * 1000;
+
+      if (rms >= VAD_RMS_THRESHOLD) {
+        if (!speechActive) {
+          speechActive = true;
+          updateSubtitle();
+        }
+        silenceMs = 0;
+        pcmChunks.push(samples);
+      } else if (speechActive) {
+        pcmChunks.push(samples);
+        silenceMs += chunkMs;
+        if (silenceMs >= VAD_END_SILENCE_MS) {
+          const toSend = pcmChunks;
+          const rate = audioCtx?.sampleRate || 16000;
+          pcmChunks = [];
+          speechActive = false;
+          silenceMs = 0;
+          flushUtterance(toSend, rate);
+        }
+      }
+    };
+
+    src.connect(micProcessor);
+    micProcessor.connect(audioCtx.destination);
+    listeningEnabled = true;
+  } catch (err) {
+    await disableListening();
+    showReply("Microphone off. Check microphone access in system settings and try again. " + (err?.message || String(err)));
+  } finally {
+    micPending = false;
+    updateSubtitle();
+  }
+}
+
+micBtn.addEventListener("click", async () => {
+  if (!invoke) return;
+  if (listeningEnabled) {
+    await disableListening();
+  } else {
+    await enableListening();
+  }
+});
+
+let lastSize = "";
+function resizePill() {
+  if (!invoke) return;
+  const height = Math.ceil(document.querySelector("main").getBoundingClientRect().height) + 24;
+  const width = collapsed ? 76 : 560;
+  const key = width + "x" + height;
+  if (key === lastSize) return;
+  lastSize = key;
+  invoke("resize_pill", { width, height }).catch(() => { lastSize = ""; });
+}
+new ResizeObserver(resizePill).observe(document.querySelector("main"));
+
+function setCollapsed(next) {
+  collapsed = next;
+  document.body.classList.toggle("compact", collapsed);
+  if (collapsed && onboardingCard) onboardingCard.classList.add("hidden");
+  resizePill();
+  (collapsed ? orbBtn : input).focus();
+}
+
+collapseBtn.addEventListener("click", () => setCollapsed(true));
+
+let orbDragStart = null;
+let orbDragged = false;
+
+orbBtn.addEventListener("pointerdown", (event) => {
+  if (event.button !== 0) return;
+  orbDragStart = { x: event.screenX, y: event.screenY };
+  orbDragged = false;
+  orbBtn.setPointerCapture?.(event.pointerId);
+});
+
+orbBtn.addEventListener("pointermove", (event) => {
+  if (!orbDragStart || orbDragged) return;
+  const dx = event.screenX - orbDragStart.x;
+  const dy = event.screenY - orbDragStart.y;
+  if (Math.hypot(dx, dy) > 5) {
+    orbDragged = true;
+    orbDragStart = null;
+    if (orbBtn.hasPointerCapture?.(event.pointerId)) {
+      orbBtn.releasePointerCapture(event.pointerId);
+    }
+    getCurrentWindow?.()?.startDragging?.().catch(() => {});
+  }
+});
+
+orbBtn.addEventListener("pointerup", (event) => {
+  if (orbBtn.hasPointerCapture?.(event.pointerId)) {
+    orbBtn.releasePointerCapture(event.pointerId);
+  }
+  if (orbDragStart && !orbDragged) {
+    setCollapsed(false);
+  }
+  orbDragStart = null;
+  orbDragged = false;
+});
+
+orbBtn.addEventListener("pointercancel", () => {
+  orbDragStart = null;
+  orbDragged = false;
+});
+
+orbBtn.addEventListener("lostpointercapture", () => {
+  orbDragStart = null;
+  orbDragged = false;
+});
+
+orbBtn.addEventListener("click", (event) => {
+  if (event.detail === 0) setCollapsed(false);
+});
+
+replyClose.addEventListener("click", () => {
+  replyBar.classList.add("hidden");
+  resizePill();
+});
+
+window.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  if (running && invoke) {
+    if (liveSessionActive) {
+      liveSessionActive = false;
+      invoke("stop_live_session").catch(() => {});
+    }
+    invoke("stop_run");
+  } else if (listeningEnabled) {
+    disableListening();
+  }
+});
+
+window.addEventListener("storage", () => {
+  activeProvider = localStorage.getItem("gliderun.provider") || activeProvider;
+  activeModel = localStorage.getItem("gliderun.model") || activeModel;
+  activeMode = localStorage.getItem("gliderun.mode") || activeMode;
+  updateSubtitle();
+});
+
+updateSubtitle();
+initProvider();
+if (localStorage.getItem("gliderun.default_mic") !== "0") enableListening();
+function markOnboarded() {
+  localStorage.setItem("gliderun.onboarded", "1");
+  if (onboardingCard) onboardingCard.classList.add("hidden");
+  resizePill();
+}
+
+if (onboardSettings) {
+  onboardSettings.addEventListener("click", () => {
+    markOnboarded();
+    if (invoke) invoke("open_settings").catch(() => {});
+  });
+}
+
+if (onboardTry) {
+  onboardTry.addEventListener("click", () => {
+    markOnboarded();
+    if (!invoke || running) return;
+    input.value = "label Hello";
+    const prevMode = activeMode;
+    activeMode = "dry_run";
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    activeMode = prevMode;
+  });
+}
+
+if (onboardSkip) {
+  onboardSkip.addEventListener("click", markOnboarded);
+}
+
+if (onboardingCard && localStorage.getItem("gliderun.onboarded") !== "1" && !collapsed) {
+  onboardingCard.classList.remove("hidden");
+  resizePill();
+}

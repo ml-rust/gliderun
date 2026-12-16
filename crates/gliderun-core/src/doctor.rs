@@ -1,0 +1,298 @@
+//! Host readiness and permission diagnostics.
+
+use crate::backend::{BackendKind, DesktopBackend};
+use crate::provider::{ProviderStatus, detect_providers};
+use crate::voice::{VoiceStatus, detect_voice_engines};
+use serde::{Deserialize, Serialize};
+
+/// Status of an individual doctor check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Ok,
+    Warn,
+    Error,
+}
+
+/// One diagnostic check result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub status: CheckStatus,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_uri: Option<String>,
+}
+
+/// Complete host readiness report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub host_os: String,
+    pub backend: String,
+    pub checks: Vec<DoctorCheck>,
+    pub providers: Vec<ProviderStatus>,
+    pub voice_engines: Vec<VoiceStatus>,
+}
+
+/// Runs non-mutating host checks for display session, backend resolution, providers, and voice.
+pub fn run_doctor() -> DoctorReport {
+    let host_os = std::env::consts::OS.to_string();
+    let mut checks = Vec::new();
+
+    let backend_label = match DesktopBackend::resolve(BackendKind::Auto) {
+        Ok(b) => {
+            checks.push(DoctorCheck {
+                name: "axp-cu backend".into(),
+                status: CheckStatus::Ok,
+                detail: format!("resolved {}", b.label()),
+                settings_uri: None,
+            });
+            b.label().to_string()
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: "axp-cu backend".into(),
+                status: CheckStatus::Error,
+                detail: err.to_string(),
+                settings_uri: None,
+            });
+            "unavailable".to_string()
+        }
+    };
+    match crate::runner::default_ocr_models_dir() {
+        Some(dir) => checks.push(DoctorCheck {
+            name: "local OCR (qppocr)".into(),
+            status: CheckStatus::Ok,
+            detail: dir.display().to_string(),
+            settings_uri: None,
+        }),
+        None => checks.push(DoctorCheck {
+            name: "local OCR (qppocr)".into(),
+            status: CheckStatus::Warn,
+            detail: "PP-OCRv6 model weights not found; set AXP_CU_OCR_MODELS_DIR or place models in ~/.local/share/gliderun/ocr".into(),
+            settings_uri: None,
+        }),
+    }
+
+    if host_os == "linux" {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let has_x11 = std::env::var_os("DISPLAY").is_some();
+        if has_wayland || has_x11 {
+            let kind = if has_wayland { "Wayland" } else { "X11" };
+            checks.push(DoctorCheck {
+                name: "display session".into(),
+                status: CheckStatus::Ok,
+                detail: format!("{kind} display detected"),
+                settings_uri: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "display session".into(),
+                status: CheckStatus::Warn,
+                detail: "no DISPLAY or WAYLAND_DISPLAY set (headless session; use Demo backend)"
+                    .into(),
+                settings_uri: None,
+            });
+        }
+
+        let input_tool = if command_succeeds("xdotool", &["--version"]) {
+            Some("xdotool")
+        } else if command_succeeds("ydotool", &["--help"]) {
+            Some("ydotool")
+        } else {
+            None
+        };
+        checks.push(match input_tool {
+            Some(tool) => DoctorCheck {
+                name: "linux input automation".into(),
+                status: CheckStatus::Ok,
+                detail: format!("{tool} available"),
+                settings_uri: None,
+            },
+            None => DoctorCheck {
+                name: "linux input automation".into(),
+                status: CheckStatus::Warn,
+                detail: "neither xdotool nor ydotool found in PATH".into(),
+                settings_uri: None,
+            },
+        });
+
+        let has_dbus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
+        checks.push(DoctorCheck {
+            name: "linux accessibility (AT-SPI)".into(),
+            status: if has_dbus {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Warn
+            },
+            detail: if has_dbus {
+                "DBUS_SESSION_BUS_ADDRESS present".into()
+            } else {
+                "DBUS_SESSION_BUS_ADDRESS not set; AT-SPI tree inspection may be unavailable".into()
+            },
+            settings_uri: None,
+        });
+
+        let audio_ok =
+            command_succeeds("pactl", &["info"]) || command_succeeds("wpctl", &["status"]);
+        checks.push(DoctorCheck {
+            name: "linux audio input".into(),
+            status: if audio_ok {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Warn
+            },
+            detail: if audio_ok {
+                "PulseAudio / PipeWire session active".into()
+            } else {
+                "pactl/wpctl probe failed; voice input may be unavailable".into()
+            },
+            settings_uri: None,
+        });
+    } else if host_os == "macos" {
+        let ax_ok = command_succeeds(
+            "osascript",
+            &[
+                "-e",
+                "tell application \"System Events\" to get name of first process",
+            ],
+        );
+        checks.push(DoctorCheck {
+            name: "macos accessibility".into(),
+            status: if ax_ok {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Warn
+            },
+            detail: if ax_ok {
+                "Accessibility permission granted".into()
+            } else {
+                "grant Accessibility in System Settings > Privacy & Security".into()
+            },
+            settings_uri: Some(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+                    .into(),
+            ),
+        });
+
+        let tmp_png =
+            std::env::temp_dir().join(format!("gliderun-sc-probe-{}.png", std::process::id()));
+        let sc_ok = tmp_png
+            .to_str()
+            .is_some_and(|p| command_succeeds("screencapture", &["-x", p]));
+        let _ = std::fs::remove_file(&tmp_png);
+        checks.push(DoctorCheck {
+            name: "macos screen recording".into(),
+            status: if sc_ok {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Warn
+            },
+            detail: if sc_ok {
+                "Screen Recording permission granted".into()
+            } else {
+                "grant Screen Recording in System Settings > Privacy & Security".into()
+            },
+            settings_uri: Some(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+                    .into(),
+            ),
+        });
+    } else if host_os == "windows" {
+        let interactive = std::env::var_os("SESSIONNAME")
+            .and_then(|s| s.into_string().ok())
+            .is_none_or(|s| !s.eq_ignore_ascii_case("Services"));
+        checks.push(DoctorCheck {
+            name: "windows desktop".into(),
+            status: if interactive {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Warn
+            },
+            detail: if interactive {
+                "native Win32/UIA backend ready in interactive desktop session".into()
+            } else {
+                "non-interactive Services session detected; UIA requires an interactive desktop"
+                    .into()
+            },
+            settings_uri: Some("ms-settings:privacy-microphone".into()),
+        });
+        let uia_ok = command_succeeds(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Add-Type -AssemblyName UIAutomationClient; $null = [System.Windows.Automation.AutomationElement]::RootElement",
+            ],
+        );
+        checks.push(DoctorCheck {
+            name: "windows ui automation".into(),
+            status: if uia_ok {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Warn
+            },
+            detail: if uia_ok {
+                "UIAutomationClient RootElement reachable".into()
+            } else {
+                "UIAutomationClient probe failed; ensure an interactive desktop session and PowerShell are available".into()
+            },
+            settings_uri: None,
+        });
+    }
+
+    let providers = detect_providers();
+    let ready_count = providers.iter().filter(|p| p.available).count();
+    checks.push(DoctorCheck {
+        name: "providers".into(),
+        status: CheckStatus::Ok,
+        detail: format!(
+            "{ready_count}/{} providers available (demo works offline)",
+            providers.len()
+        ),
+        settings_uri: None,
+    });
+
+    let voice_engines = detect_voice_engines();
+    let voice_ready = voice_engines.iter().filter(|v| v.available).count();
+    checks.push(DoctorCheck {
+        name: "voice engines".into(),
+        status: CheckStatus::Ok,
+        detail: format!("{voice_ready}/{} voice engines ready", voice_engines.len()),
+        settings_uri: None,
+    });
+
+    DoctorReport {
+        host_os,
+        backend: backend_label,
+        checks,
+        providers,
+        voice_engines,
+    }
+}
+
+fn command_succeeds(program: &str, args: &[&str]) -> bool {
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_doctor_returns_structured_checks() {
+        let report = run_doctor();
+        assert!(!report.host_os.is_empty());
+        assert!(!report.checks.is_empty());
+        assert!(report.checks.iter().any(|c| c.name == "axp-cu backend"));
+        assert!(report.checks.iter().any(|c| c.name == "providers"));
+        assert!(report.checks.iter().any(|c| c.name == "voice engines"));
+    }
+}

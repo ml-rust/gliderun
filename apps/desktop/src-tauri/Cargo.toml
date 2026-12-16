@@ -1,0 +1,34 @@
+[package]
+name = "gliderun-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Tauri v2 desktop shell for Gliderun (powered by axp-cu)"
+
+[lib]
+name = "gliderun_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+updater = ["dep:tauri-plugin-updater"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+base64 = "0.22"
+gliderun-core = { path = "../../../crates/gliderun-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-updater = { version = "2", optional = true }
+tokio = { version = "1", features = ["sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = "3.1"
+
+[lints.rust]
+unsafe_code = "deny"
