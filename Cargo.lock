@@ -1446,7 +1446,7 @@ dependencies = [
 
 [[package]]
 name = "gliderun-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "clap",
  "gliderun-core",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "gliderun-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axp-cu",
  "axp-cu-plugin-voice",

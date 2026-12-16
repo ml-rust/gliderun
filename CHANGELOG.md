@@ -5,6 +5,16 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-16
+
+### Added
+- **Per-provider Configure dialog:** Every provider row in **Settings → Connection** now includes a **Configure** button opening a tailored setup modal (binary path & auth directory for Codex CLI; endpoint URL for local servers like Ollama and Blazr; API key, Keychain clear, and endpoint override for cloud providers; plus **Test**, **Disable/Enable**, **Reset / Delete**, and **+ Add Custom Provider**).
+- **Separated Provider and Model selection:** Pick your provider and model independently with per-provider model memory and a live **Fetch Models** button that queries your provider's `/models` endpoint.
+
+### Fixed
+- **Honest local server availability:** Ollama, Blazr, and local OpenAI-compatible endpoints now verify an actual HTTP `/models` (or Ollama `/api/tags`) response before reporting **Ready**, preventing false positives when unrelated apps use port 8080 or 11434, and every provider row now shows the exact reason when unavailable.
+- **Reliable Windows Codex detection and execution:** Automatically searches common Windows install locations (`npm`, `pnpm`, `bun`, `cargo`, `volta`, `scoop`, `WinGet`, `where.exe`) and multi-path auth locations, allows manual binary/home path overrides saved in config, injects saved credentials cleanly, validates `auth.json`, and pipes prompts via stdin so Windows `.cmd` shims never break on quotes, newlines, or long screen context.
+
 ## [0.1.1] - 2026-12-16
 
 ### Added
