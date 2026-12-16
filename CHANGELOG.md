@@ -5,6 +5,18 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-16
+
+### Added
+- **Multi-turn Conversation Memory:** Gliderun now remembers your recent conversation turns, questions, and actions across follow-up voice and text commands (persisted locally per session with sensitive text redacted), plus a **New chat** button and turn counter on the command pill.
+- **Whisper Model Picker (`base.en`, `base`, `tiny`, `small`):** Choose your local offline Whisper model in **Settings → Voice** or via `gliderun whisper install --model base.en` — defaulting to English-only `whisper-base.en` for accurate short commands with zero foreign-language misdetection.
+
+### Fixed
+- **Whisper decode accuracy (`generation_config.json`):** The 1-click Whisper installer now includes `generation_config.json` so token suppression works properly and eliminates short-utterance hallucinations.
+- **Clean Pill vs. Badge vs. Overlay separation:** Removed the duplicate overlapping reply boxes at the top-left of the screen — expanded Pill mode shows replies solely inside the pill, collapsed Badge/Orb mode anchors a single compact caption next to the orb, and the overlay stays reserved for click/drag targets.
+- **Pill stays visible during runs without stealing focus:** Excluded Gliderun's pill and overlay from screen capture and switched to smart target-window focus restoration instead of hiding the pill on every command.
+- **Ready to act out of the box & Windows Chrome launch:** Switched the default execution mode to **Confirm** (with clear **Preview only** feedback when in Preview mode), fixed voice runs hiding the planned action behind `Heard: "..."`, and added Windows `App Paths` registry lookup so apps like Chrome launch reliably.
+
 ## [0.1.3] - 2026-12-16
 
 ### Added
