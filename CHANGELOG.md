@@ -7,11 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.0] - 2026-12-16
 
-### Added
-- **Core desktop engine (`gliderun-core`):** Pure-Rust (`unsafe_code = "deny"`) harness built on `axp-cu 0.8` with native Linux, macOS, and Windows backends plus an offline `demo` backend.
-- **Tiered reactive execution:** `<1 ms` Tier-0 deterministic rules, `<100 µs` UI scene compartmentalization (`analyze_scene`), pure-Rust PP-OCRv6 local OCR (`qppocr`) with 1-click installer (`gliderun ocr install` and Settings button), `LabelMatchPolicy` Tier-0 offloading, `TrajectoryLogger` JSONL export, and incremental SSE `plan_stream` action dispatch.
-- **Pluggable safe model & voice harness:** `PlannerRegistry` supporting Demo, OpenAI, Anthropic, Gemini, OpenRouter, Ollama, Blazr, Codex CLI, and custom endpoints via `~/.config/gliderun/providers.toml` with configurable `ThinkingLevel`. Native OS Keyring credential storage (macOS Keychain, Windows Credential Manager, Linux Secret Service) with `0600` file fallback.
-- **Voice & realtime streaming:** `VoiceRegistry` (`whisper-http`, `gemini-voice`, optional `axp-cu-plugin-voice`), concrete `GeminiLiveProvider` and `OpenAiRealtimeProvider` WebSockets wired end-to-end with 200 ms PCM16 streaming and 1 fps change-gated JPEG frames, `AddressingMode` (`always` / `smart` / `wake_word`), language selector, and configurable TTS (`SpeakOptions`).
-- **Desktop app (`gliderun-desktop`, Tauri v2):** Floating command bar, movable circular pulsing orb badge, toggleable top-center status & reply HUD overlay, System Tray, `Start at login` autostart, first-run onboarding card, in-UI provider/key setup + **Test Connection**, real OS permission probes (`gliderun doctor`) with System Settings deep-links, macOS `Info.plist` TCC usage descriptions, and Windows Start Menu `.lnk` app resolution.
-- **Safety guardrails:** Interactive inline `Confirm` (`Allow` / `Allow All` / `Cancel`), unconditional `Blocked` command gate, `>48 px` user pointer-takeover interrupt, ref-counted active-run global double-`Escape` kill-switch, and post-action `wait_for_frame_settle` verification.
-- **Pointer actions:** `Click`, `Drag`, `TypeText`, `Hotkey`, `Scroll`, `OpenTarget`, `Wait`, `Label`, `AskUser`, and `Done`.
+First public release of **Gliderun** — a fast, open-source voice and text desktop agent for macOS, Windows, and Linux.
+
+### Highlights
+- **Floating command bar & movable orb:** Press `Ctrl+Space` to summon Gliderun anywhere, or collapse it into a compact pulsing orb you can drag to any corner of your screen.
+- **Voice & realtime control:** Speak naturally using turn-based transcription (local Whisper or Gemini) or live bidirectional voice + screen sessions (Gemini Live, OpenAI Realtime), with configurable voice replies, style, speed, language selection, and wake-word / smart addressing.
+- **Fast local screen understanding:** Built-in local OCR (1-click 6.2 MB install in Settings or `gliderun ocr install`) and instant local commands let routine clicks, scrolling, app launches, and shortcuts run in milliseconds without waiting on the cloud.
+- **Your choice of AI provider:** Works offline out of the box in Demo mode, or connect your own OpenAI, Anthropic, Gemini, OpenRouter, Ollama, Blazr, Codex CLI, or any custom OpenAI/Anthropic/Gemini-compatible endpoint directly in Settings.
+- **Safe by default:** Choose between **Preview** (dry-run), **Confirm** (inline Allow / Allow All / Cancel prompt before risky actions), or **Live** mode. Destructive commands are always blocked, moving your mouse pauses execution automatically, and double-pressing `Escape` stops any active run immediately.
+- **Native desktop polish:** System tray menu, Start at login toggle, toggleable live status & reply HUD overlay, OS Keychain / Credential Manager secret storage, and built-in `gliderun doctor` permission checks with System Settings shortcuts.
