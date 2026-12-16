@@ -24,6 +24,7 @@ pub mod router;
 pub mod runner;
 pub mod safety;
 pub mod voice;
+pub mod whisper_install;
 
 pub use action::{Action, ActionKind};
 pub use axp_cu::{BoxFuture, InputInjector, ScreenCapture, capture_jpeg, open_target};
@@ -62,4 +63,7 @@ pub use voice::{
     GeminiVoiceProvider, OpenAiCompatibleVoiceProvider, SpeakOptions, TranscribeRequest,
     TranscribeResult, VoiceProvider, VoiceRegistry, VoiceStatus, WhisperHttpVoiceProvider,
     detect_voice_engines,
+};
+pub use whisper_install::{
+    default_whisper_models_dir, has_whisper_models, install_whisper_dir, install_whisper_tiny,
 };

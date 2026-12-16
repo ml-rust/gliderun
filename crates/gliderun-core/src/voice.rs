@@ -680,11 +680,29 @@ impl VoiceProvider for AxpVoicePluginProvider {
 
     fn status(&self) -> VoiceStatus {
         let meta = axp_cu::CuPlugin::metadata(&self.plugin);
-        VoiceStatus {
-            id: self.id().into(),
-            available: true,
-            detail: format!("axp-cu-plugin-voice {} (in-process voxr)", meta.version),
-            supports_tts: false,
+        if cfg!(feature = "plugin-voice-whisper") {
+            if let Some(dir) = crate::whisper_install::default_whisper_models_dir() {
+                VoiceStatus {
+                    id: self.id().into(),
+                    available: true,
+                    detail: format!("local Rust Whisper (voxr) ready ({})", dir.display()),
+                    supports_tts: false,
+                }
+            } else {
+                VoiceStatus {
+                    id: self.id().into(),
+                    available: false,
+                    detail: "local Rust Whisper (voxr) — click Install Local Whisper in Settings -> Voice (or run `gliderun whisper install`)".into(),
+                    supports_tts: false,
+                }
+            }
+        } else {
+            VoiceStatus {
+                id: self.id().into(),
+                available: true,
+                detail: format!("axp-cu-plugin-voice {} (in-process voxr)", meta.version),
+                supports_tts: false,
+            }
         }
     }
 
@@ -693,7 +711,16 @@ impl VoiceProvider for AxpVoicePluginProvider {
         req: &'a TranscribeRequest,
     ) -> BoxFuture<'a, GlideResult<TranscribeResult>> {
         let path = req.audio_path.clone();
-        let model_dir = req.model_dir.clone();
+        let model_dir = req
+            .model_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                crate::whisper_install::default_whisper_models_dir()
+                    .map(|p| p.display().to_string())
+            });
         let language = req.language.clone();
 
         Box::pin(async move {

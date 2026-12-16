@@ -55,6 +55,11 @@ enum Commands {
         #[command(subcommand)]
         command: OcrCommand,
     },
+    /// Check or install local Whisper (`openai/whisper-tiny`) STT models
+    Whisper {
+        #[command(subcommand)]
+        action: WhisperAction,
+    },
     /// Run a zero-API-key dry-run demo on the offline backend
     Demo {
         /// Optional prompt to test in demo mode
@@ -115,6 +120,18 @@ enum OcrCommand {
     /// Download and verify PP-OCRv6 Tiny ONNX models
     Install {
         /// Optional target directory (defaults to ~/.local/share/gliderun/ocr)
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum WhisperAction {
+    /// Show resolved local Whisper model directory or installation hint
+    Status,
+    /// Download `openai/whisper-tiny` weights for local voxr STT
+    Install {
+        /// Optional target directory (defaults to ~/.local/share/gliderun/whisper/whisper-tiny)
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
     },
@@ -344,6 +361,29 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 let installed = install_tiny_ocr_models(dir.as_deref()).await?;
                 println!(
                     "Installed PP-OCRv6 Tiny OCR models to {}",
+                    installed.display()
+                );
+            }
+        },
+        Commands::Whisper { action } => match action {
+            WhisperAction::Status => {
+                if let Some(dir) = gliderun_core::default_whisper_models_dir() {
+                    println!("Local Whisper models installed at {}", dir.display());
+                } else {
+                    let hint = gliderun_core::install_whisper_dir()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_else(|_| {
+                            "~/.local/share/gliderun/whisper/whisper-tiny".to_string()
+                        });
+                    println!(
+                        "Local Whisper models not installed (expected in {hint}). Run `gliderun whisper install`."
+                    );
+                }
+            }
+            WhisperAction::Install { dir } => {
+                let installed = gliderun_core::install_whisper_tiny(dir.as_deref()).await?;
+                println!(
+                    "Installed openai/whisper-tiny models to {}",
                     installed.display()
                 );
             }

@@ -269,6 +269,24 @@ pub fn run_doctor() -> DoctorReport {
         settings_uri: None,
     });
 
+    if cfg!(feature = "plugin-voice-whisper") {
+        if let Some(dir) = crate::whisper_install::default_whisper_models_dir() {
+            checks.push(DoctorCheck {
+                name: "Local Whisper (voxr)".into(),
+                status: CheckStatus::Ok,
+                detail: format!("ready ({})", dir.display()),
+                settings_uri: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "Local Whisper (voxr)".into(),
+                status: CheckStatus::Warn,
+                detail: "not installed — click Install Local Whisper in Setup/Voice or run `gliderun whisper install`".into(),
+                settings_uri: None,
+            });
+        }
+    }
+
     DoctorReport {
         host_os,
         backend: backend_label,
