@@ -107,7 +107,7 @@ jobs:
           projectPath: apps/desktop
           tagName: ${{ inputs.tag }}
           releaseName: "Gliderun ${{ inputs.tag }}"
-          releaseBody: "See CHANGELOG.md for full release notes."
+          releaseBody: ""
           releaseDraft: true
           prerelease: ${{ needs.validate-version.outputs.is_full_release != 'true' }}
 
@@ -147,3 +147,10 @@ jobs:
           draft: false
           prerelease: ${{ needs.validate-version.outputs.is_full_release != 'true' }}
           files: release-assets/*
+      - name: Sync release notes from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release edit "${{ inputs.tag }}" \
+            --title "Gliderun ${{ inputs.tag }}" \
+            --notes-file release-notes.md
