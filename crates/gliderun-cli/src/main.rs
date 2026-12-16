@@ -141,9 +141,12 @@ enum OcrCommand {
 enum WhisperAction {
     /// Show resolved local Whisper model directory or installation hint
     Status,
-    /// Download `openai/whisper-tiny` weights for local voxr STT
+    /// Download OpenAI Whisper weights for local voxr STT
     Install {
-        /// Optional target directory (defaults to ~/.local/share/gliderun/whisper/whisper-tiny)
+        /// Whisper model variant (tiny, base, base.en, small)
+        #[arg(long, default_value = "base.en")]
+        model: String,
+        /// Optional target directory (defaults to ~/.local/share/gliderun/whisper/<model>)
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
     },
@@ -393,10 +396,12 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
-            WhisperAction::Install { dir } => {
-                let installed = gliderun_core::install_whisper_tiny(dir.as_deref()).await?;
+            WhisperAction::Install { model, dir } => {
+                let kind = gliderun_core::WhisperModelKind::from_str_loose(&model);
+                let installed = gliderun_core::install_whisper_model(kind, dir.as_deref()).await?;
                 println!(
-                    "Installed openai/whisper-tiny models to {}",
+                    "Installed {} models to {}",
+                    kind.hf_repo(),
                     installed.display()
                 );
             }

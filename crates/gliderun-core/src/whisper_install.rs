@@ -1,20 +1,66 @@
-//! One-click installation of `openai/whisper-tiny` weights for local `voxr` Whisper STT.
+//! One-click installation of OpenAI Whisper weights for local `voxr` Whisper STT.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{GlideError, GlideResult};
 
-const CONFIG_URL: &str = "https://huggingface.co/openai/whisper-tiny/resolve/main/config.json";
-const TOKENIZER_URL: &str =
-    "https://huggingface.co/openai/whisper-tiny/resolve/main/tokenizer.json";
-const WEIGHTS_URL: &str =
-    "https://huggingface.co/openai/whisper-tiny/resolve/main/model.safetensors";
+const WHISPER_FILES: [&str; 4] = [
+    "config.json",
+    "generation_config.json",
+    "tokenizer.json",
+    "model.safetensors",
+];
 
-/// Returns the default local Whisper model directory:
-/// `~/.local/share/gliderun/whisper/whisper-tiny` on Unix, or
-/// `%LOCALAPPDATA%\gliderun\whisper\whisper-tiny` on Windows.
-pub fn install_whisper_dir() -> GlideResult<PathBuf> {
+/// Supported OpenAI Whisper model variants for local `voxr` STT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WhisperModelKind {
+    Tiny,
+    Base,
+    BaseEn,
+    Small,
+}
+
+impl WhisperModelKind {
+    /// Parses a Whisper model name loosely, defaulting to [`Self::BaseEn`].
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tiny" | "whisper-tiny" => Self::Tiny,
+            "base" | "whisper-base" => Self::Base,
+            "small" | "whisper-small" => Self::Small,
+            _ => Self::BaseEn,
+        }
+    }
+
+    /// Returns the Hugging Face repository ID for this Whisper model.
+    pub fn hf_repo(&self) -> &'static str {
+        match self {
+            Self::Tiny => "openai/whisper-tiny",
+            Self::Base => "openai/whisper-base",
+            Self::BaseEn => "openai/whisper-base.en",
+            Self::Small => "openai/whisper-small",
+        }
+    }
+
+    /// Returns the local directory slug for this Whisper model.
+    pub fn dir_slug(&self) -> &'static str {
+        match self {
+            Self::Tiny => "whisper-tiny",
+            Self::Base => "whisper-base",
+            Self::BaseEn => "whisper-base.en",
+            Self::Small => "whisper-small",
+        }
+    }
+}
+
+/// Returns the default local Whisper model directory for `kind`:
+/// `~/.local/share/gliderun/whisper/<dir_slug>` on Unix, or
+/// `%LOCALAPPDATA%\gliderun\whisper\<dir_slug>` on Windows.
+pub fn install_whisper_dir_for(kind: WhisperModelKind) -> GlideResult<PathBuf> {
+    let slug = kind.dir_slug();
     #[cfg(windows)]
     {
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
@@ -23,7 +69,7 @@ pub fn install_whisper_dir() -> GlideResult<PathBuf> {
                 return Ok(PathBuf::from(trimmed)
                     .join("gliderun")
                     .join("whisper")
-                    .join("whisper-tiny"));
+                    .join(slug));
             }
         }
         if let Ok(user_profile) = std::env::var("USERPROFILE") {
@@ -34,7 +80,7 @@ pub fn install_whisper_dir() -> GlideResult<PathBuf> {
                     .join("share")
                     .join("gliderun")
                     .join("whisper")
-                    .join("whisper-tiny"));
+                    .join(slug));
             }
         }
     }
@@ -43,9 +89,9 @@ pub fn install_whisper_dir() -> GlideResult<PathBuf> {
         if let Ok(home) = std::env::var("HOME") {
             let trimmed = home.trim();
             if !trimmed.is_empty() {
-                return Ok(
-                    PathBuf::from(trimmed).join(".local/share/gliderun/whisper/whisper-tiny")
-                );
+                return Ok(PathBuf::from(trimmed)
+                    .join(".local/share/gliderun/whisper")
+                    .join(slug));
             }
         }
     }
@@ -54,15 +100,21 @@ pub fn install_whisper_dir() -> GlideResult<PathBuf> {
     ))
 }
 
-/// Returns `true` if `dir` contains `config.json`, `tokenizer.json`, and `model.safetensors`.
+/// Returns the default local Whisper tiny model directory:
+/// `~/.local/share/gliderun/whisper/whisper-tiny` on Unix, or
+/// `%LOCALAPPDATA%\gliderun\whisper\whisper-tiny` on Windows.
+pub fn install_whisper_dir() -> GlideResult<PathBuf> {
+    install_whisper_dir_for(WhisperModelKind::Tiny)
+}
+
+/// Returns `true` if `dir` contains `config.json`, `generation_config.json`,
+/// `tokenizer.json`, and `model.safetensors`.
 pub fn has_whisper_models(dir: &Path) -> bool {
-    dir.join("config.json").is_file()
-        && dir.join("tokenizer.json").is_file()
-        && dir.join("model.safetensors").is_file()
+    WHISPER_FILES.iter().all(|file| dir.join(file).is_file())
 }
 
 /// Returns the resolved Whisper model directory if all required files are present.
-/// Checks `AXP_CU_VOICE_WHISPER_DIR` first, then [`install_whisper_dir`].
+/// Checks `AXP_CU_VOICE_WHISPER_DIR` first, then `BaseEn`, `Base`, `Small`, and `Tiny`.
 pub fn default_whisper_models_dir() -> Option<PathBuf> {
     if let Ok(env_dir) = std::env::var("AXP_CU_VOICE_WHISPER_DIR") {
         let trimmed = env_dir.trim();
@@ -73,10 +125,17 @@ pub fn default_whisper_models_dir() -> Option<PathBuf> {
             }
         }
     }
-    if let Ok(dir) = install_whisper_dir()
-        && has_whisper_models(&dir)
-    {
-        return Some(dir);
+    for kind in [
+        WhisperModelKind::BaseEn,
+        WhisperModelKind::Base,
+        WhisperModelKind::Small,
+        WhisperModelKind::Tiny,
+    ] {
+        if let Ok(dir) = install_whisper_dir_for(kind)
+            && has_whisper_models(&dir)
+        {
+            return Some(dir);
+        }
     }
     None
 }
@@ -109,14 +168,18 @@ async fn download_to_file(client: &reqwest::Client, url: &str, dest: &Path) -> G
     })
 }
 
-/// Downloads `openai/whisper-tiny` (`config.json`, `tokenizer.json`, `model.safetensors`)
-/// into `target_dir` (or [`install_whisper_dir`] when `None`) using atomic staging.
-pub async fn install_whisper_tiny(target_dir: Option<&Path>) -> GlideResult<PathBuf> {
+/// Downloads the specified Whisper model (`config.json`, `generation_config.json`,
+/// `tokenizer.json`, `model.safetensors`) into `target_dir` (or
+/// [`install_whisper_dir_for`] when `None`) using atomic staging.
+pub async fn install_whisper_model(
+    kind: WhisperModelKind,
+    target_dir: Option<&Path>,
+) -> GlideResult<PathBuf> {
     static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
     let models_dir = match target_dir {
         Some(p) => p.to_path_buf(),
-        None => install_whisper_dir()?,
+        None => install_whisper_dir_for(kind)?,
     };
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
     let staging_parent = models_dir.parent().unwrap_or(&models_dir);
@@ -134,13 +197,14 @@ pub async fn install_whisper_tiny(target_dir: Option<&Path>) -> GlideResult<Path
             .build()
             .map_err(|err| GlideError::Provider(format!("failed to build HTTP client: {err}")))?;
 
-        let stg_config = staging.join("config.json");
-        let stg_tokenizer = staging.join("tokenizer.json");
-        let stg_weights = staging.join("model.safetensors");
-
-        download_to_file(&client, CONFIG_URL, &stg_config).await?;
-        download_to_file(&client, TOKENIZER_URL, &stg_tokenizer).await?;
-        download_to_file(&client, WEIGHTS_URL, &stg_weights).await?;
+        let repo = kind.hf_repo();
+        let mut staged = Vec::with_capacity(WHISPER_FILES.len());
+        for file in WHISPER_FILES {
+            let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
+            let stg_path = staging.join(file);
+            download_to_file(&client, &url, &stg_path).await?;
+            staged.push((stg_path, models_dir.join(file)));
+        }
 
         std::fs::create_dir_all(&models_dir).map_err(|err| {
             GlideError::Provider(format!(
@@ -149,11 +213,7 @@ pub async fn install_whisper_tiny(target_dir: Option<&Path>) -> GlideResult<Path
             ))
         })?;
 
-        for (src, dst) in [
-            (stg_config, models_dir.join("config.json")),
-            (stg_tokenizer, models_dir.join("tokenizer.json")),
-            (stg_weights, models_dir.join("model.safetensors")),
-        ] {
+        for (src, dst) in staged {
             #[cfg(windows)]
             if dst.exists() {
                 let _ = std::fs::remove_file(&dst);
@@ -176,6 +236,12 @@ pub async fn install_whisper_tiny(target_dir: Option<&Path>) -> GlideResult<Path
     Ok(models_dir)
 }
 
+/// Downloads `openai/whisper-tiny` (`config.json`, `generation_config.json`, `tokenizer.json`,
+/// `model.safetensors`) into `target_dir` (or [`install_whisper_dir`] when `None`) using atomic staging.
+pub async fn install_whisper_tiny(target_dir: Option<&Path>) -> GlideResult<PathBuf> {
+    install_whisper_model(WhisperModelKind::Tiny, target_dir).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,12 +257,60 @@ mod tests {
 
         std::fs::write(tmp.join("config.json"), b"{}").expect("write config");
         std::fs::write(tmp.join("tokenizer.json"), b"{}").expect("write tokenizer");
+        std::fs::write(tmp.join("model.safetensors"), b"weights").expect("write weights");
         assert!(!has_whisper_models(&tmp));
 
-        std::fs::write(tmp.join("model.safetensors"), b"weights").expect("write weights");
+        std::fs::write(tmp.join("generation_config.json"), b"{}").expect("write gen config");
         assert!(has_whisper_models(&tmp));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn whisper_model_kind_from_str_loose_and_metadata() {
+        assert_eq!(
+            WhisperModelKind::from_str_loose("tiny"),
+            WhisperModelKind::Tiny
+        );
+        assert_eq!(
+            WhisperModelKind::from_str_loose("whisper-tiny"),
+            WhisperModelKind::Tiny
+        );
+        assert_eq!(
+            WhisperModelKind::from_str_loose("BASE"),
+            WhisperModelKind::Base
+        );
+        assert_eq!(
+            WhisperModelKind::from_str_loose("whisper-base"),
+            WhisperModelKind::Base
+        );
+        assert_eq!(
+            WhisperModelKind::from_str_loose("small"),
+            WhisperModelKind::Small
+        );
+        assert_eq!(
+            WhisperModelKind::from_str_loose("whisper-small"),
+            WhisperModelKind::Small
+        );
+        assert_eq!(
+            WhisperModelKind::from_str_loose("base.en"),
+            WhisperModelKind::BaseEn
+        );
+        assert_eq!(
+            WhisperModelKind::from_str_loose("base-en"),
+            WhisperModelKind::BaseEn
+        );
+        assert_eq!(
+            WhisperModelKind::from_str_loose("whisper-base.en"),
+            WhisperModelKind::BaseEn
+        );
+        assert_eq!(
+            WhisperModelKind::from_str_loose("unknown"),
+            WhisperModelKind::BaseEn
+        );
+
+        assert_eq!(WhisperModelKind::BaseEn.hf_repo(), "openai/whisper-base.en");
+        assert_eq!(WhisperModelKind::BaseEn.dir_slug(), "whisper-base.en");
     }
 
     #[test]
