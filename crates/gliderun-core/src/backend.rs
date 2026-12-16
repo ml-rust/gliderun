@@ -300,6 +300,48 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
                 name.to_string(),
             )));
         }
+
+        if !name.contains('/') && !name.contains('\\') {
+            use std::os::windows::process::CommandExt;
+
+            let exe_name = if name.to_ascii_lowercase().ends_with(".exe") {
+                name.to_string()
+            } else {
+                format!("{name}.exe")
+            };
+            for hive in ["HKCU", "HKLM"] {
+                let key = format!(
+                    "{hive}\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe_name}"
+                );
+                let mut reg_cmd = std::process::Command::new("reg");
+                reg_cmd
+                    .args(["query", &key, "/ve"])
+                    .stdin(std::process::Stdio::null())
+                    .creation_flags(0x0800_0000);
+                if let Ok(out) = reg_cmd.output()
+                    && out.status.success()
+                    && let Some(exe_path) = parse_reg_sz_path(&String::from_utf8_lossy(&out.stdout))
+                    && exe_path.is_file()
+                {
+                    let mut app_cmd = std::process::Command::new(&exe_path);
+                    app_cmd
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .creation_flags(0x0800_0000);
+                    app_cmd.spawn().map_err(|err| {
+                        CuError::Backend(format!(
+                            "failed to launch `{}`: {err}",
+                            exe_path.display()
+                        ))
+                    })?;
+                    return Ok(Some((
+                        format!("launched app `{name}` ({})", exe_path.display()),
+                        name.to_string(),
+                    )));
+                }
+            }
+        }
         Ok(None)
     }
 
@@ -308,6 +350,19 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
         let _ = name;
         Ok(None)
     }
+}
+
+#[cfg(windows)]
+fn parse_reg_sz_path(stdout: &str) -> Option<std::path::PathBuf> {
+    for line in stdout.lines() {
+        if let Some((_, rhs)) = line.split_once("REG_SZ") {
+            let cleaned = rhs.trim().trim_matches('"').trim();
+            if !cleaned.is_empty() {
+                return Some(std::path::PathBuf::from(cleaned));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(any(target_os = "windows", test))]
