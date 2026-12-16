@@ -5,6 +5,15 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-16
+
+### Added
+- **In-place Desktop Auto-Updater:** Check for, download, verify (Minisign Ed25519), and install updates directly from **Settings → General → Updates** or the **System Tray → Check for Updates…** menu — no manual uninstall/reinstall required, while preserving all settings, Keychain secrets, Local OCR, and Local Whisper models.
+- **CLI Self-Updater (`gliderun update`):** Run `gliderun update` (or `gliderun update --check`) to verify SHA-256 checksums against `SHA256SUMS.txt` and update `gliderun-cli` in-place across Windows, macOS, and Linux.
+
+### Fixed
+- **Windows Codex App binary discovery:** Automatically discovers versioned `codex.exe` installations under `%LOCALAPPDATA%\OpenAI\Codex\bin\` at runtime (while honoring explicit **Binary path** settings first), so Codex works out of the box without launcher workarounds and stays working across Codex updates.
+
 ## [0.1.2] - 2026-12-16
 
 ### Added
