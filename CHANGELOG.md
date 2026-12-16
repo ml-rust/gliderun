@@ -5,6 +5,19 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-16
+
+### Added
+- **Built-in Local Offline Whisper (1-click install):** Gliderun Desktop now bundles pure-Rust local Whisper transcription with a 1-click installer in **Setup** and **Settings → Voice** (and `gliderun whisper install` in the CLI) — no external Whisper server required.
+- **Guided First-Run Setup:** Opens automatically on first launch with a live 4-step checklist (Permissions, AI Provider, Local OCR, and Local Whisper) showing what is already ready in green and what is left to configure. Re-open anytime from the **Setup** tab or **General → Quick setup**.
+- **Custom Voice, TTS, and Model Overrides:** Configure any OpenAI-compatible TTS/STT endpoint (OpenAI, Kokoro, local servers, etc.), custom local Whisper model directory, any BCP-47 speech language, and per-provider / live model overrides directly in Settings.
+
+### Fixed
+- **Prevented typing into Gliderun's own command bar:** Gliderun now yields focus back to your target app before observing or running actions (and guards against sending keystrokes to its own window).
+- **Improved Preview & Codex planning:** Natural-language typing instructions with a target app now route cleanly to your AI provider instead of typing the prompt text literally, and Codex CLI now receives screen captures directly.
+- **Native Windows Codex detection & zero console flashes:** Automatically discovers Codex CLI and sign-in on Windows without needing `CODEX_HOME`, resolves `.exe`/`.cmd`/`.bat` shims, and eliminates blank console windows flashing during connection tests, system checks, and app launches.
+- **Cleaner Settings inputs & Windows reliability:** Replaced default inset field borders with crisp unified inputs across light and dark themes, fixed Windows OCR re-install file replacement, and improved offline Whisper error guidance.
+
 ## [0.1.0] - 2026-12-16
 
 First public release of **Gliderun** — a fast, open-source voice and text desktop agent for macOS, Windows, and Linux.
