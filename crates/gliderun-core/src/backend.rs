@@ -179,7 +179,7 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
                 name.to_string(),
             )));
         }
-        return Ok(None);
+        Ok(None)
     }
 
     #[cfg(target_os = "linux")]
