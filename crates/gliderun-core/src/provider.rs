@@ -215,6 +215,8 @@ pub struct ProviderStatus {
     pub id: String,
     pub aliases: Vec<String>,
     pub default_model: String,
+    #[serde(default)]
+    pub kind: String,
     pub available: bool,
     pub source: String,
 }
@@ -354,6 +356,47 @@ impl PlannerRegistry {
         self.planners.iter().map(|p| p.status()).collect()
     }
 
+    /// Returns status entries for all registered planners, asynchronously probing
+    /// local OpenAI-compatible endpoints via HTTP `/models` to verify readiness.
+    pub async fn probe_statuses(&self) -> Vec<ProviderStatus> {
+        let mut statuses = self.statuses();
+        let mut probe_targets: Vec<(usize, String)> = Vec::new();
+        for (idx, status) in statuses.iter().enumerate() {
+            if status.kind == "local"
+                && let Some(planner) = self.planners.iter().find(|p| p.id() == status.id)
+                && let Some((endpoint, _)) = planner.models_endpoint()
+            {
+                probe_targets.push((idx, endpoint));
+            }
+        }
+
+        let results =
+            futures_util::future::join_all(probe_targets.iter().map(|(idx, endpoint)| {
+                let idx = *idx;
+                let endpoint = endpoint.clone();
+                async move {
+                    let ok = probe_local_openai_endpoint(&endpoint).await;
+                    (idx, endpoint, ok)
+                }
+            }))
+            .await;
+
+        for (idx, endpoint, ok) in results {
+            if let Some(status) = statuses.get_mut(idx) {
+                if ok {
+                    status.available = true;
+                    status.source = format!("local server ready ({endpoint})");
+                } else {
+                    status.available = false;
+                    status.source =
+                        format!("not running at {endpoint} — start server or click Configure");
+                }
+            }
+        }
+
+        statuses
+    }
+
     /// Convenience helper to resolve and execute a plan in one call.
     pub async fn plan(&self, spec: &ProviderSpec, ctx: &PlanContext) -> GlideResult<Vec<Action>> {
         let (planner, model) = self.resolve(spec)?;
@@ -389,6 +432,7 @@ impl Planner for DemoPlanner {
             id: self.id().into(),
             aliases: vec!["fake".into()],
             default_model: self.default_model().into(),
+            kind: "demo".into(),
             available: true,
             source: "built-in (no key required)".into(),
         }
@@ -518,25 +562,26 @@ impl Planner for OpenAiCompatiblePlanner {
     }
 
     fn status(&self) -> ProviderStatus {
-        let (available, source) = match &self.api_key_env {
-            Some(env_name) => (env_present(env_name), self.source_hint.clone()),
-            None => {
-                let reachable = is_local_endpoint_reachable(&self.endpoint_url);
-                let src = if reachable {
-                    format!("local endpoint ({})", self.endpoint_url)
-                } else {
-                    format!(
-                        "not running at {} — start server or configure endpoint",
-                        self.endpoint_url
-                    )
-                };
-                (reachable, src)
-            }
+        let (kind, available, source) = match &self.api_key_env {
+            Some(env_name) => (
+                "cloud".to_string(),
+                env_present(env_name),
+                self.source_hint.clone(),
+            ),
+            None => (
+                "local".to_string(),
+                false,
+                format!(
+                    "local endpoint ({}) — configure or start server",
+                    self.endpoint_url
+                ),
+            ),
         };
         ProviderStatus {
             id: self.id.clone(),
             aliases: self.aliases.iter().map(|s| (*s).to_string()).collect(),
             default_model: self.default_model.clone(),
+            kind,
             available,
             source,
         }
@@ -778,6 +823,7 @@ impl Planner for GeminiPlanner {
             id: self.id.clone(),
             aliases: self.aliases.iter().map(|s| (*s).to_string()).collect(),
             default_model: self.default_model.clone(),
+            kind: "cloud".into(),
             available,
             source,
         }
@@ -1113,6 +1159,7 @@ impl Planner for AnthropicPlanner {
             id: self.id.clone(),
             aliases: self.aliases.iter().map(|s| (*s).to_string()).collect(),
             default_model: self.default_model.clone(),
+            kind: "cloud".into(),
             available: env_present(&self.api_key_env),
             source: self.api_key_env.clone(),
         }
@@ -1194,6 +1241,7 @@ pub fn build_anthropic_payload(model: &str, ctx: &PlanContext) -> serde_json::Va
 pub struct CodexPlanner {
     binary: String,
     default_model: String,
+    codex_home: Option<String>,
 }
 
 impl CodexPlanner {
@@ -1202,6 +1250,7 @@ impl CodexPlanner {
         Self {
             binary: "codex".to_string(),
             default_model: "default".to_string(),
+            codex_home: None,
         }
     }
 
@@ -1210,7 +1259,33 @@ impl CodexPlanner {
         Self {
             binary: binary.into(),
             default_model: "default".to_string(),
+            codex_home: None,
         }
+    }
+
+    /// Sets an explicit `CODEX_HOME` directory override.
+    #[must_use]
+    pub fn with_codex_home(mut self, home: Option<String>) -> Self {
+        self.codex_home = home.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        self
+    }
+
+    /// Sets the default model name for Codex CLI invocations.
+    #[must_use]
+    pub fn with_default_model(mut self, model: impl Into<String>) -> Self {
+        let model = model.into();
+        let trimmed = model.trim();
+        if !trimmed.is_empty() {
+            self.default_model = trimmed.to_string();
+        }
+        self
     }
 }
 
@@ -1236,19 +1311,25 @@ impl Planner for CodexPlanner {
     fn status(&self) -> ProviderStatus {
         let resolved = resolve_codex_binary(&self.binary);
         let binary_found = resolved.is_some();
-        let auth_file = codex_auth_path().is_some();
+        let auth_file = codex_auth_path_with_override(self.codex_home.as_deref());
         let api_key = crate::config::resolve_secret("OPENAI_API_KEY").is_some();
-        let auth_present = auth_file || api_key;
+        let auth_present = auth_file.is_some() || api_key;
         let available = binary_found && auth_present;
-        let source = match (resolved, auth_present) {
-            (Some(path), true) => format!("official Codex CLI ({})", path.display()),
-            (None, _) => "codex CLI not found (install @openai/codex or set CODEX_BIN)".into(),
-            (Some(_), false) => "codex CLI found — run `codex login` to sign in".into(),
+        let source = match (resolved, auth_file.is_some(), api_key) {
+            (Some(path), true, _) => format!("official Codex CLI ({})", path.display()),
+            (Some(path), false, true) => {
+                format!("official Codex CLI ({}, OPENAI_API_KEY)", path.display())
+            }
+            (None, _, _) => "codex CLI not found — click Configure to set binary path".into(),
+            (Some(_), false, false) => {
+                "codex CLI found — run `codex login` or click Configure to set CODEX_HOME".into()
+            }
         };
         ProviderStatus {
             id: self.id().into(),
             aliases: vec![],
             default_model: self.default_model.clone(),
+            kind: "cli".into(),
             available,
             source,
         }
@@ -1260,6 +1341,7 @@ impl Planner for CodexPlanner {
         ctx: &'a PlanContext,
     ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
         let binary = self.binary.clone();
+        let codex_home = self.codex_home.clone();
         let model = model.to_string();
         let combined_prompt = format!("{PLANNER_SYSTEM_PROMPT}\n\n{}", ctx.render_user_text());
         let screen_b64 = ctx.observation.screen_base64.clone();
@@ -1299,6 +1381,22 @@ impl Planner for CodexPlanner {
                 cmd.arg("--model").arg(&model);
             }
 
+            if let Some(dir) = codex_home
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    codex_auth_path_with_override(None)
+                        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                })
+            {
+                cmd.env("CODEX_HOME", dir);
+            }
+            if let Some(key) = crate::config::resolve_secret("OPENAI_API_KEY") {
+                cmd.env("OPENAI_API_KEY", key);
+            }
+
             struct TempFileGuard(Option<PathBuf>);
             impl Drop for TempFileGuard {
                 fn drop(&mut self) {
@@ -1332,9 +1430,40 @@ impl Planner for CodexPlanner {
                 _temp_img_guard.0 = Some(path);
             }
 
-            cmd.arg(&combined_prompt);
+            cmd.arg("-")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
 
-            let output_res = cmd.output().await;
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(err) => {
+                    if let Some(path) = _temp_img_guard.0.take() {
+                        let _ = tokio::fs::remove_file(path).await;
+                    }
+                    return Err(GlideError::Provider(format!(
+                        "failed to invoke `{binary} exec`: {err}"
+                    )));
+                }
+            };
+
+            if let Some(mut stdin) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt as _;
+                if let Err(err) = stdin.write_all(combined_prompt.as_bytes()).await
+                    && err.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    let _ = child.kill().await;
+                    if let Some(path) = _temp_img_guard.0.take() {
+                        let _ = tokio::fs::remove_file(path).await;
+                    }
+                    return Err(GlideError::Provider(format!(
+                        "failed to write prompt to `{binary} exec` stdin: {err}"
+                    )));
+                }
+                drop(stdin);
+            }
+
+            let output_res = child.wait_with_output().await;
             if let Some(path) = _temp_img_guard.0.take() {
                 let _ = tokio::fs::remove_file(path).await;
             }
@@ -1527,49 +1656,69 @@ fn read_env(key: &str) -> GlideResult<String> {
         .ok_or_else(|| GlideError::Provider(format!("{key} is not set")))
 }
 
-fn is_local_endpoint_reachable(endpoint: &str) -> bool {
-    let (default_port, rest) = if let Some(r) = endpoint.strip_prefix("http://") {
-        (80u16, r)
-    } else if let Some(r) = endpoint.strip_prefix("https://") {
-        (443u16, r)
-    } else {
-        return true;
-    };
-
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let (host, port) = if let Some(bracket_rest) = authority.strip_prefix('[') {
-        if let Some((h, after)) = bracket_rest.split_once(']') {
-            let p = after
-                .strip_prefix(':')
-                .and_then(|s| s.parse::<u16>().ok())
-                .unwrap_or(default_port);
-            (h, p)
-        } else {
-            return false;
+/// Normalizes an OpenAI-compatible or Anthropic-style endpoint URL into a base URL
+/// suitable for appending `/models` (strips trailing `/chat/completions`, `/responses`,
+/// or `/messages` case-insensitively).
+pub fn normalize_models_base_url(endpoint: &str) -> String {
+    let mut trimmed = endpoint.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in ["/chat/completions", "/responses", "/messages"] {
+        if lower.ends_with(suffix) {
+            let new_len = trimmed.len().saturating_sub(suffix.len());
+            trimmed = trimmed.get(..new_len).unwrap_or(trimmed);
+            break;
         }
-    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-        let p = p_str.parse::<u16>().unwrap_or(default_port);
-        (h, p)
-    } else {
-        (authority, default_port)
-    };
-
-    let is_loopback =
-        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
-    if !is_loopback {
-        return true;
     }
+    trimmed.trim_end_matches('/').to_string()
+}
 
-    let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) else {
+/// Probes an OpenAI-compatible local endpoint via HTTP `GET .../models` (with Ollama
+/// `/api/tags` fallback when the endpoint contains `:11434`) using a 400 ms timeout.
+pub async fn probe_local_openai_endpoint(endpoint: &str) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent("gliderun/0.1")
+        .timeout(Duration::from_millis(400))
+        .connect_timeout(Duration::from_millis(400))
+        .build()
+    else {
         return false;
     };
-    let timeout = std::time::Duration::from_millis(120);
-    for addr in addrs {
-        if std::net::TcpStream::connect_timeout(&addr, timeout).is_ok() {
-            return true;
-        }
+
+    let models_url = format!("{}/models", normalize_models_base_url(endpoint));
+    if probe_models_json(&client, &models_url, false).await {
+        return true;
     }
+
+    if endpoint.contains(":11434") {
+        return probe_models_json(&client, "http://127.0.0.1:11434/api/tags", true).await;
+    }
+
     false
+}
+
+async fn probe_models_json(client: &reqwest::Client, url: &str, ollama_tags_only: bool) -> bool {
+    let Ok(resp) = client.get(url).send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    if ollama_tags_only {
+        json.get("models")
+            .and_then(serde_json::Value::as_array)
+            .is_some()
+    } else {
+        json.get("data")
+            .and_then(serde_json::Value::as_array)
+            .is_some()
+            || json
+                .get("models")
+                .and_then(serde_json::Value::as_array)
+                .is_some()
+    }
 }
 
 /// Fetches available model IDs from an OpenAI-compatible `/models` endpoint (with Ollama `/models` fallback).
@@ -1577,7 +1726,7 @@ pub async fn fetch_openai_models(
     endpoint: &str,
     api_key: Option<&str>,
 ) -> GlideResult<Vec<String>> {
-    let url = format!("{}/models", endpoint.trim_end_matches('/'));
+    let url = format!("{}/models", normalize_models_base_url(endpoint));
     let client = http_client()?;
     let mut req = client.get(&url).timeout(std::time::Duration::from_secs(5));
     if let Some(key) = api_key.filter(|k| !k.is_empty()) {
@@ -1653,15 +1802,34 @@ fn codex_auth_candidates(
     out
 }
 
-fn codex_auth_path() -> Option<PathBuf> {
-    codex_auth_candidates(
+fn is_valid_codex_auth_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 1024 * 1024 {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    matches!(
+        serde_json::from_str::<serde_json::Value>(&raw),
+        Ok(serde_json::Value::Object(map)) if !map.is_empty()
+    )
+}
+
+fn codex_auth_path_with_override(override_dir: Option<&str>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = override_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(PathBuf::from(dir).join("auth.json"));
+    }
+    candidates.extend(codex_auth_candidates(
         std::env::var_os("CODEX_HOME"),
         std::env::var_os("USERPROFILE"),
         std::env::var_os("HOME"),
         std::env::var_os("APPDATA"),
-    )
-    .into_iter()
-    .find(|p| p.is_file())
+    ));
+    candidates.into_iter().find(|p| is_valid_codex_auth_file(p))
 }
 
 fn resolve_codex_binary(binary: &str) -> Option<PathBuf> {
@@ -1784,6 +1952,7 @@ mod tests {
                 id: "custom-echo".into(),
                 aliases: vec![],
                 default_model: "v1".into(),
+                kind: "local".into(),
                 available: true,
                 source: "test".into(),
             }
@@ -2024,8 +2193,61 @@ mod tests {
         assert!(codex_auth_candidates(None, None, None, None).is_empty());
     }
 
+    #[tokio::test]
+    async fn probe_local_openai_endpoint_returns_false_for_closed_port() {
+        assert!(!probe_local_openai_endpoint("http://127.0.0.1:1/v1").await);
+    }
+
     #[test]
-    fn is_local_endpoint_reachable_returns_false_for_closed_port() {
-        assert!(!is_local_endpoint_reachable("http://127.0.0.1:1/v1"));
+    fn normalize_models_base_url_strips_chat_completions_and_responses() {
+        assert_eq!(
+            normalize_models_base_url("https://api.groq.com/openai/v1/chat/completions"),
+            "https://api.groq.com/openai/v1"
+        );
+        assert_eq!(
+            normalize_models_base_url("https://api.openai.com/v1/CHAT/COMPLETIONS/"),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_models_base_url("https://api.openai.com/v1/responses"),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_models_base_url("https://api.anthropic.com/v1/messages/"),
+            "https://api.anthropic.com/v1"
+        );
+        assert_eq!(
+            normalize_models_base_url("http://127.0.0.1:11434/v1/"),
+            "http://127.0.0.1:11434/v1"
+        );
+    }
+
+    #[test]
+    fn is_valid_codex_auth_file_rejects_empty_and_accepts_json_object() {
+        let dir =
+            std::env::temp_dir().join(format!("gliderun-codex-auth-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let missing = dir.join("missing.json");
+        assert!(!is_valid_codex_auth_file(&missing));
+
+        let empty_file = dir.join("empty.json");
+        std::fs::write(&empty_file, "").expect("write empty");
+        assert!(!is_valid_codex_auth_file(&empty_file));
+
+        let empty_obj = dir.join("empty_obj.json");
+        std::fs::write(&empty_obj, "{}").expect("write empty obj");
+        assert!(!is_valid_codex_auth_file(&empty_obj));
+
+        let not_obj = dir.join("array.json");
+        std::fs::write(&not_obj, "[1, 2]").expect("write array");
+        assert!(!is_valid_codex_auth_file(&not_obj));
+
+        let valid = dir.join("auth.json");
+        std::fs::write(&valid, r#"{"OPENAI_API_KEY":"sk-test"}"#).expect("write valid");
+        assert!(is_valid_codex_auth_file(&valid));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1357,6 +1357,7 @@ mod tests {
                 default_model: "mock".into(),
                 available: true,
                 source: "test".into(),
+                kind: "local".into(),
             }
         }
 
@@ -1520,6 +1521,7 @@ mod tests {
                 default_model: "mock".into(),
                 available: true,
                 source: "test".into(),
+                kind: "local".into(),
             }
         }
 
@@ -1872,6 +1874,7 @@ mod tests {
                 default_model: "test".into(),
                 available: true,
                 source: "test".into(),
+                kind: "local".into(),
             }
         }
 

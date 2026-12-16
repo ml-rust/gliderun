@@ -34,7 +34,9 @@ pub use config::{
     default_credentials_path, load_credentials_map, load_providers_config, sample_providers_toml,
     save_credential, save_providers_config,
 };
-pub use doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
+pub use doctor::{
+    CheckStatus, DoctorCheck, DoctorReport, run_doctor, run_doctor_async_with_registry,
+};
 pub use error::{GlideError, GlideResult};
 pub use instant::parse_instant;
 pub use live::{
@@ -46,7 +48,8 @@ pub use ocr_install::{install_ocr_dir, install_tiny_ocr_models};
 pub use provider::{
     AnthropicPlanner, CodexPlanner, DemoPlanner, GeminiPlanner, Observation,
     OpenAiCompatiblePlanner, PlanContext, Planner, PlannerRegistry, ProviderSpec, ProviderStatus,
-    ThinkingLevel, detect_providers, fetch_openai_models, parse_action_plan,
+    ThinkingLevel, detect_providers, fetch_openai_models, normalize_models_base_url,
+    parse_action_plan, probe_local_openai_endpoint,
 };
 pub use router::{
     AddressingMode, IntentKind, RouteDecision, RouteTier, classify_intent,

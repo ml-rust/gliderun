@@ -130,6 +130,7 @@ impl LiveRegistry {
                 default_model: p.default_model().to_string(),
                 available: p.is_available(),
                 source: "builtin-live".to_string(),
+                kind: "cloud".to_string(),
             })
             .collect()
     }

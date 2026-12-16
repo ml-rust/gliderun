@@ -1,8 +1,8 @@
 //! Host readiness and permission diagnostics.
 
 use crate::backend::{BackendKind, DesktopBackend};
-use crate::provider::{ProviderStatus, detect_providers};
-use crate::voice::{VoiceStatus, detect_voice_engines};
+use crate::provider::{PlannerRegistry, ProviderStatus, detect_providers};
+use crate::voice::{VoiceRegistry, VoiceStatus, detect_voice_engines};
 use serde::{Deserialize, Serialize};
 
 /// Status of an individual doctor check.
@@ -36,6 +36,24 @@ pub struct DoctorReport {
 
 /// Runs non-mutating host checks for display session, backend resolution, providers, and voice.
 pub fn run_doctor() -> DoctorReport {
+    build_doctor_report(detect_providers(), detect_voice_engines())
+}
+
+/// Runs non-mutating host checks asynchronously, probing local OpenAI-compatible
+/// endpoints via [`PlannerRegistry::probe_statuses`] instead of raw TCP checks.
+pub async fn run_doctor_async_with_registry(
+    registry: &PlannerRegistry,
+    voice: &VoiceRegistry,
+) -> DoctorReport {
+    let providers = registry.probe_statuses().await;
+    let voice_engines = voice.statuses();
+    build_doctor_report(providers, voice_engines)
+}
+
+fn build_doctor_report(
+    providers: Vec<ProviderStatus>,
+    voice_engines: Vec<VoiceStatus>,
+) -> DoctorReport {
     let host_os = std::env::consts::OS.to_string();
     let mut checks = Vec::new();
 
@@ -248,7 +266,6 @@ pub fn run_doctor() -> DoctorReport {
         });
     }
 
-    let providers = detect_providers();
     let ready_count = providers.iter().filter(|p| p.available).count();
     checks.push(DoctorCheck {
         name: "providers".into(),
@@ -260,7 +277,6 @@ pub fn run_doctor() -> DoctorReport {
         settings_uri: None,
     });
 
-    let voice_engines = detect_voice_engines();
     let voice_ready = voice_engines.iter().filter(|v| v.available).count();
     checks.push(DoctorCheck {
         name: "voice engines".into(),

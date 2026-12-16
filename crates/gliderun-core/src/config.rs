@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{GlideError, GlideResult};
 use crate::provider::{
-    AnthropicPlanner, GeminiPlanner, OpenAiCompatiblePlanner, Planner, PlannerRegistry,
-    ThinkingLevel,
+    AnthropicPlanner, CodexPlanner, GeminiPlanner, OpenAiCompatiblePlanner, Planner,
+    PlannerRegistry, ThinkingLevel,
 };
 
 /// Wire API format supported by custom provider entries.
@@ -25,15 +25,18 @@ pub enum ProviderApi {
     OpenaiCompatible,
     Gemini,
     Anthropic,
+    #[serde(rename = "codex")]
+    Codex,
 }
 
 /// One custom or overridden provider entry in `providers.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomProviderEntry {
-    /// Wire protocol (`openai_compatible`, `gemini`, or `anthropic`).
+    /// Wire protocol (`openai_compatible`, `gemini`, `anthropic`, or `codex`).
     #[serde(default)]
     pub api: ProviderApi,
-    /// Full endpoint URL (or base URL for `gemini`).
+    /// Full endpoint URL (or base URL for `gemini`; unused for `codex`).
+    #[serde(default)]
     pub endpoint_url: String,
     /// Default model ID when the caller omits `:model`.
     pub default_model: String,
@@ -43,6 +46,41 @@ pub struct CustomProviderEntry {
     /// Optional per-provider thinking level (`off|minimal|low|medium|high|default`).
     #[serde(default)]
     pub thinking: Option<ThinkingLevel>,
+    /// Optional custom CLI binary path (used by `api = "codex"`).
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    /// Optional `CODEX_HOME` directory override (used by `api = "codex"`).
+    #[serde(default)]
+    pub codex_home: Option<String>,
+}
+
+impl CustomProviderEntry {
+    /// Validates a single custom provider entry against Gliderun's safe-auth rules.
+    pub fn validate(&self, id: &str) -> GlideResult<()> {
+        if self.api != ProviderApi::Codex {
+            let url = self.endpoint_url.trim();
+            let has_http_scheme = url
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+                || url
+                    .get(..8)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+            if url.is_empty() || !has_http_scheme {
+                return Err(GlideError::InvalidInput(format!(
+                    "provider `{id}` requires a non-empty http:// or https:// endpoint_url"
+                )));
+            }
+        }
+        if self.default_model.trim().is_empty() {
+            return Err(GlideError::InvalidInput(format!(
+                "provider `{id}` requires a non-empty default_model"
+            )));
+        }
+        if let Some(env_name) = &self.api_key_env {
+            validate_env_var_name(id, env_name)?;
+        }
+        Ok(())
+    }
 }
 
 /// Top-level `providers.toml` schema.
@@ -103,19 +141,7 @@ impl ProvidersConfig {
                     "provider id in providers.toml cannot be empty".into(),
                 ));
             }
-            if entry.endpoint_url.trim().is_empty() {
-                return Err(GlideError::InvalidInput(format!(
-                    "provider `{id}` requires a non-empty endpoint_url"
-                )));
-            }
-            if entry.default_model.trim().is_empty() {
-                return Err(GlideError::InvalidInput(format!(
-                    "provider `{id}` requires a non-empty default_model"
-                )));
-            }
-            if let Some(env_name) = &entry.api_key_env {
-                validate_env_var_name(id, env_name)?;
-            }
+            entry.validate(id)?;
         }
         Ok(())
     }
@@ -189,6 +215,21 @@ fn build_planner_from_entry(
             entry.default_model.trim(),
             entry.api_key_env.clone(),
         ))),
+        ProviderApi::Codex => {
+            let binary = entry
+                .binary_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("codex");
+            let mut planner =
+                CodexPlanner::with_binary(binary).with_codex_home(entry.codex_home.clone());
+            let model = entry.default_model.trim();
+            if !model.is_empty() {
+                planner = planner.with_default_model(model);
+            }
+            Ok(Arc::new(planner))
+        }
     }
 }
 
@@ -626,6 +667,8 @@ api_key_env = "sk-live-secret-12345"
                 default_model: "llama-4-scout".into(),
                 api_key_env: Some("GROQ_API_KEY".into()),
                 thinking: None,
+                binary_path: None,
+                codex_home: None,
             },
         );
 
@@ -661,5 +704,34 @@ enabled = true
         let serialized = toml::to_string(&cfg).expect("serialize");
         let reparsed = ProvidersConfig::from_toml(&serialized).expect("reparse");
         assert_eq!(reparsed.voice_providers, cfg.voice_providers);
+    }
+
+    #[test]
+    fn codex_provider_config_toml_round_trip() {
+        let raw = r#"
+[providers.codex]
+api = "codex"
+default_model = "gpt-5-codex"
+binary_path = "/usr/local/bin/codex"
+codex_home = "/tmp/custom-codex-home"
+"#;
+        let cfg = ProvidersConfig::from_toml(raw).expect("parse codex config");
+        let entry = cfg.providers.get("codex").expect("codex entry");
+        assert_eq!(entry.api, ProviderApi::Codex);
+        assert!(entry.endpoint_url.is_empty());
+        assert_eq!(entry.default_model, "gpt-5-codex");
+        assert_eq!(entry.binary_path.as_deref(), Some("/usr/local/bin/codex"));
+        assert_eq!(entry.codex_home.as_deref(), Some("/tmp/custom-codex-home"));
+
+        let mut reg = PlannerRegistry::with_defaults();
+        cfg.apply_to(&mut reg).expect("apply codex config");
+
+        let (planner, model) = reg
+            .resolve(&ProviderSpec::parse("codex").expect("spec"))
+            .expect("resolve codex");
+        assert_eq!(planner.id(), "codex");
+        assert_eq!(model, "gpt-5-codex");
+        assert!(planner.models_endpoint().is_none());
+        assert_eq!(planner.status().kind, "cli");
     }
 }
