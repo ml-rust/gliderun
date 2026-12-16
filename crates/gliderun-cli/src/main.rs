@@ -1,5 +1,7 @@
 //! `gliderun` CLI binary.
 
+mod update;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use gliderun_core::{
     BackendKind, CheckStatus, ConfirmDecision, ConfirmHandler, ConfirmRequest, DesktopBackend,
@@ -59,6 +61,16 @@ enum Commands {
     Whisper {
         #[command(subcommand)]
         action: WhisperAction,
+    },
+    /// Check for or install a self-update from GitHub Releases
+    Update {
+        /// Only check if a newer release is available without installing
+        #[arg(long)]
+        check: bool,
+
+        /// Install a specific release version (e.g. 0.1.3 or v0.1.3)
+        #[arg(long)]
+        version: Option<String>,
     },
     /// Run a zero-API-key dry-run demo on the offline backend
     Demo {
@@ -214,6 +226,7 @@ impl From<BackendArg> for BackendKind {
 
 #[tokio::main]
 async fn main() {
+    update::cleanup_old_exe();
     if let Err(err) = run_cli().await {
         eprintln!("error: {err}");
         std::process::exit(1);
@@ -388,6 +401,9 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         },
+        Commands::Update { check, version } => {
+            update::run_update(check, version.as_deref()).await?;
+        }
         Commands::Demo { prompt } => {
             let runner = GlideRunner::new(
                 DesktopBackend::Demo,

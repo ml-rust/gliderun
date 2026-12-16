@@ -20,7 +20,9 @@ plugin-voice-whisper = ["gliderun-core/plugin-voice-whisper"]
 [dependencies]
 clap = { workspace = true }
 gliderun-core = { workspace = true }
+reqwest = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
 tokio = { workspace = true }
 
 [lints]
