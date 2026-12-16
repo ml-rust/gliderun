@@ -1832,17 +1832,52 @@ fn codex_auth_path_with_override(override_dir: Option<&str>) -> Option<PathBuf> 
     candidates.into_iter().find(|p| is_valid_codex_auth_file(p))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn find_codex_in_tree(root: &std::path::Path, max_depth: usize) -> Option<PathBuf> {
+    fn walk(dir: &std::path::Path, depth: usize, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    let lower = name.to_ascii_lowercase();
+                    if matches!(lower.as_str(), "codex.exe" | "codex.cmd" | "codex.bat") {
+                        out.push(path);
+                    }
+                }
+            } else if depth > 0 && path.is_dir() {
+                walk(&path, depth - 1, out);
+            }
+        }
+    }
+
+    if !root.is_dir() {
+        return None;
+    }
+    let mut matches = Vec::new();
+    walk(root, max_depth, &mut matches);
+    matches.sort_by(|a, b| {
+        let ma = std::fs::metadata(a).and_then(|m| m.modified()).ok();
+        let mb = std::fs::metadata(b).and_then(|m| m.modified()).ok();
+        mb.cmp(&ma).then_with(|| b.cmp(a))
+    });
+    matches.into_iter().next()
+}
+
 fn resolve_codex_binary(binary: &str) -> Option<PathBuf> {
+    let trimmed = binary.trim();
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        let p = PathBuf::from(trimmed);
+        return p.is_file().then_some(p);
+    }
+
     if let Some(env_bin) = std::env::var_os("CODEX_BIN").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(env_bin);
         if p.is_file() {
             return Some(p);
         }
-    }
-
-    if binary.contains('/') || binary.contains('\\') {
-        let p = PathBuf::from(binary);
-        return p.is_file().then_some(p);
     }
 
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -1883,6 +1918,15 @@ fn resolve_codex_binary(binary: &str) -> Option<PathBuf> {
         }
         if let Some(localappdata) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
             let local = PathBuf::from(localappdata);
+            // OpenAI's Windows Codex app installs versioned binaries under
+            // %LOCALAPPDATA%\OpenAI\Codex\bin\ — resolve dynamically at runtime
+            // so Codex updates changing the version folder keep working.
+            if let Some(found) =
+                find_codex_in_tree(&local.join("OpenAI").join("Codex").join("bin"), 3)
+                    .or_else(|| find_codex_in_tree(&local.join("OpenAI").join("Codex"), 3))
+            {
+                return Some(found);
+            }
             dirs.push(local.join("pnpm"));
             dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
             dirs.push(local.join("Programs").join("codex"));
@@ -2220,6 +2264,25 @@ mod tests {
             normalize_models_base_url("http://127.0.0.1:11434/v1/"),
             "http://127.0.0.1:11434/v1"
         );
+    }
+
+    #[test]
+    fn find_codex_in_tree_discovers_versioned_windows_codex_exe() {
+        let root =
+            std::env::temp_dir().join(format!("gliderun-codex-tree-test-{}", std::process::id()));
+        let v1 = root.join("bin").join("0.1.0");
+        let v2 = root.join("bin").join("0.2.0");
+        std::fs::create_dir_all(&v1).expect("v1 dir");
+        std::fs::create_dir_all(&v2).expect("v2 dir");
+        let exe1 = v1.join("codex.exe");
+        let exe2 = v2.join("codex.exe");
+        std::fs::write(&exe1, b"v1").expect("write v1");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&exe2, b"v2").expect("write v2");
+
+        let found = find_codex_in_tree(&root.join("bin"), 3);
+        assert_eq!(found, Some(exe2));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
