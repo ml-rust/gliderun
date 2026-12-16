@@ -29,7 +29,7 @@ pub use action::{Action, ActionKind};
 pub use axp_cu::{BoxFuture, InputInjector, ScreenCapture, capture_jpeg, open_target};
 pub use backend::{BackendKind, DesktopBackend};
 pub use config::{
-    CustomProviderEntry, ProviderApi, ProvidersConfig, default_config_path,
+    CustomProviderEntry, CustomVoiceConfig, ProviderApi, ProvidersConfig, default_config_path,
     default_credentials_path, load_credentials_map, load_providers_config, sample_providers_toml,
     save_credential, save_providers_config,
 };
@@ -59,6 +59,7 @@ pub use safety::{RiskLevel, SafetyDecision, evaluate_action};
 #[cfg(feature = "plugin-voice")]
 pub use voice::{AxpVoicePluginProvider, register_axp_voice_plugin};
 pub use voice::{
-    GeminiVoiceProvider, SpeakOptions, TranscribeRequest, TranscribeResult, VoiceProvider,
-    VoiceRegistry, VoiceStatus, WhisperHttpVoiceProvider, detect_voice_engines,
+    GeminiVoiceProvider, OpenAiCompatibleVoiceProvider, SpeakOptions, TranscribeRequest,
+    TranscribeResult, VoiceProvider, VoiceRegistry, VoiceStatus, WhisperHttpVoiceProvider,
+    detect_voice_engines,
 };

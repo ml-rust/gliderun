@@ -60,6 +60,30 @@ pub struct ProvidersConfig {
     /// Named custom or overridden provider entries (`[providers.<id>]`).
     #[serde(default)]
     pub providers: BTreeMap<String, CustomProviderEntry>,
+    /// Custom OpenAI-compatible voice (TTS/STT) providers (`[[voice_providers]]`).
+    #[serde(default)]
+    pub voice_providers: Vec<CustomVoiceConfig>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Custom OpenAI-compatible voice (TTS/STT) provider entry in `providers.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomVoiceConfig {
+    pub id: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub tts_model: String,
+    #[serde(default)]
+    pub stt_model: String,
+    #[serde(default)]
+    pub default_voice: String,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 impl ProvidersConfig {
@@ -613,5 +637,29 @@ api_key_env = "sk-live-secret-12345"
         assert!(reloaded.providers.contains_key("groq"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_voice_config_toml_round_trip() {
+        let raw = r#"
+[[voice_providers]]
+id = "kokoro-local"
+endpoint = "http://127.0.0.1:8880/v1"
+tts_model = "kokoro"
+stt_model = "whisper-1"
+default_voice = "af_bella"
+enabled = true
+"#;
+        let cfg = ProvidersConfig::from_toml(raw).expect("parse voice_providers");
+        assert_eq!(cfg.voice_providers.len(), 1);
+        assert_eq!(cfg.voice_providers[0].id, "kokoro-local");
+        assert_eq!(cfg.voice_providers[0].endpoint, "http://127.0.0.1:8880/v1");
+        assert_eq!(cfg.voice_providers[0].tts_model, "kokoro");
+        assert_eq!(cfg.voice_providers[0].default_voice, "af_bella");
+        assert!(cfg.voice_providers[0].enabled);
+
+        let serialized = toml::to_string(&cfg).expect("serialize");
+        let reparsed = ProvidersConfig::from_toml(&serialized).expect("reparse");
+        assert_eq!(reparsed.voice_providers, cfg.voice_providers);
     }
 }

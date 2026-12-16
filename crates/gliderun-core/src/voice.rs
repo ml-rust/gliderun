@@ -35,6 +35,8 @@ pub struct VoiceStatus {
     pub id: String,
     pub available: bool,
     pub detail: String,
+    #[serde(default)]
+    pub supports_tts: bool,
 }
 
 /// Optional parameters for text-to-speech synthesis.
@@ -52,6 +54,11 @@ pub trait VoiceProvider: Send + Sync {
 
     /// Reports availability and configuration details.
     fn status(&self) -> VoiceStatus;
+
+    /// Whether this provider supports text-to-speech (`speak` / `speak_with_options`).
+    fn supports_tts(&self) -> bool {
+        false
+    }
 
     /// Transcribes an audio file into text.
     fn transcribe<'a>(
@@ -127,13 +134,46 @@ impl VoiceRegistry {
         Self::default()
     }
 
-    /// Creates a registry populated with built-in voice adapters.
+    /// Creates a registry populated with built-in voice adapters and any custom
+    /// OpenAI-compatible voice providers configured in `providers.toml`.
     pub fn with_defaults() -> Self {
+        let cfg = crate::config::load_providers_config(None).ok().flatten();
+        Self::with_defaults_and_config(cfg.as_ref())
+    }
+
+    /// Creates a registry populated with built-in voice adapters plus `cfg.voice_providers`.
+    pub fn with_defaults_and_config(cfg: Option<&crate::config::ProvidersConfig>) -> Self {
         let mut reg = Self::new();
         #[cfg(feature = "plugin-voice")]
         reg.register(Arc::new(AxpVoicePluginProvider::new()));
         reg.register(Arc::new(WhisperHttpVoiceProvider::loopback()));
         reg.register(Arc::new(GeminiVoiceProvider::new()));
+        if let Some(cfg) = cfg {
+            for vp in &cfg.voice_providers {
+                if vp.enabled && !vp.id.trim().is_empty() && !vp.endpoint.trim().is_empty() {
+                    reg.register(Arc::new(OpenAiCompatibleVoiceProvider::new(
+                        vp.id.clone(),
+                        vp.endpoint.clone(),
+                        if vp.tts_model.is_empty() {
+                            "tts-1".to_string()
+                        } else {
+                            vp.tts_model.clone()
+                        },
+                        if vp.stt_model.is_empty() {
+                            "whisper-1".to_string()
+                        } else {
+                            vp.stt_model.clone()
+                        },
+                        if vp.default_voice.is_empty() {
+                            "alloy".to_string()
+                        } else {
+                            vp.default_voice.clone()
+                        },
+                        vp.api_key_env.clone(),
+                    )));
+                }
+            }
+        }
         reg
     }
 
@@ -190,10 +230,20 @@ pub struct GeminiVoiceProvider {
 impl GeminiVoiceProvider {
     /// Creates a Gemini voice adapter (`gemini-3.5-flash-lite` STT + `gemini-3.8-flash-lite-tts` TTS).
     pub fn new() -> Self {
+        let env_or_default = |key: &str, default: &str| -> String {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| default.to_string())
+        };
         Self {
-            base_url: "https://generativelanguage.googleapis.com/v1beta/models".to_string(),
-            stt_model: "gemini-3.5-flash-lite".to_string(),
-            tts_model: "gemini-3.8-flash-lite-tts".to_string(),
+            base_url: env_or_default(
+                "GEMINI_VOICE_BASE_URL",
+                "https://generativelanguage.googleapis.com/v1beta/models",
+            ),
+            stt_model: env_or_default("GEMINI_STT_MODEL", "gemini-3.5-flash-lite"),
+            tts_model: env_or_default("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts"),
         }
     }
 
@@ -277,6 +327,10 @@ impl VoiceProvider for GeminiVoiceProvider {
         "gemini-voice"
     }
 
+    fn supports_tts(&self) -> bool {
+        true
+    }
+
     fn status(&self) -> VoiceStatus {
         let available = crate::config::secret_present("GEMINI_API_KEY")
             || crate::config::secret_present("GOOGLE_API_KEY");
@@ -287,6 +341,7 @@ impl VoiceProvider for GeminiVoiceProvider {
                 "Gemini API STT ({}) + TTS ({})",
                 self.stt_model, self.tts_model
             ),
+            supports_tts: true,
         }
     }
 
@@ -491,9 +546,20 @@ impl WhisperHttpVoiceProvider {
 
     fn is_loopback_url(url: &str) -> bool {
         let lower = url.to_ascii_lowercase();
-        lower.starts_with("http://127.0.0.1")
-            || lower.starts_with("http://[::1]")
-            || lower.starts_with("http://localhost")
+        let Some(rest) = lower.strip_prefix("http://") else {
+            return false;
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.starts_with('[') {
+            let host = authority
+                .find(']')
+                .map(|end| &authority[..=end])
+                .unwrap_or("");
+            return host == "[::1]"
+                && (authority.len() == host.len() || authority[host.len()..].starts_with(':'));
+        }
+        let host = authority.split(':').next().unwrap_or("");
+        matches!(host, "localhost" | "127.0.0.1")
     }
 }
 
@@ -512,6 +578,7 @@ impl VoiceProvider for WhisperHttpVoiceProvider {
             } else {
                 format!("refused non-loopback endpoint ({})", self.endpoint_url)
             },
+            supports_tts: false,
         }
     }
 
@@ -549,7 +616,9 @@ impl VoiceProvider for WhisperHttpVoiceProvider {
                 .body(bytes);
 
             let resp = request.send().await.map_err(|err| {
-                GlideError::Provider(format!("whisper-http request failed: {err}"))
+                GlideError::Provider(format!(
+                    "Local Whisper server at `{url}` is not reachable ({err}). Start your Whisper server or choose another transcription engine in Settings -> Voice."
+                ))
             })?;
 
             if !resp.status().is_success() {
@@ -615,6 +684,7 @@ impl VoiceProvider for AxpVoicePluginProvider {
             id: self.id().into(),
             available: true,
             detail: format!("axp-cu-plugin-voice {} (in-process voxr)", meta.version),
+            supports_tts: false,
         }
     }
 
@@ -675,6 +745,214 @@ pub fn register_axp_voice_plugin(registry: &mut axp_cu::PluginRegistry) -> axp_c
     registry.register(Arc::new(axp_cu_plugin_voice::VoicePlugin::new()))
 }
 
+/// Pluggable OpenAI-compatible TTS + STT voice provider (`/audio/speech` & `/audio/transcriptions`).
+pub struct OpenAiCompatibleVoiceProvider {
+    id: String,
+    endpoint: String,
+    tts_model: String,
+    stt_model: String,
+    default_voice: String,
+    api_key_env: Option<String>,
+}
+
+impl OpenAiCompatibleVoiceProvider {
+    pub fn new(
+        id: impl Into<String>,
+        endpoint: impl Into<String>,
+        tts_model: impl Into<String>,
+        stt_model: impl Into<String>,
+        default_voice: impl Into<String>,
+        api_key_env: Option<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            endpoint: endpoint.into().trim_end_matches('/').to_string(),
+            tts_model: tts_model.into(),
+            stt_model: stt_model.into(),
+            default_voice: default_voice.into(),
+            api_key_env,
+        }
+    }
+
+    fn resolve_api_key(&self) -> Option<String> {
+        self.api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(crate::config::resolve_secret)
+    }
+}
+
+impl VoiceProvider for OpenAiCompatibleVoiceProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn supports_tts(&self) -> bool {
+        true
+    }
+
+    fn status(&self) -> VoiceStatus {
+        let needs_key = self
+            .api_key_env
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let available = !needs_key || self.resolve_api_key().is_some();
+        let detail = if available {
+            format!("OpenAI-compatible voice ({})", self.endpoint)
+        } else {
+            format!("set {}", self.api_key_env.as_deref().unwrap_or("API key"))
+        };
+        VoiceStatus {
+            id: self.id.clone(),
+            available,
+            detail,
+            supports_tts: true,
+        }
+    }
+
+    fn transcribe<'a>(
+        &'a self,
+        req: &'a TranscribeRequest,
+    ) -> BoxFuture<'a, GlideResult<TranscribeResult>> {
+        let endpoint = self.endpoint.clone();
+        let model = self.stt_model.clone();
+        let api_key = self.resolve_api_key();
+        let audio_path = req.audio_path.clone();
+        let language = req.language.clone();
+        let id = self.id.clone();
+
+        Box::pin(async move {
+            let bytes = tokio::fs::read(&audio_path).await.map_err(|err| {
+                GlideError::InvalidInput(format!("failed to read audio file `{audio_path}`: {err}"))
+            })?;
+            let file_name = std::path::Path::new(&audio_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("audio.wav")
+                .to_string();
+
+            static BOUNDARY_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let seq = BOUNDARY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let boundary = format!("----gliderun-boundary-{}-{seq}", std::process::id());
+            let mut body: Vec<u8> = Vec::with_capacity(bytes.len() + 512);
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
+                )
+                .as_bytes(),
+            );
+            if let Some(lang) = language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                body.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang}\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&bytes);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+            let url = format!("{endpoint}/audio/transcriptions");
+            let client = crate::provider::http_client()?;
+            let mut builder = client
+                .post(&url)
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(body);
+            if let Some(key) = api_key {
+                builder = builder.bearer_auth(key);
+            }
+
+            let resp = builder.send().await.map_err(|err| {
+                GlideError::Provider(format!("{id} transcription request failed: {err}"))
+            })?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(GlideError::Provider(format!(
+                    "{id} transcription returned HTTP {status}: {body}"
+                )));
+            }
+            let raw: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|err| GlideError::Provider(format!("invalid JSON from {id}: {err}")))?;
+            let text = raw
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            Ok(TranscribeResult {
+                engine: id,
+                text,
+                raw,
+            })
+        })
+    }
+
+    fn speak_with_options<'a>(
+        &'a self,
+        text: &'a str,
+        opts: &'a SpeakOptions,
+    ) -> BoxFuture<'a, GlideResult<Vec<u8>>> {
+        let endpoint = self.endpoint.clone();
+        let model = self.tts_model.clone();
+        let voice = opts
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.default_voice)
+            .to_string();
+        let speed = opts.speed.unwrap_or(1.0);
+        let api_key = self.resolve_api_key();
+        let text = text.to_string();
+        let id = self.id.clone();
+
+        Box::pin(async move {
+            let url = format!("{endpoint}/audio/speech");
+            let client = crate::provider::http_client()?;
+            let payload = serde_json::json!({
+                "model": model,
+                "input": text,
+                "voice": voice,
+                "response_format": "wav",
+                "speed": speed,
+            });
+            let mut builder = client.post(&url).json(&payload);
+            if let Some(key) = api_key {
+                builder = builder.bearer_auth(key);
+            }
+            let resp = builder
+                .send()
+                .await
+                .map_err(|err| GlideError::Provider(format!("{id} TTS request failed: {err}")))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(GlideError::Provider(format!(
+                    "{id} TTS returned HTTP {status}: {body}"
+                )));
+            }
+            let bytes = resp.bytes().await.map_err(|err| {
+                GlideError::Provider(format!("failed to read {id} TTS audio bytes: {err}"))
+            })?;
+            Ok(bytes.to_vec())
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,6 +969,7 @@ mod tests {
                 id: "mock-voice".into(),
                 available: true,
                 detail: "test mock".into(),
+                supports_tts: false,
             }
         }
 
@@ -751,5 +1030,56 @@ mod tests {
         // Passing already-wrapped WAV must return identical bytes, not 44+52.
         let again = ensure_wav_bytes(&wrapped, 24_000);
         assert_eq!(again, wrapped);
+    }
+
+    #[test]
+    fn voice_status_supports_tts_defaults_and_gemini_flag() {
+        let gemini = GeminiVoiceProvider::new();
+        assert!(gemini.supports_tts());
+        assert!(gemini.status().supports_tts);
+
+        let whisper = WhisperHttpVoiceProvider::loopback();
+        assert!(!whisper.supports_tts());
+        assert!(!whisper.status().supports_tts);
+
+        let custom = OpenAiCompatibleVoiceProvider::new(
+            "kokoro",
+            "http://127.0.0.1:8880/v1",
+            "kokoro",
+            "whisper-1",
+            "af_bella",
+            None,
+        );
+        assert!(custom.supports_tts());
+        assert!(custom.status().supports_tts);
+        assert!(custom.status().available);
+    }
+
+    #[test]
+    fn is_loopback_url_rejects_spoofed_hosts() {
+        assert!(WhisperHttpVoiceProvider::is_loopback_url(
+            "http://localhost:8080/inference"
+        ));
+        assert!(WhisperHttpVoiceProvider::is_loopback_url(
+            "http://127.0.0.1:8080/inference"
+        ));
+        assert!(WhisperHttpVoiceProvider::is_loopback_url(
+            "http://[::1]:8080/inference"
+        ));
+        assert!(WhisperHttpVoiceProvider::is_loopback_url(
+            "http://localhost"
+        ));
+        assert!(!WhisperHttpVoiceProvider::is_loopback_url(
+            "http://localhost.attacker.tld/inference"
+        ));
+        assert!(!WhisperHttpVoiceProvider::is_loopback_url(
+            "http://127.0.0.1.attacker.tld/inference"
+        ));
+        assert!(!WhisperHttpVoiceProvider::is_loopback_url(
+            "http://[::1]evil/inference"
+        ));
+        assert!(!WhisperHttpVoiceProvider::is_loopback_url(
+            "https://localhost:8080/inference"
+        ));
     }
 }
