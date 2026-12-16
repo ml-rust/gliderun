@@ -90,7 +90,7 @@
       <div class="group provider-form">
         <label><b>TTS voice</b><input id="tts-voice" type="text" placeholder="Charon, Fenrir, Kore, Puck..."></label>
         <label><b>TTS style</b><input id="tts-style" type="text" placeholder="warm, calm, concise"></label>
-        <label><b>TTS speed</b><input id="tts-speed" type="number" min="0.5" max="2.0" step="0.05" value="1.0" style="width: 55%; height: auto; padding: 7px 10px; border-radius: 8px; cursor: text;"></label>
+        <label><b>TTS speed</b><input id="tts-speed" type="number" min="0.5" max="2.0" step="0.05" value="1.0"></label>
       </div>
       <h2><label for="addressing-mode">Voice addressing</label></h2>
       <select id="addressing-mode">
@@ -111,7 +111,7 @@
         <label><b>Local Whisper model directory</b><input id="voice-model-dir" type="text" placeholder="Optional — path to local Whisper GGML/ONNX dir"></label>
       </div>
       <h2><label for="voice-language">Speech language</label></h2>
-      <input id="voice-language" list="voice-language-list" placeholder="Automatic (or any BCP-47 code, e.g. en, ms, ja)">
+      <input id="voice-language" type="text" list="voice-language-list" placeholder="Automatic (or any BCP-47 code, e.g. en, ms, ja)">
       <datalist id="voice-language-list">
         <option value="en">English</option>
         <option value="es">Spanish</option>

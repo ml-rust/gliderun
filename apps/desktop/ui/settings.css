@@ -19,7 +19,7 @@ h1 { margin: 0; font-size: 25px; letter-spacing: -.7px; }
 h2 { font-size: 14px; margin: 25px 0 10px; }
 p { color: var(--muted); margin: 6px 0 20px; font-size: 13px; }
 .group, select, kbd { border: 1px solid var(--line); border-radius: 13px; background: var(--surface); }
-.group, select { margin-bottom: 14px; }
+.group, select, #voice-language { margin-bottom: 14px; }
 .group:empty { display: none; }
 .group > * { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 14px; width: 100%; text-align: left; }
 .group > :first-child { border-radius: 12px 12px 0 0; }
@@ -32,10 +32,30 @@ small, .modes span { color: var(--muted); overflow-wrap: anywhere; }
 small { font-size: 12px; }
 em { font: 600 12px system-ui; color: var(--good); white-space: nowrap; }
 em.warn { color: var(--warn); }
-select { width: 100%; padding: 10px; border-radius: 9px; }
+select, input[type=text], input[type=url], input[type=password], input[type=number] {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--base);
+  color: var(--ink);
+  padding: 8px 11px;
+  min-height: 36px;
+  transition: border-color .15s ease, box-shadow .15s ease, background-color .15s ease;
+}
+select { width: 100%; padding: 8px 11px; background: var(--surface); cursor: pointer; }
+#voice-language { width: 100%; display: block; background: var(--surface); }
+select:hover, input[type=text]:hover, input[type=url]:hover, input[type=password]:hover, input[type=number]:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+}
+select:focus, input[type=text]:focus, input[type=url]:focus, input[type=password]:focus, input[type=number]:focus {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+input::placeholder { color: var(--muted); opacity: .72; }
 kbd { padding: 3px 8px; background: var(--base); border-radius: 6px; white-space: nowrap; }
-label, input { cursor: pointer; }
-input { width: 17px; height: 17px; flex: none; }
+label { cursor: pointer; }
+input[type=checkbox], input[type=radio] { width: 17px; height: 17px; flex: none; cursor: pointer; }
 .modes label { justify-content: start; padding-block: 18px; }
 .modes label:has(:checked) { background: var(--tint); }
 #refresh { background: var(--primary); color: white; font-weight: 600; border-radius: 9px; padding: 9px 14px; }
@@ -61,11 +81,12 @@ input { width: 17px; height: 17px; flex: none; }
 .provider-row { display: flex; align-items: center; gap: 10px; }
 .provider-row select { flex: 1; margin-bottom: 0; }
 
-.provider-row button, .open-settings-btn, #save-provider {
-  background: var(--primary); color: white; font-weight: 600; border-radius: 9px; padding: 8px 12px; white-space: nowrap;
+.provider-row button, .open-settings-btn, #save-provider, #save-voice-provider {
+  background: var(--primary); color: white; font-weight: 600; border-radius: 9px; padding: 8px 14px; white-space: nowrap;
 }
-.provider-form input[type=text], .provider-form input[type=url], .provider-form input[type=password], .provider-form select {
-  width: 55%; height: auto; padding: 7px 10px; border-radius: 8px; cursor: text;
+.provider-form input[type=text], .provider-form input[type=url], .provider-form input[type=password], .provider-form input[type=number], .provider-form select {
+  width: 56%; height: auto; cursor: text;
 }
+.provider-form select { cursor: pointer; }
 .form-actions { display: flex; align-items: center; gap: 12px; }
-#test-status, #save-status { font-size: 12px; opacity: 0.85; }
+#test-status, #save-status, #vcfg-save-status { font-size: 12px; color: var(--muted); }
