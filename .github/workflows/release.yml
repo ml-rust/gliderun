@@ -48,7 +48,7 @@ jobs:
           - os: ubuntu-latest
             artifact: gliderun-cli-linux-x86_64
             ext: ""
-          - os: macos-latest
+          - os: blacksmith-6vcpu-macos-latest
             artifact: gliderun-cli-macos-aarch64
             ext: ""
           - os: windows-latest
@@ -82,7 +82,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, blacksmith-6vcpu-macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
