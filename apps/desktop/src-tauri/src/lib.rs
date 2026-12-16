@@ -8,9 +8,10 @@ use gliderun_core::{
     Action, BackendKind, ConfirmDecision, ConfirmHandler, ConfirmRequest, CustomProviderEntry,
     CustomVoiceConfig, DesktopBackend, DoctorReport, ExecutionMode, GlideResult, GlideRunner,
     PlannerRegistry, ProviderApi, ProviderSpec, ProviderStatus, ProvidersConfig, RunEvent,
-    RunOutcome, SpeakOptions, TranscribeRequest, VoiceRegistry, VoiceStatus, default_config_path,
-    detect_providers, detect_voice_engines, fetch_openai_models, install_whisper_tiny,
-    load_providers_config, run_doctor, save_credential, save_providers_config,
+    RunOutcome, SpeakOptions, ThinkingLevel, TranscribeRequest, VoiceRegistry, VoiceStatus,
+    default_config_path, detect_voice_engines, fetch_openai_models, install_whisper_tiny,
+    load_providers_config, run_doctor_async_with_registry, save_credential,
+    save_providers_config,
 };
 use serde::Serialize;
 use tauri::menu::MenuBuilder;
@@ -102,6 +103,13 @@ impl WarmRegistries {
             .read()
             .map(|g| Arc::clone(&*g))
             .unwrap_or_else(|e| Arc::clone(&*e.into_inner()))
+    }
+
+    fn reload_planners(&self) -> Result<(), String> {
+        let reloaded = PlannerRegistry::load_default().map_err(|err| err.to_string())?;
+        let mut guard = self.planners.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Arc::new(reloaded);
+        Ok(())
     }
 
     fn reload_voice(&self) {
@@ -204,13 +212,16 @@ fn hide_overlay(app: &tauri::AppHandle) {
 }
 
 #[tauri::command]
-fn doctor() -> DoctorReport {
-    run_doctor()
+async fn doctor(warm: State<'_, WarmRegistries>) -> Result<DoctorReport, String> {
+    let planners = warm.planners_snapshot();
+    let voice = warm.voice_snapshot();
+    Ok(run_doctor_async_with_registry(&planners, &voice).await)
 }
 
 #[tauri::command]
-fn providers() -> Vec<ProviderStatus> {
-    detect_providers()
+async fn providers(warm: State<'_, WarmRegistries>) -> Result<Vec<ProviderStatus>, String> {
+    let planners = warm.planners_snapshot();
+    Ok(planners.probe_statuses().await)
 }
 
 #[tauri::command]
@@ -728,15 +739,162 @@ fn get_providers_config() -> Result<ProvidersConfig, String> {
         .map_err(|err| err.to_string())
 }
 
+fn builtin_default_api_key_env(id: &str) -> Option<&'static str> {
+    match id.to_ascii_lowercase().as_str() {
+        "openai" | "codex" => Some("OPENAI_API_KEY"),
+        "openrouter" => Some("OPENROUTER_API_KEY"),
+        "gemini" => Some("GEMINI_API_KEY"),
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        _ => None,
+    }
+}
+
+fn parse_provider_api(raw: &str) -> Result<ProviderApi, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "codex" => Ok(ProviderApi::Codex),
+        "openai_compatible" => Ok(ProviderApi::OpenaiCompatible),
+        "gemini" => Ok(ProviderApi::Gemini),
+        "anthropic" => Ok(ProviderApi::Anthropic),
+        _ => Err(format!("unsupported provider api: {raw}")),
+    }
+}
+
+fn parse_thinking_level(
+    raw: Option<String>,
+    existing: Option<ThinkingLevel>,
+) -> Result<Option<ThinkingLevel>, String> {
+    match raw {
+        None => Ok(existing),
+        Some(value) => {
+            let trimmed = value.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                match trimmed.as_str() {
+                    "off" => Ok(Some(ThinkingLevel::Off)),
+                    "minimal" => Ok(Some(ThinkingLevel::Minimal)),
+                    "low" => Ok(Some(ThinkingLevel::Low)),
+                    "medium" => Ok(Some(ThinkingLevel::Medium)),
+                    "high" => Ok(Some(ThinkingLevel::High)),
+                    "default" => Ok(Some(ThinkingLevel::Default)),
+                    _ => Err(format!("invalid thinking level: {value}")),
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn get_provider_config(id: String) -> Result<serde_json::Value, String> {
+    let trimmed_id = id.trim();
+    if trimmed_id.is_empty() {
+        return Err("provider id must not be empty".into());
+    }
+    let cfg = load_providers_config(None)
+        .map_err(|err| err.to_string())?
+        .unwrap_or_default();
+    let entry = cfg.providers.get(trimmed_id).cloned();
+    let disabled = cfg
+        .disabled_providers
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(trimmed_id));
+    let key_env = entry
+        .as_ref()
+        .and_then(|e| e.api_key_env.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| builtin_default_api_key_env(trimmed_id));
+    let has_saved_key = key_env.is_some_and(gliderun_core::config::secret_present)
+        || (entry.is_none()
+            && trimmed_id.eq_ignore_ascii_case("gemini")
+            && gliderun_core::config::secret_present("GOOGLE_API_KEY"));
+    Ok(serde_json::json!({
+        "entry": entry,
+        "disabled": disabled,
+        "has_saved_key": has_saved_key,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn save_provider_config(
     warm: State<'_, WarmRegistries>,
     id: String,
-    api: ProviderApi,
-    endpoint_url: String,
-    default_model: String,
+    api: String,
+    endpoint_url: Option<String>,
+    default_model: Option<String>,
     api_key_env: Option<String>,
-) -> Result<(), String> {
+    api_key: Option<String>,
+    clear_key: Option<bool>,
+    binary_path: Option<String>,
+    codex_home: Option<String>,
+    thinking: Option<String>,
+) -> Result<String, String> {
+    let trimmed_id = id.trim().to_string();
+    if trimmed_id.is_empty() {
+        return Err("provider id must not be empty".into());
+    }
+    let parsed_api = parse_provider_api(&api)?;
+    let mut cfg = load_providers_config(None)
+        .map_err(|err| err.to_string())?
+        .unwrap_or_default();
+    let existing = cfg.providers.get(&trimmed_id).cloned();
+
+    let clean_opt = |opt: Option<String>| {
+        opt.and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        })
+    };
+
+    let api_key_env = clean_opt(api_key_env);
+    let binary_path = clean_opt(binary_path);
+    let codex_home = clean_opt(codex_home);
+    let parsed_thinking = parse_thinking_level(thinking, existing.as_ref().and_then(|e| e.thinking))?;
+
+    let resolved_endpoint = endpoint_url.unwrap_or_default().trim().to_string();
+    let mut resolved_model = default_model.unwrap_or_default().trim().to_string();
+    if resolved_model.is_empty() && parsed_api == ProviderApi::Codex {
+        resolved_model = existing
+            .as_ref()
+            .map(|e| e.default_model.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_string());
+    }
+
+    let entry = CustomProviderEntry {
+        api: parsed_api,
+        endpoint_url: resolved_endpoint,
+        default_model: resolved_model,
+        api_key_env: api_key_env.clone(),
+        thinking: parsed_thinking,
+        binary_path,
+        codex_home,
+    };
+
+    cfg.disabled_providers
+        .retain(|d| !d.eq_ignore_ascii_case(&trimmed_id));
+    cfg.providers.insert(trimmed_id.clone(), entry);
+    cfg.validate().map_err(|err| err.to_string())?;
+
+    if clear_key == Some(true) {
+        if let Some(env_name) = api_key_env.as_deref() {
+            save_credential(env_name, "", None).map_err(|err| err.to_string())?;
+        }
+    } else if let Some(secret) = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let env_name = api_key_env
+            .as_deref()
+            .ok_or_else(|| "API Key Env Var is required to store a secret.".to_string())?;
+        save_credential(env_name, secret, None).map_err(|err| err.to_string())?;
+    }
+
+    save_providers_config(&cfg, None).map_err(|err| err.to_string())?;
+    warm.reload_planners()?;
+    Ok(trimmed_id)
+}
+
+#[tauri::command]
+fn delete_provider_config(warm: State<'_, WarmRegistries>, id: String) -> Result<String, String> {
     let trimmed_id = id.trim().to_string();
     if trimmed_id.is_empty() {
         return Err("provider id must not be empty".into());
@@ -744,28 +902,35 @@ fn save_provider_config(
     let mut cfg = load_providers_config(None)
         .map_err(|err| err.to_string())?
         .unwrap_or_default();
-    let api_key_env = api_key_env.and_then(|s| {
-        let t = s.trim().to_string();
-        if t.is_empty() { None } else { Some(t) }
-    });
-    cfg.providers.insert(
-        trimmed_id,
-        CustomProviderEntry {
-            api,
-            endpoint_url: endpoint_url.trim().to_string(),
-            default_model: default_model.trim().to_string(),
-            api_key_env,
-            thinking: None,
-        },
-    );
+    cfg.providers.remove(&trimmed_id);
+    cfg.disabled_providers
+        .retain(|d| !d.eq_ignore_ascii_case(&trimmed_id));
     save_providers_config(&cfg, None).map_err(|err| err.to_string())?;
-    let reloaded = PlannerRegistry::load_default().map_err(|err| err.to_string())?;
-    let mut guard = warm
-        .planners
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
-    *guard = Arc::new(reloaded);
-    Ok(())
+    warm.reload_planners()?;
+    Ok(trimmed_id)
+}
+
+#[tauri::command]
+fn set_provider_disabled(
+    warm: State<'_, WarmRegistries>,
+    id: String,
+    disabled: bool,
+) -> Result<String, String> {
+    let trimmed_id = id.trim().to_string();
+    if trimmed_id.is_empty() {
+        return Err("provider id must not be empty".into());
+    }
+    let mut cfg = load_providers_config(None)
+        .map_err(|err| err.to_string())?
+        .unwrap_or_default();
+    cfg.disabled_providers
+        .retain(|d| !d.eq_ignore_ascii_case(&trimmed_id));
+    if disabled {
+        cfg.disabled_providers.push(trimmed_id.clone());
+    }
+    save_providers_config(&cfg, None).map_err(|err| err.to_string())?;
+    warm.reload_planners()?;
+    Ok(trimmed_id)
 }
 
 #[tauri::command]
@@ -833,6 +998,7 @@ fn save_voice_provider(
 
 #[tauri::command]
 async fn list_provider_models(
+    warm: State<'_, WarmRegistries>,
     provider_id: String,
     endpoint: Option<String>,
     api_key_env: Option<String>,
@@ -842,6 +1008,10 @@ async fn list_provider_models(
         .map_err(|err| err.to_string())?
         .unwrap_or_default();
     let entry = cfg.providers.get(trimmed_id);
+    let planner_models = ProviderSpec::parse(trimmed_id)
+        .ok()
+        .and_then(|spec| warm.planners_snapshot().resolve(&spec).ok())
+        .and_then(|(planner, _)| planner.models_endpoint());
 
     let resolved_endpoint = endpoint
         .as_deref()
@@ -851,6 +1021,12 @@ async fn list_provider_models(
         .or_else(|| {
             entry
                 .map(|e| e.endpoint_url.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            planner_models
+                .as_ref()
+                .map(|(ep, _)| ep.trim().to_string())
                 .filter(|s| !s.is_empty())
         })
         .or_else(|| match trimmed_id {
@@ -873,6 +1049,12 @@ async fn list_provider_models(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
+        })
+        .or_else(|| {
+            planner_models
+                .and_then(|(_, env)| env)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
         })
         .or_else(|| match trimmed_id {
             "openai" => Some("OPENAI_API_KEY".to_string()),
@@ -1301,7 +1483,10 @@ pub fn run() {
             close_settings,
             resize_pill,
             get_providers_config,
+            get_provider_config,
             save_provider_config,
+            delete_provider_config,
+            set_provider_disabled,
             save_voice_provider,
             save_credential_cmd,
             test_provider,

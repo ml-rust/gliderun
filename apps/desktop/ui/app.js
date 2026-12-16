@@ -19,7 +19,48 @@ const onboardSettings = document.getElementById("onboard-settings");
 const onboardTry = document.getElementById("onboard-try");
 const onboardSkip = document.getElementById("onboard-skip");
 
-let activeProvider = localStorage.getItem("gliderun.provider") || "demo";
+function loadProviderState() {
+  let rawProvider = (localStorage.getItem("gliderun.provider") || "demo").trim();
+  let map = {};
+  try {
+    const parsed = JSON.parse(localStorage.getItem("gliderun.modelsByProvider") || "{}");
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "string" && v.trim()) map[k] = v.trim();
+      }
+    }
+  } catch {
+    map = {};
+  }
+
+  let migrated = false;
+  if (rawProvider.includes(":")) {
+    const idx = rawProvider.indexOf(":");
+    const pid = rawProvider.slice(0, idx).trim() || "demo";
+    const pmodel = rawProvider.slice(idx + 1).trim();
+    rawProvider = pid;
+    if (pmodel && !map[pid]) map[pid] = pmodel;
+    localStorage.setItem("gliderun.provider", rawProvider);
+    migrated = true;
+  }
+
+  const legacyOverride = (localStorage.getItem("gliderun.modelOverride") || "").trim();
+  if (legacyOverride) {
+    if (!map[rawProvider]) map[rawProvider] = legacyOverride;
+    localStorage.removeItem("gliderun.modelOverride");
+    migrated = true;
+  }
+
+  if (migrated || !localStorage.getItem("gliderun.modelsByProvider")) {
+    localStorage.setItem("gliderun.modelsByProvider", JSON.stringify(map));
+  }
+
+  return { providerId: rawProvider || "demo", modelsByProvider: map };
+}
+
+const initialProviderState = loadProviderState();
+let activeProvider = initialProviderState.providerId;
+let modelsByProvider = initialProviderState.modelsByProvider;
 let activeModel = localStorage.getItem("gliderun.model") || "scripted";
 let activeMode = localStorage.getItem("gliderun.mode") || "dry_run";
 let running = false;
@@ -41,11 +82,8 @@ let runMode;
 let runProvider;
 
 function effectiveProviderSpec() {
-  const override = (localStorage.getItem("gliderun.modelOverride") || "").trim();
-  if (override && !activeProvider.includes(":")) {
-    return `${activeProvider}:${override}`;
-  }
-  return activeProvider;
+  const model = (modelsByProvider[activeProvider] || "").trim();
+  return model ? `${activeProvider}:${model}` : activeProvider;
 }
 
 function updateSubtitle(extra = activity) {
@@ -54,7 +92,7 @@ function updateSubtitle(extra = activity) {
   modeBadge.textContent = MODE_LABELS[mode] || mode;
   modeBadge.dataset.mode = mode;
   providerLabel.textContent = running ? runProvider : activeProvider;
-  providerLabel.title = activeModel;
+  providerLabel.title = (modelsByProvider[activeProvider] || "").trim() || activeModel;
   statusText.textContent = extra || (speechActive ? "Speech detected" : "Ready");
   form.classList.toggle("speech", speechActive && !running);
   form.classList.toggle("busy", running);
@@ -643,7 +681,9 @@ window.addEventListener("keydown", (event) => {
 });
 
 window.addEventListener("storage", () => {
-  activeProvider = localStorage.getItem("gliderun.provider") || activeProvider;
+  const state = loadProviderState();
+  activeProvider = state.providerId || activeProvider;
+  modelsByProvider = state.modelsByProvider;
   activeModel = localStorage.getItem("gliderun.model") || activeModel;
   activeMode = localStorage.getItem("gliderun.mode") || activeMode;
   if (onboardingCard && localStorage.getItem("gliderun.onboarded") === "1") {

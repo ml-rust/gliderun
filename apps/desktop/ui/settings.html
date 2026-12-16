@@ -72,24 +72,10 @@
       <p id="model-fetch-status" class="hint-line"></p>
       <h2>Provider availability</h2>
       <div class="group" id="providers"></div>
-      <h2>Add / Edit Provider &amp; API Key</h2>
-      <form id="provider-form" class="group provider-form">
-        <label><b>Provider ID</b><input id="cfg-id" type="text" placeholder="groq" required></label>
-        <label><b>API</b><select id="cfg-api">
-          <option value="openai_compatible">openai_compatible</option>
-          <option value="anthropic">anthropic</option>
-          <option value="gemini">gemini</option>
-        </select></label>
-        <label><b>Endpoint URL</b><input id="cfg-endpoint" type="url" placeholder="https://api.groq.com/openai/v1/chat/completions" required></label>
-        <label><b>Default Model</b><input id="cfg-model" type="text" placeholder="meta-llama/llama-4-scout-17b-16e-instruct" required></label>
-        <label><b>API Key Env Var</b><input id="cfg-key-env" type="text" placeholder="GROQ_API_KEY"></label>
-        <label><b>API Key (stored 0600)</b><input id="api-key" type="password" autocomplete="off" placeholder="Optional — saved to credentials.env"></label>
-        <div class="form-actions">
-          <button type="submit" id="save-provider">Save Provider &amp; Key</button>
-          <span id="save-status"></span>
-        </div>
-      </form>
-      <p>Demo works offline. Secrets are stored in <code>0600</code> <code>credentials.env</code>, never in <code>providers.toml</code>.</p>
+      <div class="provider-list-actions">
+        <button type="button" id="add-provider-btn" class="secondary-btn">+ Add Custom Provider</button>
+      </div>
+      <p>Demo works offline. Secrets are stored in OS keyring or <code>0600</code> <code>credentials.env</code>, never in <code>providers.toml</code>.</p>
     </section>
     <section id="voice" hidden>
       <h1>Voice</h1>
@@ -191,6 +177,90 @@
       <p>Enter and Esc work when the command bar has focus.</p>
     </section>
   </main>
+  <dialog id="provider-modal" class="modal" aria-labelledby="modal-title">
+    <form id="provider-modal-form" method="dialog">
+      <div class="modal-header">
+        <h3 id="modal-title">Configure Provider</h3>
+        <button type="button" id="modal-close-btn" class="modal-close" aria-label="Close">&times;</button>
+      </div>
+      <p id="modal-status-banner" class="modal-banner"></p>
+      <div class="modal-body">
+        <label class="modal-field">
+          <b>Provider ID</b>
+          <input id="m-id" type="text" placeholder="groq" required>
+        </label>
+        <label id="m-api-row" class="modal-field">
+          <b>Kind / API</b>
+          <select id="m-api">
+            <option value="openai_compatible">openai_compatible</option>
+            <option value="gemini">gemini</option>
+            <option value="anthropic">anthropic</option>
+            <option value="codex">codex</option>
+          </select>
+        </label>
+        <div id="m-cli-fields" class="modal-section hidden">
+          <label class="modal-field">
+            <b>Binary path</b>
+            <input id="m-binary-path" type="text" placeholder="codex or C:\Users\...\codex.cmd">
+          </label>
+          <label class="modal-field">
+            <b>Auth / Home directory</b>
+            <input id="m-codex-home" type="text" placeholder="%USERPROFILE%\.codex or ~/.codex">
+          </label>
+        </div>
+        <div id="m-http-fields" class="modal-section">
+          <label class="modal-field">
+            <b>Endpoint URL</b>
+            <input id="m-endpoint" type="url" placeholder="http://127.0.0.1:11434/v1 or https://api.openai.com/v1/chat/completions">
+          </label>
+        </div>
+        <div id="m-auth-fields" class="modal-section">
+          <label class="modal-field">
+            <b>API Key Env Var</b>
+            <input id="m-key-env" type="text" placeholder="OPENAI_API_KEY">
+          </label>
+          <label class="modal-field">
+            <b>API Key</b>
+            <input id="m-api-key" type="password" autocomplete="off" placeholder="Optional — saved to keyring / credentials.env">
+          </label>
+          <label id="m-clear-key-row" class="modal-check hidden">
+            <input id="m-clear-key" type="checkbox">
+            <span>Clear saved key</span>
+          </label>
+        </div>
+        <div class="modal-field">
+          <label for="m-model"><b>Default Model</b></label>
+          <div class="modal-inline">
+            <input id="m-model" type="text" list="m-model-suggestions" placeholder="Default model ID">
+            <datalist id="m-model-suggestions"></datalist>
+            <button type="button" id="m-fetch-models" class="secondary-btn">Fetch</button>
+          </div>
+          <small id="m-fetch-status" class="modal-hint"></small>
+        </div>
+        <label class="modal-field">
+          <b>Thinking level</b>
+          <select id="m-thinking">
+            <option value="">Default</option>
+            <option value="off">Off</option>
+            <option value="minimal">Minimal</option>
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+          </select>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <span id="modal-test-result" class="modal-test-result"></span>
+        <div class="modal-actions">
+          <button type="button" id="m-test-btn" class="secondary-btn">Test</button>
+          <button type="button" id="m-delete-btn" class="danger-btn hidden">Delete</button>
+          <button type="button" id="m-disable-btn" class="secondary-btn">Disable</button>
+          <button type="button" id="m-cancel-btn" class="secondary-btn">Cancel</button>
+          <button type="submit" id="m-save-btn" class="primary-btn">Save</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
   <script src="settings.js"></script>
 </body>
 </html>

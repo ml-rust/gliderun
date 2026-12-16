@@ -100,10 +100,68 @@ if (ttsSpeed) {
   ttsSpeed.onchange = () => save("ttsSpeed", ttsSpeed.value);
 }
 
+function loadProviderState() {
+  let rawProvider = (localStorage.getItem("gliderun.provider") || "demo").trim();
+  let map = {};
+  try {
+    const parsed = JSON.parse(localStorage.getItem("gliderun.modelsByProvider") || "{}");
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "string" && v.trim()) map[k] = v.trim();
+      }
+    }
+  } catch {
+    map = {};
+  }
+
+  let migrated = false;
+  if (rawProvider.includes(":")) {
+    const idx = rawProvider.indexOf(":");
+    const pid = rawProvider.slice(0, idx).trim() || "demo";
+    const pmodel = rawProvider.slice(idx + 1).trim();
+    rawProvider = pid;
+    if (pmodel && !map[pid]) map[pid] = pmodel;
+    save("provider", rawProvider);
+    migrated = true;
+  }
+
+  const legacyOverride = (localStorage.getItem("gliderun.modelOverride") || "").trim();
+  if (legacyOverride) {
+    if (!map[rawProvider]) map[rawProvider] = legacyOverride;
+    localStorage.removeItem("gliderun.modelOverride");
+    migrated = true;
+  }
+
+  if (migrated || !localStorage.getItem("gliderun.modelsByProvider")) {
+    localStorage.setItem("gliderun.modelsByProvider", JSON.stringify(map));
+  }
+
+  return { providerId: rawProvider || "demo", modelsByProvider: map };
+}
+
+function saveModelsByProvider(map) {
+  localStorage.setItem("gliderun.modelsByProvider", JSON.stringify(map));
+}
+
+function syncModelOverrideInput() {
+  if (!modelOverride) return;
+  const { modelsByProvider } = loadProviderState();
+  const pid = provider.value || get("provider") || "";
+  modelOverride.value = (pid && modelsByProvider[pid]) || "";
+}
+
 const modelOverride = byId("model-override");
 if (modelOverride) {
-  modelOverride.value = get("modelOverride") || "";
-  modelOverride.oninput = () => save("modelOverride", modelOverride.value);
+  syncModelOverrideInput();
+  modelOverride.oninput = () => {
+    const pid = provider.value;
+    if (!pid) return;
+    const { modelsByProvider } = loadProviderState();
+    const val = modelOverride.value.trim();
+    if (val) modelsByProvider[pid] = val;
+    else delete modelsByProvider[pid];
+    saveModelsByProvider(modelsByProvider);
+  };
 }
 
 const voiceModelDir = byId("voice-model-dir");
@@ -156,9 +214,20 @@ function showProvider() {
   byId("current-provider").textContent = option?.value || "Unavailable";
   byId("model").textContent = option ? "Default model · " + option.dataset.model : "No providers available";
 }
+const providerDefaults = {
+  codex: { kind: "cli", api: "codex", endpoint: "", model: "default", keyEnv: "" },
+  ollama: { kind: "local", api: "openai_compatible", endpoint: "http://127.0.0.1:11434/v1/chat/completions", model: "qwen2.5vl", keyEnv: "" },
+  blazr: { kind: "local", api: "openai_compatible", endpoint: "http://127.0.0.1:8080/v1/chat/completions", model: "default", keyEnv: "" },
+  openai: { kind: "cloud", api: "openai_compatible", endpoint: "https://api.openai.com/v1/chat/completions", model: "gpt-5-mini", keyEnv: "OPENAI_API_KEY" },
+  openrouter: { kind: "cloud", api: "openai_compatible", endpoint: "https://openrouter.ai/api/v1/chat/completions", model: "openai/gpt-5-mini", keyEnv: "OPENROUTER_API_KEY" },
+  gemini: { kind: "cloud", api: "gemini", endpoint: "https://generativelanguage.googleapis.com/v1beta/models", model: "gemini-4-hydrogen", keyEnv: "GEMINI_API_KEY" },
+  anthropic: { kind: "cloud", api: "anthropic", endpoint: "https://api.anthropic.com/v1/messages", model: "claude-sonnet-4-5", keyEnv: "ANTHROPIC_API_KEY" },
+};
+
 provider.onchange = () => {
   save("model", provider.selectedOptions[0].dataset.model);
   save("provider", provider.value);
+  syncModelOverrideInput();
   showProvider();
 };
 engine.onchange = () => save("engine", engine.value);
@@ -168,13 +237,15 @@ async function load() {
   byId("report").textContent = "Checking this device…";
   try {
     if (!invoke) throw Error("Open Settings in the desktop app.");
-    const [report, voiceList, liveList] = await Promise.all([
+    const [report, voiceList, liveList, providersCfg] = await Promise.all([
       invoke("doctor"),
       invoke("voice_engines"),
       invoke("live_providers"),
+      invoke("get_providers_config").catch(() => null),
     ]);
     const { providers, checks } = report;
     const engines = Array.isArray(voiceList) ? voiceList : report.voice_engines;
+    const { providerId: savedProviderId } = loadProviderState();
     provider.replaceChildren();
     for (const item of providers) {
       const option = new Option(item.id, item.id);
@@ -182,37 +253,55 @@ async function load() {
       option.disabled = !item.available;
       provider.add(option);
     }
-    const choice = providers.find(p => p.id === (get("provider") || "demo") && p.available)
+    const choice = providers.find(p => p.id === savedProviderId && p.available)
       || providers.find(p => p.available);
     provider.value = choice?.id || "";
+    syncModelOverrideInput();
     showProvider();
-    const providerDefaults = {
-      ollama: { api: "openai_compatible", endpoint: "http://127.0.0.1:11434/v1/chat/completions", model: "llama3.2", keyEnv: "" },
-      blazr: { api: "openai_compatible", endpoint: "http://127.0.0.1:8080/v1/chat/completions", model: "default", keyEnv: "" },
-      openai: { api: "openai_compatible", endpoint: "https://api.openai.com/v1/chat/completions", model: "gpt-4o-mini", keyEnv: "OPENAI_API_KEY" },
-      openrouter: { api: "openai_compatible", endpoint: "https://openrouter.ai/api/v1/chat/completions", model: "openai/gpt-4o-mini", keyEnv: "OPENROUTER_API_KEY" },
-      gemini: { api: "gemini", endpoint: "https://generativelanguage.googleapis.com/v1beta/models", model: "gemini-2.5-flash", keyEnv: "GEMINI_API_KEY" },
-      anthropic: { api: "anthropic", endpoint: "https://api.anthropic.com/v1/messages", model: "claude-sonnet-4-5", keyEnv: "ANTHROPIC_API_KEY" },
-    };
-    byId("providers").replaceChildren(...providers.map(p => {
+
+    const displayProviders = providers.map(p => ({ ...p, disabled: false }));
+    const disabledIds = Array.isArray(providersCfg?.disabled_providers) ? providersCfg.disabled_providers : [];
+    for (const disabledId of disabledIds) {
+      if (displayProviders.some(p => p.id.toLowerCase() === disabledId.toLowerCase())) continue;
+      const customEntry = providersCfg?.providers?.[disabledId];
+      const defaults = providerDefaults[disabledId];
+      const api = customEntry?.api || defaults?.api || "openai_compatible";
+      displayProviders.push({
+        id: disabledId,
+        aliases: [],
+        default_model: customEntry?.default_model || defaults?.model || "default",
+        kind: api === "codex" ? "cli" : (defaults?.kind || "cloud"),
+        available: false,
+        disabled: true,
+        source: "Disabled in providers.toml",
+      });
+    }
+
+    byId("providers").replaceChildren(...displayProviders.map(p => {
       const detail = p.source ? `${p.source} · ${p.default_model}` : p.default_model;
-      const r = row(p.id, detail, p.available ? "Ready" : "Unavailable", p.available);
+      const badgeLabel = p.disabled ? "Disabled" : (p.available ? "Ready" : "Unavailable");
+      const r = row(p.id, detail, badgeLabel, p.available);
       r.classList.add("provider-item");
-      r.title = `Click to configure ${p.id}`;
-      r.onclick = () => {
-        const defaults = providerDefaults[p.id];
-        byId("cfg-id").value = p.id;
-        if (defaults) {
-          byId("cfg-api").value = defaults.api;
-          byId("cfg-endpoint").value = defaults.endpoint;
-          byId("cfg-model").value = p.default_model || defaults.model;
-          byId("cfg-key-env").value = defaults.keyEnv;
-        } else {
-          byId("cfg-model").value = p.default_model || "";
-        }
-        const form = byId("provider-form");
-        if (form) form.scrollIntoView({ behavior: "smooth", block: "center" });
-      };
+      const badge = r.querySelector("em");
+      const right = document.createElement("div");
+      right.className = "provider-row-right";
+      if (badge) {
+        badge.remove();
+        right.append(badge);
+      }
+      if (p.id !== "demo") {
+        const cfgBtn = document.createElement("button");
+        cfgBtn.type = "button";
+        cfgBtn.className = "configure-btn";
+        cfgBtn.textContent = "Configure";
+        cfgBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          openProviderModal(p);
+        };
+        right.append(cfgBtn);
+        r.onclick = () => openProviderModal(p);
+      }
+      r.append(right);
       return r;
     }));
     engine.replaceChildren(new Option("Automatic", ""));
@@ -447,9 +536,12 @@ async function load() {
 byId("test-provider").onclick = async () => {
   const status = byId("test-status");
   if (!invoke || !provider.value) return;
+  const { modelsByProvider } = loadProviderState();
+  const model = (modelOverride?.value || modelsByProvider[provider.value] || "").trim();
+  const spec = model ? `${provider.value}:${model}` : provider.value;
   status.textContent = "Testing…";
   try {
-    const ms = await invoke("test_provider", { provider: provider.value });
+    const ms = await invoke("test_provider", { provider: spec });
     status.textContent = `OK (${ms} ms)`;
   } catch (err) {
     status.textContent = String(err);
@@ -486,41 +578,312 @@ if (fetchModelsBtn) {
   };
 }
 
-byId("provider-form").onsubmit = async (ev) => {
-  ev.preventDefault();
-  const status = byId("save-status");
-  if (!invoke) return;
-  const id = byId("cfg-id").value.trim();
-  const api = byId("cfg-api").value;
-  const endpointUrl = byId("cfg-endpoint").value.trim();
-  const defaultModel = byId("cfg-model").value.trim();
-  const apiKeyEnv = byId("cfg-key-env").value.trim();
-  const secretInput = byId("api-key");
-  const secret = secretInput.value;
-  status.textContent = "Saving…";
-  try {
-    if (secret.trim() && !apiKeyEnv) {
-      throw new Error("API Key Env Var is required to store a secret.");
-    }
-    await invoke("save_provider_config", {
-      id,
-      api,
-      endpointUrl,
-      defaultModel,
-      apiKeyEnv: apiKeyEnv || null,
-    });
-    if (secret.trim()) {
-      await invoke("save_credential_cmd", { envName: apiKeyEnv, secret });
-    }
+const providerModal = byId("provider-modal");
+const providerModalForm = byId("provider-modal-form");
+const modalTitle = byId("modal-title");
+const modalStatusBanner = byId("modal-status-banner");
+const modalTestResult = byId("modal-test-result");
+const mId = byId("m-id");
+const mApiRow = byId("m-api-row");
+const mApi = byId("m-api");
+const mCliFields = byId("m-cli-fields");
+const mBinaryPath = byId("m-binary-path");
+const mCodexHome = byId("m-codex-home");
+const mHttpFields = byId("m-http-fields");
+const mEndpoint = byId("m-endpoint");
+const mAuthFields = byId("m-auth-fields");
+const mKeyEnv = byId("m-key-env");
+const mApiKey = byId("m-api-key");
+const mClearKeyRow = byId("m-clear-key-row");
+const mClearKey = byId("m-clear-key");
+const mModel = byId("m-model");
+const mModelSuggestions = byId("m-model-suggestions");
+const mFetchModels = byId("m-fetch-models");
+const mFetchStatus = byId("m-fetch-status");
+const mThinking = byId("m-thinking");
+const mTestBtn = byId("m-test-btn");
+const mDeleteBtn = byId("m-delete-btn");
+const mDisableBtn = byId("m-disable-btn");
+const mCancelBtn = byId("m-cancel-btn");
+const mSaveBtn = byId("m-save-btn");
+const modalCloseBtn = byId("modal-close-btn");
 
-    secretInput.value = "";
-    status.textContent = "Saved";
-    await load();
-  } catch (err) {
-    secretInput.value = "";
-    status.textContent = String(err);
-  }
+let modalState = {
+  isNew: false,
+  isBuiltin: false,
+  disabled: false,
+  kind: "cloud",
+  hasEntry: false,
 };
+
+function setModalTestResult(text, tone = "") {
+  if (!modalTestResult) return;
+  modalTestResult.textContent = text;
+  modalTestResult.className = tone ? `modal-test-result ${tone}` : "modal-test-result";
+}
+
+function updateModalFieldVisibility(kind, isNew) {
+  const api = mApi.value;
+  const effectiveKind = api === "codex" ? "cli" : (kind === "local" ? "local" : "cloud");
+  const isCli = effectiveKind === "cli";
+  mApiRow.classList.toggle("hidden", !isNew && effectiveKind !== "cloud");
+  mCliFields.classList.toggle("hidden", !isCli);
+  mHttpFields.classList.toggle("hidden", isCli);
+  mAuthFields.classList.toggle("hidden", isCli);
+  mFetchModels.classList.toggle("hidden", isCli);
+}
+
+async function openProviderModal(p) {
+  if (!providerModal || !invoke) return;
+  const isNew = !p;
+  const id = p ? p.id : "";
+  const defaults = p ? providerDefaults[p.id] : null;
+  const isBuiltin = Boolean(defaults);
+
+  let cfgData = { entry: null, disabled: false, has_saved_key: false };
+  if (!isNew) {
+    try {
+      cfgData = await invoke("get_provider_config", { id });
+    } catch {
+      cfgData = { entry: null, disabled: Boolean(p.disabled), has_saved_key: false };
+    }
+  }
+
+  const entry = cfgData.entry || null;
+  const api = entry?.api || defaults?.api || (p?.kind === "cli" ? "codex" : "openai_compatible");
+  const kind = api === "codex" ? "cli" : (p?.kind || defaults?.kind || "cloud");
+  const disabled = Boolean(cfgData.disabled ?? p?.disabled);
+  const hasSavedKey = Boolean(cfgData.has_saved_key);
+
+  modalState = {
+    isNew,
+    isBuiltin,
+    disabled,
+    kind,
+    hasEntry: Boolean(entry),
+  };
+
+  modalTitle.textContent = isNew ? "Add Custom Provider" : `Configure ${id}`;
+  if (isNew) {
+    modalStatusBanner.textContent = "";
+    modalStatusBanner.className = "modal-banner";
+  } else {
+    modalStatusBanner.textContent = disabled
+      ? "Disabled in providers.toml"
+      : (p.source || (p.available ? "Ready" : "Unavailable"));
+    modalStatusBanner.className = `modal-banner ${p.available ? "ok" : "warn"}`;
+  }
+
+  mId.value = id;
+  mId.readOnly = !isNew;
+  mApi.value = api;
+  mBinaryPath.value = entry?.binary_path || "";
+  mCodexHome.value = entry?.codex_home || "";
+  mEndpoint.value = entry?.endpoint_url || defaults?.endpoint || "";
+  mKeyEnv.value = entry?.api_key_env ?? defaults?.keyEnv ?? "";
+  mApiKey.value = "";
+  mApiKey.placeholder = hasSavedKey
+    ? "Saved ✓ (leave blank to keep)"
+    : "Optional — saved to keyring / credentials.env";
+  mClearKey.checked = false;
+  mClearKeyRow.classList.toggle("hidden", !hasSavedKey);
+  mModel.value = entry?.default_model || p?.default_model || defaults?.model || "";
+  mThinking.value = entry?.thinking && entry.thinking !== "default" ? entry.thinking : "";
+  if (mModelSuggestions) mModelSuggestions.replaceChildren();
+  if (mFetchStatus) mFetchStatus.textContent = "";
+  setModalTestResult("");
+
+  mDeleteBtn.classList.toggle("hidden", isNew || !entry);
+  mDeleteBtn.textContent = isBuiltin ? "Reset to Default" : "Delete";
+  mDisableBtn.classList.toggle("hidden", isNew);
+  mDisableBtn.textContent = disabled ? "Enable" : "Disable";
+
+  updateModalFieldVisibility(kind, isNew);
+  providerModal.showModal();
+}
+
+const addProviderBtn = byId("add-provider-btn");
+if (addProviderBtn) {
+  addProviderBtn.onclick = () => openProviderModal(null);
+}
+
+if (mApi) {
+  mApi.onchange = () => {
+    const nextKind = mApi.value === "codex" ? "cli" : modalState.kind;
+    updateModalFieldVisibility(nextKind, modalState.isNew);
+  };
+}
+
+if (mCancelBtn) mCancelBtn.onclick = () => providerModal?.close();
+if (modalCloseBtn) modalCloseBtn.onclick = () => providerModal?.close();
+if (mApiKey && mClearKey) {
+  mApiKey.oninput = () => {
+    if (mApiKey.value.trim()) mClearKey.checked = false;
+  };
+  mClearKey.onchange = () => {
+    if (mClearKey.checked) mApiKey.value = "";
+  };
+}
+
+async function saveModalConfig() {
+  const id = mId.value.trim();
+  if (!id) throw new Error("Provider ID is required.");
+  const api = mApi.value;
+  const endpointUrl = api === "codex" ? "" : mEndpoint.value.trim();
+  const defaultModel = mModel.value.trim() || (api === "codex" ? "default" : "");
+  if (api !== "codex" && !endpointUrl) {
+    throw new Error("Endpoint URL is required.");
+  }
+  if (!defaultModel) {
+    throw new Error("Default Model is required.");
+  }
+  const apiKeyEnv = mKeyEnv.value.trim();
+  const apiKey = mApiKey.value;
+  if (apiKey.trim() && !apiKeyEnv) {
+    throw new Error("API Key Env Var is required to store a secret.");
+  }
+
+  await invoke("save_provider_config", {
+    id,
+    api,
+    endpointUrl: endpointUrl || null,
+    defaultModel,
+    apiKeyEnv: apiKeyEnv || null,
+    apiKey: apiKey.trim() ? apiKey : null,
+    clearKey: Boolean(mClearKey.checked),
+    binaryPath: api === "codex" ? (mBinaryPath.value.trim() || null) : null,
+    codexHome: api === "codex" ? (mCodexHome.value.trim() || null) : null,
+    thinking: mThinking.value,
+  });
+
+  return { id, model: defaultModel };
+}
+
+function setModalBusy(busy) {
+  mSaveBtn.disabled = busy;
+  mTestBtn.disabled = busy;
+  mDeleteBtn.disabled = busy;
+  mDisableBtn.disabled = busy;
+}
+
+if (providerModalForm) {
+  providerModalForm.onsubmit = async (ev) => {
+    ev.preventDefault();
+    if (!invoke) return;
+    setModalBusy(true);
+    setModalTestResult("Saving…");
+    try {
+      await saveModalConfig();
+      mApiKey.value = "";
+      providerModal.close();
+      await load();
+    } catch (err) {
+      setModalTestResult(String(err), "err");
+    } finally {
+      setModalBusy(false);
+    }
+  };
+}
+
+if (mTestBtn) {
+  mTestBtn.onclick = async () => {
+    if (!invoke) return;
+    setModalBusy(true);
+    setModalTestResult("Saving and testing…");
+    let saved = false;
+    try {
+      const { id, model } = await saveModalConfig();
+      saved = true;
+      mApiKey.value = "";
+      const spec = model ? `${id}:${model}` : id;
+      const ms = await invoke("test_provider", { provider: spec });
+      setModalTestResult(`OK (${ms} ms)`, "ok");
+      modalStatusBanner.textContent = `Ready · tested in ${ms} ms`;
+      modalStatusBanner.className = "modal-banner ok";
+      await load();
+    } catch (err) {
+      setModalTestResult(String(err), "err");
+      if (saved) await load().catch(() => {});
+    } finally {
+      setModalBusy(false);
+    }
+  };
+}
+
+if (mDeleteBtn) {
+  mDeleteBtn.onclick = async () => {
+    if (!invoke) return;
+    const id = mId.value.trim();
+    if (!id) return;
+    setModalBusy(true);
+    setModalTestResult("Removing…");
+    try {
+      await invoke("delete_provider_config", { id });
+      providerModal.close();
+      await load();
+    } catch (err) {
+      setModalTestResult(String(err), "err");
+    } finally {
+      setModalBusy(false);
+    }
+  };
+}
+
+if (mDisableBtn) {
+  mDisableBtn.onclick = async () => {
+    if (!invoke) return;
+    const id = mId.value.trim();
+    if (!id) return;
+    setModalBusy(true);
+    setModalTestResult(modalState.disabled ? "Enabling…" : "Disabling…");
+    try {
+      await invoke("set_provider_disabled", { id, disabled: !modalState.disabled });
+      providerModal.close();
+      await load();
+    } catch (err) {
+      setModalTestResult(String(err), "err");
+    } finally {
+      setModalBusy(false);
+    }
+  };
+}
+
+if (mFetchModels) {
+  mFetchModels.onclick = async () => {
+    if (!invoke) return;
+    const id = mId.value.trim() || "custom";
+    const endpoint = mEndpoint.value.trim() || null;
+    const apiKeyEnv = mKeyEnv.value.trim() || null;
+    mFetchModels.disabled = true;
+    if (mFetchStatus) mFetchStatus.textContent = "Fetching models…";
+    try {
+      const models = await invoke("list_provider_models", {
+        providerId: id,
+        endpoint,
+        apiKeyEnv,
+      });
+      if (mModelSuggestions) {
+        mModelSuggestions.replaceChildren(...models.map(m => {
+          const opt = document.createElement("option");
+          opt.value = m;
+          return opt;
+        }));
+      }
+      if (!mModel.value.trim() && models.length) {
+        mModel.value = models[0];
+      }
+      if (mFetchStatus) {
+        mFetchStatus.textContent = models.length
+          ? `Loaded ${models.length} model${models.length === 1 ? "" : "s"}`
+          : "No models returned by endpoint";
+      }
+    } catch (err) {
+      if (mFetchStatus) mFetchStatus.textContent = String(err);
+    } finally {
+      mFetchModels.disabled = false;
+    }
+  };
+}
 
 const voiceProviderForm = byId("voice-provider-form");
 if (voiceProviderForm) {
