@@ -1,7 +1,7 @@
-//! Core runtime for Gliderun, built on `axp-cu` 0.12.
+//! Core runtime for Gliderun, built on `axp-cu` 0.13.
 //!
 //! Gliderun provides an extensible desktop-automation harness:
-//! - [`backend`]: Native `axp-cu` 0.12 backends (`linux`, `macos`, `windows`) + offline `Demo`.
+//! - [`backend`]: Native `axp-cu` 0.13 backends (`linux`, `macos`, `windows`) + offline `Demo`.
 //! - [`instant`]: Zero-API-key local command grammar.
 //! - [`safety`]: Default-safe action gate (`Safe`, `Confirm`, `Blocked`).
 //! - [`provider`]: Pluggable [`Planner`] trait and [`PlannerRegistry`] (official API keys,
@@ -31,8 +31,9 @@ pub mod whisper_install;
 pub use action::{Action, ActionKind};
 pub use axp_cu::reactive::OcrEngine;
 pub use axp_cu::{
-    A11yEvent, A11yEventKind, A11yEventSubscription, A11yReader, BoxFuture, InputInjector,
-    MonitorInfo, ScreenCapture, WindowManager, capture_jpeg, open_target,
+    A11yEvent, A11yEventKind, A11yEventSubscription, A11yFilter, A11yReader, BoxFuture,
+    InputInjector, MonitorInfo, ScreenCapture, WindowManager, capture_jpeg, compact_a11y_snapshot,
+    open_target,
 };
 pub use backend::{BackendKind, DesktopBackend};
 pub use config::{
@@ -64,8 +65,12 @@ pub use router::{
 pub use runner::{
     ConfirmDecision, ConfirmHandler, ConfirmRequest, ExecutionMode, GlideRunner, RunConfig,
     RunEvent, RunOutcome, StepReport, is_gliderun_window, load_default_ocr_engine,
+    resolve_target_info,
 };
-pub use safety::{RiskLevel, SafetyDecision, evaluate_action};
+pub use safety::{
+    RiskLevel, SafetyContext, SafetyDecision, TargetInfo, TargetSource, evaluate_action,
+    evaluate_action_with_context, fence_untrusted_text, sanitize_untrusted_text,
+};
 pub use session::{ConversationSession, ConversationTurn, SharedSession};
 pub use vad_gate::{
     VoicePreGate, default_vad_model_dir, default_vad_model_path, has_vad_model, install_vad_model,

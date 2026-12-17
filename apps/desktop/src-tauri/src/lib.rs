@@ -1,4 +1,4 @@
-//! Tauri v2 desktop shell embedding `gliderun-core` (`axp-cu` 0.12) in-process.
+//! Tauri v2 desktop shell embedding `gliderun-core` (`axp-cu` 0.13) in-process.
 
 
 use std::sync::Arc;
@@ -6,11 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
 use gliderun_core::{
-    Action, BackendKind, ConfirmDecision, ConfirmHandler, ConfirmRequest, ConversationSession,
-    CustomProviderEntry, CustomVoiceConfig, DesktopBackend, DoctorReport, ExecutionMode,
-    GlideResult, GlideRunner, PlannerRegistry, ProviderApi, ProviderSpec, ProviderStatus,
-    ProvidersConfig, RunEvent, RunOutcome, SharedSession, SpeakOptions, ThinkingLevel,
-    TranscribeRequest, VoiceRegistry, VoiceStatus, WhisperModelKind, WindowManager,
+    A11yReader, Action, BackendKind, ConfirmDecision, ConfirmHandler, ConfirmRequest,
+    ConversationSession, CustomProviderEntry, CustomVoiceConfig, DesktopBackend, DoctorReport,
+    ExecutionMode, GlideResult, GlideRunner, PlannerRegistry, ProviderApi, ProviderSpec,
+    ProviderStatus, ProvidersConfig, RunEvent, RunOutcome, ScreenCapture, SharedSession,
+    SpeakOptions, ThinkingLevel, TranscribeRequest, VoiceRegistry, VoiceStatus, WhisperModelKind,
+    WindowManager,
     default_config_path, fetch_openai_models, install_whisper_model,
     is_gliderun_window, load_providers_config, run_doctor_async_with_registry, save_credential,
     save_providers_config,
@@ -834,6 +835,7 @@ async fn start_live_session(
         let mut last_transcript = String::from("live");
         let mut live_reply_buf = String::new();
         let mut live_actions_buf: Vec<String> = Vec::new();
+        let mut recent_copy_window: Option<String> = None;
         loop {
             match session_clone.next_event().await {
                 Ok(Some(gliderun_core::LiveEvent::Actions { actions })) => {
@@ -841,14 +843,79 @@ async fn start_live_session(
                         app: app.clone(),
                         pending: Arc::clone(&app.state::<ConfirmState>().0),
                     };
+                    let (active_window, raw_a11y, compact_a11y) = if actions.is_empty() {
+                        (None, None, None)
+                    } else {
+                        let active_window = backend_reader.active_window().await.ok().flatten();
+                        let raw_a11y = backend_reader.read_a11y().await.ok();
+                        let compact_a11y = raw_a11y.as_ref().map(|raw| {
+                            gliderun_core::compact_a11y_snapshot(
+                                raw,
+                                gliderun_core::A11yFilter::default(),
+                            )
+                        });
+                        (active_window, raw_a11y, compact_a11y)
+                    };
+                    let modal_present = raw_a11y.as_ref().is_some_and(|raw| {
+                        raw.nodes.iter().any(|n| {
+                            let r = n.role.to_ascii_lowercase();
+                            r.contains("dialog") || r.contains("sheet") || r.contains("alert")
+                        })
+                    });
                     let mut approved = Vec::new();
                     for action in actions {
-                        let safety = gliderun_core::evaluate_action(&action, &last_transcript);
+                        let target = gliderun_core::resolve_target_info(
+                            &action,
+                            raw_a11y.as_ref(),
+                            compact_a11y.as_ref(),
+                        );
+                        let safety = gliderun_core::evaluate_action_with_context(
+                            &action,
+                            &gliderun_core::SafetyContext {
+                                prompt_context: &last_transcript,
+                                user_clarifications: &[],
+                                target: target.as_ref(),
+                                active_window_title: active_window
+                                    .as_ref()
+                                    .map(|w| w.title.as_str()),
+                                active_window_app: active_window
+                                    .as_ref()
+                                    .and_then(|w| w.app_name.as_deref()),
+                                modal_detected: modal_present,
+                                recent_copy_window: recent_copy_window.as_deref(),
+                            },
+                        );
+                        if let Action::Hotkey { keys } = &action {
+                            let has_mod = keys.iter().any(|k| {
+                                matches!(
+                                    k.to_ascii_lowercase().as_str(),
+                                    "ctrl" | "control" | "super" | "cmd" | "meta" | "mod"
+                                )
+                            });
+                            let has_copy = keys
+                                .iter()
+                                .any(|k| matches!(k.to_ascii_lowercase().as_str(), "c" | "x"));
+                            if has_mod && has_copy {
+                                recent_copy_window = active_window
+                                    .as_ref()
+                                    .map(|w| {
+                                        w.app_name
+                                            .as_deref()
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_owned)
+                                            .unwrap_or_else(|| w.title.clone())
+                                    })
+                                    .or_else(|| Some("unknown".to_string()));
+                            }
+                        }
                         let desc = action.describe();
                         let allowed = match safety.risk {
                             gliderun_core::RiskLevel::Blocked => false,
-                            gliderun_core::RiskLevel::Confirm => {
-                                if approve_all {
+                            gliderun_core::RiskLevel::Confirm
+                            | gliderun_core::RiskLevel::ConfirmStrict => {
+                                let is_strict =
+                                    safety.risk == gliderun_core::RiskLevel::ConfirmStrict;
+                                if approve_all && !is_strict {
                                     true
                                 } else if mode == ExecutionMode::DryRun {
                                     false
@@ -869,7 +936,9 @@ async fn start_live_session(
                                     {
                                         Ok(ConfirmDecision::Approve) => true,
                                         Ok(ConfirmDecision::ApproveAll) => {
-                                            approve_all = true;
+                                            if !is_strict {
+                                                approve_all = true;
+                                            }
                                             true
                                         }
                                         _ => false,

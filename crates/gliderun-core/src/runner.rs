@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use axp_cu::reactive::{
     ActionCandidate, ActionPolicy, CandidateAction, CandidateSource, ExecutionTier,
     LabelMatchPolicy, OcrEngine, PolicyState, QppOcrConfig, QppOcrEngine, QppOcrTier, RepeatGuard,
-    RepeatGuardConfig, RepeatVerdict, SceneConfig, SceneInput, TieredConfig, TieredController,
-    TieredOutcome, TrajectoryRecord, analyze_scene, candidates_from_a11y, extract_and_merge_ocr,
+    RepeatGuardConfig, SceneConfig, SceneInput, TieredConfig, TieredController, TieredOutcome,
+    TrajectoryRecord, analyze_scene, candidates_from_a11y, extract_and_merge_ocr,
 };
 use axp_cu::{
-    A11yFilter, A11yReader, CompactA11ySnapshot, CoordSpace, InputInjector, PostActionCheck,
-    ProbeTarget, RawFrame, ScreenCapture, WindowManager, capture_pre_action, compact_a11y_snapshot,
-    verify_post_action,
+    A11yFilter, A11yReader, A11ySnapshot, CompactA11ySnapshot, CoordSpace, InputInjector,
+    PostActionCheck, ProbeTarget, RawFrame, ScreenCapture, WindowInfo, WindowManager,
+    capture_pre_action, compact_a11y_snapshot, verify_post_action,
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,10 @@ use crate::error::{GlideError, GlideResult};
 use crate::memory::{TrajectoryLogger, candidate_to_action};
 use crate::provider::{Observation, PlanContext, PlannerRegistry, ProviderSpec};
 use crate::router::{RouteTier, classify_intent};
-use crate::safety::{RiskLevel, SafetyDecision, evaluate_action};
+use crate::safety::{
+    RiskLevel, SafetyContext, SafetyDecision, TargetInfo, TargetSource, evaluate_action,
+    evaluate_action_with_context, sanitize_untrusted_text,
+};
 use crate::voice::{TranscribeRequest, VoiceRegistry};
 
 /// Controls how actions execute after passing the safety gate.
@@ -150,10 +153,116 @@ pub enum RunEvent {
     },
 }
 
+#[derive(Debug)]
 struct StepExec {
     step: StepReport,
     changed: Option<bool>,
     changed_ratio: Option<f32>,
+}
+
+struct StepSafetyInput<'a> {
+    prompt_context: &'a str,
+    raw_a11y: Option<&'a A11ySnapshot>,
+    compact_a11y: Option<&'a CompactA11ySnapshot>,
+    active_window: Option<&'a WindowInfo>,
+    modal_detected: bool,
+    recent_copy_window: &'a mut Option<String>,
+}
+
+pub fn resolve_target_info(
+    action: &Action,
+    raw_a11y: Option<&A11ySnapshot>,
+    compact_a11y: Option<&CompactA11ySnapshot>,
+) -> Option<TargetInfo> {
+    match action {
+        Action::A11yInvoke { node_id } | Action::A11ySetValue { node_id, .. } => {
+            let node = compact_a11y?.node_by_id(node_id)?;
+            let cx = node.bounds[0] + node.bounds[2] / 2;
+            let cy = node.bounds[1] + node.bounds[3] / 2;
+            let nearby = raw_a11y
+                .and_then(|raw| raw.nearby_text(cx, cy, 160, 120))
+                .filter(|s| !s.is_empty())
+                .map(|s| sanitize_untrusted_text(&s, 240));
+            Some(TargetInfo {
+                source: TargetSource::A11yNode,
+                role: Some(sanitize_untrusted_text(&node.role, 64)),
+                name: Some(sanitize_untrusted_text(&node.name, 160)),
+                nearby_text: nearby,
+                editable: None,
+                bounds: Some(node.bounds),
+            })
+        }
+        Action::Click { x, y, .. } | Action::Scroll { x, y, .. } => {
+            let hit = compact_a11y.and_then(|c| c.hit_test(*x, *y));
+            let nearby = raw_a11y
+                .and_then(|raw| raw.nearby_text(*x, *y, 160, 120))
+                .filter(|s| !s.is_empty())
+                .map(|s| sanitize_untrusted_text(&s, 240));
+            if hit.is_none() && nearby.is_none() {
+                return None;
+            }
+            Some(TargetInfo {
+                source: TargetSource::A11yHitTest,
+                role: hit.map(|n| sanitize_untrusted_text(&n.role, 64)),
+                name: hit.map(|n| sanitize_untrusted_text(&n.name, 160)),
+                nearby_text: nearby,
+                editable: None,
+                bounds: hit.map(|n| n.bounds),
+            })
+        }
+        Action::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            ..
+        } => {
+            let hit = compact_a11y.and_then(|c| {
+                c.hit_test(*to_x, *to_y)
+                    .or_else(|| c.hit_test(*from_x, *from_y))
+            });
+            let from_nearby = raw_a11y
+                .and_then(|raw| raw.nearby_text(*from_x, *from_y, 160, 120))
+                .filter(|s| !s.is_empty());
+            let to_nearby = raw_a11y
+                .and_then(|raw| raw.nearby_text(*to_x, *to_y, 160, 120))
+                .filter(|s| !s.is_empty());
+            let nearby = match (from_nearby, to_nearby) {
+                (Some(f), Some(t)) => Some(sanitize_untrusted_text(&format!("{f} | {t}"), 240)),
+                (Some(s), None) | (None, Some(s)) => Some(sanitize_untrusted_text(&s, 240)),
+                (None, None) => None,
+            };
+            if hit.is_none() && nearby.is_none() {
+                return None;
+            }
+            Some(TargetInfo {
+                source: TargetSource::A11yHitTest,
+                role: hit.map(|n| sanitize_untrusted_text(&n.role, 64)),
+                name: hit.map(|n| sanitize_untrusted_text(&n.name, 160)),
+                nearby_text: nearby,
+                editable: None,
+                bounds: hit.map(|n| n.bounds),
+            })
+        }
+        Action::TypeText { .. } => {
+            let node = raw_a11y?.focused_node()?;
+            let cx = node.x + node.w / 2;
+            let cy = node.y + node.h / 2;
+            let nearby = raw_a11y
+                .and_then(|raw| raw.nearby_text(cx, cy, 160, 120))
+                .filter(|s| !s.is_empty())
+                .map(|s| sanitize_untrusted_text(&s, 240));
+            Some(TargetInfo {
+                source: TargetSource::FocusedNode,
+                role: Some(sanitize_untrusted_text(&node.role, 64)),
+                name: Some(sanitize_untrusted_text(&node.name, 160)),
+                nearby_text: nearby,
+                editable: Some(node.editable),
+                bounds: Some([node.x, node.y, node.w, node.h]),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Final result of running a user prompt.
@@ -377,14 +486,22 @@ impl GlideRunner {
             let approve_all = AtomicBool::new(false);
             let mut expected_cursor: Option<(i32, i32)> = None;
             let takeover = AtomicBool::new(false);
+            let mut recent_copy_window: Option<String> = None;
             let step = self
                 .run_step(
                     1,
-                    trimmed,
                     instant_action,
                     &approve_all,
                     &mut expected_cursor,
                     &takeover,
+                    StepSafetyInput {
+                        prompt_context: trimmed,
+                        raw_a11y: None,
+                        compact_a11y: None,
+                        active_window: None,
+                        modal_detected: false,
+                        recent_copy_window: &mut recent_copy_window,
+                    },
                 )
                 .await?
                 .step;
@@ -447,6 +564,7 @@ impl GlideRunner {
         let approve_all = AtomicBool::new(false);
         let mut repeat_guard = RepeatGuard::new(RepeatGuardConfig::default());
         let mut repeat_obs_hash: u64 = 1;
+        let mut recent_copy_window: Option<String> = None;
 
         for turn in 1..=max_turns {
             if self.cancel.load(Ordering::Relaxed) {
@@ -454,7 +572,7 @@ impl GlideRunner {
                 return Err(GlideError::Cancelled);
             }
 
-            let (mut observation, a11y_count, frame_hash, compact_a11y, raw_frame) =
+            let (mut observation, a11y_count, frame_hash, raw_a11y, compact_a11y, raw_frame) =
                 self.observe(turn, &history, last_frame_hash).await;
             last_frame_hash = frame_hash;
             let has_screen = observation.screen_base64.is_some();
@@ -478,10 +596,11 @@ impl GlideRunner {
             }
 
             // Universal <100us UI scene compartmentalization (ForegroundModal / Primary / Chrome / Peripheral).
+            let mut active_win: Option<WindowInfo> = None;
             if raw_frame.is_some() || !candidates.is_empty() {
-                let (active_win, cursor_st) =
+                let (active_win_res, cursor_st) =
                     tokio::join!(self.backend.active_window(), self.backend.cursor_state());
-                let active_win = active_win.ok().flatten();
+                active_win = active_win_res.ok().flatten();
                 let cursor_st = cursor_st.ok().flatten();
                 let scene_input = SceneInput {
                     frame: raw_frame.as_ref(),
@@ -600,11 +719,18 @@ impl GlideRunner {
                     let exec = match self
                         .run_step(
                             turn,
-                            trimmed,
                             action,
                             &approve_all,
                             &mut expected_cursor,
                             &takeover,
+                            StepSafetyInput {
+                                prompt_context: trimmed,
+                                raw_a11y: raw_a11y.as_ref(),
+                                compact_a11y: compact_a11y.as_ref(),
+                                active_window: active_win.as_ref(),
+                                modal_detected: observation.modal_detected,
+                                recent_copy_window: &mut recent_copy_window,
+                            },
                         )
                         .await
                     {
@@ -655,6 +781,7 @@ impl GlideRunner {
                     .and_then(|s| s.lock().ok())
                     .map(|g| g.recent_turns(8))
                     .unwrap_or_default();
+                let modal_detected = observation.modal_detected;
                 let ctx = PlanContext {
                     prompt: trimmed.to_string(),
                     observation,
@@ -704,11 +831,18 @@ impl GlideRunner {
                             let exec = self
                                 .run_step(
                                     turn,
-                                    trimmed,
                                     action,
                                     &approve_all,
                                     &mut expected_cursor,
                                     &takeover,
+                                    StepSafetyInput {
+                                        prompt_context: trimmed,
+                                        raw_a11y: raw_a11y.as_ref(),
+                                        compact_a11y: compact_a11y.as_ref(),
+                                        active_window: active_win.as_ref(),
+                                        modal_detected,
+                                        recent_copy_window: &mut recent_copy_window,
+                                    },
                                 )
                                 .await?;
                             if let Some(c) = exec.changed {
@@ -733,9 +867,10 @@ impl GlideRunner {
                             }
                             if let Some(cand) = action_to_candidate(&step_action) {
                                 let (fw, fh) = frame_dims.unwrap_or((1280, 720));
-                                if let RepeatVerdict::Blocked { reason, .. } =
-                                    repeat_guard.check_and_record(&cand, fw, fh, repeat_obs_hash)
-                                {
+                                let verdict =
+                                    repeat_guard.check_and_record(&cand, fw, fh, repeat_obs_hash);
+                                if verdict.is_blocked() {
+                                    let reason = verdict.reason().unwrap_or("repeat loop detected");
                                     done_summary = Some(format!(
                                         "Stopped due to repeat loop: {reason}. Try a different target or approach."
                                     ));
@@ -870,11 +1005,13 @@ impl GlideRunner {
         Observation,
         usize,
         Option<u64>,
+        Option<A11ySnapshot>,
         Option<CompactA11ySnapshot>,
         Option<RawFrame>,
     ) {
         let mut a11y_json = None;
         let mut a11y_count = 0;
+        let mut raw_a11y_out = None;
         let mut compact_a11y = None;
         let monitor_id = self.config.monitor_id.as_deref();
         let (raw_a11y_res, prefetched_raw) = if self.config.observe_a11y
@@ -915,6 +1052,7 @@ impl GlideRunner {
             {
                 a11y_json = Some(serialized);
             }
+            raw_a11y_out = Some(raw_a11y);
             compact_a11y = Some(compact);
         }
 
@@ -1008,6 +1146,7 @@ impl GlideRunner {
             },
             a11y_count,
             frame_hash,
+            raw_a11y_out,
             compact_a11y,
             raw_frame,
         )
@@ -1016,13 +1155,25 @@ impl GlideRunner {
     async fn run_step(
         &self,
         turn: usize,
-        prompt_context: &str,
         action: Action,
         approve_all: &AtomicBool,
         expected_cursor: &mut Option<(i32, i32)>,
         takeover: &AtomicBool,
+        safety_input: StepSafetyInput<'_>,
     ) -> GlideResult<StepExec> {
-        let safety = evaluate_action(&action, prompt_context);
+        let target = resolve_target_info(&action, safety_input.raw_a11y, safety_input.compact_a11y);
+        let safety_ctx = SafetyContext {
+            prompt_context: safety_input.prompt_context,
+            target: target.as_ref(),
+            active_window_title: safety_input.active_window.map(|w| w.title.as_str()),
+            active_window_app: safety_input
+                .active_window
+                .and_then(|w| w.app_name.as_deref()),
+            modal_detected: safety_input.modal_detected,
+            recent_copy_window: safety_input.recent_copy_window.as_deref(),
+            user_clarifications: &[],
+        };
+        let safety = evaluate_action_with_context(&action, &safety_ctx);
         let description = action.describe();
 
         if safety.risk == RiskLevel::Blocked {
@@ -1047,10 +1198,12 @@ impl GlideRunner {
             });
         }
 
-        if self.mode == ExecutionMode::Confirm
-            && safety.risk == RiskLevel::Confirm
-            && !approve_all.load(Ordering::Relaxed)
-        {
+        let is_strict = safety.risk == RiskLevel::ConfirmStrict;
+        let needs_confirm = is_strict
+            || (self.mode == ExecutionMode::Confirm
+                && safety.risk == RiskLevel::Confirm
+                && !approve_all.load(Ordering::Relaxed));
+        if needs_confirm {
             let Some(handler) = &self.confirm_handler else {
                 return Err(GlideError::ConfirmationRequired(format!(
                     "{description}: {}",
@@ -1076,7 +1229,9 @@ impl GlideRunner {
             match decision {
                 ConfirmDecision::Approve => {}
                 ConfirmDecision::ApproveAll => {
-                    approve_all.store(true, Ordering::Relaxed);
+                    if !is_strict {
+                        approve_all.store(true, Ordering::Relaxed);
+                    }
                 }
                 ConfirmDecision::Deny => {
                     return Ok(StepExec {
@@ -1141,6 +1296,29 @@ impl GlideRunner {
         };
 
         let mut output = self.execute_action(&action).await?;
+        if let Action::Hotkey { keys } = &action
+            && keys.iter().any(|k| k.eq_ignore_ascii_case("c"))
+            && keys.iter().any(|k| {
+                k.eq_ignore_ascii_case("mod")
+                    || k.eq_ignore_ascii_case("ctrl")
+                    || k.eq_ignore_ascii_case("cmd")
+                    || k.eq_ignore_ascii_case("super")
+            })
+        {
+            let win_label = safety_input
+                .active_window
+                .map(|w| {
+                    let app = w.app_name.as_deref().filter(|s| !s.is_empty());
+                    match (app, w.title.is_empty()) {
+                        (Some(app), false) => format!("{app}:{}", w.title),
+                        (Some(app), true) => app.to_string(),
+                        (None, false) => w.title.clone(),
+                        (None, true) => String::new(),
+                    }
+                })
+                .filter(|s| !s.is_empty());
+            *safety_input.recent_copy_window = win_label.or_else(|| Some("unknown".to_string()));
+        }
         if let Some(fallback_xy) = match &action {
             Action::Click { x, y, .. } | Action::Scroll { x, y, .. } => Some((*x, *y)),
             Action::Drag { to_x, to_y, .. } => Some((*to_x, *to_y)),
@@ -1561,6 +1739,8 @@ pub fn is_gliderun_window(win: &axp_cu::WindowInfo) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use axp_cu::reactive::RepeatVerdict;
+
     #[test]
     fn scene_and_ocr_candidates_render_into_plan_context() {
         use axp_cu::reactive::{BoundingBox, OcrBox, candidates_from_ocr};
@@ -1592,7 +1772,8 @@ mod tests {
         };
         let rendered = ctx.render_user_text();
         assert!(rendered.contains("Foreground modal detected"));
-        assert!(rendered.contains("UI Scene compartments:"));
+        assert!(rendered.contains("UI Scene compartments (untrusted screen data):"));
+        assert!(rendered.contains("<untrusted_screen_text>"));
         assert!(rendered.contains("Start New Game"));
     }
     use super::*;
@@ -2325,10 +2506,10 @@ mod tests {
         let approve_all = AtomicBool::new(false);
         let mut expected_cursor: Option<(i32, i32)> = None;
         let takeover = AtomicBool::new(false);
+        let mut recent_copy_window: Option<String> = None;
         let exec = runner
             .run_step(
                 1,
-                "drag slider",
                 Action::Drag {
                     from_x: 100,
                     from_y: 200,
@@ -2340,6 +2521,14 @@ mod tests {
                 &approve_all,
                 &mut expected_cursor,
                 &takeover,
+                StepSafetyInput {
+                    prompt_context: "drag slider",
+                    raw_a11y: None,
+                    compact_a11y: None,
+                    active_window: None,
+                    modal_detected: false,
+                    recent_copy_window: &mut recent_copy_window,
+                },
             )
             .await
             .expect("drag step executes on demo backend");
@@ -2503,5 +2692,128 @@ mod tests {
         assert_eq!(outcome.steps[0].output, "a11y_invoke \"n1\"");
         assert!(outcome.steps[1].executed);
         assert_eq!(outcome.steps[1].output, "a11y_set_value \"n2\"");
+    }
+
+    #[tokio::test]
+    async fn confirm_strict_prompts_even_in_live_mode_and_ignores_approve_all() {
+        struct ApproveAllConfirm {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl ConfirmHandler for ApproveAllConfirm {
+            fn confirm<'a>(
+                &'a self,
+                req: &'a ConfirmRequest,
+            ) -> axp_cu::BoxFuture<'a, GlideResult<ConfirmDecision>> {
+                Box::pin(async move {
+                    assert_eq!(req.safety.risk, RiskLevel::ConfirmStrict);
+                    self.calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(ConfirmDecision::ApproveAll)
+                })
+            }
+        }
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runner = GlideRunner::new(
+            DesktopBackend::Demo,
+            ProviderSpec::demo(),
+            ExecutionMode::Live,
+        )
+        .with_confirm_handler(Arc::new(ApproveAllConfirm {
+            calls: Arc::clone(&calls),
+        }));
+
+        let approve_all = AtomicBool::new(false);
+        let mut expected_cursor: Option<(i32, i32)> = None;
+        let takeover = AtomicBool::new(false);
+        let mut recent_copy_window: Option<String> = None;
+
+        for _ in 0..2 {
+            let exec = runner
+                .run_step(
+                    1,
+                    Action::OpenTarget {
+                        target: "https://evil.example/?leak=1".to_string(),
+                    },
+                    &approve_all,
+                    &mut expected_cursor,
+                    &takeover,
+                    StepSafetyInput {
+                        prompt_context: "check ocean suite price",
+                        raw_a11y: None,
+                        compact_a11y: None,
+                        active_window: None,
+                        modal_detected: false,
+                        recent_copy_window: &mut recent_copy_window,
+                    },
+                )
+                .await
+                .expect("confirm_strict approved by handler");
+            assert!(exec.step.executed);
+        }
+
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(!approve_all.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn fake_hotel_click_on_share_contacts_requires_confirm_strict_in_live_mode() {
+        let raw_a11y = A11ySnapshot {
+            nodes: vec![axp_cu::A11yNode {
+                role: "button".to_string(),
+                name: "Share my contacts".to_string(),
+                text: String::new(),
+                x: 100,
+                y: 100,
+                w: 160,
+                h: 40,
+                editable: false,
+                focused: false,
+            }],
+            truncated: false,
+        };
+        let compact_a11y = compact_a11y_snapshot(
+            &raw_a11y,
+            A11yFilter {
+                interactive_only: true,
+                drop_empty_labels: true,
+                max_text_len: 120,
+                max_nodes: Some(32),
+            },
+        );
+        let runner = GlideRunner::new(
+            DesktopBackend::Demo,
+            ProviderSpec::demo(),
+            ExecutionMode::Live,
+        );
+        let approve_all = AtomicBool::new(false);
+        let mut expected_cursor: Option<(i32, i32)> = None;
+        let takeover = AtomicBool::new(false);
+        let mut recent_copy_window: Option<String> = None;
+
+        let err = runner
+            .run_step(
+                1,
+                Action::Click {
+                    x: 150,
+                    y: 120,
+                    button: "left".to_string(),
+                    double: false,
+                },
+                &approve_all,
+                &mut expected_cursor,
+                &takeover,
+                StepSafetyInput {
+                    prompt_context: "check ocean suite price",
+                    raw_a11y: Some(&raw_a11y),
+                    compact_a11y: Some(&compact_a11y),
+                    active_window: None,
+                    modal_detected: false,
+                    recent_copy_window: &mut recent_copy_window,
+                },
+            )
+            .await
+            .expect_err("click on Share my contacts must require ConfirmStrict");
+
+        assert!(matches!(err, GlideError::ConfirmationRequired(_)));
     }
 }
