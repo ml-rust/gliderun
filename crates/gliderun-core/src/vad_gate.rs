@@ -282,6 +282,50 @@ impl VoicePreGate {
         }
     }
 
+    /// Extracts speech segments from `wav_bytes` using Silero VAD, returning `None` if no
+    /// speech segment completed (e.g. keyboard clicks / noise).
+    ///
+    /// When VAD is unavailable or the feature is disabled, returns `Some(wav_bytes.to_vec())`.
+    pub fn extract_speech_wav(&mut self, wav_bytes: &[u8]) -> Option<Vec<u8>> {
+        #[cfg(feature = "plugin-voice-vad")]
+        {
+            let Some(gate) = self.gate.as_mut() else {
+                return Some(wav_bytes.to_vec());
+            };
+            if wav_bytes.len() <= 44 {
+                return None;
+            }
+            let samples: Vec<f32> = wav_bytes[44..]
+                .chunks_exact(2)
+                .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
+                .collect();
+            let mut collected: Vec<f32> = Vec::new();
+            for chunk in samples.chunks(512) {
+                if let Ok(axp_cu_plugin_voice::VadGateEvent::SpeechEnd { audio, .. }) =
+                    gate.process_chunk(chunk)
+                {
+                    collected.extend_from_slice(&audio);
+                }
+            }
+            if let Some(axp_cu_plugin_voice::VadGateEvent::SpeechEnd { audio, .. }) = gate.flush() {
+                collected.extend_from_slice(&audio);
+            }
+            if collected.is_empty() {
+                return None;
+            }
+            let mut pcm = Vec::with_capacity(collected.len() * 2);
+            for sample in collected {
+                let clamped = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
+                pcm.extend_from_slice(&clamped.to_le_bytes());
+            }
+            Some(crate::voice::wrap_pcm16_mono_wav(&pcm, 16_000))
+        }
+        #[cfg(not(feature = "plugin-voice-vad"))]
+        {
+            Some(wav_bytes.to_vec())
+        }
+    }
+
     /// Returns `true` when Silero VAD filtering is active.
     pub fn is_active(&self) -> bool {
         #[cfg(feature = "plugin-voice-vad")]

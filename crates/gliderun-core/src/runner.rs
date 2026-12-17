@@ -24,7 +24,9 @@ use crate::action::Action;
 use crate::backend::DesktopBackend;
 use crate::error::{GlideError, GlideResult};
 use crate::memory::{TrajectoryLogger, candidate_to_action_for_display};
-use crate::perception::{CoordTransform, compute_structural_hash, resolve_target_info_with_ocr};
+use crate::perception::{
+    CoordTransform, compute_structural_hash, resolve_target_info_with_ocr_and_focused,
+};
 use crate::provider::{Observation, PlanContext, PlannerRegistry, ProviderSpec};
 use crate::router::{RouteTier, classify_intent};
 use crate::safety::{
@@ -136,6 +138,12 @@ pub struct RunConfig {
     /// Optional thinking-level override applied when recovery reaches `L2Pivot` or higher.
     #[serde(default)]
     pub l2_thinking_override: Option<crate::provider::ThinkingLevel>,
+    /// Rust-owned trust policy for web URL safety evaluation.
+    #[serde(default)]
+    pub trust_policy: crate::safety::TrustPolicy,
+    /// Origin of the user prompt (`Typed`, `Voice`, or `Api`).
+    #[serde(default)]
+    pub input_source: crate::session::InputSource,
 }
 
 impl Default for RunConfig {
@@ -157,6 +165,8 @@ impl Default for RunConfig {
             monitor_id: None,
             fallback_provider: None,
             l2_thinking_override: None,
+            trust_policy: crate::safety::TrustPolicy::default(),
+            input_source: crate::session::InputSource::Typed,
         }
     }
 }
@@ -400,6 +410,13 @@ impl GlideRunner {
         self
     }
 
+    /// Overrides the [`TrustPolicy`] used by the safety gate for this runner.
+    #[must_use]
+    pub fn with_trust_policy(mut self, policy: crate::safety::TrustPolicy) -> Self {
+        self.config.trust_policy = policy;
+        self
+    }
+
     /// Attaches a passive [`TraceBus`] for real-time trace event observation.
     #[must_use]
     pub fn with_trace_bus(mut self, bus: TraceBus) -> Self {
@@ -519,7 +536,12 @@ impl GlideRunner {
                 transcript.engine
             )));
         }
-        self.run(&transcript.text).await
+        self.run_with_events_and_source(
+            &transcript.text,
+            crate::session::InputSource::Voice,
+            |_| {},
+        )
+        .await
     }
 
     /// Runs a single prompt end-to-end without an event callback.
@@ -529,11 +551,64 @@ impl GlideRunner {
 
     /// Runs a prompt through instant parsing or the multi-turn observe -> plan -> act loop,
     /// streaming [`RunEvent`]s to `on_event`.
-    pub async fn run_with_events<F>(&self, prompt: &str, mut on_event: F) -> GlideResult<RunOutcome>
+    pub async fn run_with_events<F>(&self, prompt: &str, on_event: F) -> GlideResult<RunOutcome>
+    where
+        F: FnMut(&RunEvent),
+    {
+        self.run_with_events_and_source(prompt, self.config.input_source, on_event)
+            .await
+    }
+
+    /// Runs a prompt with an explicit [`crate::session::InputSource`], streaming [`RunEvent`]s.
+    pub async fn run_with_events_and_source<F>(
+        &self,
+        prompt: &str,
+        input_source: crate::session::InputSource,
+        on_event: F,
+    ) -> GlideResult<RunOutcome>
     where
         F: FnMut(&RunEvent),
     {
         let trimmed = prompt.trim();
+        let result = self
+            .run_with_events_and_source_inner(trimmed, input_source, on_event)
+            .await;
+        match &result {
+            Ok(_) => {}
+            Err(GlideError::Cancelled) if !trimmed.is_empty() => {
+                self.record_session_turn(
+                    trimmed,
+                    None,
+                    Vec::new(),
+                    input_source,
+                    crate::session::TurnOutcome::Cancelled,
+                )
+                .await;
+            }
+            Err(err) if !trimmed.is_empty() => {
+                self.record_session_turn(
+                    trimmed,
+                    Some(err.to_string()),
+                    Vec::new(),
+                    input_source,
+                    crate::session::TurnOutcome::Failed,
+                )
+                .await;
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    async fn run_with_events_and_source_inner<F>(
+        &self,
+        trimmed: &str,
+        input_source: crate::session::InputSource,
+        mut on_event: F,
+    ) -> GlideResult<RunOutcome>
+    where
+        F: FnMut(&RunEvent),
+    {
         if trimmed.is_empty() {
             return Err(GlideError::InvalidInput("prompt cannot be empty".into()));
         }
@@ -621,6 +696,8 @@ impl GlideRunner {
                 trimmed,
                 None,
                 vec![crate::session::describe_action_redacted(&step.action)],
+                input_source,
+                crate::session::TurnOutcome::Completed,
             )
             .await;
             self.emit_trace(TraceEvent::PhaseChanged {
@@ -872,12 +949,14 @@ impl GlideRunner {
                         let _ = self.backend.release_all_inputs().await;
                         return Err(GlideError::Cancelled);
                     }
-                    let planned_target = resolve_target_info_with_ocr(
+                    let focused = self.backend.focused_node().await.ok().flatten();
+                    let planned_target = resolve_target_info_with_ocr_and_focused(
                         &action,
                         compact_a11y.as_ref(),
                         raw_a11y.as_ref(),
                         turn_display.as_ref(),
                         &candidates,
+                        focused.as_ref(),
                     );
                     self.emit_trace(TraceEvent::ActionPlanned {
                         turn,
@@ -1028,6 +1107,7 @@ impl GlideRunner {
                     observation,
                     conversation_history,
                     thinking_override,
+                    input_source,
                 };
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
                 let started = std::time::Instant::now();
@@ -1068,12 +1148,14 @@ impl GlideRunner {
                                 return Err(GlideError::Cancelled);
                             }
                             count += 1;
-                            let planned_target = resolve_target_info_with_ocr(
+                            let focused = self.backend.focused_node().await.ok().flatten();
+                            let planned_target = resolve_target_info_with_ocr_and_focused(
                                 &action,
                                 compact_a11y.as_ref(),
                                 raw_a11y.as_ref(),
                                 turn_display.as_ref(),
                                 &candidates,
+                                focused.as_ref(),
                             );
                             self.emit_trace(TraceEvent::ActionPlanned {
                                 turn,
@@ -1156,6 +1238,7 @@ impl GlideRunner {
                                                 kind: "ask_user".to_string(),
                                                 decision: "cancel".to_string(),
                                             });
+                                            run_state.phase = RunPhase::Aborted;
                                             done_summary = Some("Cancelled by user".into());
                                             finished = true;
                                             break;
@@ -1545,8 +1628,21 @@ impl GlideRunner {
             .iter()
             .map(|s| crate::session::describe_action_redacted(&s.action))
             .collect();
-        self.record_session_turn(trimmed, done_summary.clone(), step_descriptions)
-            .await;
+        let turn_outcome = if run_state.phase == RunPhase::Aborted
+            || done_summary.as_deref() == Some("Cancelled by user")
+        {
+            crate::session::TurnOutcome::Cancelled
+        } else {
+            crate::session::TurnOutcome::Completed
+        };
+        self.record_session_turn(
+            trimmed,
+            done_summary.clone(),
+            step_descriptions,
+            input_source,
+            turn_outcome,
+        )
+        .await;
 
         on_event(&RunEvent::Finished {
             turns: turns_completed,
@@ -1569,6 +1665,8 @@ impl GlideRunner {
         prompt: &str,
         assistant_reply: Option<String>,
         actions: Vec<String>,
+        source: crate::session::InputSource,
+        outcome: crate::session::TurnOutcome,
     ) {
         let Some(session) = &self.session else {
             return;
@@ -1590,7 +1688,14 @@ impl GlideRunner {
                 })
             });
         if let Ok(mut guard) = session.lock() {
-            guard.record_turn(prompt.to_string(), assistant_reply, actions, active_app);
+            guard.record_turn_with_meta(
+                prompt.to_string(),
+                assistant_reply,
+                actions,
+                active_app,
+                source,
+                outcome,
+            );
         }
     }
 
@@ -1762,12 +1867,14 @@ impl GlideRunner {
         takeover: &AtomicBool,
         safety_input: StepSafetyInput<'_>,
     ) -> GlideResult<StepExec> {
-        let target = resolve_target_info_with_ocr(
+        let focused = self.backend.focused_node().await.ok().flatten();
+        let target = resolve_target_info_with_ocr_and_focused(
             &action,
             safety_input.compact_a11y,
             safety_input.raw_a11y,
             safety_input.display,
             safety_input.ocr_candidates,
+            focused.as_ref(),
         );
         let target_editable = target.as_ref().and_then(|t| t.editable);
         let safety_ctx = SafetyContext {
@@ -1781,6 +1888,7 @@ impl GlideRunner {
             recent_copy_window: safety_input.recent_copy_window.as_deref(),
             recent_typed_in_shell: safety_input.recent_typed_in_shell,
             user_clarifications: safety_input.user_clarifications,
+            trust_policy: self.config.trust_policy.clone(),
         };
         let mut safety = evaluate_action_with_context(&action, &safety_ctx);
         if safety.risk == RiskLevel::Safe
@@ -1819,7 +1927,7 @@ impl GlideRunner {
             dsl: human_dsl.clone(),
             risk: safety.risk,
             reason: safety.reason.clone(),
-            target_summary: target.as_ref().map(|t| format!("{t:?}")),
+            target_summary: target.as_ref().map(crate::safety::TargetInfo::summary),
             timestamp_ms: now_timestamp_ms(),
         });
         let description = human_dsl;
@@ -2247,6 +2355,7 @@ impl GlideRunner {
                 button,
                 duration_ms,
             } => {
+                let _guard = axp_cu::OwnedInputGuard::new(Arc::clone(&self.backend));
                 let res = self
                     .backend
                     .mouse_drag(
@@ -2272,6 +2381,7 @@ impl GlideRunner {
                 if self.mode != ExecutionMode::DryRun {
                     self.ensure_non_gliderun_focus().await?;
                 }
+                let _guard = axp_cu::OwnedInputGuard::new(Arc::clone(&self.backend));
                 let res = self.backend.hotkey(keys).await?;
                 Ok(res.output)
             }
@@ -2577,6 +2687,7 @@ mod tests {
             },
             conversation_history: Vec::new(),
             thinking_override: None,
+            input_source: crate::session::InputSource::Typed,
         };
         let rendered = ctx.render_user_text();
         assert!(rendered.contains("Foreground modal detected"));

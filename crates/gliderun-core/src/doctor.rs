@@ -60,7 +60,7 @@ fn build_doctor_report(
     let backend_label = match DesktopBackend::resolve(BackendKind::Auto) {
         Ok(b) => {
             checks.push(DoctorCheck {
-                name: "axp-cu backend".into(),
+                name: "desktop backend".into(),
                 status: CheckStatus::Ok,
                 detail: format!("resolved {}", b.label()),
                 settings_uri: None,
@@ -69,7 +69,7 @@ fn build_doctor_report(
         }
         Err(err) => {
             checks.push(DoctorCheck {
-                name: "axp-cu backend".into(),
+                name: "desktop backend".into(),
                 status: CheckStatus::Error,
                 detail: err.to_string(),
                 settings_uri: None,
@@ -265,7 +265,7 @@ fn build_doctor_report(
                 "non-interactive Services session detected; UIA requires an interactive desktop"
                     .into()
             },
-            settings_uri: Some("ms-settings:privacy-microphone".into()),
+            settings_uri: None,
         });
         let uia_ok = command_succeeds(
             "powershell",
@@ -408,7 +408,7 @@ mod tests {
         let report = run_doctor();
         assert!(!report.host_os.is_empty());
         assert!(!report.checks.is_empty());
-        assert!(report.checks.iter().any(|c| c.name == "axp-cu backend"));
+        assert!(report.checks.iter().any(|c| c.name == "desktop backend"));
         assert!(report.checks.iter().any(|c| c.name == "providers"));
         assert!(report.checks.iter().any(|c| c.name == "voice engines"));
     }

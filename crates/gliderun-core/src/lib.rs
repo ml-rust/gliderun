@@ -30,6 +30,7 @@ pub mod safety;
 pub mod session;
 pub mod state;
 pub mod supervisor;
+pub mod task_runtime;
 pub mod trace;
 pub mod vad_gate;
 pub mod voice;
@@ -76,16 +77,23 @@ pub use runner::{
     is_gliderun_window, load_default_ocr_engine,
 };
 pub use safety::{
-    RiskLevel, SafetyContext, SafetyDecision, SemanticJudgeVerdict, SemanticSafetyJudge,
-    TargetInfo, TargetSource, evaluate_action, evaluate_action_with_context, fence_untrusted_text,
-    needs_semantic_review, sanitize_untrusted_text,
+    RiskLevel, SafetyContext, SafetyDecision, SafetyPreset, SemanticJudgeVerdict,
+    SemanticSafetyJudge, TargetInfo, TargetSource, TrustPolicy, default_safety_config_path,
+    default_trusted_hosts, evaluate_action, evaluate_action_with_context, evaluate_web_url,
+    fence_untrusted_text, host_matches_trusted, is_open_redirect_url, load_trust_policy,
+    needs_semantic_review, normalize_host, normalize_trusted_host, sanitize_untrusted_text,
+    save_trust_policy,
 };
-pub use session::{ConversationSession, ConversationTurn, SharedSession};
+pub use session::{ConversationSession, ConversationTurn, InputSource, SharedSession, TurnOutcome};
 pub use state::{
     CoachDirective, DeadEnd, JournalEntry, RecoveryLevel, RunPhase, RunState, StepOutcomeKind,
     format_action_dsl, format_action_human,
 };
 pub use supervisor::{RecoveryEngine, SupervisorOutcome};
+pub use task_runtime::{
+    DesktopControlLease, EventReducer, RunId, RunSpec, TaskHandle, TaskKind, TaskPhase,
+    TaskSnapshot, TaskSupervisor, WorkerEvent,
+};
 pub use trace::{
     TraceBus, TraceEvent, default_sessions_dir, export_session_log_to_file,
     format_trace_events_txt, spawn_jsonl_trace_writer,

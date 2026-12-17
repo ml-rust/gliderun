@@ -370,10 +370,10 @@ impl VoiceProvider for GeminiVoiceProvider {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
             let prompt = match language {
                 Some(lang) if !lang.trim().is_empty() => format!(
-                    "Transcribe this spoken command verbatim in language `{}`. Return ONLY the transcript text, no quotes or commentary.",
+                    "Transcribe this spoken command for Gliderun verbatim in language `{}`. Return ONLY the transcript text, no quotes or commentary.",
                     lang.trim()
                 ),
-                _ => "Transcribe this spoken command verbatim. Return ONLY the transcript text, no quotes or commentary.".to_string(),
+                _ => "Transcribe this spoken command for Gliderun verbatim. Return ONLY the transcript text, no quotes or commentary.".to_string(),
             };
 
             let body = serde_json::json!({
@@ -498,7 +498,43 @@ fn loopback_http_client() -> GlideResult<reqwest::Client> {
     LOOPBACK_CLIENT.clone().map_err(GlideError::Provider)
 }
 
-fn wrap_pcm16_mono_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
+/// Strips Whisper non-speech artifacts (e.g. `[BLANK_AUDIO]`, `(music)`, `(clicking)`),
+/// pure punctuation, and single-character noise; returns `None` if nothing remains.
+#[must_use]
+pub fn sanitize_transcript(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '[' || ch == '(' {
+            let close = if ch == '[' { ']' } else { ')' };
+            let mut inner = String::new();
+            let mut closed = false;
+            for next_ch in chars.by_ref() {
+                if next_ch == close {
+                    closed = true;
+                    break;
+                }
+                inner.push(next_ch);
+            }
+            if !closed {
+                cleaned.push(ch);
+                cleaned.push_str(&inner);
+            }
+            continue;
+        }
+        cleaned.push(ch);
+    }
+
+    let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let alnum_count = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+    if alnum_count <= 1 {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub(crate) fn wrap_pcm16_mono_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
     let data_len = u32::try_from(pcm.len()).unwrap_or(u32::MAX);
     let riff_len = 36u32.saturating_add(data_len);
     let byte_rate = sample_rate.saturating_mul(2);

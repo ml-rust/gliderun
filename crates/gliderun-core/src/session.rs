@@ -20,6 +20,26 @@ const DEFAULT_MAX_TURNS: usize = 16;
 /// Thread-safe handle to a shared [`ConversationSession`].
 pub type SharedSession = Arc<Mutex<ConversationSession>>;
 
+/// Origin of a user prompt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputSource {
+    #[default]
+    Typed,
+    Voice,
+    Api,
+}
+
+/// Terminal outcome of a conversation turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    #[default]
+    Completed,
+    Cancelled,
+    Failed,
+}
+
 /// Single user/assistant interaction turn within a [`ConversationSession`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationTurn {
@@ -28,6 +48,10 @@ pub struct ConversationTurn {
     pub assistant_reply: Option<String>,
     pub actions: Vec<String>,
     pub active_app: Option<String>,
+    #[serde(default)]
+    pub source: InputSource,
+    #[serde(default)]
+    pub outcome: TurnOutcome,
 }
 
 /// Sliding-window conversation session with idle rotation and JSONL persistence.
@@ -112,6 +136,8 @@ impl ConversationSession {
                 },
                 actions: Vec::new(),
                 active_app: None,
+                source: InputSource::Typed,
+                outcome: TurnOutcome::Completed,
             });
         }
         if self.turns.len() > self.max_turns {
@@ -141,6 +167,26 @@ impl ConversationSession {
         actions: Vec<String>,
         active_app: Option<String>,
     ) {
+        self.record_turn_with_meta(
+            user_prompt,
+            assistant_reply,
+            actions,
+            active_app,
+            InputSource::Typed,
+            TurnOutcome::Completed,
+        );
+    }
+
+    /// Records a turn with explicit [`InputSource`] and [`TurnOutcome`].
+    pub fn record_turn_with_meta(
+        &mut self,
+        user_prompt: String,
+        assistant_reply: Option<String>,
+        actions: Vec<String>,
+        active_app: Option<String>,
+        source: InputSource,
+        outcome: TurnOutcome,
+    ) {
         let now = now_unix_secs();
         if !self.turns.is_empty()
             && now.saturating_sub(self.last_activity_secs) > self.idle_timeout_secs
@@ -156,6 +202,8 @@ impl ConversationSession {
             assistant_reply,
             actions: redacted_actions,
             active_app,
+            source,
+            outcome,
         };
 
         self.turns.push(turn.clone());
@@ -168,6 +216,12 @@ impl ConversationSession {
         if let Some(dir) = &self.persist_dir {
             append_turn_jsonl(dir, &self.session_id, &turn);
         }
+    }
+
+    /// Returns a cloned snapshot of all retained turns in this session.
+    #[must_use]
+    pub fn turns_snapshot(&self) -> Vec<ConversationTurn> {
+        self.turns.clone()
     }
 
     /// Returns up to `limit` most recent turns, or empty if the session has timed out.

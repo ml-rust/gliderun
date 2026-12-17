@@ -990,6 +990,7 @@ async fn start_live_session(
                                 modal_detected: modal_present,
                                 recent_copy_window: recent_copy_window.as_deref(),
                                 recent_typed_in_shell: None,
+                                trust_policy: gliderun_core::TrustPolicy::load_default(),
                             },
                         );
                         if let Action::Hotkey { keys } = &action {

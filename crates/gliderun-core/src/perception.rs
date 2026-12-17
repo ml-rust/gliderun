@@ -70,6 +70,18 @@ pub fn resolve_target_info(
     raw_a11y: Option<&A11ySnapshot>,
     compact_a11y: Option<&CompactA11ySnapshot>,
 ) -> Option<TargetInfo> {
+    resolve_target_info_with_focused(action, raw_a11y, compact_a11y, None)
+}
+
+/// Resolves target metadata for an [`Action`], preferring an explicit `focused_node`
+/// (e.g. from `backend.focused_node()`) over the raw accessibility snapshot.
+#[must_use]
+pub fn resolve_target_info_with_focused(
+    action: &Action,
+    raw_a11y: Option<&A11ySnapshot>,
+    compact_a11y: Option<&CompactA11ySnapshot>,
+    focused_node: Option<&axp_cu::A11yNode>,
+) -> Option<TargetInfo> {
     match action {
         Action::A11yInvoke { node_id } | Action::A11ySetValue { node_id, .. } => {
             let node = compact_a11y?.node_by_id(node_id)?;
@@ -141,7 +153,7 @@ pub fn resolve_target_info(
             })
         }
         Action::TypeText { .. } => {
-            let node = raw_a11y?.focused_node()?;
+            let node = focused_node.or_else(|| raw_a11y.and_then(|raw| raw.focused_node()))?;
             let cx = node.x + node.w / 2;
             let cy = node.y + node.h / 2;
             let nearby = raw_a11y
@@ -171,7 +183,28 @@ pub fn resolve_target_info_with_ocr(
     display: Option<&DisplayGeometry>,
     ocr_candidates: &[axp_cu::reactive::ActionCandidate],
 ) -> Option<TargetInfo> {
-    if let Some(info) = resolve_target_info(action, raw_a11y, compact)
+    resolve_target_info_with_ocr_and_focused(
+        action,
+        compact,
+        raw_a11y,
+        display,
+        ocr_candidates,
+        None,
+    )
+}
+
+/// Resolves target metadata for an [`Action`] with an optional explicit `focused_node`
+/// and OCR candidate fallback.
+#[must_use]
+pub fn resolve_target_info_with_ocr_and_focused(
+    action: &Action,
+    compact: Option<&CompactA11ySnapshot>,
+    raw_a11y: Option<&A11ySnapshot>,
+    display: Option<&DisplayGeometry>,
+    ocr_candidates: &[axp_cu::reactive::ActionCandidate],
+    focused_node: Option<&axp_cu::A11yNode>,
+) -> Option<TargetInfo> {
+    if let Some(info) = resolve_target_info_with_focused(action, raw_a11y, compact, focused_node)
         && (info.name.is_some() || info.role.is_some())
     {
         return Some(info);

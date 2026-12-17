@@ -1,0 +1,866 @@
+//! Unified task supervision, exclusive desktop-control leasing, and event reduction.
+//!
+//! `TaskSupervisor` owns:
+//! - [`DesktopControlLease`]: `Semaphore(1)` serializing all [`TaskKind::ComputerUse`] workers.
+//! - Concurrent [`TaskKind::Background`] workers that never touch the desktop lease.
+//! - Pending `Confirm` / `AskUser` oneshot gates drained atomically on cancel or replacement.
+//! - [`EventReducer`] translating internal [`RunEvent`]s into clean [`WorkerEvent`]s.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
+
+use crate::backend::{BackendKind, DesktopBackend};
+use crate::error::{GlideError, GlideResult};
+use crate::provider::{PlannerRegistry, ProviderSpec};
+use crate::runner::{
+    AskUserHandler, AskUserReply, AskUserRequest, CancelSignal, ConfirmDecision, ConfirmHandler,
+    ConfirmRequest, ExecutionMode, GlideRunner, RunConfig, RunEvent, RunOutcome,
+};
+use crate::safety::{SemanticSafetyJudge, TrustPolicy};
+use crate::session::{InputSource, SharedSession, TurnOutcome};
+use crate::state::RunState;
+use crate::trace::TraceBus;
+use crate::voice::VoiceRegistry;
+
+pub type RunId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    /// Touches physical OS mouse, keyboard, or window focus — requires exclusive DesktopControlLease.
+    ComputerUse,
+    /// Protocol / API / search / AXP / MCP background task — runs concurrently without desktop lease.
+    Background,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPhase {
+    #[default]
+    Idle,
+    Thinking,
+    Working,
+    AwaitingConfirm,
+    AwaitingAskUser,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+/// Exclusive lease guarding physical OS mouse/keyboard/focus control.
+/// Only [`TaskKind::ComputerUse`] workers acquire this lease (`Semaphore::new(1)`).
+#[derive(Clone)]
+pub struct DesktopControlLease {
+    sem: Arc<Semaphore>,
+}
+
+impl Default for DesktopControlLease {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DesktopControlLease {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            sem: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    pub fn try_acquire_owned(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.sem).try_acquire_owned().ok()
+    }
+
+    pub async fn acquire_owned(&self) -> OwnedSemaphorePermit {
+        Arc::clone(&self.sem)
+            .acquire_owned()
+            .await
+            .expect("desktop lease closed")
+    }
+
+    #[must_use]
+    pub fn is_locked(&self) -> bool {
+        self.sem.available_permits() == 0
+    }
+}
+
+pub struct RunSpec {
+    pub prompt: String,
+    pub source: InputSource,
+    pub kind: TaskKind,
+    pub mode: ExecutionMode,
+    pub provider: ProviderSpec,
+    pub backend_kind: BackendKind,
+    pub config: RunConfig,
+    pub trust_policy: Option<TrustPolicy>,
+    pub target_window: Option<String>,
+    pub use_session: bool,
+    pub initial_run_state: Option<RunState>,
+    pub semantic_judge: Option<Arc<dyn SemanticSafetyJudge>>,
+    pub custom_planners: Option<Arc<PlannerRegistry>>,
+    pub voice: Option<Arc<VoiceRegistry>>,
+    pub cached_ocr: Option<Option<Arc<dyn axp_cu::reactive::OcrEngine>>>,
+    pub trace_bus: Option<TraceBus>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkerEvent {
+    RunStarted {
+        run_id: RunId,
+        prompt: String,
+        source: InputSource,
+        kind: TaskKind,
+    },
+    StatusChanged {
+        run_id: RunId,
+        phase: TaskPhase,
+        label: String,
+    },
+    StepSummary {
+        run_id: RunId,
+        turn: usize,
+        verb: String,
+        summary: String,
+        target_xy: Option<(i32, i32)>,
+    },
+    ConfirmRequested {
+        run_id: RunId,
+        req: ConfirmRequest,
+    },
+    AskUserRequested {
+        run_id: RunId,
+        req: AskUserRequest,
+    },
+    RunFinished {
+        run_id: RunId,
+        outcome: RunOutcome,
+    },
+    RunCancelled {
+        run_id: RunId,
+    },
+    RunFailed {
+        run_id: RunId,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TaskSnapshot {
+    pub active_run_id: Option<RunId>,
+    pub phase: TaskPhase,
+    pub label: String,
+    pub active_background_runs: Vec<RunId>,
+    pub pending_confirm: Option<ConfirmRequest>,
+    pub pending_ask_user: Option<AskUserRequest>,
+}
+
+pub struct TaskHandle {
+    pub run_id: RunId,
+    pub kind: TaskKind,
+    outcome_rx: oneshot::Receiver<GlideResult<RunOutcome>>,
+}
+
+impl TaskHandle {
+    pub async fn wait(self) -> GlideResult<RunOutcome> {
+        self.outcome_rx
+            .await
+            .map_err(|_| GlideError::Provider("task dropped before reporting outcome".into()))?
+    }
+}
+
+/// Pure reducer mapping internal [`RunEvent`]s to [`WorkerEvent`]s.
+pub struct EventReducer {
+    run_id: RunId,
+}
+
+impl EventReducer {
+    #[must_use]
+    pub fn new(run_id: RunId) -> Self {
+        Self { run_id }
+    }
+
+    #[must_use]
+    pub fn reduce_run_event(&self, event: &RunEvent) -> Option<WorkerEvent> {
+        match event {
+            RunEvent::TurnStarted { .. } => Some(WorkerEvent::StatusChanged {
+                run_id: self.run_id,
+                phase: TaskPhase::Thinking,
+                label: "Thinking…".to_string(),
+            }),
+            RunEvent::StepCompleted(_) => Some(WorkerEvent::StatusChanged {
+                run_id: self.run_id,
+                phase: TaskPhase::Working,
+                label: "Working…".to_string(),
+            }),
+            RunEvent::Planned { .. }
+            | RunEvent::AwaitingUser(_)
+            | RunEvent::Interrupted { .. }
+            | RunEvent::Finished { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn reduce_terminal(&self, result: &GlideResult<RunOutcome>) -> WorkerEvent {
+        match result {
+            Ok(outcome) => {
+                if outcome.done_summary.as_deref() == Some("Cancelled by user") {
+                    WorkerEvent::RunCancelled {
+                        run_id: self.run_id,
+                    }
+                } else {
+                    WorkerEvent::RunFinished {
+                        run_id: self.run_id,
+                        outcome: outcome.clone(),
+                    }
+                }
+            }
+            Err(GlideError::Cancelled) => WorkerEvent::RunCancelled {
+                run_id: self.run_id,
+            },
+            Err(err) => WorkerEvent::RunFailed {
+                run_id: self.run_id,
+                message: err.to_string(),
+            },
+        }
+    }
+}
+
+struct ActiveDesktopSlot {
+    run_id: RunId,
+    cancel: CancelSignal,
+    done: Arc<AtomicBool>,
+    done_notify: Arc<Notify>,
+}
+
+struct BackgroundSlot {
+    cancel: CancelSignal,
+}
+
+struct PendingConfirmEntry {
+    run_id: RunId,
+    tx: oneshot::Sender<ConfirmDecision>,
+}
+
+struct PendingAskUserEntry {
+    run_id: RunId,
+    tx: oneshot::Sender<AskUserReply>,
+}
+
+struct SupervisorConfirmBridge {
+    run_id: RunId,
+    pending: Arc<Mutex<HashMap<String, PendingConfirmEntry>>>,
+    events_tx: broadcast::Sender<WorkerEvent>,
+    snapshot: Arc<Mutex<TaskSnapshot>>,
+}
+
+impl ConfirmHandler for SupervisorConfirmBridge {
+    fn confirm<'a>(
+        &'a self,
+        req: &'a ConfirmRequest,
+    ) -> axp_cu::BoxFuture<'a, GlideResult<ConfirmDecision>> {
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            if let Ok(mut guard) = self.pending.lock() {
+                guard.insert(
+                    req.id.clone(),
+                    PendingConfirmEntry {
+                        run_id: self.run_id,
+                        tx,
+                    },
+                );
+            }
+            if let Ok(mut snap) = self.snapshot.lock() {
+                snap.phase = TaskPhase::AwaitingConfirm;
+                snap.pending_confirm = Some(req.clone());
+            }
+            let _ = self.events_tx.send(WorkerEvent::ConfirmRequested {
+                run_id: self.run_id,
+                req: req.clone(),
+            });
+            Ok(rx.await.unwrap_or(ConfirmDecision::Deny))
+        })
+    }
+}
+
+struct SupervisorAskUserBridge {
+    run_id: RunId,
+    pending: Arc<Mutex<HashMap<String, PendingAskUserEntry>>>,
+    events_tx: broadcast::Sender<WorkerEvent>,
+    snapshot: Arc<Mutex<TaskSnapshot>>,
+}
+
+impl AskUserHandler for SupervisorAskUserBridge {
+    fn ask_user<'a>(
+        &'a self,
+        req: &'a AskUserRequest,
+    ) -> axp_cu::BoxFuture<'a, GlideResult<AskUserReply>> {
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            if let Ok(mut guard) = self.pending.lock() {
+                guard.insert(
+                    req.id.clone(),
+                    PendingAskUserEntry {
+                        run_id: self.run_id,
+                        tx,
+                    },
+                );
+            }
+            if let Ok(mut snap) = self.snapshot.lock() {
+                snap.phase = TaskPhase::AwaitingAskUser;
+                snap.pending_ask_user = Some(req.clone());
+            }
+            let _ = self.events_tx.send(WorkerEvent::AskUserRequested {
+                run_id: self.run_id,
+                req: req.clone(),
+            });
+            Ok(rx.await.unwrap_or(AskUserReply::Cancel))
+        })
+    }
+}
+
+pub struct TaskSupervisor {
+    next_run_id: AtomicU64,
+    desktop_lease: DesktopControlLease,
+    active_desktop: Arc<Mutex<Option<ActiveDesktopSlot>>>,
+    background_tasks: Arc<Mutex<HashMap<RunId, BackgroundSlot>>>,
+    pending_confirm: Arc<Mutex<HashMap<String, PendingConfirmEntry>>>,
+    pending_ask_user: Arc<Mutex<HashMap<String, PendingAskUserEntry>>>,
+    events_tx: broadcast::Sender<WorkerEvent>,
+    snapshot: Arc<Mutex<TaskSnapshot>>,
+    session: SharedSession,
+    shared_backend: Option<Arc<DesktopBackend>>,
+}
+
+impl TaskSupervisor {
+    #[must_use]
+    pub fn new(session: SharedSession, shared_backend: Option<Arc<DesktopBackend>>) -> Self {
+        let (events_tx, _) = broadcast::channel(256);
+        Self {
+            next_run_id: AtomicU64::new(1),
+            desktop_lease: DesktopControlLease::new(),
+            active_desktop: Arc::new(Mutex::new(None)),
+            background_tasks: Arc::new(Mutex::new(HashMap::new())),
+            pending_confirm: Arc::new(Mutex::new(HashMap::new())),
+            pending_ask_user: Arc::new(Mutex::new(HashMap::new())),
+            events_tx,
+            snapshot: Arc::new(Mutex::new(TaskSnapshot::default())),
+            session,
+            shared_backend,
+        }
+    }
+
+    pub fn submit_computer_use(&self, spec: RunSpec) -> GlideResult<TaskHandle> {
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = CancelSignal::new();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_notify = Arc::new(Notify::new());
+
+        let prior_done = {
+            let mut active = self
+                .active_desktop
+                .lock()
+                .map_err(|_| GlideError::Provider("active_desktop mutex poisoned".into()))?;
+            let prior = active.take().map(|old| {
+                old.cancel.cancel();
+                self.drain_pending_for_run(old.run_id);
+                (old.done, old.done_notify)
+            });
+            *active = Some(ActiveDesktopSlot {
+                run_id,
+                cancel: cancel.clone(),
+                done: Arc::clone(&done),
+                done_notify: Arc::clone(&done_notify),
+            });
+            prior
+        };
+
+        if let Ok(mut snap) = self.snapshot.lock() {
+            snap.active_run_id = Some(run_id);
+            snap.phase = TaskPhase::Thinking;
+            snap.label = "Thinking…".to_string();
+            snap.pending_confirm = None;
+            snap.pending_ask_user = None;
+        }
+
+        let _ = self.events_tx.send(WorkerEvent::RunStarted {
+            run_id,
+            prompt: spec.prompt.clone(),
+            source: spec.source,
+            kind: TaskKind::ComputerUse,
+        });
+
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let desktop_lease = self.desktop_lease.clone();
+        let active_desktop = Arc::clone(&self.active_desktop);
+        let pending_confirm = Arc::clone(&self.pending_confirm);
+        let pending_ask_user = Arc::clone(&self.pending_ask_user);
+        let events_tx = self.events_tx.clone();
+        let snapshot = Arc::clone(&self.snapshot);
+        let session = Arc::clone(&self.session);
+        let shared_backend = self.shared_backend.clone();
+
+        tokio::spawn(async move {
+            if let Some((old_done, old_notify)) = prior_done {
+                while !old_done.load(Ordering::Acquire) {
+                    old_notify.notified().await;
+                }
+            }
+
+            let _permit = desktop_lease.acquire_owned().await;
+
+            let result = if cancel.is_cancelled() {
+                if spec.use_session
+                    && let Ok(mut guard) = session.lock()
+                {
+                    guard.record_turn_with_meta(
+                        spec.prompt.clone(),
+                        None,
+                        Vec::new(),
+                        None,
+                        spec.source,
+                        TurnOutcome::Cancelled,
+                    );
+                }
+                Err(GlideError::Cancelled)
+            } else {
+                let backend = if spec.backend_kind == BackendKind::Auto {
+                    if let Some(b) = shared_backend {
+                        Ok(b)
+                    } else {
+                        DesktopBackend::resolve(BackendKind::Auto).map(Arc::new)
+                    }
+                } else {
+                    DesktopBackend::resolve(spec.backend_kind).map(Arc::new)
+                };
+
+                match backend {
+                    Ok(backend) => {
+                        let mut config = spec.config;
+                        config.input_source = spec.source;
+                        if let Some(policy) = spec.trust_policy {
+                            config.trust_policy = policy;
+                        }
+                        let planners = spec
+                            .custom_planners
+                            .unwrap_or_else(|| Arc::new(PlannerRegistry::with_defaults()));
+                        let voice = spec
+                            .voice
+                            .unwrap_or_else(|| Arc::new(VoiceRegistry::with_defaults()));
+                        let mut runner = GlideRunner::from_shared_backend(
+                            backend,
+                            planners,
+                            voice,
+                            spec.provider,
+                            spec.mode,
+                        )
+                        .with_config(config)
+                        .with_cancel_signal(cancel.clone())
+                        .with_confirm_handler(Arc::new(SupervisorConfirmBridge {
+                            run_id,
+                            pending: Arc::clone(&pending_confirm),
+                            events_tx: events_tx.clone(),
+                            snapshot: Arc::clone(&snapshot),
+                        }))
+                        .with_ask_user_handler(Arc::new(SupervisorAskUserBridge {
+                            run_id,
+                            pending: Arc::clone(&pending_ask_user),
+                            events_tx: events_tx.clone(),
+                            snapshot: Arc::clone(&snapshot),
+                        }))
+                        .with_target_window(spec.target_window);
+
+                        if spec.use_session {
+                            runner = runner.with_session(Arc::clone(&session));
+                        }
+                        if let Some(state) = spec.initial_run_state {
+                            runner = runner.with_initial_run_state(state);
+                        }
+                        if let Some(judge) = spec.semantic_judge {
+                            runner = runner.with_semantic_judge(judge);
+                        }
+                        if let Some(ocr) = spec.cached_ocr {
+                            runner = runner.with_cached_ocr(ocr);
+                        }
+                        if let Some(bus) = spec.trace_bus {
+                            runner = runner.with_trace_bus(bus);
+                        }
+
+                        let reducer = EventReducer::new(run_id);
+                        runner
+                            .run_with_events_and_source(&spec.prompt, spec.source, |ev| {
+                                if let Some(worker_ev) = reducer.reduce_run_event(ev) {
+                                    if let WorkerEvent::StatusChanged { phase, label, .. } =
+                                        &worker_ev
+                                        && let Ok(mut snap) = snapshot.lock()
+                                    {
+                                        snap.phase = *phase;
+                                        snap.label = label.clone();
+                                    }
+                                    let _ = events_tx.send(worker_ev);
+                                }
+                            })
+                            .await
+                    }
+                    Err(err) => Err(err.into()),
+                }
+            };
+
+            let reducer = EventReducer::new(run_id);
+            let terminal = reducer.reduce_terminal(&result);
+
+            drop(_permit);
+            drain_pending_maps(&pending_confirm, &pending_ask_user, run_id);
+
+            if let Ok(mut snap) = snapshot.lock()
+                && snap.active_run_id == Some(run_id)
+            {
+                snap.active_run_id = None;
+                snap.pending_confirm = None;
+                snap.pending_ask_user = None;
+                snap.phase = match &terminal {
+                    WorkerEvent::RunFinished { .. } => TaskPhase::Completed,
+                    WorkerEvent::RunCancelled { .. } => TaskPhase::Cancelled,
+                    WorkerEvent::RunFailed { .. } => TaskPhase::Failed,
+                    _ => TaskPhase::Idle,
+                };
+                snap.label.clear();
+            }
+
+            let _ = events_tx.send(terminal);
+
+            if let Ok(mut active) = active_desktop.lock()
+                && active.as_ref().is_some_and(|slot| slot.run_id == run_id)
+            {
+                *active = None;
+            }
+            done.store(true, Ordering::Release);
+            done_notify.notify_waiters();
+
+            let _ = outcome_tx.send(result);
+        });
+
+        Ok(TaskHandle {
+            run_id,
+            kind: TaskKind::ComputerUse,
+            outcome_rx,
+        })
+    }
+
+    pub fn submit_background<F, Fut>(
+        &self,
+        prompt: String,
+        source: InputSource,
+        work: F,
+    ) -> TaskHandle
+    where
+        F: FnOnce(RunId, CancelSignal) -> Fut + Send + 'static,
+        Fut: Future<Output = GlideResult<RunOutcome>> + Send + 'static,
+    {
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = CancelSignal::new();
+
+        if let Ok(mut bg) = self.background_tasks.lock() {
+            bg.insert(
+                run_id,
+                BackgroundSlot {
+                    cancel: cancel.clone(),
+                },
+            );
+        }
+        if let Ok(mut snap) = self.snapshot.lock() {
+            snap.active_background_runs.push(run_id);
+        }
+
+        let _ = self.events_tx.send(WorkerEvent::RunStarted {
+            run_id,
+            prompt,
+            source,
+            kind: TaskKind::Background,
+        });
+
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let background_tasks = Arc::clone(&self.background_tasks);
+        let events_tx = self.events_tx.clone();
+        let snapshot = Arc::clone(&self.snapshot);
+
+        tokio::spawn(async move {
+            let result = work(run_id, cancel).await;
+            if let Ok(mut bg) = background_tasks.lock() {
+                bg.remove(&run_id);
+            }
+            if let Ok(mut snap) = snapshot.lock() {
+                snap.active_background_runs.retain(|id| *id != run_id);
+            }
+            let reducer = EventReducer::new(run_id);
+            let _ = events_tx.send(reducer.reduce_terminal(&result));
+            let _ = outcome_tx.send(result);
+        });
+
+        TaskHandle {
+            run_id,
+            kind: TaskKind::Background,
+            outcome_rx,
+        }
+    }
+
+    pub fn cancel(&self, run_id: Option<RunId>) -> bool {
+        let target_id = match run_id {
+            Some(id) => Some(id),
+            None => self
+                .active_desktop
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.run_id)),
+        };
+        let Some(id) = target_id else {
+            return false;
+        };
+
+        let mut cancelled = false;
+        if let Ok(active) = self.active_desktop.lock()
+            && let Some(slot) = active.as_ref()
+            && slot.run_id == id
+        {
+            slot.cancel.cancel();
+            cancelled = true;
+        }
+        if let Ok(bg) = self.background_tasks.lock()
+            && let Some(slot) = bg.get(&id)
+        {
+            slot.cancel.cancel();
+            cancelled = true;
+        }
+        if cancelled {
+            self.drain_pending_for_run(id);
+        }
+        cancelled
+    }
+
+    fn drain_pending_for_run(&self, run_id: RunId) {
+        drain_pending_maps(&self.pending_confirm, &self.pending_ask_user, run_id);
+    }
+}
+
+fn drain_pending_maps(
+    pending_confirm: &Mutex<HashMap<String, PendingConfirmEntry>>,
+    pending_ask_user: &Mutex<HashMap<String, PendingAskUserEntry>>,
+    run_id: RunId,
+) {
+    if let Ok(mut confirms) = pending_confirm.lock() {
+        let keys: Vec<String> = confirms
+            .iter()
+            .filter(|(_, e)| e.run_id == run_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in keys {
+            if let Some(entry) = confirms.remove(&key) {
+                let _ = entry.tx.send(ConfirmDecision::Deny);
+            }
+        }
+    }
+    if let Ok(mut asks) = pending_ask_user.lock() {
+        let keys: Vec<String> = asks
+            .iter()
+            .filter(|(_, e)| e.run_id == run_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in keys {
+            if let Some(entry) = asks.remove(&key) {
+                let _ = entry.tx.send(AskUserReply::Cancel);
+            }
+        }
+    }
+}
+
+impl TaskSupervisor {
+    pub fn pending_confirm_snapshot(&self) -> Option<ConfirmRequest> {
+        self.snapshot
+            .lock()
+            .ok()
+            .and_then(|s| s.pending_confirm.clone())
+    }
+
+    pub fn pending_ask_user_snapshot(&self) -> Option<AskUserRequest> {
+        self.snapshot
+            .lock()
+            .ok()
+            .and_then(|s| s.pending_ask_user.clone())
+    }
+
+    pub fn respond_confirm(&self, id: &str, decision: ConfirmDecision) -> bool {
+        let entry = self
+            .pending_confirm
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(id));
+        if let Some(entry) = entry {
+            if let Ok(mut snap) = self.snapshot.lock()
+                && snap.pending_confirm.as_ref().is_some_and(|r| r.id == id)
+            {
+                snap.pending_confirm = None;
+                snap.phase = TaskPhase::Working;
+            }
+            let _ = entry.tx.send(decision);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn respond_ask_user(&self, id: &str, reply: AskUserReply) -> bool {
+        let entry = self
+            .pending_ask_user
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(id));
+        if let Some(entry) = entry {
+            if let Ok(mut snap) = self.snapshot.lock()
+                && snap.pending_ask_user.as_ref().is_some_and(|r| r.id == id)
+            {
+                snap.pending_ask_user = None;
+                snap.phase = TaskPhase::Working;
+            }
+            let _ = entry.tx.send(reply);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<WorkerEvent> {
+        self.events_tx.subscribe()
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> TaskSnapshot {
+        self.snapshot.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn desktop_lease(&self) -> &DesktopControlLease {
+        &self.desktop_lease
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::Action;
+    use crate::runner::StepReport;
+    use crate::safety::RiskLevel;
+    use crate::session::ConversationSession;
+
+    #[tokio::test]
+    async fn desktop_control_lease_is_exclusive() {
+        let lease = DesktopControlLease::new();
+        assert!(!lease.is_locked());
+        let permit = lease.acquire_owned().await;
+        assert!(lease.is_locked());
+        assert!(lease.try_acquire_owned().is_none());
+        drop(permit);
+        assert!(!lease.is_locked());
+        assert!(lease.try_acquire_owned().is_some());
+    }
+
+    #[tokio::test]
+    async fn background_task_runs_concurrently_while_desktop_lease_held() {
+        let session = Arc::new(Mutex::new(ConversationSession::new_in_memory()));
+        let supervisor = TaskSupervisor::new(session, None);
+        let _held = supervisor.desktop_lease().acquire_owned().await;
+        assert!(supervisor.desktop_lease().is_locked());
+
+        let bg = supervisor.submit_background(
+            "background check".into(),
+            InputSource::Api,
+            |_id, _cancel| async {
+                Ok(RunOutcome {
+                    prompt: "background check".into(),
+                    source: "api".into(),
+                    mode: ExecutionMode::Confirm,
+                    backend: "mock".into(),
+                    turns: 1,
+                    steps: Vec::new(),
+                    done_summary: Some("bg ok".into()),
+                })
+            },
+        );
+        let outcome = bg.wait().await.expect("background task completes");
+        assert_eq!(outcome.done_summary.as_deref(), Some("bg ok"));
+    }
+
+    #[tokio::test]
+    async fn cancel_drains_pending_confirm_and_ask_user() {
+        let session = Arc::new(Mutex::new(ConversationSession::new_in_memory()));
+        let supervisor = TaskSupervisor::new(session, None);
+        let (c_tx, c_rx) = oneshot::channel();
+        let (a_tx, a_rx) = oneshot::channel();
+        supervisor.pending_confirm.lock().unwrap().insert(
+            "c1".into(),
+            PendingConfirmEntry {
+                run_id: 42,
+                tx: c_tx,
+            },
+        );
+        supervisor.pending_ask_user.lock().unwrap().insert(
+            "a1".into(),
+            PendingAskUserEntry {
+                run_id: 42,
+                tx: a_tx,
+            },
+        );
+        supervisor.drain_pending_for_run(42);
+        assert_eq!(c_rx.await.unwrap(), ConfirmDecision::Deny);
+        assert_eq!(a_rx.await.unwrap(), AskUserReply::Cancel);
+    }
+
+    #[test]
+    fn event_reducer_suppresses_raw_clicks_and_maps_aborted_to_cancelled() {
+        let reducer = EventReducer::new(7);
+        let step_ev = RunEvent::StepCompleted(StepReport {
+            turn: 1,
+            action: Action::Click {
+                x: 10,
+                y: 20,
+                button: "left".into(),
+                double: false,
+            },
+            description: "click".into(),
+            safety: crate::safety::SafetyDecision {
+                risk: RiskLevel::Safe,
+                reason: "safe".into(),
+            },
+            executed: true,
+            output: "clicked".into(),
+        });
+        match reducer.reduce_run_event(&step_ev) {
+            Some(WorkerEvent::StatusChanged {
+                phase: TaskPhase::Working,
+                label,
+                ..
+            }) => assert_eq!(label, "Working…"),
+            other => panic!("unexpected reduced event: {other:?}"),
+        }
+
+        let aborted = Ok(RunOutcome {
+            prompt: "test".into(),
+            source: "api".into(),
+            mode: ExecutionMode::Confirm,
+            backend: "mock".into(),
+            turns: 1,
+            steps: Vec::new(),
+            done_summary: Some("Cancelled by user".into()),
+        });
+        match reducer.reduce_terminal(&aborted) {
+            WorkerEvent::RunCancelled { run_id } => assert_eq!(run_id, 7),
+            other => panic!("expected RunCancelled, got {other:?}"),
+        }
+    }
+}

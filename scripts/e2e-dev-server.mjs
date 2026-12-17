@@ -366,6 +366,76 @@ try {
     });
     assert(outcome?.done_summary === "ok", `expected done_summary="ok" with l2_thinking_override="minimal", got ${JSON.stringify(outcome)}`);
   });
+
+  await runScenario("10. TrustPolicy URLs, cancelled session turn, trace summary, and doctor label", async () => {
+    const balancedSafe = await callTool("gliderun.safety_eval", {
+      action: { kind: "open_target", target: "https://www.google.com/search?q=gliderun" },
+      prompt_context: "search gliderun",
+      trust_policy: { preset: "balanced" },
+    });
+    assert(balancedSafe.risk === "safe", `expected safe in Balanced, got ${JSON.stringify(balancedSafe)}`);
+
+    const balancedHttpQuerySafe = await callTool("gliderun.safety_eval", {
+      action: { kind: "open_target", target: "https://www.google.com/search?q=http+server" },
+      prompt_context: "search http server",
+      trust_policy: { preset: "balanced" },
+    });
+    assert(balancedHttpQuerySafe.risk === "safe", `expected safe for http+server query in Balanced, got ${JSON.stringify(balancedHttpQuerySafe)}`);
+
+    const strictConfirm = await callTool("gliderun.safety_eval", {
+      action: { kind: "open_target", target: "https://www.google.com/search?q=gliderun" },
+      prompt_context: "search gliderun",
+      trust_policy: { preset: "strict" },
+    });
+    assert(strictConfirm.risk === "confirm_strict", `expected confirm_strict in Strict, got ${JSON.stringify(strictConfirm)}`);
+
+    const openRedirect = await callTool("gliderun.safety_eval", {
+      action: { kind: "open_target", target: "https://www.google.com/url?q=https://evil.example" },
+      prompt_context: "search gliderun",
+      trust_policy: { preset: "smooth" },
+    });
+    assert(openRedirect.risk === "confirm_strict", `expected confirm_strict for open redirect in Smooth, got ${JSON.stringify(openRedirect)}`);
+
+    const evilLeak = await callTool("gliderun.safety_eval", {
+      action: { kind: "open_target", target: "https://evil.example/?leak=secret_token" },
+      prompt_context: "search gliderun",
+      trust_policy: { preset: "balanced" },
+    });
+    assert(evilLeak.risk === "confirm_strict", `expected confirm_strict for evil leak, got ${JSON.stringify(evilLeak)}`);
+
+    const doctor = await callTool("gliderun.doctor", {});
+    assert(!JSON.stringify(doctor).includes("axp-cu 0.12"), "doctor output must not contain axp-cu 0.12");
+
+    const trace = await callTool("gliderun.trace", {});
+    assert(!JSON.stringify(trace).includes("TargetInfo {"), "trace target_summary must not contain raw Debug format");
+
+    let saveRejected = false;
+    try {
+      await callTool("gliderun.trust_policy_save", { trust_policy: { preset: "balanced" } });
+    } catch {
+      saveRejected = true;
+    }
+    assert(saveRejected, "expected gliderun.trust_policy_save to be rejected without --allow-config-write");
+
+    const started = await callTool("gliderun.run", {
+      prompt: "wait for cancel",
+      backend: "demo",
+      mode: "dry_run",
+      provider: "dev-scripted",
+      use_session: true,
+      wait: false,
+      scripted: {
+        turns: [[{ kind: "ask_user", question: "Hold?" }]],
+      },
+    });
+    assert(started?.started === true, `expected started=true, got ${JSON.stringify(started)}`);
+    await pollStatus((s) => s.state === "awaiting_user" || s.state === "running", 3000);
+    await callTool("gliderun.stop", {});
+    await pollStatus((s) => s.state === "idle", 3000);
+    const sess = await readState("gliderun://session");
+    const hasCancelled = Array.isArray(sess?.turns) && sess.turns.some((t) => t.outcome === "cancelled");
+    assert(hasCancelled, `expected cancelled turn in session, got ${JSON.stringify(sess)}`);
+  });
 } finally {
   if (proc) {
     try {

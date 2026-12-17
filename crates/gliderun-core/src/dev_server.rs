@@ -42,7 +42,7 @@ use crate::whisper_install::{WhisperModelKind, install_whisper_model};
 
 const MAX_TRACE_EVENTS: usize = 512;
 
-const TOOL_NAMES: [&str; 33] = [
+const TOOL_NAMES: [&str; 35] = [
     "gliderun.doctor",
     "gliderun.run",
     "gliderun.stop",
@@ -76,6 +76,8 @@ const TOOL_NAMES: [&str; 33] = [
     "gliderun.run_state_seed",
     "gliderun.install_models",
     "gliderun.export_session_log",
+    "gliderun.trust_policy_get",
+    "gliderun.trust_policy_save",
 ];
 
 /// Configuration for the headless AXP / MCP dev server.
@@ -124,6 +126,7 @@ pub struct DevServerState {
     inner: Mutex<DevServerStateInner>,
     session: SharedSession,
     live_session: tokio::sync::Mutex<Option<SharedLiveSession>>,
+    supervisor: Arc<crate::task_runtime::TaskSupervisor>,
 }
 
 impl std::fmt::Debug for DevServerState {
@@ -136,10 +139,16 @@ impl std::fmt::Debug for DevServerState {
 
 impl Default for DevServerState {
     fn default() -> Self {
+        let session = Arc::new(Mutex::new(ConversationSession::new_in_memory()));
+        let supervisor = Arc::new(crate::task_runtime::TaskSupervisor::new(
+            Arc::clone(&session),
+            None,
+        ));
         Self {
             inner: Mutex::new(DevServerStateInner::default()),
-            session: Arc::new(Mutex::new(ConversationSession::new_in_memory())),
+            session,
             live_session: tokio::sync::Mutex::new(None),
+            supervisor,
         }
     }
 }
@@ -226,22 +235,45 @@ impl DevServerState {
     }
 
     fn snapshot_status(&self) -> Value {
+        let sup_confirm = self.supervisor.pending_confirm_snapshot();
+        let sup_ask = self.supervisor.pending_ask_user_snapshot();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let pending_confirm = inner.pending_confirm.as_ref().map(|(id, req, _)| {
-            json!({
-                "id": id,
-                "turn": req.turn,
-                "description": req.description,
-                "safety": req.safety,
+        let pending_confirm = sup_confirm
+            .map(|req| {
+                json!({
+                    "id": req.id,
+                    "turn": req.turn,
+                    "description": req.description,
+                    "safety": req.safety,
+                })
             })
-        });
-        let pending_ask_user = inner.pending_ask_user.as_ref().map(|(id, req, _)| {
-            json!({
-                "id": id,
-                "turn": req.turn,
-                "question": req.question,
+            .or_else(|| {
+                inner.pending_confirm.as_ref().map(|(id, req, _)| {
+                    json!({
+                        "id": id,
+                        "turn": req.turn,
+                        "description": req.description,
+                        "safety": req.safety,
+                    })
+                })
+            });
+        let pending_ask_user = sup_ask
+            .map(|req| {
+                json!({
+                    "id": req.id,
+                    "turn": req.turn,
+                    "question": req.question,
+                })
             })
-        });
+            .or_else(|| {
+                inner.pending_ask_user.as_ref().map(|(id, req, _)| {
+                    json!({
+                        "id": id,
+                        "turn": req.turn,
+                        "question": req.question,
+                    })
+                })
+            });
         json!({
             "state": inner.status,
             "version": env!("CARGO_PKG_VERSION"),
@@ -597,6 +629,7 @@ struct RunArgs {
     max_turns: Option<usize>,
     l2_thinking_override: Option<String>,
     fallback_provider: Option<String>,
+    trust_policy: Option<crate::safety::TrustPolicy>,
     #[serde(default)]
     yes: bool,
     #[serde(default = "default_true")]
@@ -639,6 +672,8 @@ struct SafetyEvalArgs {
     active_window_app: Option<String>,
     #[serde(default)]
     modal_detected: bool,
+    #[serde(default)]
+    trust_policy: Option<crate::safety::TrustPolicy>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -683,6 +718,7 @@ struct RunExecParams {
     use_session: bool,
     cancel: crate::CancelSignal,
     scripted: Option<ScriptedPlanConfig>,
+    trust_policy: Option<crate::safety::TrustPolicy>,
 }
 
 struct RunActiveGuard {
@@ -789,6 +825,10 @@ async fn execute_run(
             ..Default::default()
         });
     }
+    let effective_policy = params.trust_policy.unwrap_or_else(|| {
+        crate::safety::load_trust_policy(&crate::safety::default_safety_config_path())
+    });
+    runner = runner.with_trust_policy(effective_policy);
     if params.use_session {
         runner = runner.with_session(state.session());
     }
@@ -968,6 +1008,7 @@ pub fn build_gliderun_provider_with_options(
                     "max_turns": { "type": "integer", "minimum": 1 },
                     "l2_thinking_override": { "type": "string", "enum": ["off", "minimal", "low", "medium", "high", "default"] },
                     "fallback_provider": { "type": "string" },
+                    "trust_policy": { "type": "object" },
                     "yes": { "type": "boolean" },
                     "wait": { "type": "boolean" },
                     "use_session": { "type": "boolean" },
@@ -1037,6 +1078,7 @@ pub fn build_gliderun_provider_with_options(
                                 use_session: parsed.use_session,
                                 cancel,
                                 scripted: parsed.scripted,
+                                trust_policy: parsed.trust_policy,
                             },
                         )
                         .await
@@ -1062,6 +1104,7 @@ pub fn build_gliderun_provider_with_options(
                                     use_session: parsed.use_session,
                                     cancel,
                                     scripted: parsed.scripted,
+                                    trust_policy: parsed.trust_policy,
                                 },
                             )
                             .await;
@@ -1086,6 +1129,7 @@ pub fn build_gliderun_provider_with_options(
             move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&stop_state);
                 Box::pin(async move {
+                    let sup_stopped = state.supervisor.cancel(None);
                     let (stopped, run_id) = {
                         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
                         let run_id = inner.run_id.clone();
@@ -1093,7 +1137,7 @@ pub fn build_gliderun_provider_with_options(
                             signal.cancel();
                             true
                         } else {
-                            false
+                            sup_stopped
                         };
                         if let Some((_, _, tx)) = inner.pending_confirm.take() {
                             let _ = tx.send(ConfirmDecision::Deny);
@@ -1163,6 +1207,9 @@ pub fn build_gliderun_provider_with_options(
                             return Err(axp_invalid_params(format!("invalid decision: {other}")));
                         }
                     };
+                    if state.supervisor.respond_confirm(&parsed.id, decision) {
+                        return json_out(&json!({ "resolved": true }));
+                    }
                     let tx = {
                         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
                         match inner.pending_confirm.take() {
@@ -1213,6 +1260,9 @@ pub fn build_gliderun_provider_with_options(
                             return Err(axp_invalid_params(format!("invalid ask_user kind: {other}")));
                         }
                     };
+                    if state.supervisor.respond_ask_user(&parsed.id, reply.clone()) {
+                        return json_out(&json!({ "resolved": true }));
+                    }
                     let tx = {
                         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
                         match inner.pending_ask_user.take() {
@@ -1267,7 +1317,8 @@ pub fn build_gliderun_provider_with_options(
                     "target": { "type": "object" },
                     "active_window_title": { "type": "string" },
                     "active_window_app": { "type": "string" },
-                    "modal_detected": { "type": "boolean" }
+                    "modal_detected": { "type": "boolean" },
+                    "trust_policy": { "type": "object" }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -1285,9 +1336,70 @@ pub fn build_gliderun_provider_with_options(
                         recent_copy_window: None,
                         recent_typed_in_shell: None,
                         user_clarifications: &[],
+                        trust_policy: parsed
+                            .trust_policy
+                            .unwrap_or_else(crate::safety::TrustPolicy::load_default),
                     };
                     let decision = evaluate_action_with_context(&parsed.action, &ctx);
                     json_out(&decision)
+                })
+            },
+        )
+        .capability(
+            "gliderun.trust_policy_get",
+            "Return the active Rust-owned TrustPolicy from safety.toml",
+            "trust_policy_get() -> TrustPolicy",
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                Box::pin(async move {
+                    let policy = crate::safety::TrustPolicy::load_default();
+                    json_out(&policy)
+                })
+            },
+        )
+        .capability(
+            "gliderun.trust_policy_save",
+            "Save TrustPolicy to safety.toml (requires --allow-config-write)",
+            "trust_policy_save(preset?: string, trusted_hosts?: string[]) -> TrustPolicy",
+            json!({
+                "type": "object",
+                "properties": {
+                    "preset": { "type": "string", "enum": ["smooth", "balanced", "strict"] },
+                    "trusted_hosts": { "type": "array", "items": { "type": "string" } }
+                },
+                "additionalProperties": false
+            }),
+            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                Box::pin(async move {
+                    if !allow_config_write {
+                        return Err(axp_invalid_params(
+                            "trust_policy_save requires --allow-config-write",
+                        ));
+                    }
+                    let mut policy = crate::safety::TrustPolicy::load_default();
+                    if let Some(preset_val) = args.get("preset") {
+                        let preset: crate::safety::SafetyPreset =
+                            serde_json::from_value(preset_val.clone()).map_err(|e| {
+                                axp_invalid_params(format!("invalid preset: {e}"))
+                            })?;
+                        policy.preset = preset;
+                    }
+                    if let Some(hosts_val) = args.get("trusted_hosts") {
+                        let hosts: Vec<String> =
+                            serde_json::from_value(hosts_val.clone()).map_err(|e| {
+                                axp_invalid_params(format!("invalid trusted_hosts: {e}"))
+                            })?;
+                        policy.trusted_hosts = hosts;
+                    }
+                    policy
+                        .save_default()
+                        .map_err(axp_invalid_params)?;
+                    let reloaded = crate::safety::TrustPolicy::load_default();
+                    json_out(&reloaded)
                 })
             },
         )
@@ -2354,6 +2466,69 @@ pub async fn build_dev_app_state(
         "gliderun-dev",
         Arc::new(DevServerStateProvider(Arc::downgrade(&state))),
     );
+    {
+        let mut rx = state.supervisor.subscribe();
+        let runtime_state = runtime.state().clone();
+        let dev_state = Arc::downgrade(&state);
+        tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                let mut status_rev = 0u64;
+                let mut trace_rev = None;
+                let mut notify_session = false;
+                if let Some(ds) = dev_state.upgrade() {
+                    match &ev {
+                        crate::task_runtime::WorkerEvent::StatusChanged { phase, .. } => {
+                            let status_str = match phase {
+                                crate::task_runtime::TaskPhase::Idle
+                                | crate::task_runtime::TaskPhase::Completed
+                                | crate::task_runtime::TaskPhase::Cancelled
+                                | crate::task_runtime::TaskPhase::Failed => "idle",
+                                crate::task_runtime::TaskPhase::Thinking
+                                | crate::task_runtime::TaskPhase::Working => "running",
+                                crate::task_runtime::TaskPhase::AwaitingConfirm => {
+                                    "awaiting_confirm"
+                                }
+                                crate::task_runtime::TaskPhase::AwaitingAskUser => "awaiting_user",
+                            };
+                            if let Ok(mut inner) = ds.inner.lock() {
+                                inner.status = status_str;
+                                inner.status_rev += 1;
+                                status_rev = inner.status_rev;
+                            }
+                        }
+                        crate::task_runtime::WorkerEvent::StepSummary { .. } => {
+                            if let Ok(inner) = ds.inner.lock() {
+                                trace_rev = Some(inner.trace_rev);
+                            }
+                        }
+                        crate::task_runtime::WorkerEvent::RunFinished { .. }
+                        | crate::task_runtime::WorkerEvent::RunFailed { .. }
+                        | crate::task_runtime::WorkerEvent::RunCancelled { .. } => {
+                            notify_session = true;
+                            if let Ok(mut inner) = ds.inner.lock() {
+                                inner.status = "idle";
+                                inner.status_rev += 1;
+                                status_rev = inner.status_rev;
+                                trace_rev = Some(inner.trace_rev);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                runtime_state.notify_changed("gliderun://status", "application/json", status_rev);
+                if let Some(rev) = trace_rev {
+                    runtime_state.notify_changed("gliderun://trace", "application/json", rev);
+                }
+                if notify_session {
+                    runtime_state.notify_changed(
+                        "gliderun://session",
+                        "application/json",
+                        status_rev,
+                    );
+                }
+            }
+        });
+    }
 
     let token = match config.bootstrap_token.as_deref().filter(|t| !t.is_empty()) {
         Some(t) => t.to_string(),
