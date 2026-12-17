@@ -2,8 +2,28 @@ name: CI
 
 on:
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "macOS runner to use"
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - blacksmith-6vcpu-macos-latest
   workflow_call:
+    inputs:
+      macos_runner:
+        description: "macOS runner to use"
+        type: string
+        default: macos-latest
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,7 +34,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, blacksmith-6vcpu-macos-latest, windows-latest]
+        os:
+          - ubuntu-latest
+          - ${{ inputs.macos_runner || 'macos-latest' }}
+          - windows-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -25,7 +48,8 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all -- --check
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
@@ -34,11 +58,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, blacksmith-6vcpu-macos-latest, windows-latest]
+        os:
+          - ubuntu-latest
+          - ${{ inputs.macos_runner || 'macos-latest' }}
+          - windows-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -49,6 +75,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libdbus-1-dev pkg-config
       - name: Check desktop UI JS syntax
+        if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
           for f in apps/desktop/ui/*.js; do
