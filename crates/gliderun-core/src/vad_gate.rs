@@ -292,17 +292,23 @@ impl VoicePreGate {
             let Some(gate) = self.gate.as_mut() else {
                 return Some(wav_bytes.to_vec());
             };
-            if wav_bytes.len() <= 44 {
+            let samples = Self::decode_wav_to_16k_mono_f32(wav_bytes)?;
+            if samples.is_empty() {
                 return None;
             }
-            let samples: Vec<f32> = wav_bytes[44..]
-                .chunks_exact(2)
-                .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
-                .collect();
+            let _ = gate.reset();
             let mut collected: Vec<f32> = Vec::new();
+            let mut pad_buf = [0.0f32; 512];
             for chunk in samples.chunks(512) {
+                let frame = if chunk.len() == 512 {
+                    chunk
+                } else {
+                    pad_buf[..chunk.len()].copy_from_slice(chunk);
+                    pad_buf[chunk.len()..].fill(0.0);
+                    &pad_buf[..]
+                };
                 if let Ok(axp_cu_plugin_voice::VadGateEvent::SpeechEnd { audio, .. }) =
-                    gate.process_chunk(chunk)
+                    gate.process_chunk(frame)
                 {
                     collected.extend_from_slice(&audio);
                 }
@@ -310,20 +316,107 @@ impl VoicePreGate {
             if let Some(axp_cu_plugin_voice::VadGateEvent::SpeechEnd { audio, .. }) = gate.flush() {
                 collected.extend_from_slice(&audio);
             }
+            let _ = gate.reset();
             if collected.is_empty() {
                 return None;
             }
-            let mut pcm = Vec::with_capacity(collected.len() * 2);
-            for sample in collected {
-                let clamped = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
-                pcm.extend_from_slice(&clamped.to_le_bytes());
-            }
-            Some(crate::voice::wrap_pcm16_mono_wav(&pcm, 16_000))
+            Some(Self::encode_pcm16_mono_wav_16k(&collected))
         }
         #[cfg(not(feature = "plugin-voice-vad"))]
         {
             Some(wav_bytes.to_vec())
         }
+    }
+
+    #[cfg_attr(not(feature = "plugin-voice-vad"), allow(dead_code))]
+    fn decode_wav_to_16k_mono_f32(wav: &[u8]) -> Option<Vec<f32>> {
+        if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+            return None;
+        }
+        let mut offset = 12usize;
+        let mut channels: u16 = 0;
+        let mut sample_rate: u32 = 0;
+        let mut bits_per_sample: u16 = 0;
+        let mut data: Option<&[u8]> = None;
+
+        while offset + 8 <= wav.len() {
+            let id = &wav[offset..offset + 4];
+            let size = u32::from_le_bytes(wav[offset + 4..offset + 8].try_into().ok()?) as usize;
+            let body_start = offset + 8;
+            let body_end = body_start.checked_add(size)?.min(wav.len());
+            if id == b"fmt " && body_end - body_start >= 16 {
+                let fmt = &wav[body_start..body_end];
+                let audio_format = u16::from_le_bytes([fmt[0], fmt[1]]);
+                if audio_format != 1 {
+                    return None;
+                }
+                channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+                sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+                bits_per_sample = u16::from_le_bytes([fmt[14], fmt[15]]);
+            } else if id == b"data" {
+                data = Some(&wav[body_start..body_end]);
+            }
+            offset = body_start.saturating_add(size).saturating_add(size & 1);
+        }
+
+        let pcm = data?;
+        if channels == 0 || sample_rate == 0 || bits_per_sample != 16 {
+            return None;
+        }
+        let ch = channels as usize;
+        let frame_bytes = ch * 2;
+        let frame_count = pcm.len() / frame_bytes;
+        let mut mono = Vec::with_capacity(frame_count);
+        for frame in pcm.chunks_exact(frame_bytes) {
+            let mut sum = 0.0f32;
+            for c in 0..ch {
+                let s = i16::from_le_bytes([frame[c * 2], frame[c * 2 + 1]]);
+                sum += f32::from(s) / 32768.0;
+            }
+            mono.push(sum / ch as f32);
+        }
+
+        if sample_rate == 16_000 || mono.is_empty() {
+            return Some(mono);
+        }
+
+        let out_len = ((mono.len() as u64 * 16_000) / u64::from(sample_rate)).max(1) as usize;
+        let mut resampled = Vec::with_capacity(out_len);
+        let ratio = sample_rate as f64 / 16_000.0;
+        for i in 0..out_len {
+            let src_pos = i as f64 * ratio;
+            let idx = src_pos.floor() as usize;
+            let frac = (src_pos - idx as f64) as f32;
+            let s0 = mono[idx.min(mono.len() - 1)];
+            let s1 = mono[(idx + 1).min(mono.len() - 1)];
+            resampled.push(s0 + (s1 - s0) * frac);
+        }
+        Some(resampled)
+    }
+
+    #[cfg_attr(not(feature = "plugin-voice-vad"), allow(dead_code))]
+    fn encode_pcm16_mono_wav_16k(samples: &[f32]) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let riff_len = 36u32.saturating_add(data_len);
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_len.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&16_000u32.to_le_bytes());
+        out.extend_from_slice(&32_000u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for &sample in samples {
+            let clamped = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
+            out.extend_from_slice(&clamped.to_le_bytes());
+        }
+        out
     }
 
     /// Returns `true` when Silero VAD filtering is active.
@@ -514,5 +607,45 @@ mod tests {
         assert_eq!(parse_wav_pcm16_16k_mono(&stereo), None);
 
         assert_eq!(parse_wav_pcm16_16k_mono(b"not-a-wav"), None);
+    }
+
+    #[test]
+    fn decode_wav_resamples_48k_and_handles_list_chunk() {
+        // 48kHz mono PCM16, 480 samples (10ms) -> 160 samples at 16kHz
+        let mut pcm = Vec::with_capacity(480 * 2);
+        for i in 0..480 {
+            let s = ((i as f32 / 480.0) * 10000.0) as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let list_payload = b"INFO";
+        let data_len = pcm.len() as u32;
+        let riff_len = 4 + 24 + (8 + list_payload.len() as u32) + (8 + data_len);
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_len.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"LIST");
+        wav.extend_from_slice(&(list_payload.len() as u32).to_le_bytes());
+        wav.extend_from_slice(list_payload);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(&pcm);
+
+        let decoded = VoicePreGate::decode_wav_to_16k_mono_f32(&wav)
+            .expect("should decode 48kHz WAV with LIST chunk");
+        assert_eq!(decoded.len(), 160);
+
+        let encoded = VoicePreGate::encode_pcm16_mono_wav_16k(&decoded);
+        assert_eq!(&encoded[0..4], b"RIFF");
+        assert_eq!(&encoded[36..40], b"data");
+        assert_eq!(encoded.len(), 44 + 160 * 2);
     }
 }

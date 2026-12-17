@@ -1881,8 +1881,11 @@ pub fn build_gliderun_provider_with_options(
                     let cancel = crate::CancelSignal::new();
                     {
                         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        if inner.status == "running" {
-                            return Err(axp_exec_err("a run is already in progress"));
+                        if inner.status != "idle" {
+                            return Err(axp_exec_err(format!(
+                                "another run is already active (state={})",
+                                inner.status
+                            )));
                         }
                         inner.status = "running";
                         inner.run_id = Some(run_id.clone());

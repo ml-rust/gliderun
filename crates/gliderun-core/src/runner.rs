@@ -564,14 +564,20 @@ impl GlideRunner {
         &self,
         prompt: &str,
         input_source: crate::session::InputSource,
-        on_event: F,
+        mut on_event: F,
     ) -> GlideResult<RunOutcome>
     where
         F: FnMut(&RunEvent),
     {
         let trimmed = prompt.trim();
+        let mut partial_steps: Vec<String> = Vec::new();
         let result = self
-            .run_with_events_and_source_inner(trimmed, input_source, on_event)
+            .run_with_events_and_source_inner(trimmed, input_source, |ev| {
+                if let RunEvent::StepCompleted(step) = ev {
+                    partial_steps.push(step.action.describe());
+                }
+                on_event(ev);
+            })
             .await;
         match &result {
             Ok(_) => {}
@@ -579,7 +585,7 @@ impl GlideRunner {
                 self.record_session_turn(
                     trimmed,
                     None,
-                    Vec::new(),
+                    partial_steps,
                     input_source,
                     crate::session::TurnOutcome::Cancelled,
                 )
@@ -589,7 +595,7 @@ impl GlideRunner {
                 self.record_session_turn(
                     trimmed,
                     Some(err.to_string()),
-                    Vec::new(),
+                    partial_steps,
                     input_source,
                     crate::session::TurnOutcome::Failed,
                 )
@@ -949,7 +955,11 @@ impl GlideRunner {
                         let _ = self.backend.release_all_inputs().await;
                         return Err(GlideError::Cancelled);
                     }
-                    let focused = self.backend.focused_node().await.ok().flatten();
+                    let focused = if matches!(action, Action::TypeText { .. }) {
+                        self.backend.focused_node().await.ok().flatten()
+                    } else {
+                        None
+                    };
                     let planned_target = resolve_target_info_with_ocr_and_focused(
                         &action,
                         compact_a11y.as_ref(),
@@ -1028,7 +1038,6 @@ impl GlideRunner {
                     }
                     let step = exec.step;
                     if step.executed
-                        && let Action::TypeText { text, press_enter } = &step.action
                         && crate::safety::is_terminal_window(&SafetyContext {
                             active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
                             active_window_app: active_win
@@ -1037,7 +1046,15 @@ impl GlideRunner {
                             ..SafetyContext::default()
                         })
                     {
-                        run_state.push_typed_in_shell(text, *press_enter);
+                        match &step.action {
+                            Action::TypeText { text, press_enter } => {
+                                run_state.push_typed_in_shell(text, *press_enter);
+                            }
+                            Action::A11ySetValue { text, .. } => {
+                                run_state.push_typed_in_shell(text, false);
+                            }
+                            _ => {}
+                        }
                     }
                     let out_preview = crate::safety::sanitize_untrusted_text(&step.output, 100);
                     history.push(format!("{} => {out_preview}", step.description));
@@ -1148,7 +1165,11 @@ impl GlideRunner {
                                 return Err(GlideError::Cancelled);
                             }
                             count += 1;
-                            let focused = self.backend.focused_node().await.ok().flatten();
+                            let focused = if matches!(action, Action::TypeText { .. }) {
+                                self.backend.focused_node().await.ok().flatten()
+                            } else {
+                                None
+                            };
                             let planned_target = resolve_target_info_with_ocr_and_focused(
                                 &action,
                                 compact_a11y.as_ref(),
@@ -1295,7 +1316,6 @@ impl GlideRunner {
                             }
                             let step = exec.step;
                             if step.executed
-                                && let Action::TypeText { text, press_enter } = &step.action
                                 && crate::safety::is_terminal_window(&SafetyContext {
                                     active_window_title: active_win
                                         .as_ref()
@@ -1306,7 +1326,15 @@ impl GlideRunner {
                                     ..SafetyContext::default()
                                 })
                             {
-                                run_state.push_typed_in_shell(text, *press_enter);
+                                match &step.action {
+                                    Action::TypeText { text, press_enter } => {
+                                        run_state.push_typed_in_shell(text, *press_enter);
+                                    }
+                                    Action::A11ySetValue { text, .. } => {
+                                        run_state.push_typed_in_shell(text, false);
+                                    }
+                                    _ => {}
+                                }
                             }
                             let out_preview =
                                 crate::safety::sanitize_untrusted_text(&step.output, 100);
@@ -1867,7 +1895,11 @@ impl GlideRunner {
         takeover: &AtomicBool,
         safety_input: StepSafetyInput<'_>,
     ) -> GlideResult<StepExec> {
-        let focused = self.backend.focused_node().await.ok().flatten();
+        let focused = if matches!(action, Action::TypeText { .. }) {
+            self.backend.focused_node().await.ok().flatten()
+        } else {
+            None
+        };
         let target = resolve_target_info_with_ocr_and_focused(
             &action,
             safety_input.compact_a11y,

@@ -400,12 +400,15 @@ fn evaluate_open_target(target: &str, goal_lower: &str, policy: &TrustPolicy) ->
         return evaluate_web_url(trimmed, goal_lower, policy);
     }
 
-    if lower.starts_with("file://")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("smb://")
-        || lower.starts_with("ftp://")
-        || lower.starts_with("ssh://")
-        || lower.starts_with("ms-")
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return SafetyDecision::confirm_strict("opening UNC network share path");
+    }
+
+    if let Some((scheme, _)) = lower.split_once(':')
+        && scheme.len() >= 2
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
     {
         if !goal_lower.contains(&lower) {
             return SafetyDecision::confirm_strict(
@@ -475,6 +478,21 @@ fn evaluate_text_input(
     let text_ungrounded = (lower.trim().is_empty() || !goal_lower.contains(lower.trim()))
         && !goal_lower.contains(current_line_lower.trim())
         && !goal_lower.contains(effective_lower.trim());
+
+    let stripped_lower =
+        effective_lower.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    if stripped_lower.starts_with("javascript:")
+        || stripped_lower.starts_with("vbscript:")
+        || stripped_lower.starts_with("ms-msdt:")
+        || stripped_lower.starts_with("data:text/html")
+    {
+        return SafetyDecision::blocked("text input uses disallowed executable URI scheme");
+    }
+    if stripped_lower.starts_with("file://") && text_ungrounded {
+        return SafetyDecision::confirm_strict(
+            "text input uses file:// URI not requested in user goal",
+        );
+    }
 
     if is_blocked_command(effective_lower) {
         return SafetyDecision::blocked("text contains dangerous shell or SQL command");
@@ -804,7 +822,7 @@ fn current_window_label(ctx: &SafetyContext<'_>) -> Option<String> {
     }
 }
 
-pub(crate) fn is_terminal_window(ctx: &SafetyContext<'_>) -> bool {
+pub fn is_terminal_window(ctx: &SafetyContext<'_>) -> bool {
     const TERMINALS: &[&str] = &[
         "terminal",
         "iterm",
@@ -916,7 +934,11 @@ pub fn host_matches_trusted(host: &str, trusted_hosts: &[String]) -> bool {
     trusted_hosts.iter().any(|t| {
         let t_norm = t.trim().to_ascii_lowercase();
         let t_clean = t_norm.trim_end_matches('.');
-        !t_clean.is_empty() && (norm_host == t_clean || norm_host.ends_with(&format!(".{t_clean}")))
+        !t_clean.is_empty()
+            && (norm_host == t_clean
+                || norm_host
+                    .strip_suffix(t_clean)
+                    .is_some_and(|p| p.ends_with('.')))
     })
 }
 
@@ -944,23 +966,64 @@ pub fn is_open_redirect_url(url_lower: &str) -> bool {
         Some(idx) => &rest[idx..],
         None => return false,
     };
-    const REDIRECT_MARKERS: [&str; 12] = [
+    const REDIRECT_MARKERS: [&str; 18] = [
         "/url?",
         "/l/?",
         "/redirect",
         "/ck/a",
+        "/amp/s/",
         "uddg=",
         "btni=",
         "=http:",
         "=https:",
         "=http%3a",
         "=https%3a",
+        "=http%253a",
+        "=https%253a",
         "=//",
         "\\@",
+        "?q=!",
+        "&q=!",
+        "?q=%21",
     ];
     REDIRECT_MARKERS
         .iter()
         .any(|marker| path_and_query.contains(marker))
+}
+
+fn is_private_or_loopback_host(host: &str) -> bool {
+    let h = host.trim_matches(|c| c == '[' || c == ']');
+    if h == "localhost" || h.ends_with(".local") || h == "::1" || h == "0.0.0.0" {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        let o = ip.octets();
+        return o[0] == 127
+            || o[0] == 10
+            || (o[0] == 169 && o[1] == 254)
+            || (o[0] == 172 && (16..=31).contains(&o[1]))
+            || (o[0] == 192 && o[1] == 168);
+    }
+    if let Ok(ip6) = h.parse::<std::net::Ipv6Addr>() {
+        if ip6.is_loopback() || ip6.is_unspecified() {
+            return true;
+        }
+        let segs = ip6.segments();
+        // ULA fc00::/7 or link-local fe80::/10
+        if (segs[0] & 0xfe00) == 0xfc00 || (segs[0] & 0xffc0) == 0xfe80 {
+            return true;
+        }
+        if let Some(v4) = ip6.to_ipv4_mapped() {
+            let o = v4.octets();
+            return o[0] == 127
+                || o[0] == 10
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 168)
+                || o == [0, 0, 0, 0];
+        }
+    }
+    false
 }
 
 /// Unified web URL evaluator used by both `OpenTarget` and `TypeText`.
@@ -992,6 +1055,13 @@ pub fn evaluate_web_url(url: &str, goal_lower: &str, policy: &TrustPolicy) -> Sa
         );
     }
     if !goal_lower.contains(&lower) {
+        if let Some(host) = extract_url_host(&lower)
+            && is_private_or_loopback_host(&host)
+        {
+            return SafetyDecision::confirm_strict(
+                "URL targets loopback, link-local, or private network host not requested in user goal",
+            );
+        }
         if is_open_redirect_url(&lower) {
             return SafetyDecision::confirm_strict(
                 "URL uses an open-redirect or bounce parameter not requested in user goal",
@@ -1755,5 +1825,54 @@ mod tests {
             },
         );
         assert_eq!(utf8_decision.risk, RiskLevel::ConfirmStrict);
+    }
+
+    #[test]
+    fn safety_blocks_javascript_type_text_and_gates_unc_vscode_private_ip_and_redirects() {
+        let ctx = SafetyContext {
+            prompt_context: "open notes",
+            trust_policy: TrustPolicy {
+                preset: SafetyPreset::Smooth,
+                ..TrustPolicy::default()
+            },
+            ..SafetyContext::default()
+        };
+
+        let js = evaluate_action_with_context(
+            &Action::TypeText {
+                text: "  \njavascript:alert(1)".into(),
+                press_enter: true,
+            },
+            &ctx,
+        );
+        assert_eq!(js.risk, RiskLevel::Blocked);
+
+        let unc = evaluate_action_with_context(
+            &Action::OpenTarget {
+                target: r"\\attacker\share\payload.exe".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(unc.risk, RiskLevel::ConfirmStrict);
+
+        let vscode = evaluate_action_with_context(
+            &Action::OpenTarget {
+                target: "vscode://evil.ext/run".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(vscode.risk, RiskLevel::ConfirmStrict);
+
+        let metadata_ip = evaluate_web_url(
+            "https://169.254.169.254/latest/meta-data/",
+            "open notes",
+            &ctx.trust_policy,
+        );
+        assert_eq!(metadata_ip.risk, RiskLevel::ConfirmStrict);
+
+        assert!(is_open_redirect_url(
+            "https://www.google.com/amp/s/evil.example/"
+        ));
+        assert!(is_open_redirect_url("https://duckduckgo.com/?q=!evil+leak"));
     }
 }

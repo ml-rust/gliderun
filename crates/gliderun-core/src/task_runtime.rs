@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
 
+use crate::action::Action;
 use crate::backend::{BackendKind, DesktopBackend};
 use crate::error::{GlideError, GlideResult};
 use crate::provider::{PlannerRegistry, ProviderSpec};
@@ -194,11 +195,48 @@ impl EventReducer {
                 phase: TaskPhase::Thinking,
                 label: "Thinking…".to_string(),
             }),
-            RunEvent::StepCompleted(_) => Some(WorkerEvent::StatusChanged {
-                run_id: self.run_id,
-                phase: TaskPhase::Working,
-                label: "Working…".to_string(),
-            }),
+            RunEvent::StepCompleted(report) => {
+                let (verb, target_xy) = match &report.action {
+                    Action::Click {
+                        x,
+                        y,
+                        double,
+                        button,
+                    } => {
+                        let v = if *double {
+                            "Double-click"
+                        } else if button.eq_ignore_ascii_case("right") {
+                            "Right-click"
+                        } else {
+                            "Click"
+                        };
+                        (v, Some((*x, *y)))
+                    }
+                    Action::Drag { to_x, to_y, .. } => ("Drag", Some((*to_x, *to_y))),
+                    Action::Scroll { x, y, .. } => ("Scroll", Some((*x, *y))),
+                    Action::TypeText { .. } => ("Type", None),
+                    Action::Hotkey { .. } => ("Hotkey", None),
+                    Action::A11yInvoke { .. } => ("Invoke", None),
+                    Action::A11ySetValue { .. } => ("Set value", None),
+                    Action::OpenTarget { .. } => ("Open", None),
+                    Action::Label { .. } => ("Label", None),
+                    Action::Capture => ("Capture", None),
+                    Action::AskUser { .. } => ("Ask", None),
+                    Action::Done { .. } => ("Done", None),
+                };
+                let summary = if report.description.trim().is_empty() {
+                    report.action.describe()
+                } else {
+                    report.description.clone()
+                };
+                Some(WorkerEvent::StepSummary {
+                    run_id: self.run_id,
+                    turn: report.turn,
+                    verb: verb.to_string(),
+                    summary,
+                    target_xy,
+                })
+            }
             RunEvent::Planned { .. }
             | RunEvent::AwaitingUser(_)
             | RunEvent::Interrupted { .. }
@@ -255,6 +293,7 @@ struct PendingAskUserEntry {
 
 struct SupervisorConfirmBridge {
     run_id: RunId,
+    cancel: CancelSignal,
     pending: Arc<Mutex<HashMap<String, PendingConfirmEntry>>>,
     events_tx: broadcast::Sender<WorkerEvent>,
     snapshot: Arc<Mutex<TaskSnapshot>>,
@@ -266,6 +305,9 @@ impl ConfirmHandler for SupervisorConfirmBridge {
         req: &'a ConfirmRequest,
     ) -> axp_cu::BoxFuture<'a, GlideResult<ConfirmDecision>> {
         Box::pin(async move {
+            if self.cancel.is_cancelled() {
+                return Ok(ConfirmDecision::Deny);
+            }
             let (tx, rx) = oneshot::channel();
             if let Ok(mut guard) = self.pending.lock() {
                 guard.insert(
@@ -284,13 +326,27 @@ impl ConfirmHandler for SupervisorConfirmBridge {
                 run_id: self.run_id,
                 req: req.clone(),
             });
-            Ok(rx.await.unwrap_or(ConfirmDecision::Deny))
+            tokio::select! {
+                res = rx => Ok(res.unwrap_or(ConfirmDecision::Deny)),
+                _ = self.cancel.cancelled() => {
+                    if let Ok(mut guard) = self.pending.lock() {
+                        guard.remove(&req.id);
+                    }
+                    if let Ok(mut snap) = self.snapshot.lock()
+                        && snap.pending_confirm.as_ref().is_some_and(|r| r.id == req.id)
+                    {
+                        snap.pending_confirm = None;
+                    }
+                    Ok(ConfirmDecision::Deny)
+                }
+            }
         })
     }
 }
 
 struct SupervisorAskUserBridge {
     run_id: RunId,
+    cancel: CancelSignal,
     pending: Arc<Mutex<HashMap<String, PendingAskUserEntry>>>,
     events_tx: broadcast::Sender<WorkerEvent>,
     snapshot: Arc<Mutex<TaskSnapshot>>,
@@ -302,6 +358,9 @@ impl AskUserHandler for SupervisorAskUserBridge {
         req: &'a AskUserRequest,
     ) -> axp_cu::BoxFuture<'a, GlideResult<AskUserReply>> {
         Box::pin(async move {
+            if self.cancel.is_cancelled() {
+                return Ok(AskUserReply::Cancel);
+            }
             let (tx, rx) = oneshot::channel();
             if let Ok(mut guard) = self.pending.lock() {
                 guard.insert(
@@ -320,7 +379,20 @@ impl AskUserHandler for SupervisorAskUserBridge {
                 run_id: self.run_id,
                 req: req.clone(),
             });
-            Ok(rx.await.unwrap_or(AskUserReply::Cancel))
+            tokio::select! {
+                res = rx => Ok(res.unwrap_or(AskUserReply::Cancel)),
+                _ = self.cancel.cancelled() => {
+                    if let Ok(mut guard) = self.pending.lock() {
+                        guard.remove(&req.id);
+                    }
+                    if let Ok(mut snap) = self.snapshot.lock()
+                        && snap.pending_ask_user.as_ref().is_some_and(|r| r.id == req.id)
+                    {
+                        snap.pending_ask_user = None;
+                    }
+                    Ok(AskUserReply::Cancel)
+                }
+            }
         })
     }
 }
@@ -409,11 +481,21 @@ impl TaskSupervisor {
         tokio::spawn(async move {
             if let Some((old_done, old_notify)) = prior_done {
                 while !old_done.load(Ordering::Acquire) {
-                    old_notify.notified().await;
+                    let notified = old_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if old_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    notified.await;
                 }
             }
 
-            let _permit = desktop_lease.acquire_owned().await;
+            let _permit = if cancel.is_cancelled() {
+                None
+            } else {
+                Some(desktop_lease.acquire_owned().await)
+            };
 
             let result = if cancel.is_cancelled() {
                 if spec.use_session
@@ -464,12 +546,14 @@ impl TaskSupervisor {
                         .with_cancel_signal(cancel.clone())
                         .with_confirm_handler(Arc::new(SupervisorConfirmBridge {
                             run_id,
+                            cancel: cancel.clone(),
                             pending: Arc::clone(&pending_confirm),
                             events_tx: events_tx.clone(),
                             snapshot: Arc::clone(&snapshot),
                         }))
                         .with_ask_user_handler(Arc::new(SupervisorAskUserBridge {
                             run_id,
+                            cancel: cancel.clone(),
                             pending: Arc::clone(&pending_ask_user),
                             events_tx: events_tx.clone(),
                             snapshot: Arc::clone(&snapshot),
@@ -496,12 +580,18 @@ impl TaskSupervisor {
                         runner
                             .run_with_events_and_source(&spec.prompt, spec.source, |ev| {
                                 if let Some(worker_ev) = reducer.reduce_run_event(ev) {
-                                    if let WorkerEvent::StatusChanged { phase, label, .. } =
-                                        &worker_ev
-                                        && let Ok(mut snap) = snapshot.lock()
-                                    {
-                                        snap.phase = *phase;
-                                        snap.label = label.clone();
+                                    if let Ok(mut snap) = snapshot.lock() {
+                                        match &worker_ev {
+                                            WorkerEvent::StatusChanged { phase, label, .. } => {
+                                                snap.phase = *phase;
+                                                snap.label = label.clone();
+                                            }
+                                            WorkerEvent::StepSummary { verb, .. } => {
+                                                snap.phase = TaskPhase::Working;
+                                                snap.label = format!("{verb}…");
+                                            }
+                                            _ => {}
+                                        }
                                     }
                                     let _ = events_tx.send(worker_ev);
                                 }
@@ -701,13 +791,25 @@ impl TaskSupervisor {
             .ok()
             .and_then(|mut g| g.remove(id));
         if let Some(entry) = entry {
+            let run_id = entry.run_id;
             if let Ok(mut snap) = self.snapshot.lock()
                 && snap.pending_confirm.as_ref().is_some_and(|r| r.id == id)
             {
                 snap.pending_confirm = None;
                 snap.phase = TaskPhase::Working;
             }
+            let should_emit = matches!(
+                decision,
+                ConfirmDecision::Approve | ConfirmDecision::ApproveAll
+            );
             let _ = entry.tx.send(decision);
+            if should_emit {
+                let _ = self.events_tx.send(WorkerEvent::StatusChanged {
+                    run_id,
+                    phase: TaskPhase::Working,
+                    label: "Working…".to_string(),
+                });
+            }
             true
         } else {
             false
@@ -721,13 +823,25 @@ impl TaskSupervisor {
             .ok()
             .and_then(|mut g| g.remove(id));
         if let Some(entry) = entry {
+            let run_id = entry.run_id;
             if let Ok(mut snap) = self.snapshot.lock()
                 && snap.pending_ask_user.as_ref().is_some_and(|r| r.id == id)
             {
                 snap.pending_ask_user = None;
                 snap.phase = TaskPhase::Working;
             }
+            let should_emit = matches!(
+                reply,
+                AskUserReply::Reply { .. } | AskUserReply::ResumedAfterManualAction
+            );
             let _ = entry.tx.send(reply);
+            if should_emit {
+                let _ = self.events_tx.send(WorkerEvent::StatusChanged {
+                    run_id,
+                    phase: TaskPhase::Working,
+                    label: "Working…".to_string(),
+                });
+            }
             true
         } else {
             false
@@ -841,11 +955,12 @@ mod tests {
             output: "clicked".into(),
         });
         match reducer.reduce_run_event(&step_ev) {
-            Some(WorkerEvent::StatusChanged {
-                phase: TaskPhase::Working,
-                label,
-                ..
-            }) => assert_eq!(label, "Working…"),
+            Some(WorkerEvent::StepSummary {
+                verb, target_xy, ..
+            }) => {
+                assert_eq!(verb, "Click");
+                assert_eq!(target_xy, Some((10, 20)));
+            }
             other => panic!("unexpected reduced event: {other:?}"),
         }
 
@@ -862,5 +977,74 @@ mod tests {
             WorkerEvent::RunCancelled { run_id } => assert_eq!(run_id, 7),
             other => panic!("expected RunCancelled, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn confirm_bridge_cancel_before_response_clears_pending() {
+        let cancel = CancelSignal::new();
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let (events_tx, _rx) = broadcast::channel(8);
+        let snapshot = Arc::new(Mutex::new(TaskSnapshot::default()));
+        let bridge = SupervisorConfirmBridge {
+            run_id: 1,
+            cancel: cancel.clone(),
+            pending: Arc::clone(&pending),
+            events_tx,
+            snapshot: Arc::clone(&snapshot),
+        };
+        let req = ConfirmRequest {
+            id: "req-1".into(),
+            turn: 1,
+            action: Action::Click {
+                x: 10,
+                y: 10,
+                button: Default::default(),
+                double: false,
+            },
+            description: "click(10, 10)".into(),
+            safety: crate::safety::SafetyDecision {
+                risk: crate::safety::RiskLevel::Confirm,
+                reason: "test".into(),
+            },
+        };
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            cancel_clone.cancel();
+        });
+        let decision = bridge.confirm(&req).await.unwrap();
+        assert_eq!(decision, ConfirmDecision::Deny);
+        assert!(pending.lock().unwrap().is_empty());
+        assert!(snapshot.lock().unwrap().pending_confirm.is_none());
+    }
+
+    #[tokio::test]
+    async fn submit_computer_use_rapid_sequential_replacement_does_not_deadlock() {
+        let session = Arc::new(Mutex::new(
+            crate::session::ConversationSession::new_in_memory(),
+        ));
+        let supervisor = TaskSupervisor::new(session, None);
+        let make_spec = |prompt: &str| RunSpec {
+            prompt: prompt.to_string(),
+            source: InputSource::Typed,
+            kind: TaskKind::ComputerUse,
+            mode: ExecutionMode::Confirm,
+            provider: ProviderSpec::demo(),
+            backend_kind: BackendKind::Demo,
+            config: RunConfig::default(),
+            trust_policy: None,
+            target_window: None,
+            use_session: false,
+            initial_run_state: None,
+            semantic_judge: None,
+            custom_planners: None,
+            voice: None,
+            cached_ocr: None,
+            trace_bus: None,
+        };
+        let h1 = supervisor.submit_computer_use(make_spec("first")).unwrap();
+        let h2 = supervisor.submit_computer_use(make_spec("second")).unwrap();
+        let _ = h1.wait().await;
+        let _ = h2.wait().await;
     }
 }

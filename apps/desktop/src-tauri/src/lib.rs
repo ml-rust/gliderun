@@ -7,7 +7,7 @@ use base64::Engine;
 use gliderun_core::{
     A11yReader, Action, BackendKind, ConfirmDecision, ConversationSession, DesktopBackend,
     DoctorReport, ExecutionMode, PlannerRegistry, ProviderSpec, ProviderStatus, ProvidersConfig,
-    RunEvent, RunOutcome, ScreenCapture, SharedSession, SpeakOptions, TranscribeRequest,
+    RunOutcome, ScreenCapture, SharedSession, SpeakOptions, TranscribeRequest,
     VoiceRegistry, VoiceStatus, WhisperModelKind, WindowManager, install_whisper_model,
     is_gliderun_window, load_providers_config, run_doctor_async_with_registry,
 };
@@ -472,14 +472,21 @@ fn stop_run_inner(app: &tauri::AppHandle, supervisor: &SharedTaskSupervisor) {
     supervisor.0.cancel(None);
     if let Some(live_state) = app.try_state::<LiveSessionState>() {
         let state = Arc::clone(&live_state.0);
+        let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
             let handle = state.lock().await.take();
             if let Some(handle) = handle {
+                let _ = handle.session.close().await;
                 handle.reader.abort();
                 if let Some(ft) = handle.frame_task {
                     ft.abort();
                 }
-                let _ = handle.session.close().await;
+                let _ = app_handle.emit(
+                    "gliderun://live-event",
+                    gliderun_core::LiveEvent::Closed {
+                        reason: "stopped by user".to_string(),
+                    },
+                );
             }
         });
     }
@@ -688,6 +695,7 @@ async fn execute_live_action(
 #[tauri::command]
 async fn start_live_session(
     app: tauri::AppHandle,
+    supervisor: State<'_, SharedTaskSupervisor>,
     warm: State<'_, WarmRegistries>,
     live_state: State<'_, LiveSessionState>,
     vad_gate: State<'_, SharedVadGate>,
@@ -700,13 +708,15 @@ async fn start_live_session(
     mode: ExecutionMode,
     use_demo_backend: bool,
 ) -> Result<(), String> {
+    supervisor.0.cancel(None);
+    let desktop_lease = supervisor.0.desktop_lease().clone();
     let prev = live_state.0.lock().await.take();
     if let Some(prev) = prev {
+        let _ = prev.session.close().await;
         prev.reader.abort();
         if let Some(ft) = prev.frame_task {
             ft.abort();
         }
-        let _ = prev.session.close().await;
     }
 
     let provider_id = provider
@@ -798,9 +808,15 @@ async fn start_live_session(
         let mut live_reply_buf = String::new();
         let mut live_actions_buf: Vec<String> = Vec::new();
         let mut recent_copy_window: Option<String> = None;
+        let mut recent_typed_in_shell = String::new();
         loop {
             match session_clone.next_event().await {
                 Ok(Some(gliderun_core::LiveEvent::Actions { actions })) => {
+                    let _desktop_lease_guard = if actions.is_empty() {
+                        None
+                    } else {
+                        Some(desktop_lease.acquire_owned().await)
+                    };
                     let (active_window, raw_a11y, compact_a11y) = if actions.is_empty() {
                         (None, None, None)
                     } else {
@@ -841,8 +857,12 @@ async fn start_live_session(
                                     .and_then(|w| w.app_name.as_deref()),
                                 modal_detected: modal_present,
                                 recent_copy_window: recent_copy_window.as_deref(),
-                                recent_typed_in_shell: None,
-                                trust_policy: gliderun_core::TrustPolicy::load_default(),
+                                recent_typed_in_shell: (!recent_typed_in_shell.is_empty())
+                                    .then_some(recent_typed_in_shell.as_str()),
+                                trust_policy: app
+                                    .try_state::<CachedTrustPolicy>()
+                                    .and_then(|c| c.0.read().ok().map(|g| g.clone()))
+                                    .unwrap_or_else(gliderun_core::TrustPolicy::load_default),
                             },
                         );
                         if let Action::Hotkey { keys } = &action {
@@ -920,7 +940,7 @@ async fn start_live_session(
                         }
                         emit_hud_overlay(&app, action_hud_verb(&action), desc.clone());
                         let exec_t0 = std::time::Instant::now();
-                        let (executed, output) = if mode == ExecutionMode::DryRun {
+                        let (executed, _output) = if mode == ExecutionMode::DryRun {
                             (false, "preview only".to_string())
                         } else {
                             match execute_live_action(&app, &backend_reader, &action, &desc).await {
@@ -954,18 +974,32 @@ async fn start_live_session(
                         if executed {
                             live_actions_buf
                                 .push(gliderun_core::session::describe_action_redacted(&action));
+                            if gliderun_core::safety::is_terminal_window(
+                                &gliderun_core::SafetyContext {
+                                    active_window_title: active_window
+                                        .as_ref()
+                                        .map(|w| w.title.as_str()),
+                                    active_window_app: active_window
+                                        .as_ref()
+                                        .and_then(|w| w.app_name.as_deref()),
+                                    ..gliderun_core::SafetyContext::default()
+                                },
+                            ) {
+                                match &action {
+                                    Action::TypeText { text, press_enter } => {
+                                        if *press_enter {
+                                            recent_typed_in_shell.clear();
+                                        } else {
+                                            recent_typed_in_shell.push_str(text);
+                                        }
+                                    }
+                                    Action::A11ySetValue { text, .. } => {
+                                        recent_typed_in_shell.push_str(text);
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
-                        let _ = app.emit(
-                            "gliderun://run-event",
-                            &RunEvent::StepCompleted(gliderun_core::StepReport {
-                                turn: 1,
-                                action: action.clone(),
-                                description: desc,
-                                safety,
-                                executed,
-                                output,
-                            }),
-                        );
                         approved.push(action);
                     }
                     if !approved.is_empty() {
@@ -1552,9 +1586,9 @@ fn spawn_session_trace_capture(
                 Ok(ev) => {
                     if let Ok(mut guard) = session_trace.events.lock() {
                         if guard.len() >= 2000 {
-                            guard.remove(0);
+                            guard.pop_front();
                         }
-                        guard.push(ev.clone());
+                        guard.push_back(ev.clone());
                     }
                     if let Ok(line) = serde_json::to_string(&ev)
                         && let Ok(mut file) = std::fs::OpenOptions::new()
@@ -1579,9 +1613,9 @@ fn record_live_trace_event(app: &tauri::AppHandle, ev: gliderun_core::TraceEvent
     if let Some(session_trace) = app.try_state::<SessionTraceState>() {
         if let Ok(mut guard) = session_trace.events.lock() {
             if guard.len() >= 2000 {
-                guard.remove(0);
+                guard.pop_front();
             }
-            guard.push(ev.clone());
+            guard.push_back(ev.clone());
         }
         if let Ok(line) = serde_json::to_string(&ev)
             && let Ok(mut file) = std::fs::OpenOptions::new()
@@ -1630,7 +1664,11 @@ async fn run_prompt_inner(
             monitor_id,
             ..Default::default()
         },
-        trust_policy: Some(gliderun_core::TrustPolicy::load_default()),
+        trust_policy: Some(
+            app.try_state::<CachedTrustPolicy>()
+                .and_then(|s| s.0.read().ok().map(|g| g.clone()))
+                .unwrap_or_else(gliderun_core::TrustPolicy::load_default),
+        ),
         target_window,
         use_session: true,
         initial_run_state: None,
@@ -1825,7 +1863,9 @@ async fn transcribe_wav_bytes_inner(
         if let Some(res) = in_memory {
             res.map_err(|err| err.to_string())?
         } else {
-            String::new()
+            return Err(
+                "local Whisper model is not installed or failed to transcribe".to_string(),
+            );
         }
     } else {
         let nanos = std::time::SystemTime::now()
@@ -1873,6 +1913,20 @@ async fn transcribe_wav_bytes_inner(
     Ok(gliderun_core::voice::sanitize_transcript(&raw))
 }
 
+fn apply_addressing_mode(text: String, addressing_mode: Option<&str>) -> Option<String> {
+    let mode = match addressing_mode
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "smart" => gliderun_core::router::AddressingMode::Smart,
+        "wake_word" | "wakeword" => gliderun_core::router::AddressingMode::WakeWord,
+        _ => return Some(text),
+    };
+    gliderun_core::router::filter_addressed_utterance(&text, mode, &["gliderun", "glide"])
+}
+
 #[tauri::command]
 async fn transcribe_audio_bytes(
     warm: State<'_, WarmRegistries>,
@@ -1881,11 +1935,12 @@ async fn transcribe_audio_bytes(
     voice_engine: Option<String>,
     model_dir: Option<String>,
     language: Option<String>,
+    addressing_mode: Option<String>,
 ) -> Result<Option<String>, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(wav_base64.trim())
         .map_err(|err| format!("invalid base64 WAV: {err}"))?;
-    transcribe_wav_bytes_inner(
+    let Some(clean) = transcribe_wav_bytes_inner(
         &vad_gate,
         warm.voice_snapshot(),
         voice_engine.as_deref(),
@@ -1893,7 +1948,11 @@ async fn transcribe_audio_bytes(
         language.as_deref(),
         bytes,
     )
-    .await
+    .await?
+    else {
+        return Ok(None);
+    };
+    Ok(apply_addressing_mode(clean, addressing_mode.as_deref()))
 }
 
 #[tauri::command]
@@ -1909,6 +1968,7 @@ async fn run_audio_bytes(
     voice_engine: Option<String>,
     model_dir: Option<String>,
     language: Option<String>,
+    addressing_mode: Option<String>,
     mode: ExecutionMode,
     provider: String,
     use_demo_backend: bool,
@@ -1928,6 +1988,9 @@ async fn run_audio_bytes(
     )
     .await?
     else {
+        return Ok(None);
+    };
+    let Some(clean) = apply_addressing_mode(clean, addressing_mode.as_deref()) else {
         return Ok(None);
     };
 
@@ -1956,15 +2019,24 @@ async fn run_audio_bytes(
     Ok(Some(outcome))
 }
 
+struct CachedTrustPolicy(std::sync::RwLock<gliderun_core::TrustPolicy>);
+
 #[tauri::command]
-fn get_trust_policy() -> Result<gliderun_core::TrustPolicy, String> {
-    Ok(gliderun_core::TrustPolicy::load_default())
+fn get_trust_policy(
+    cached: State<'_, CachedTrustPolicy>,
+) -> Result<gliderun_core::TrustPolicy, String> {
+    Ok(cached
+        .0
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| gliderun_core::TrustPolicy::load_default()))
 }
 
 #[tauri::command]
 fn save_trust_policy(
     preset: String,
     trusted_hosts: Vec<String>,
+    cached: State<'_, CachedTrustPolicy>,
 ) -> Result<gliderun_core::TrustPolicy, String> {
     let preset_val = match preset.trim().to_ascii_lowercase().as_str() {
         "smooth" => gliderun_core::SafetyPreset::Smooth,
@@ -1982,7 +2054,11 @@ fn save_trust_policy(
     };
     gliderun_core::save_trust_policy(&gliderun_core::default_safety_config_path(), &policy)
         .map_err(|e| e.to_string())?;
-    Ok(gliderun_core::TrustPolicy::load_default())
+    let reloaded = gliderun_core::TrustPolicy::load_default();
+    if let Ok(mut guard) = cached.0.write() {
+        *guard = reloaded.clone();
+    }
+    Ok(reloaded)
 }
 
 #[tauri::command]
@@ -1997,7 +2073,7 @@ fn get_conversation_history(
 
 #[derive(Clone)]
 struct SessionTraceState {
-    events: Arc<std::sync::Mutex<Vec<gliderun_core::TraceEvent>>>,
+    events: Arc<std::sync::Mutex<std::collections::VecDeque<gliderun_core::TraceEvent>>>,
     jsonl_path: std::path::PathBuf,
 }
 
@@ -2012,11 +2088,13 @@ fn export_session_log(
         .filter(|s| !s.is_empty())
         .unwrap_or("jsonl")
         .to_ascii_lowercase();
-    let events = trace_state
+    let events: Vec<gliderun_core::TraceEvent> = trace_state
         .events
         .lock()
         .map_err(|_| "session trace state lock poisoned".to_string())?
-        .clone();
+        .iter()
+        .cloned()
+        .collect();
     let event_count = events.len();
     let path = gliderun_core::export_session_log_to_file(&events, &fmt, None)
         .map_err(|e| e.to_string())?;
@@ -2082,9 +2160,12 @@ pub fn run() {
 
     let builder = tauri::Builder::default()
         .manage(SessionTraceState {
-            events: Arc::new(std::sync::Mutex::new(Vec::new())),
+            events: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             jsonl_path: session_jsonl_path,
         })
+        .manage(CachedTrustPolicy(std::sync::RwLock::new(
+            gliderun_core::TrustPolicy::load_default(),
+        )))
         .manage(SharedTaskSupervisor(Arc::new(
             gliderun_core::TaskSupervisor::new(
                 Arc::clone(&shared_session),
@@ -2137,13 +2218,6 @@ pub fn run() {
                                 stop_run_inner(
                                     &app_handle,
                                     &app_handle.state::<SharedTaskSupervisor>(),
-                                );
-                                let _ = app_handle.emit(
-                                    "gliderun://run-event",
-                                    serde_json::json!({
-                                        "type": "interrupted",
-                                        "reason": "double-escape kill-switch",
-                                    }),
                                 );
                             });
                         }

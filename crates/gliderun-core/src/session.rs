@@ -400,7 +400,14 @@ fn append_turn_jsonl(dir: &Path, session_id: &str, turn: &ConversationTurn) {
     let Ok(json) = serde_json::to_string(turn) else {
         return;
     };
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(path) {
         let _ = writeln!(file, "{json}");
     }
 }
