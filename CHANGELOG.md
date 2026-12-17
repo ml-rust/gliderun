@@ -5,6 +5,16 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-17
+
+### One-Click Quantized Voice & Speech Gating
+- **1-click Quantized Whisper GGUF models (4.4× smaller):** Choose your preferred local Whisper model right in **Settings → Voice**, **Guided Setup**, or `gliderun whisper install --model <id>`:
+  - **`base.en-q6`** (~63 MB, **Recommended**) — English-only `Q6_K` GGUF for fast GPU transcription with zero foreign-language hallucination.
+  - **`base-q6`** (~63 MB) — Multilingual `Q6_K` GGUF.
+  - **`tiny.en-q8`** (~42 MB) — Fastest English-only `Q8_0` GGUF for CPU-only machines.
+  - Standard SafeTensors models (`base.en`, `base`, `tiny`, `small`) and custom local `.gguf` paths remain supported.
+- **1-click Local Silero VAD (~1.2 MB):** Install Silero VAD directly from **Settings → Voice**, **Guided Setup**, or `gliderun vad install` (SHA-256 verified, hot-reloads immediately with no restart) so background noise and non-speech are filtered out locally before entering Whisper or Realtime Live voice streams.
+
 ## [0.1.5] - 2026-12-17
 
 ### Performance & Voice Speed
