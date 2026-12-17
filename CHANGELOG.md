@@ -5,6 +5,12 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.8] - 2026-12-17
+
+### Fixed
+- **Setup Checklist Stuck on "Checking…":** Fixed a JavaScript `ReferenceError` (`doctor` vs `checks`) in Settings that prevented the Guided Setup checklist from rendering and caused **Recheck All** to silently do nothing.
+- **Setup Progress & Error Visibility:** Excluded optional **Local Silero VAD** from OS permission failure counts, added live **Checking…** button state on **Recheck All**, and surfaced any diagnostic error directly on the Setup screen.
+
 ## [0.1.7] - 2026-12-17
 
 ### Fixed
