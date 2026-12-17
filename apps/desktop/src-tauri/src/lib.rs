@@ -17,12 +17,19 @@ use gliderun_core::{
 use serde::Serialize;
 use tauri::menu::MenuBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, Position, Size, State};
+use tauri::{
+    Emitter, LogicalSize, Manager, PhysicalPosition, Position, Size, State, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder,
+};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 struct CancelState(Arc<AtomicBool>);
 
 struct PillCollapsed(AtomicBool);
+
+struct OverlayReady(AtomicBool);
+
+struct PendingOverlayPayload(std::sync::Mutex<Option<serde_json::Value>>);
 
 struct LastTargetWindow(std::sync::Mutex<Option<String>>);
 
@@ -158,6 +165,111 @@ fn action_hud_verb(action: &Action) -> &'static str {
     }
 }
 
+fn ensure_settings_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(win) = app.get_webview_window("settings") {
+        return Ok(win);
+    }
+    WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
+        .title("Gliderun Settings")
+        .inner_size(720.0, 560.0)
+        .min_inner_size(640.0, 480.0)
+        .center()
+        .resizable(true)
+        .decorations(true)
+        .visible(false)
+        .build()
+        .map_err(|err| err.to_string())
+}
+
+fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(win) = app.get_webview_window("overlay") {
+        return Ok(win);
+    }
+    if let Some(ready) = app.try_state::<OverlayReady>() {
+        ready.0.store(false, Ordering::Relaxed);
+    }
+    let win = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
+        .title("Gliderun Overlay")
+        .inner_size(420.0, 140.0)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focusable(false)
+        .resizable(false)
+        .visible(false)
+        .content_protected(true)
+        .on_page_load(|window, payload| {
+            if !matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                return;
+            }
+            if let Some(ready) = window.app_handle().try_state::<OverlayReady>() {
+                ready.0.store(true, Ordering::Relaxed);
+            }
+            let pending = window
+                .app_handle()
+                .try_state::<PendingOverlayPayload>()
+                .and_then(|s| s.0.lock().ok().and_then(|mut g| g.take()));
+            if let Some(val) = pending {
+                if val.get("clear").and_then(|v| v.as_bool()) != Some(true) {
+                    if val.get("kind").and_then(|v| v.as_str()) == Some("hud") {
+                        let status = val
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        let caption = val
+                            .get("caption")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        if let (Ok(s_js), Ok(c_js)) = (
+                            serde_json::to_string(status),
+                            serde_json::to_string(caption),
+                        ) {
+                            let _ = window.eval(format!(
+                                "if (typeof showHud === 'function') showHud({s_js}, {c_js});"
+                            ));
+                        }
+                    } else {
+                        let text = val
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        let click = val
+                            .get("click")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if let Ok(t_js) = serde_json::to_string(text) {
+                            let _ = window.eval(format!(
+                                "if (typeof showMessage === 'function') showMessage({t_js}, {click});"
+                            ));
+                        }
+                    }
+                }
+                let _ = window.emit("gliderun://overlay", val);
+            }
+        })
+        .build()
+        .map_err(|err| err.to_string())?;
+    let _ = win.set_content_protected(true);
+    let _ = win.set_ignore_cursor_events(true);
+    Ok(win)
+}
+
+fn destroy_overlay_window(app: &tauri::AppHandle) {
+    if let Some(ready) = app.try_state::<OverlayReady>() {
+        ready.0.store(false, Ordering::Relaxed);
+    }
+    if let Some(pending) = app.try_state::<PendingOverlayPayload>()
+        && let Ok(mut guard) = pending.0.lock()
+    {
+        *guard = None;
+    }
+    if let Some(win) = app.get_webview_window("overlay") {
+        let _ = win.destroy();
+    }
+}
+
 fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: impl Into<String>) {
     let is_collapsed = app
         .try_state::<PillCollapsed>()
@@ -165,66 +277,74 @@ fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: 
     if !is_collapsed {
         return;
     }
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        if let Some(main) = app.get_webview_window("main")
-            && let (Ok(orb_pos), Ok(orb_size)) = (main.outer_position(), main.outer_size())
-        {
-            let monitor = main
-                .current_monitor()
-                .ok()
-                .flatten()
-                .or_else(|| main.primary_monitor().ok().flatten());
-            let scale = monitor
-                .as_ref()
-                .map(|m| m.scale_factor())
-                .or_else(|| main.scale_factor().ok())
-                .unwrap_or(1.0);
-            let ov_size = overlay.outer_size().ok();
-            let ov_w = ov_size
-                .filter(|s| s.width > 0)
-                .map_or_else(|| (420.0 * scale).round() as i32, |s| s.width as i32);
-            let ov_h = ov_size
-                .filter(|s| s.height > 0)
-                .map_or_else(|| (140.0 * scale).round() as i32, |s| s.height as i32);
-            let gap = (8.0 * scale).round() as i32;
-            let raw_x = orb_pos.x + (orb_size.width as i32 - ov_w) / 2;
-            let above_threshold = (150.0 * scale).round() as i32;
-            let (x, y) = if let Some(m) = monitor {
-                let mon_x = m.position().x;
-                let mon_y = m.position().y;
-                let mon_w = m.size().width as i32;
-                let mon_h = m.size().height as i32;
-                let raw_y = if orb_pos.y - mon_y >= above_threshold {
-                    orb_pos.y - ov_h - gap
-                } else {
-                    orb_pos.y + orb_size.height as i32 + gap
-                };
-                let max_x = (mon_x + mon_w - ov_w).max(mon_x);
-                let max_y = (mon_y + mon_h - ov_h).max(mon_y);
-                (raw_x.clamp(mon_x, max_x), raw_y.clamp(mon_y, max_y))
+    let Ok(overlay) = ensure_overlay_window(app) else {
+        return;
+    };
+    if let Some(main) = app.get_webview_window("main")
+        && let (Ok(orb_pos), Ok(orb_size)) = (main.outer_position(), main.outer_size())
+    {
+        let monitor = main
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| main.primary_monitor().ok().flatten());
+        let scale = monitor
+            .as_ref()
+            .map(|m| m.scale_factor())
+            .or_else(|| main.scale_factor().ok())
+            .unwrap_or(1.0);
+        let ov_size = overlay.outer_size().ok();
+        let ov_w = ov_size
+            .filter(|s| s.width > 0)
+            .map_or_else(|| (420.0 * scale).round() as i32, |s| s.width as i32);
+        let ov_h = ov_size
+            .filter(|s| s.height > 0)
+            .map_or_else(|| (140.0 * scale).round() as i32, |s| s.height as i32);
+        let gap = (8.0 * scale).round() as i32;
+        let raw_x = orb_pos.x + (orb_size.width as i32 - ov_w) / 2;
+        let above_threshold = (150.0 * scale).round() as i32;
+        let (x, y) = if let Some(m) = monitor {
+            let mon_x = m.position().x;
+            let mon_y = m.position().y;
+            let mon_w = m.size().width as i32;
+            let mon_h = m.size().height as i32;
+            let raw_y = if orb_pos.y - mon_y >= above_threshold {
+                orb_pos.y - ov_h - gap
             } else {
-                let raw_y = if orb_pos.y >= above_threshold {
-                    orb_pos.y - ov_h - gap
-                } else {
-                    orb_pos.y + orb_size.height as i32 + gap
-                };
-                (raw_x.max(0), raw_y.max(0))
+                orb_pos.y + orb_size.height as i32 + gap
             };
-            let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(x, y)));
-        }
-        if overlay.show().is_ok() {
-            let _ = overlay.set_ignore_cursor_events(true);
-        }
+            let max_x = (mon_x + mon_w - ov_w).max(mon_x);
+            let max_y = (mon_y + mon_h - ov_h).max(mon_y);
+            (raw_x.clamp(mon_x, max_x), raw_y.clamp(mon_y, max_y))
+        } else {
+            let raw_y = if orb_pos.y >= above_threshold {
+                orb_pos.y - ov_h - gap
+            } else {
+                orb_pos.y + orb_size.height as i32 + gap
+            };
+            (raw_x.max(0), raw_y.max(0))
+        };
+        let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(x, y)));
     }
-    let _ = app.emit(
-        "gliderun://overlay",
-        HudOverlayPayload {
-            kind: "hud",
-            status: status.into(),
-            caption: caption.into(),
-            clear: false,
-        },
-    );
+    if overlay.show().is_ok() {
+        let _ = overlay.set_ignore_cursor_events(true);
+    }
+    let payload = HudOverlayPayload {
+        kind: "hud",
+        status: status.into(),
+        caption: caption.into(),
+        clear: false,
+    };
+    let is_ready = app
+        .try_state::<OverlayReady>()
+        .is_some_and(|s| s.0.load(Ordering::Relaxed));
+    if !is_ready
+        && let Some(pending) = app.try_state::<PendingOverlayPayload>()
+        && let Ok(mut guard) = pending.0.lock()
+    {
+        *guard = serde_json::to_value(&payload).ok();
+    }
+    let _ = app.emit("gliderun://overlay", payload);
 }
 
 async fn capture_last_target_window(app: &tauri::AppHandle, backend: &DesktopBackend) {
@@ -283,50 +403,39 @@ fn record_live_turn(
 }
 
 fn clear_hud_overlay(app: &tauri::AppHandle) {
-    let _ = app.emit(
-        "gliderun://overlay",
-        HudOverlayPayload {
-            kind: "hud",
-            status: String::new(),
-            caption: String::new(),
-            clear: true,
-        },
-    );
+    destroy_overlay_window(app);
 }
 
 fn emit_overlay(app: &tauri::AppHandle, text: String, pos: Option<(i32, i32)>) {
-    if let Some(win) = app.get_webview_window("overlay") {
-        if let Some((x, y)) = pos {
-            let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
-        }
-        // GTK needs a realized native window before changing its input shape.
-        if win.show().is_ok() {
-            let _ = win.set_ignore_cursor_events(true);
-        }
+    let Ok(win) = ensure_overlay_window(app) else {
+        return;
+    };
+    if let Some((x, y)) = pos {
+        let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
     }
-    let _ = app.emit(
-        "gliderun://overlay",
-        OverlayPayload {
-            text,
-            clear: false,
-            click: pos.is_some(),
-        },
-    );
+    // GTK needs a realized native window before changing its input shape.
+    if win.show().is_ok() {
+        let _ = win.set_ignore_cursor_events(true);
+    }
+    let payload = OverlayPayload {
+        text,
+        clear: false,
+        click: pos.is_some(),
+    };
+    let is_ready = app
+        .try_state::<OverlayReady>()
+        .is_some_and(|s| s.0.load(Ordering::Relaxed));
+    if !is_ready
+        && let Some(pending) = app.try_state::<PendingOverlayPayload>()
+        && let Ok(mut guard) = pending.0.lock()
+    {
+        *guard = serde_json::to_value(&payload).ok();
+    }
+    let _ = app.emit("gliderun://overlay", payload);
 }
 
 fn hide_overlay(app: &tauri::AppHandle) {
-    let _ = app.emit(
-        "gliderun://overlay",
-        OverlayPayload {
-            text: String::new(),
-            clear: true,
-            click: false,
-        },
-    );
-    clear_hud_overlay(app);
-    if let Some(win) = app.get_webview_window("overlay") {
-        let _ = win.hide();
-    }
+    destroy_overlay_window(app);
 }
 
 #[tauri::command]
@@ -388,7 +497,7 @@ fn stop_run_inner(
 }
 
 fn open_settings_inner(app: &tauri::AppHandle) {
-    if let Some(win) = app.get_webview_window("settings") {
+    if let Ok(win) = ensure_settings_window(app) {
         // The centered command bar would otherwise cover the settings controls.
         if let Some(main) = app.get_webview_window("main") {
             let _ = main.set_always_on_top(false);
@@ -401,7 +510,7 @@ fn open_settings_inner(app: &tauri::AppHandle) {
 #[tauri::command]
 fn close_settings(app: tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("settings") {
-        let _ = win.hide();
+        let _ = win.destroy();
     }
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.set_always_on_top(true);
@@ -1706,6 +1815,8 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(CancelState(Arc::new(AtomicBool::new(false))))
         .manage(PillCollapsed(AtomicBool::new(false)))
+        .manage(OverlayReady(AtomicBool::new(false)))
+        .manage(PendingOverlayPayload(std::sync::Mutex::new(None)))
         .manage(LastTargetWindow(std::sync::Mutex::new(None)))
         .manage(shared_session)
         .manage(ConfirmState(Arc::new(std::sync::Mutex::new(
@@ -1780,9 +1891,6 @@ pub fn run() {
             if let Some(main) = app.get_webview_window("main") {
                 let _ = main.set_content_protected(true);
             }
-            if let Some(overlay) = app.get_webview_window("overlay") {
-                let _ = overlay.set_content_protected(true);
-            }
             let _ = app.global_shortcut().register(shortcut);
             #[cfg(target_os = "linux")]
             enable_linux_media_permissions(app);
@@ -1821,13 +1929,10 @@ pub fn run() {
                 });
             }
             if window.label() == "settings"
-                && let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && let tauri::WindowEvent::CloseRequested { .. } = event
+                && let Some(main) = window.app_handle().get_webview_window("main")
             {
-                api.prevent_close();
-                let _ = window.hide();
-                if let Some(main) = window.app_handle().get_webview_window("main") {
-                    let _ = main.set_always_on_top(true);
-                }
+                let _ = main.set_always_on_top(true);
             }
         })
         .invoke_handler(tauri::generate_handler![
