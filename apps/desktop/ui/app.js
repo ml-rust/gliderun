@@ -279,6 +279,54 @@ confirmAllow.addEventListener("click", () => sendConfirmDecision("approve"));
 confirmAllowAll.addEventListener("click", () => sendConfirmDecision("approve_all"));
 confirmDeny.addEventListener("click", () => sendConfirmDecision("deny"));
 
+const askUserBar = document.getElementById("ask-user-bar");
+const askUserQuestion = document.getElementById("ask-user-question");
+const askUserDiagnosis = document.getElementById("ask-user-diagnosis");
+const askUserInput = document.getElementById("ask-user-input");
+const askUserSend = document.getElementById("ask-user-send");
+const askUserResume = document.getElementById("ask-user-resume");
+const askUserCancel = document.getElementById("ask-user-cancel");
+const tracePanel = document.getElementById("trace-panel");
+const traceLog = document.getElementById("trace-log");
+let pendingAskUserId = null;
+
+function hideAskUserBar() {
+  pendingAskUserId = null;
+  askUserInput.value = "";
+  askUserBar.classList.add("hidden");
+  resizePill();
+}
+
+async function sendAskUserReply(kind, text = null) {
+  const id = pendingAskUserId;
+  hideAskUserBar();
+  if (!id) return;
+  await invoke("respond_ask_user", { id, kind, text });
+}
+
+askUserSend.addEventListener("click", () => sendAskUserReply("reply", askUserInput.value));
+askUserResume.addEventListener("click", () => sendAskUserReply("resume", null));
+askUserCancel.addEventListener("click", () => sendAskUserReply("cancel", null));
+askUserInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    sendAskUserReply("reply", askUserInput.value);
+  }
+});
+
+function appendTraceLine(text) {
+  if (!traceLog || !tracePanel) return;
+  const line = document.createElement("span");
+  line.className = "trace-line";
+  line.textContent = text;
+  traceLog.append(line);
+  while (traceLog.childElementCount > 80) {
+    traceLog.firstElementChild.remove();
+  }
+  tracePanel.hidden = false;
+  traceLog.scrollTop = traceLog.scrollHeight;
+}
+
 async function initProvider() {
   if (!invoke) return;
   try {
@@ -308,10 +356,61 @@ if (listen) {
     resizePill();
   });
 
+  listen("gliderun://ask-user", (event) => {
+    const req = event.payload;
+    if (!req) return;
+    if (document.body.classList.contains("compact")) {
+      setCollapsed(false);
+    }
+    pendingAskUserId = req.id;
+    askUserQuestion.textContent = req.question || "Input required";
+    if (req.diagnosis) {
+      askUserDiagnosis.textContent = req.diagnosis;
+      askUserDiagnosis.classList.remove("hidden");
+    } else {
+      askUserDiagnosis.textContent = "";
+      askUserDiagnosis.classList.add("hidden");
+    }
+    askUserBar.classList.remove("hidden");
+    askUserInput.focus();
+    resizePill();
+  });
+
+  listen("gliderun://trace-event", (event) => {
+    const ev = event.payload;
+    if (!ev) return;
+    switch (ev.event) {
+      case "turn_started":
+        if (ev.turn === 1 && traceLog) {
+          traceLog.replaceChildren();
+        }
+        break;
+      case "action_planned":
+        appendTraceLine(`· ${ev.dsl}`);
+        break;
+      case "guardian_checked":
+        appendTraceLine(`  [${ev.risk}] ${ev.dsl} (${ev.reason})`);
+        break;
+      case "action_executed": {
+        const icon = ev.outcome === "succeeded" ? "✓" : (ev.outcome === "no_op" || ev.outcome === "stale_flushed") ? "⚠" : "✗";
+        const delta = typeof ev.patch_delta === "number" ? ` Δ${(ev.patch_delta * 100).toFixed(1)}%` : "";
+        appendTraceLine(`${icon} ${ev.dsl}${delta} ${ev.latency_ms}ms`);
+        break;
+      }
+      case "supervisor_decision":
+        appendTraceLine(`↺ ${ev.kind} (${ev.level}): ${ev.reason}`);
+        break;
+    }
+  });
+
   listen("gliderun://run-event", (event) => {
     const ev = event.payload;
     if (!ev) return;
     if (ev.type === "turn_started") {
+      if (ev.turn === 1 && traceLog && tracePanel) {
+        traceLog.replaceChildren();
+        tracePanel.hidden = true;
+      }
       updateSubtitle(`Turn ${ev.turn}…`);
     } else if (ev.type === "step_completed") {
       const item = document.createElement("li");

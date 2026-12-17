@@ -45,7 +45,7 @@ button:hover { color: var(--ink); }
 .compact main { width: 56px; height: 56px; margin: 0 auto; border-radius: 50%; display: grid; place-items: center; }
 .compact form { padding: 0; width: 100%; height: 100%; justify-content: center; }
 .compact #orb-btn { display: grid; width: 44px; height: 44px; border-radius: 50%; }
-.compact :is(.brand, .entry, #collapse-btn, #settings-btn, #mic-btn, #stop-btn, #run-btn, #reply-bar, #confirm-bar, #onboarding-card) { display: none; }
+.compact :is(.brand, .entry, #collapse-btn, #settings-btn, #mic-btn, #stop-btn, #run-btn, #reply-bar, #confirm-bar, #ask-user-bar, #onboarding-card) { display: none; }
 .compact.listening main { box-shadow: 0 0 0 2px var(--accent), 0 6px 18px #00000045; animation: orb-pulse 1.3s ease-out infinite; }
 @keyframes orb-pulse {
   0% { box-shadow: 0 0 0 0 #38caff88, 0 6px 18px #00000045; }
@@ -95,3 +95,31 @@ ol { padding-left: 22px; margin: 6px 0; }
 .confirm-actions button { width: auto; height: auto; border: 1px solid var(--line); border-radius: 8px; padding: 5px 12px; font-size: 12px; cursor: pointer; background: transparent; color: inherit; }
 #confirm-allow { background: var(--accent); color: #0b111a; border-color: var(--accent); font-weight: 600; }
 #confirm-deny { color: #ff6b81; border-color: #ff6b8155; }
+
+#ask-user-bar { display: flex; flex-direction: column; gap: 8px; }
+#ask-user-question { font-size: 13px; color: var(--ink); font-weight: 500; }
+#ask-user-diagnosis { font-size: 12px; color: var(--muted); }
+.ask-user-input-row { display: flex; gap: 6px; align-items: center; }
+#ask-user-input { flex: 1; font-size: 13px; font-weight: 400; padding: 5px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--base); color: var(--ink); }
+.ask-user-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.ask-user-input-row button,
+.ask-user-actions button { width: auto; height: auto; border: 1px solid var(--line); border-radius: 8px; padding: 5px 12px; font-size: 12px; cursor: pointer; background: transparent; color: inherit; }
+#ask-user-send { background: var(--accent); color: #0b111a; border-color: var(--accent); font-weight: 600; }
+#ask-user-cancel { color: #ff6b81; border-color: #ff6b8155; }
+
+#trace-log {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--base);
+  color: var(--ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  max-height: 120px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+#trace-log .trace-line { display: block; }

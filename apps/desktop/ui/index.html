@@ -42,6 +42,18 @@
         <button id="confirm-deny" type="button">Cancel</button>
       </div>
     </section>
+    <section id="ask-user-bar" class="hidden">
+      <div id="ask-user-question" role="alert"></div>
+      <div id="ask-user-diagnosis" class="hidden"></div>
+      <div class="ask-user-input-row">
+        <input id="ask-user-input" type="text" placeholder="Type a reply…" autocomplete="off">
+        <button id="ask-user-send" type="button">Send</button>
+      </div>
+      <div class="ask-user-actions">
+        <button id="ask-user-resume" type="button">I fixed it (Resume)</button>
+        <button id="ask-user-cancel" type="button">Cancel</button>
+      </div>
+    </section>
     <section id="reply-bar" class="hidden">
       <div class="result">
         <div id="reply-text" role="status"></div>
@@ -49,6 +61,7 @@
         <button class="icon" id="reply-close" type="button" aria-label="Dismiss reply"></button>
       </div>
       <details hidden><summary>Activity</summary><ol></ol></details>
+      <details id="trace-panel" hidden><summary>Trace / Debug Log</summary><pre id="trace-log"></pre></details>
     </section>
   </main>
   <script src="app.js"></script>
