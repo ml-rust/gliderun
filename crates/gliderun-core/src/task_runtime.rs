@@ -145,6 +145,8 @@ pub enum WorkerEvent {
     },
     RunCancelled {
         run_id: RunId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     RunFailed {
         run_id: RunId,
@@ -224,7 +226,9 @@ impl EventReducer {
                     Action::AskUser { .. } => ("Ask", None),
                     Action::Done { .. } => ("Done", None),
                 };
-                let summary = if report.description.trim().is_empty() {
+                let summary = if let Action::Label { text } = &report.action {
+                    text.clone()
+                } else if report.description.trim().is_empty() {
                     report.action.describe()
                 } else {
                     report.description.clone()
@@ -237,10 +241,14 @@ impl EventReducer {
                     target_xy,
                 })
             }
-            RunEvent::Planned { .. }
-            | RunEvent::AwaitingUser(_)
-            | RunEvent::Interrupted { .. }
-            | RunEvent::Finished { .. } => None,
+            RunEvent::Interrupted { reason } => Some(WorkerEvent::StatusChanged {
+                run_id: self.run_id,
+                phase: TaskPhase::Cancelled,
+                label: format!("Paused — {reason}"),
+            }),
+            RunEvent::Planned { .. } | RunEvent::AwaitingUser(_) | RunEvent::Finished { .. } => {
+                None
+            }
         }
     }
 
@@ -251,6 +259,7 @@ impl EventReducer {
                 if outcome.done_summary.as_deref() == Some("Cancelled by user") {
                     WorkerEvent::RunCancelled {
                         run_id: self.run_id,
+                        reason: Some("Cancelled by user".to_string()),
                     }
                 } else {
                     WorkerEvent::RunFinished {
@@ -261,6 +270,7 @@ impl EventReducer {
             }
             Err(GlideError::Cancelled) => WorkerEvent::RunCancelled {
                 run_id: self.run_id,
+                reason: None,
             },
             Err(err) => WorkerEvent::RunFailed {
                 run_id: self.run_id,
@@ -498,6 +508,27 @@ impl TaskSupervisor {
             };
 
             let result = if cancel.is_cancelled() {
+                if let Some(bus) = spec.trace_bus.as_ref() {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    bus.emit(crate::trace::TraceEvent::RunStarted {
+                        run_id,
+                        prompt: spec.prompt.clone(),
+                        input_source: spec.source,
+                        mode: spec.mode,
+                        provider: format!("{:?}", spec.provider),
+                        timestamp_ms: now_ms,
+                    });
+                    bus.emit(crate::trace::TraceEvent::RunFinished {
+                        run_id,
+                        outcome: TurnOutcome::Cancelled,
+                        turns: 0,
+                        reason: Some("cancelled_before_lease".to_string()),
+                        timestamp_ms: now_ms,
+                    });
+                }
                 if spec.use_session
                     && let Ok(mut guard) = session.lock()
                 {
@@ -974,7 +1005,7 @@ mod tests {
             done_summary: Some("Cancelled by user".into()),
         });
         match reducer.reduce_terminal(&aborted) {
-            WorkerEvent::RunCancelled { run_id } => assert_eq!(run_id, 7),
+            WorkerEvent::RunCancelled { run_id, .. } => assert_eq!(run_id, 7),
             other => panic!("expected RunCancelled, got {other:?}"),
         }
     }

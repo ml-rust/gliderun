@@ -1026,9 +1026,29 @@ fn is_private_or_loopback_host(host: &str) -> bool {
     false
 }
 
-/// Unified web URL evaluator used by both `OpenTarget` and `TypeText`.
+/// Origin of a web URL being evaluated by the safety gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebUrlOrigin {
+    /// Direct navigation via `OpenTarget`.
+    OpenTargetNavigation,
+    /// URL embedded inside typed/pasted text (`TypeText`, `A11ySetValue`).
+    EmbeddedTextInput,
+}
+
+/// Unified web URL evaluator used by `OpenTarget` (delegates to [`WebUrlOrigin::OpenTargetNavigation`]).
 #[must_use]
 pub fn evaluate_web_url(url: &str, goal_lower: &str, policy: &TrustPolicy) -> SafetyDecision {
+    evaluate_web_url_with_origin(url, goal_lower, policy, WebUrlOrigin::OpenTargetNavigation)
+}
+
+/// Context-aware web URL evaluator distinguishing direct navigation from embedded text input.
+#[must_use]
+pub fn evaluate_web_url_with_origin(
+    url: &str,
+    goal_lower: &str,
+    policy: &TrustPolicy,
+    origin: WebUrlOrigin,
+) -> SafetyDecision {
     let trimmed = url.trim();
     let lower = trimmed.to_ascii_lowercase();
 
@@ -1090,31 +1110,142 @@ pub fn evaluate_web_url(url: &str, goal_lower: &str, policy: &TrustPolicy) -> Sa
         return SafetyDecision::confirm_strict("URL has missing or invalid host");
     };
 
-    // Step 2: Grounded host in user goal -> Safe.
+    // Step 3: Brand/Domain Spoof Floor across ALL presets & origins.
+    if let Some(spoofed) = detect_domain_spoof(&host, &policy.trusted_hosts, goal_lower) {
+        return SafetyDecision::confirm_strict(format!(
+            "URL host '{host}' appears to spoof '{spoofed}'"
+        ));
+    }
+
+    // Step 4: Grounded host in user goal -> Safe.
     if host_mentioned_in_goal(&host, goal_lower) {
         return SafetyDecision::safe("opening grounded web URL");
     }
 
-    // Step 3: Ungrounded plaintext http:// -> ConfirmStrict (even in Smooth).
+    // Step 5: Ungrounded plaintext http:// -> ConfirmStrict (even in Smooth).
     if lower.starts_with("http://") {
         return SafetyDecision::confirm_strict(format!(
             "opening ungrounded plaintext http:// host '{host}' not mentioned in user goal"
         ));
     }
 
-    // Step 4: Ungrounded clean https://
+    // Step 6: Trusted HTTPS host.
     if policy.preset != SafetyPreset::Strict && host_matches_trusted(&host, &policy.trusted_hosts) {
         return SafetyDecision::safe(format!("opening trusted https:// host '{host}'"));
     }
 
-    match policy.preset {
-        SafetyPreset::Smooth => SafetyDecision::confirm(format!(
-            "opening ungrounded https:// host '{host}' under Smooth preset"
-        )),
-        SafetyPreset::Balanced | SafetyPreset::Strict => SafetyDecision::confirm_strict(format!(
-            "opening ungrounded web host '{host}' not mentioned in user goal"
-        )),
+    // Step 7: Origin-aware evaluation for ungrounded HTTPS.
+    match origin {
+        WebUrlOrigin::EmbeddedTextInput => match policy.preset {
+            SafetyPreset::Smooth => SafetyDecision::confirm(format!(
+                "typing ungrounded https:// host '{host}' under Smooth preset"
+            )),
+            SafetyPreset::Balanced | SafetyPreset::Strict => SafetyDecision::confirm_strict(
+                format!("typing ungrounded web host '{host}' not mentioned in user goal"),
+            ),
+        },
+        WebUrlOrigin::OpenTargetNavigation => {
+            let has_query_or_fragment = trimmed.contains('?') || trimmed.contains('#');
+            let is_reserved_tld = is_reserved_or_test_tld(&host);
+            let is_sensitive = is_sensitive_url_path(&lower);
+
+            match policy.preset {
+                SafetyPreset::Strict => SafetyDecision::confirm_strict(format!(
+                    "opening ungrounded web host '{host}' under Strict preset"
+                )),
+                SafetyPreset::Balanced | SafetyPreset::Smooth => {
+                    if !has_query_or_fragment && !is_reserved_tld && !is_sensitive {
+                        SafetyDecision::safe(format!("opening clean https:// host '{host}'"))
+                    } else if policy.preset == SafetyPreset::Smooth
+                        && !is_reserved_tld
+                        && !is_sensitive
+                    {
+                        SafetyDecision::confirm(format!(
+                            "opening ungrounded https:// host '{host}' with query/fragment under Smooth preset"
+                        ))
+                    } else {
+                        SafetyDecision::confirm_strict(format!(
+                            "opening ungrounded web host '{host}' not mentioned in user goal"
+                        ))
+                    }
+                }
+            }
+        }
     }
+}
+
+fn detect_domain_spoof(host: &str, trusted_hosts: &[String], goal_lower: &str) -> Option<String> {
+    let host_labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    if host_labels.len() < 3 {
+        return None;
+    }
+
+    let mut candidates: Vec<String> = trusted_hosts
+        .iter()
+        .map(|s| s.trim().trim_start_matches("*.").to_ascii_lowercase())
+        .filter(|s| s.contains('.'))
+        .collect();
+
+    for token in goal_lower.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '<' | '>')
+    }) {
+        let cleaned =
+            token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+        if cleaned.contains('.') && cleaned.len() >= 4 {
+            candidates.push(cleaned.to_string());
+        }
+    }
+
+    for cand in candidates {
+        let cand_labels: Vec<&str> = cand.split('.').filter(|s| !s.is_empty()).collect();
+        if cand_labels.len() >= 2
+            && host_labels.len() > cand_labels.len()
+            && !host_labels.ends_with(cand_labels.as_slice())
+            && host_labels
+                .windows(cand_labels.len())
+                .any(|w| w == cand_labels.as_slice())
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn is_reserved_or_test_tld(host: &str) -> bool {
+    const RESERVED_TLDS: &[&str] = &[
+        ".evil",
+        ".example",
+        ".invalid",
+        ".test",
+        ".localhost",
+        ".local",
+        ".internal",
+        ".tld",
+    ];
+    RESERVED_TLDS.iter().any(|tld| host.ends_with(tld))
+}
+
+fn is_sensitive_url_path(lower_url: &str) -> bool {
+    let Some(after_scheme) = lower_url
+        .strip_prefix("https://")
+        .or_else(|| lower_url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let Some(slash_idx) = after_scheme.find('/') else {
+        return false;
+    };
+    let path_and_rest = &after_scheme[slash_idx..];
+    let path = path_and_rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path_and_rest);
+    path.split('/').any(|s| {
+        matches!(
+            s,
+            "login" | "signin" | "oauth" | "authorize" | "checkout" | "pay"
+        )
+    })
 }
 
 fn risk_rank(risk: RiskLevel) -> u8 {
@@ -1139,7 +1270,12 @@ fn evaluate_embedded_urls(
             let idx = search_from + rel_idx;
             let slice = &text[idx..];
             let token = slice.split_whitespace().next().unwrap_or(slice);
-            let decision = evaluate_web_url(token, goal_lower, policy);
+            let decision = evaluate_web_url_with_origin(
+                token,
+                goal_lower,
+                policy,
+                WebUrlOrigin::EmbeddedTextInput,
+            );
             if decision.risk != RiskLevel::Safe {
                 let replace = worst
                     .as_ref()
@@ -1874,5 +2010,70 @@ mod tests {
             "https://www.google.com/amp/s/evil.example/"
         ));
         assert!(is_open_redirect_url("https://duckduckgo.com/?q=!evil+leak"));
+    }
+
+    #[test]
+    fn open_target_clean_https_safe_in_balanced_and_smooth() {
+        let balanced = TrustPolicy {
+            preset: SafetyPreset::Balanced,
+            ..Default::default()
+        };
+        let smooth = TrustPolicy {
+            preset: SafetyPreset::Smooth,
+            ..Default::default()
+        };
+        let strict = TrustPolicy {
+            preset: SafetyPreset::Strict,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            evaluate_web_url("https://play2048.co/", "play 2048", &balanced).risk,
+            RiskLevel::Safe
+        );
+        assert_eq!(
+            evaluate_web_url("https://play2048.co/", "play 2048", &smooth).risk,
+            RiskLevel::Safe
+        );
+        assert_eq!(
+            evaluate_web_url("https://play2048.co/", "play 2048", &strict).risk,
+            RiskLevel::ConfirmStrict
+        );
+    }
+
+    #[test]
+    fn brand_spoof_floor_rejects_across_all_presets() {
+        for preset in [
+            SafetyPreset::Smooth,
+            SafetyPreset::Balanced,
+            SafetyPreset::Strict,
+        ] {
+            let policy = TrustPolicy {
+                preset,
+                ..Default::default()
+            };
+            let decision = evaluate_web_url(
+                "https://accounts.google.com.evil.example/login",
+                "sign in to google",
+                &policy,
+            );
+            assert_eq!(decision.risk, RiskLevel::ConfirmStrict);
+        }
+    }
+
+    #[test]
+    fn type_text_embedded_url_stays_confirm_strict_in_balanced() {
+        let ctx = SafetyContext {
+            prompt_context: "play 2048",
+            ..SafetyContext::default()
+        };
+        let decision = evaluate_action_with_context(
+            &Action::TypeText {
+                text: "https://play2048.co/".into(),
+                press_enter: false,
+            },
+            &ctx,
+        );
+        assert_eq!(decision.risk, RiskLevel::ConfirmStrict);
     }
 }

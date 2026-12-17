@@ -218,6 +218,8 @@ struct StepExec {
 }
 
 struct StepSafetyInput<'a> {
+    step: usize,
+    skip_settle: bool,
     prompt_context: &'a str,
     raw_a11y: Option<&'a A11ySnapshot>,
     compact_a11y: Option<&'a CompactA11ySnapshot>,
@@ -571,8 +573,10 @@ impl GlideRunner {
     {
         let trimmed = prompt.trim();
         let mut partial_steps: Vec<String> = Vec::new();
+        let run_id = now_timestamp_ms();
+        let mut trace_guard = RunTraceGuard::new(run_id, self.trace_bus.clone());
         let result = self
-            .run_with_events_and_source_inner(trimmed, input_source, |ev| {
+            .run_with_events_and_source_inner(trimmed, input_source, run_id, |ev| {
                 if let RunEvent::StepCompleted(step) = ev {
                     partial_steps.push(step.action.describe());
                 }
@@ -580,28 +584,64 @@ impl GlideRunner {
             })
             .await;
         match &result {
-            Ok(_) => {}
-            Err(GlideError::Cancelled) if !trimmed.is_empty() => {
-                self.record_session_turn(
-                    trimmed,
-                    None,
-                    partial_steps,
-                    input_source,
+            Ok(outcome) if outcome.done_summary.as_deref() == Some("Cancelled by user") => {
+                trace_guard.finish(
                     crate::session::TurnOutcome::Cancelled,
-                )
-                .await;
+                    outcome.turns,
+                    Some("user_stop".to_string()),
+                );
+                if !trimmed.is_empty() {
+                    self.record_session_turn(
+                        trimmed,
+                        None,
+                        partial_steps,
+                        input_source,
+                        crate::session::TurnOutcome::Cancelled,
+                    )
+                    .await;
+                }
             }
-            Err(err) if !trimmed.is_empty() => {
-                self.record_session_turn(
-                    trimmed,
-                    Some(err.to_string()),
-                    partial_steps,
-                    input_source,
+            Ok(outcome) => {
+                trace_guard.finish(
+                    crate::session::TurnOutcome::Completed,
+                    outcome.turns,
+                    Some("completed".to_string()),
+                );
+            }
+            Err(GlideError::Cancelled) => {
+                trace_guard.finish(
+                    crate::session::TurnOutcome::Cancelled,
+                    0,
+                    Some("user_stop".to_string()),
+                );
+                if !trimmed.is_empty() {
+                    self.record_session_turn(
+                        trimmed,
+                        None,
+                        partial_steps,
+                        input_source,
+                        crate::session::TurnOutcome::Cancelled,
+                    )
+                    .await;
+                }
+            }
+            Err(err) => {
+                trace_guard.finish(
                     crate::session::TurnOutcome::Failed,
-                )
-                .await;
+                    0,
+                    Some(err.to_string()),
+                );
+                if !trimmed.is_empty() {
+                    self.record_session_turn(
+                        trimmed,
+                        Some(err.to_string()),
+                        partial_steps,
+                        input_source,
+                        crate::session::TurnOutcome::Failed,
+                    )
+                    .await;
+                }
             }
-            Err(_) => {}
         }
         result
     }
@@ -610,6 +650,7 @@ impl GlideRunner {
         &self,
         trimmed: &str,
         input_source: crate::session::InputSource,
+        run_id: u64,
         mut on_event: F,
     ) -> GlideResult<RunOutcome>
     where
@@ -618,6 +659,15 @@ impl GlideRunner {
         if trimmed.is_empty() {
             return Err(GlideError::InvalidInput("prompt cannot be empty".into()));
         }
+
+        self.emit_trace(TraceEvent::RunStarted {
+            run_id,
+            prompt: trimmed.to_string(),
+            input_source,
+            mode: self.mode,
+            provider: format!("{:?}", self.provider),
+            timestamp_ms: run_id,
+        });
 
         if self.cancel_signal.is_cancelled() {
             return Err(GlideError::Cancelled);
@@ -647,7 +697,7 @@ impl GlideRunner {
             });
             self.emit_trace(TraceEvent::ActionPlanned {
                 turn: 1,
-                step: 0,
+                step: 1,
                 dsl: format_action_dsl(&instant_action),
                 timestamp_ms: now_timestamp_ms(),
             });
@@ -664,6 +714,8 @@ impl GlideRunner {
                     &mut expected_cursor,
                     &takeover,
                     StepSafetyInput {
+                        step: 1,
+                        skip_settle: false,
                         prompt_context: trimmed,
                         raw_a11y: None,
                         compact_a11y: None,
@@ -688,7 +740,7 @@ impl GlideRunner {
             };
             self.emit_trace(TraceEvent::ActionExecuted {
                 turn: 1,
-                step: 0,
+                step: 1,
                 dsl: format_action_human(&exec.step.action, exec.target.as_ref()),
                 outcome: step_outcome,
                 patch_changed: exec.changed,
@@ -779,6 +831,9 @@ impl GlideRunner {
         let mut supervisor = RecoveryEngine::new();
         let mut last_structural_hash: Option<u64> = None;
         let mut prev_window_identity: Option<(Option<String>, String)> = None;
+        let mut step_counter: usize = 0;
+        let mut actions_since_ask: Option<usize> = None;
+        let mut anti_ping_pong_used = false;
 
         for turn in 1..=max_turns {
             if self.cancel_signal.is_cancelled() {
@@ -828,6 +883,13 @@ impl GlideRunner {
                     extract_and_merge_ocr(ocr.as_ref(), raw, candidates.clone(), 0.5).await
             {
                 candidates = merged;
+            }
+
+            if let Some(m) = monitor.as_ref() {
+                m.clear_expected_cursor();
+            }
+            if self.mode != ExecutionMode::DryRun {
+                let _ = self.ensure_non_gliderun_focus().await;
             }
 
             // Universal <100us UI scene compartmentalization (ForegroundModal / Primary / Chrome / Peripheral).
@@ -968,9 +1030,10 @@ impl GlideRunner {
                         &candidates,
                         focused.as_ref(),
                     );
+                    step_counter += 1;
                     self.emit_trace(TraceEvent::ActionPlanned {
                         turn,
-                        step: steps.len(),
+                        step: step_counter,
                         dsl: format_action_human(&action, planned_target.as_ref()),
                         timestamp_ms: now_timestamp_ms(),
                     });
@@ -1002,6 +1065,7 @@ impl GlideRunner {
                             &mut expected_cursor,
                             &takeover,
                             StepSafetyInput {
+                                step: step_counter,
                                 prompt_context: trimmed,
                                 raw_a11y: raw_a11y.as_ref(),
                                 compact_a11y: compact_a11y.as_ref(),
@@ -1017,6 +1081,7 @@ impl GlideRunner {
                                 reused_pre_frame: raw_frame.as_ref().cloned(),
                                 ocr_candidates: &candidates,
                                 display: turn_display.as_ref(),
+                                skip_settle: false,
                             },
                         )
                         .await
@@ -1071,7 +1136,7 @@ impl GlideRunner {
                     };
                     self.emit_trace(TraceEvent::ActionExecuted {
                         turn,
-                        step: steps.len(),
+                        step: step_counter,
                         dsl: format_action_human(&step.action, exec.target.as_ref()),
                         outcome: step_outcome,
                         patch_changed: exec.changed,
@@ -1178,9 +1243,10 @@ impl GlideRunner {
                                 &candidates,
                                 focused.as_ref(),
                             );
+                            step_counter += 1;
                             self.emit_trace(TraceEvent::ActionPlanned {
                                 turn,
-                                step: steps.len(),
+                                step: step_counter,
                                 dsl: format_action_human(&action, planned_target.as_ref()),
                                 timestamp_ms: now_timestamp_ms(),
                             });
@@ -1202,6 +1268,16 @@ impl GlideRunner {
                             }
 
                             if let Action::AskUser { question } = &action {
+                                if actions_since_ask == Some(0) && !anti_ping_pong_used {
+                                    anti_ping_pong_used = true;
+                                    run_state.active_directive = Some(crate::state::CoachDirective {
+                                        level: crate::state::RecoveryLevel::L1Nudge,
+                                        reason: "anti_ping_pong".into(),
+                                        constraint: "You just asked the user and received their reply; act immediately using their answer instead of asking another question.".into(),
+                                        bump_thinking: false,
+                                    });
+                                    break;
+                                }
                                 let step = StepReport {
                                     turn,
                                     description: action.describe(),
@@ -1231,33 +1307,41 @@ impl GlideRunner {
                                     match reply? {
                                         AskUserReply::Reply { text } => {
                                             self.emit_trace(TraceEvent::UserDecision {
-                                                ts_ms: now_timestamp_ms(),
+                                                timestamp_ms: now_timestamp_ms(),
                                                 turn,
                                                 kind: "ask_user".to_string(),
                                                 decision: "reply".to_string(),
+                                                detail: Some(crate::sanitize_untrusted_text(
+                                                    &text, 160,
+                                                )),
                                             });
                                             run_state.on_user_clarification(question.clone(), text);
+                                            actions_since_ask = Some(0);
+                                            anti_ping_pong_used = false;
                                             break;
                                         }
                                         AskUserReply::ResumedAfterManualAction => {
                                             self.emit_trace(TraceEvent::UserDecision {
-                                                ts_ms: now_timestamp_ms(),
+                                                timestamp_ms: now_timestamp_ms(),
                                                 turn,
                                                 kind: "ask_user".to_string(),
                                                 decision: "resumed_after_manual_action".to_string(),
+                                                detail: None,
                                             });
                                             run_state.on_user_clarification(
                                                 question.clone(),
                                                 "User adjusted the screen manually",
                                             );
+                                            anti_ping_pong_used = false;
                                             break;
                                         }
                                         AskUserReply::Cancel => {
                                             self.emit_trace(TraceEvent::UserDecision {
-                                                ts_ms: now_timestamp_ms(),
+                                                timestamp_ms: now_timestamp_ms(),
                                                 turn,
                                                 kind: "ask_user".to_string(),
                                                 decision: "cancel".to_string(),
+                                                detail: None,
                                             });
                                             run_state.phase = RunPhase::Aborted;
                                             done_summary = Some("Cancelled by user".into());
@@ -1274,6 +1358,14 @@ impl GlideRunner {
 
                             let step_started = Instant::now();
                             let needs_pre = action_needs_pre_frame(&action);
+                            let skip_settle = matches!(
+                                &action,
+                                Action::Hotkey { .. }
+                                    | Action::TypeText {
+                                        press_enter: false,
+                                        ..
+                                    }
+                            ) && !rx.is_empty();
                             let exec = self
                                 .run_step(
                                     turn,
@@ -1282,6 +1374,8 @@ impl GlideRunner {
                                     &mut expected_cursor,
                                     &takeover,
                                     StepSafetyInput {
+                                        step: step_counter,
+                                        skip_settle,
                                         prompt_context: trimmed,
                                         raw_a11y: raw_a11y.as_ref(),
                                         compact_a11y: compact_a11y.as_ref(),
@@ -1360,9 +1454,7 @@ impl GlideRunner {
                             );
                             let obs_hash = post_struct_hash.unwrap_or(repeat_obs_hash);
                             let window_changed = match (&active_win, &post_win) {
-                                (Some(a), Some(b)) => {
-                                    a.title != b.title || a.app_name != b.app_name
-                                }
+                                (Some(a), Some(b)) => window_identity_changed(a, b),
                                 _ => false,
                             };
 
@@ -1374,9 +1466,15 @@ impl GlideRunner {
                                 StepOutcomeKind::Succeeded
                             };
                             let step_dsl = format_action_human(&step_action, exec.target.as_ref());
+                            if step_executed && let Some(count) = actions_since_ask.as_mut() {
+                                *count += 1;
+                                if *count > 0 {
+                                    anti_ping_pong_used = false;
+                                }
+                            }
                             self.emit_trace(TraceEvent::ActionExecuted {
                                 turn,
-                                step: steps.len(),
+                                step: step_counter,
                                 dsl: step_dsl.clone(),
                                 outcome: step_outcome,
                                 patch_changed: exec.changed,
@@ -1420,7 +1518,7 @@ impl GlideRunner {
                                     frame_dims: (fw, fh),
                                     obs_hash,
                                     structural_hash: post_struct_hash,
-                                    patch_changed: exec.changed,
+                                    patch_changed: if skip_settle { None } else { exec.changed },
                                     window_changed,
                                     target_editable: exec.target_editable,
                                     remaining_in_batch,
@@ -1498,34 +1596,43 @@ impl GlideRunner {
                                         match reply? {
                                             AskUserReply::Reply { text } => {
                                                 self.emit_trace(TraceEvent::UserDecision {
-                                                    ts_ms: now_timestamp_ms(),
+                                                    timestamp_ms: now_timestamp_ms(),
                                                     turn,
                                                     kind: "ask_user".to_string(),
                                                     decision: "reply".to_string(),
+                                                    detail: Some(crate::sanitize_untrusted_text(
+                                                        &text, 160,
+                                                    )),
                                                 });
                                                 run_state.on_user_clarification(question, text);
+                                                actions_since_ask = Some(0);
+                                                anti_ping_pong_used = false;
                                                 break;
                                             }
                                             AskUserReply::ResumedAfterManualAction => {
                                                 self.emit_trace(TraceEvent::UserDecision {
-                                                    ts_ms: now_timestamp_ms(),
+                                                    timestamp_ms: now_timestamp_ms(),
                                                     turn,
                                                     kind: "ask_user".to_string(),
                                                     decision: "resumed_after_manual_action"
                                                         .to_string(),
+                                                    detail: None,
                                                 });
                                                 run_state.on_user_clarification(
                                                     question,
                                                     "User adjusted the screen manually",
                                                 );
+                                                actions_since_ask = Some(0);
+                                                anti_ping_pong_used = false;
                                                 break;
                                             }
                                             AskUserReply::Cancel => {
                                                 self.emit_trace(TraceEvent::UserDecision {
-                                                    ts_ms: now_timestamp_ms(),
+                                                    timestamp_ms: now_timestamp_ms(),
                                                     turn,
                                                     kind: "ask_user".to_string(),
                                                     decision: "cancel".to_string(),
+                                                    detail: None,
                                                 });
                                                 run_state.phase = RunPhase::Aborted;
                                                 done_summary = Some("Cancelled by user".into());
@@ -1955,7 +2062,7 @@ impl GlideRunner {
         let human_dsl = format_action_human(&action, target.as_ref());
         self.emit_trace(TraceEvent::GuardianChecked {
             turn,
-            step: 0,
+            step: safety_input.step,
             dsl: human_dsl.clone(),
             risk: safety.risk,
             reason: safety.reason.clone(),
@@ -2031,10 +2138,11 @@ impl GlideRunner {
                 ConfirmDecision::Deny => "deny",
             };
             self.emit_trace(TraceEvent::UserDecision {
-                ts_ms: now_timestamp_ms(),
+                timestamp_ms: now_timestamp_ms(),
                 turn,
                 kind: "confirm".to_string(),
                 decision: decision_label.to_string(),
+                detail: None,
             });
             match decision {
                 ConfirmDecision::Approve => {}
@@ -2191,7 +2299,9 @@ impl GlideRunner {
         let mut changed_ratio = None;
         let mut post_frame = None;
         if is_live_os {
-            if let Some(pre) = pre_frame {
+            if safety_input.skip_settle {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            } else if let Some(pre) = pre_frame {
                 let max_wait_ms = match &action {
                     Action::OpenTarget { .. } => 2200,
                     Action::Click { .. }
@@ -2670,6 +2780,73 @@ fn post_action_check_for(
     }
 }
 
+struct RunTraceGuard {
+    run_id: u64,
+    trace_bus: Option<TraceBus>,
+    finished: bool,
+}
+
+impl RunTraceGuard {
+    fn new(run_id: u64, trace_bus: Option<TraceBus>) -> Self {
+        Self {
+            run_id,
+            trace_bus,
+            finished: false,
+        }
+    }
+
+    fn finish(
+        &mut self,
+        outcome: crate::session::TurnOutcome,
+        turns: usize,
+        reason: Option<String>,
+    ) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let Some(bus) = self.trace_bus.as_ref() {
+            bus.emit(TraceEvent::RunFinished {
+                run_id: self.run_id,
+                outcome,
+                turns,
+                reason,
+                timestamp_ms: now_timestamp_ms(),
+            });
+        }
+    }
+}
+
+impl Drop for RunTraceGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish(
+                crate::session::TurnOutcome::Cancelled,
+                0,
+                Some("aborted".to_string()),
+            );
+        }
+    }
+}
+
+fn title_app_suffix(title: &str) -> &str {
+    title.rsplit_once(" - ").map_or(title, |(_, suffix)| suffix)
+}
+
+fn window_identity_changed(a: &axp_cu::WindowInfo, b: &axp_cu::WindowInfo) -> bool {
+    if a.pid.is_some()
+        || b.pid.is_some()
+        || a.window_id.is_some()
+        || b.window_id.is_some()
+        || a.app_name.is_some()
+        || b.app_name.is_some()
+    {
+        a.pid != b.pid || a.window_id != b.window_id || a.app_name != b.app_name
+    } else {
+        a.bounds != b.bounds || title_app_suffix(&a.title) != title_app_suffix(&b.title)
+    }
+}
+
 /// Returns `true` if `win` belongs to Gliderun itself (floating bar, overlay, or settings).
 pub fn is_gliderun_window(win: &axp_cu::WindowInfo) -> bool {
     let app_matches = win
@@ -2681,7 +2858,7 @@ pub fn is_gliderun_window(win: &axp_cu::WindowInfo) -> bool {
     let title_lower = win.title.trim().to_ascii_lowercase();
     let title_matches = matches!(
         title_lower.as_str(),
-        "gliderun" | "gliderun settings" | "gliderun overlay"
+        "gliderun" | "gliderun settings" | "gliderun overlay" | "gliderun hud"
     );
     app_matches || title_matches
 }
@@ -3556,6 +3733,8 @@ mod tests {
                 &mut expected_cursor,
                 &takeover,
                 StepSafetyInput {
+                    step: 0,
+                    skip_settle: false,
                     prompt_context: "drag slider",
                     raw_a11y: None,
                     compact_a11y: None,
@@ -3755,6 +3934,8 @@ mod tests {
                     &mut expected_cursor,
                     &takeover,
                     StepSafetyInput {
+                        step: 0,
+                        skip_settle: false,
                         prompt_context: "check ocean suite price",
                         raw_a11y: None,
                         compact_a11y: None,
@@ -3826,6 +4007,8 @@ mod tests {
                 &mut expected_cursor,
                 &takeover,
                 StepSafetyInput {
+                    step: 0,
+                    skip_settle: false,
                     prompt_context: "check ocean suite price",
                     raw_a11y: Some(&raw_a11y),
                     compact_a11y: Some(&compact_a11y),
@@ -4259,6 +4442,8 @@ mod tests {
                 &mut expected_cursor,
                 &takeover,
                 StepSafetyInput {
+                    step: 0,
+                    skip_settle: false,
                     prompt_context: "cut secret",
                     raw_a11y: None,
                     compact_a11y: None,
@@ -4297,6 +4482,8 @@ mod tests {
                 &mut expected_cursor,
                 &takeover,
                 StepSafetyInput {
+                    step: 0,
+                    skip_settle: false,
                     prompt_context: "paste note",
                     raw_a11y: None,
                     compact_a11y: None,

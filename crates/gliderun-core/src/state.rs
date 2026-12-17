@@ -186,7 +186,12 @@ impl RunState {
         self.user_clarifications.push((q.into(), a.into()));
         self.dead_ends.clear();
         self.recovery_level = RecoveryLevel::L0Healthy;
-        self.active_directive = None;
+        self.active_directive = Some(CoachDirective {
+            level: RecoveryLevel::L0Healthy,
+            reason: "user_clarification".to_string(),
+            constraint: "The user answered your question above. Act immediately using their choice; do NOT ask another confirmation ask_user unless an action is genuinely impossible.".to_string(),
+            bump_thinking: false,
+        });
     }
 
     /// Renders a compact `<350`-token working-memory summary for the planner prompt.

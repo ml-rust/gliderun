@@ -299,7 +299,7 @@ fn redact_action_line(line: String) -> String {
     }
 }
 
-fn default_sessions_dir() -> Option<PathBuf> {
+pub(crate) fn default_sessions_dir() -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
@@ -344,6 +344,12 @@ fn load_recent_session(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !stem.starts_with("axp-ses-") {
             continue;
         }
         let Ok(meta) = entry.metadata() else {

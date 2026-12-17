@@ -10,13 +10,30 @@ use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::error::{GlideError, GlideResult};
+use crate::runner::ExecutionMode;
 use crate::safety::RiskLevel;
+use crate::session::{InputSource, TurnOutcome};
 use crate::state::{RecoveryLevel, RunPhase, StepOutcomeKind};
 
 /// Passive telemetry event emitted during a [`crate::GlideRunner`] run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum TraceEvent {
+    RunStarted {
+        run_id: u64,
+        prompt: String,
+        input_source: InputSource,
+        mode: ExecutionMode,
+        provider: String,
+        timestamp_ms: u64,
+    },
+    RunFinished {
+        run_id: u64,
+        outcome: TurnOutcome,
+        turns: usize,
+        reason: Option<String>,
+        timestamp_ms: u64,
+    },
     TurnStarted {
         turn: usize,
         structural_hash: Option<u64>,
@@ -61,10 +78,19 @@ pub enum TraceEvent {
         timestamp_ms: u64,
     },
     UserDecision {
-        ts_ms: u64,
+        timestamp_ms: u64,
         turn: usize,
         kind: String,
         decision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// Explicit session-level boundary marker (e.g. `user_new_chat`, `idle_timeout`, `app_exit`)
+    /// so logs clearly distinguish intentional conversation resets from bugs or crashes.
+    SessionEvent {
+        kind: String,
+        reason: String,
+        timestamp_ms: u64,
     },
 }
 
@@ -146,16 +172,15 @@ pub fn spawn_jsonl_trace_writer(
     })
 }
 
-/// Returns the default directory for persisted session logs (`$XDG_CONFIG_HOME/gliderun/sessions`
-/// or `$HOME/.gliderun/sessions`).
+/// Returns the default directory for persisted session files (`<local_data_dir>/gliderun/sessions`).
 pub fn default_sessions_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("gliderun").join("sessions");
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".gliderun").join("sessions");
-    }
-    std::env::temp_dir().join("gliderun").join("sessions")
+    crate::session::default_sessions_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("gliderun").join("sessions"))
+}
+
+/// Returns the default directory for persisted trace logs (`<local_data_dir>/gliderun/sessions/traces`).
+pub fn default_traces_dir() -> PathBuf {
+    default_sessions_dir().join("traces")
 }
 
 /// Formats a slice of [`TraceEvent`]s as a human-readable timestamped plain-text log.
@@ -163,6 +188,32 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
     let mut out = String::new();
     for ev in events {
         match ev {
+            TraceEvent::RunStarted {
+                run_id,
+                prompt,
+                input_source,
+                mode,
+                provider,
+                timestamp_ms,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "[{timestamp_ms}ms] run={run_id} started source={input_source:?} mode={mode:?} provider={provider} prompt={prompt:?}"
+                );
+            }
+            TraceEvent::RunFinished {
+                run_id,
+                outcome,
+                turns,
+                reason,
+                timestamp_ms,
+            } => {
+                let reason_str = reason.as_deref().unwrap_or("none");
+                let _ = writeln!(
+                    out,
+                    "[{timestamp_ms}ms] run={run_id} finished outcome={outcome:?} turns={turns} reason={reason_str}"
+                );
+            }
             TraceEvent::TurnStarted {
                 turn,
                 structural_hash,
@@ -236,14 +287,29 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
                 );
             }
             TraceEvent::UserDecision {
-                ts_ms,
+                timestamp_ms,
                 turn,
                 kind,
                 decision,
+                detail,
+            } => {
+                let detail_str = detail
+                    .as_deref()
+                    .map(|d| format!(" detail={d:?}"))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "[{timestamp_ms}ms] turn={turn} user_decision kind={kind}: {decision}{detail_str}"
+                );
+            }
+            TraceEvent::SessionEvent {
+                kind,
+                reason,
+                timestamp_ms,
             } => {
                 let _ = writeln!(
                     out,
-                    "[{ts_ms}ms] turn={turn} user_decision kind={kind}: {decision}"
+                    "[{timestamp_ms}ms] session_event kind={kind} reason={reason}"
                 );
             }
         }
@@ -252,7 +318,7 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
 }
 
 /// Exports `events` to a `.jsonl` or `.txt` file, creating parent directories if needed.
-/// When `dest_path` is `None`, writes to `default_sessions_dir()/gliderun-session-<unix_ts>.<ext>`.
+/// When `dest_path` is `None`, writes to `default_traces_dir()/trace-<unix_ts>.<ext>`.
 pub fn export_session_log_to_file(
     events: &[TraceEvent],
     format: &str,
@@ -275,7 +341,7 @@ pub fn export_session_log_to_file(
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            default_sessions_dir().join(format!("gliderun-session-{ts}.{ext}"))
+            default_traces_dir().join(format!("trace-{ts}.{ext}"))
         }
     };
 
@@ -374,7 +440,10 @@ mod tests {
         for line in lines {
             let parsed: TraceEvent = serde_json::from_str(line).unwrap();
             match parsed {
-                TraceEvent::TurnStarted { .. }
+                TraceEvent::RunStarted { .. }
+                | TraceEvent::RunFinished { .. }
+                | TraceEvent::SessionEvent { .. }
+                | TraceEvent::TurnStarted { .. }
                 | TraceEvent::ActionPlanned { .. }
                 | TraceEvent::GuardianChecked { .. }
                 | TraceEvent::ActionExecuted { .. }

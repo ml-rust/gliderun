@@ -95,7 +95,7 @@ pub use task_runtime::{
     TaskSnapshot, TaskSupervisor, WorkerEvent,
 };
 pub use trace::{
-    TraceBus, TraceEvent, default_sessions_dir, export_session_log_to_file,
+    TraceBus, TraceEvent, default_sessions_dir, default_traces_dir, export_session_log_to_file,
     format_trace_events_txt, spawn_jsonl_trace_writer,
 };
 pub use vad_gate::{

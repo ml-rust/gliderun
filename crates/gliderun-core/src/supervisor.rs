@@ -53,7 +53,7 @@ impl RecoveryEngine {
                 max_unchanged_streak: 3,
                 max_changing_streak: 12,
                 oscillation_window: 8,
-                max_actions_per_window: Some((10, 2_000)),
+                max_actions_per_window: Some((30, 2_000)),
                 ..RepeatGuardConfig::default()
             }),
             consecutive_no_ops: 0,
@@ -405,7 +405,7 @@ mod tests {
         let cand = action_to_candidate(&action).expect("scroll candidate");
 
         let mut aborted = false;
-        for obs in 1..=15_u64 {
+        for obs in 1..=35_u64 {
             let outcome = engine.evaluate_step(
                 &mut state,
                 &SupervisorStepInput {
@@ -427,5 +427,34 @@ mod tests {
             }
         }
         assert!(aborted, "expected L4Abort when exceeding rate limit");
+    }
+
+    #[test]
+    fn same_window_title_change_does_not_flush_batch() {
+        let mut engine = RecoveryEngine::new();
+        let mut state = RunState::new("play 2048");
+        let action = Action::Hotkey {
+            keys: vec!["Left".to_string()],
+        };
+        let cand = action_to_candidate(&action).expect("hotkey candidate");
+
+        let outcome = engine.evaluate_step(
+            &mut state,
+            &SupervisorStepInput {
+                action: &action,
+                action_candidate: Some(&cand),
+                frame_dims: (1280, 720),
+                obs_hash: 1,
+                structural_hash: Some(100),
+                patch_changed: Some(true),
+                window_changed: false,
+                target_editable: None,
+                remaining_in_batch: true,
+            },
+        );
+        assert!(
+            !matches!(outcome, SupervisorOutcome::FlushBatch { .. }),
+            "same-window title change must not flush intra-widget batch"
+        );
     }
 }
