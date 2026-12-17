@@ -314,6 +314,7 @@ pub struct GlideRunner {
     trace_bus: Option<TraceBus>,
     initial_run_state: Option<RunState>,
     semantic_judge: Option<Arc<dyn SemanticSafetyJudge>>,
+    run_id_override: Option<u64>,
 }
 
 impl GlideRunner {
@@ -365,7 +366,15 @@ impl GlideRunner {
             preferred_target_window: None,
             trace_bus: None,
             initial_run_state: None,
+            run_id_override: None,
         }
+    }
+
+    /// Overrides the generated `run_id` for trace correlation.
+    #[must_use]
+    pub fn with_run_id(mut self, run_id: u64) -> Self {
+        self.run_id_override = Some(run_id);
+        self
     }
 
     /// Seeds an initial [`RunState`] for mid-session or resumed runs.
@@ -573,7 +582,7 @@ impl GlideRunner {
     {
         let trimmed = prompt.trim();
         let mut partial_steps: Vec<String> = Vec::new();
-        let run_id = now_timestamp_ms();
+        let run_id = self.run_id_override.unwrap_or_else(now_timestamp_ms);
         let mut trace_guard = RunTraceGuard::new(run_id, self.trace_bus.clone());
         let result = self
             .run_with_events_and_source_inner(trimmed, input_source, run_id, |ev| {
@@ -665,8 +674,8 @@ impl GlideRunner {
             prompt: trimmed.to_string(),
             input_source,
             mode: self.mode,
-            provider: format!("{:?}", self.provider),
-            timestamp_ms: run_id,
+            provider: self.provider.provider.clone(),
+            timestamp_ms: now_timestamp_ms(),
         });
 
         if self.cancel_signal.is_cancelled() {
@@ -830,10 +839,11 @@ impl GlideRunner {
         }
         let mut supervisor = RecoveryEngine::new();
         let mut last_structural_hash: Option<u64> = None;
-        let mut prev_window_identity: Option<(Option<String>, String)> = None;
+        let mut prev_window_info: Option<WindowInfo> = None;
         let mut step_counter: usize = 0;
         let mut actions_since_ask: Option<usize> = None;
         let mut anti_ping_pong_used = false;
+        let prompt_lower = trimmed.to_ascii_lowercase();
 
         for turn in 1..=max_turns {
             if self.cancel_signal.is_cancelled() {
@@ -843,6 +853,9 @@ impl GlideRunner {
 
             run_state.begin_turn(turn);
             run_state.phase = RunPhase::Planning;
+            if turn == 1 && self.mode != ExecutionMode::DryRun {
+                let _ = self.ensure_non_gliderun_focus(&prompt_lower).await;
+            }
             let (mut observation, a11y_count, frame_hash, raw_a11y, compact_a11y, raw_frame) = tokio::select! {
                 biased;
                 _ = self.cancel_signal.cancelled() => {
@@ -889,7 +902,7 @@ impl GlideRunner {
                 m.clear_expected_cursor();
             }
             if self.mode != ExecutionMode::DryRun {
-                let _ = self.ensure_non_gliderun_focus().await;
+                let _ = self.ensure_non_gliderun_focus(&prompt_lower).await;
             }
 
             // Universal <100us UI scene compartmentalization (ForegroundModal / Primary / Chrome / Peripheral).
@@ -917,14 +930,13 @@ impl GlideRunner {
                 active_win = self.backend.active_window().await.ok().flatten();
             }
             if let Some(win) = &active_win {
-                let curr_identity = (win.app_name.clone(), win.title.clone());
-                if prev_window_identity
+                if prev_window_info
                     .as_ref()
-                    .is_some_and(|prev| prev != &curr_identity)
+                    .is_some_and(|prev| window_identity_changed(prev, win))
                 {
                     run_state.on_window_changed();
                 }
-                prev_window_identity = Some(curr_identity);
+                prev_window_info = Some(win.clone());
             }
 
             // Non-autoregressive System-1 policy evaluation via axp-cu-reactive TieredController.
@@ -1243,6 +1255,28 @@ impl GlideRunner {
                                 &candidates,
                                 focused.as_ref(),
                             );
+                            if matches!(&action, Action::AskUser { .. })
+                                && actions_since_ask == Some(0)
+                                && !anti_ping_pong_used
+                            {
+                                anti_ping_pong_used = true;
+                                run_state.active_directive = Some(crate::state::CoachDirective {
+                                    level: crate::state::RecoveryLevel::L1Nudge,
+                                    reason: "anti_ping_pong".into(),
+                                    constraint: "You just asked the user and received their reply; act immediately using their answer instead of asking another question.".into(),
+                                    bump_thinking: false,
+                                });
+                                self.emit_trace(TraceEvent::SupervisorDecision {
+                                    turn,
+                                    kind: "anti_ping_pong".to_string(),
+                                    level: run_state.recovery_level,
+                                    reason: "blocked back-to-back AskUser after user reply"
+                                        .to_string(),
+                                    timestamp_ms: now_timestamp_ms(),
+                                });
+                                break;
+                            }
+
                             step_counter += 1;
                             self.emit_trace(TraceEvent::ActionPlanned {
                                 turn,
@@ -1268,16 +1302,6 @@ impl GlideRunner {
                             }
 
                             if let Action::AskUser { question } = &action {
-                                if actions_since_ask == Some(0) && !anti_ping_pong_used {
-                                    anti_ping_pong_used = true;
-                                    run_state.active_directive = Some(crate::state::CoachDirective {
-                                        level: crate::state::RecoveryLevel::L1Nudge,
-                                        reason: "anti_ping_pong".into(),
-                                        constraint: "You just asked the user and received their reply; act immediately using their answer instead of asking another question.".into(),
-                                        bump_thinking: false,
-                                    });
-                                    break;
-                                }
                                 let step = StepReport {
                                     turn,
                                     description: action.describe(),
@@ -1332,6 +1356,7 @@ impl GlideRunner {
                                                 question.clone(),
                                                 "User adjusted the screen manually",
                                             );
+                                            actions_since_ask = Some(0);
                                             anti_ping_pong_used = false;
                                             break;
                                         }
@@ -1388,7 +1413,7 @@ impl GlideRunner {
                                         .then_some(run_state.recent_typed_in_shell.as_str()),
                                         user_clarifications: &run_state.user_clarifications,
                                         monitor: monitor.as_ref(),
-                                        reused_pre_frame: if needs_pre {
+                                        reused_pre_frame: if needs_pre && !skip_settle {
                                             last_post_frame.take()
                                         } else {
                                             None
@@ -1502,169 +1527,172 @@ impl GlideRunner {
                                 outcome: step_outcome,
                             });
                             if let Some(pw) = post_win.as_ref() {
-                                prev_window_identity =
-                                    Some((pw.app_name.clone(), pw.title.clone()));
+                                prev_window_info = Some(pw.clone());
                                 active_win = Some(pw.clone());
                             }
                             last_structural_hash = post_struct_hash;
 
                             let cand = action_to_candidate(&step_action);
                             let remaining_in_batch = !rx.is_empty();
-                            match supervisor.evaluate_step(
-                                &mut run_state,
-                                &SupervisorStepInput {
-                                    action: &step_action,
-                                    action_candidate: cand.as_ref(),
-                                    frame_dims: (fw, fh),
-                                    obs_hash,
-                                    structural_hash: post_struct_hash,
-                                    patch_changed: if skip_settle { None } else { exec.changed },
-                                    window_changed,
-                                    target_editable: exec.target_editable,
-                                    remaining_in_batch,
-                                },
-                            ) {
-                                SupervisorOutcome::Continue => {}
-                                SupervisorOutcome::FlushBatch { .. } => {
-                                    run_state.phase = RunPhase::Recovering;
-                                    self.emit_trace(TraceEvent::SupervisorDecision {
-                                        turn,
-                                        kind: "flush_batch".to_string(),
-                                        level: run_state.recovery_level,
-                                        reason: "flushing remaining batch".to_string(),
-                                        timestamp_ms: now_timestamp_ms(),
-                                    });
-                                    self.emit_trace(TraceEvent::PhaseChanged {
-                                        turn,
-                                        phase: run_state.phase,
-                                        recovery_level: run_state.recovery_level,
-                                        timestamp_ms: now_timestamp_ms(),
-                                    });
-                                    break;
-                                }
-                                SupervisorOutcome::Replan(reason) => {
-                                    run_state.phase = RunPhase::Recovering;
-                                    self.emit_trace(TraceEvent::SupervisorDecision {
-                                        turn,
-                                        kind: "replan".to_string(),
-                                        level: run_state.recovery_level,
-                                        reason: reason.reason,
-                                        timestamp_ms: now_timestamp_ms(),
-                                    });
-                                    self.emit_trace(TraceEvent::PhaseChanged {
-                                        turn,
-                                        phase: run_state.phase,
-                                        recovery_level: run_state.recovery_level,
-                                        timestamp_ms: now_timestamp_ms(),
-                                    });
-                                    break;
-                                }
-                                SupervisorOutcome::AskUser {
-                                    question,
-                                    diagnosis,
-                                } => {
-                                    self.emit_trace(TraceEvent::SupervisorDecision {
-                                        turn,
-                                        kind: "ask_user".to_string(),
-                                        level: run_state.recovery_level,
-                                        reason: diagnosis.clone(),
-                                        timestamp_ms: now_timestamp_ms(),
-                                    });
-                                    if let Some(handler) = &self.ask_user_handler {
-                                        run_state.phase = RunPhase::AwaitingUser;
+                            if !skip_settle {
+                                match supervisor.evaluate_step(
+                                    &mut run_state,
+                                    &SupervisorStepInput {
+                                        action: &step_action,
+                                        action_candidate: cand.as_ref(),
+                                        frame_dims: (fw, fh),
+                                        obs_hash,
+                                        structural_hash: post_struct_hash,
+                                        patch_changed: exec.changed,
+                                        window_changed,
+                                        target_editable: exec.target_editable,
+                                        remaining_in_batch,
+                                    },
+                                ) {
+                                    SupervisorOutcome::Continue => {}
+                                    SupervisorOutcome::FlushBatch { .. } => {
+                                        run_state.phase = RunPhase::Recovering;
+                                        self.emit_trace(TraceEvent::SupervisorDecision {
+                                            turn,
+                                            kind: "flush_batch".to_string(),
+                                            level: run_state.recovery_level,
+                                            reason: "flushing remaining batch".to_string(),
+                                            timestamp_ms: now_timestamp_ms(),
+                                        });
                                         self.emit_trace(TraceEvent::PhaseChanged {
                                             turn,
                                             phase: run_state.phase,
                                             recovery_level: run_state.recovery_level,
                                             timestamp_ms: now_timestamp_ms(),
                                         });
-                                        let req = AskUserRequest {
-                                            id: format!("ask-{turn}-{count}"),
-                                            question: question.clone(),
-                                            diagnosis: Some(diagnosis),
+                                        break;
+                                    }
+                                    SupervisorOutcome::Replan(reason) => {
+                                        run_state.phase = RunPhase::Recovering;
+                                        self.emit_trace(TraceEvent::SupervisorDecision {
                                             turn,
-                                        };
-                                        on_event(&RunEvent::AwaitingUser(req.clone()));
-                                        if let Some(m) = monitor.as_ref() {
-                                            m.set_suspended(true);
-                                        }
-                                        let reply = handler.ask_user(&req).await;
-                                        if let Some(m) = monitor.as_ref() {
-                                            m.set_suspended(false);
-                                            m.clear_expected_cursor();
-                                        }
-                                        match reply? {
-                                            AskUserReply::Reply { text } => {
-                                                self.emit_trace(TraceEvent::UserDecision {
-                                                    timestamp_ms: now_timestamp_ms(),
-                                                    turn,
-                                                    kind: "ask_user".to_string(),
-                                                    decision: "reply".to_string(),
-                                                    detail: Some(crate::sanitize_untrusted_text(
-                                                        &text, 160,
-                                                    )),
-                                                });
-                                                run_state.on_user_clarification(question, text);
-                                                actions_since_ask = Some(0);
-                                                anti_ping_pong_used = false;
-                                                break;
+                                            kind: "replan".to_string(),
+                                            level: run_state.recovery_level,
+                                            reason: reason.reason,
+                                            timestamp_ms: now_timestamp_ms(),
+                                        });
+                                        self.emit_trace(TraceEvent::PhaseChanged {
+                                            turn,
+                                            phase: run_state.phase,
+                                            recovery_level: run_state.recovery_level,
+                                            timestamp_ms: now_timestamp_ms(),
+                                        });
+                                        break;
+                                    }
+                                    SupervisorOutcome::AskUser {
+                                        question,
+                                        diagnosis,
+                                    } => {
+                                        self.emit_trace(TraceEvent::SupervisorDecision {
+                                            turn,
+                                            kind: "ask_user".to_string(),
+                                            level: run_state.recovery_level,
+                                            reason: diagnosis.clone(),
+                                            timestamp_ms: now_timestamp_ms(),
+                                        });
+                                        if let Some(handler) = &self.ask_user_handler {
+                                            run_state.phase = RunPhase::AwaitingUser;
+                                            self.emit_trace(TraceEvent::PhaseChanged {
+                                                turn,
+                                                phase: run_state.phase,
+                                                recovery_level: run_state.recovery_level,
+                                                timestamp_ms: now_timestamp_ms(),
+                                            });
+                                            let req = AskUserRequest {
+                                                id: format!("ask-{turn}-{count}"),
+                                                question: question.clone(),
+                                                diagnosis: Some(diagnosis),
+                                                turn,
+                                            };
+                                            on_event(&RunEvent::AwaitingUser(req.clone()));
+                                            if let Some(m) = monitor.as_ref() {
+                                                m.set_suspended(true);
                                             }
-                                            AskUserReply::ResumedAfterManualAction => {
-                                                self.emit_trace(TraceEvent::UserDecision {
-                                                    timestamp_ms: now_timestamp_ms(),
-                                                    turn,
-                                                    kind: "ask_user".to_string(),
-                                                    decision: "resumed_after_manual_action"
-                                                        .to_string(),
-                                                    detail: None,
-                                                });
-                                                run_state.on_user_clarification(
-                                                    question,
-                                                    "User adjusted the screen manually",
-                                                );
-                                                actions_since_ask = Some(0);
-                                                anti_ping_pong_used = false;
-                                                break;
+                                            let reply = handler.ask_user(&req).await;
+                                            if let Some(m) = monitor.as_ref() {
+                                                m.set_suspended(false);
+                                                m.clear_expected_cursor();
                                             }
-                                            AskUserReply::Cancel => {
-                                                self.emit_trace(TraceEvent::UserDecision {
-                                                    timestamp_ms: now_timestamp_ms(),
-                                                    turn,
-                                                    kind: "ask_user".to_string(),
-                                                    decision: "cancel".to_string(),
-                                                    detail: None,
-                                                });
-                                                run_state.phase = RunPhase::Aborted;
-                                                done_summary = Some("Cancelled by user".into());
-                                                finished = true;
-                                                break;
+                                            match reply? {
+                                                AskUserReply::Reply { text } => {
+                                                    self.emit_trace(TraceEvent::UserDecision {
+                                                        timestamp_ms: now_timestamp_ms(),
+                                                        turn,
+                                                        kind: "ask_user".to_string(),
+                                                        decision: "reply".to_string(),
+                                                        detail: Some(
+                                                            crate::sanitize_untrusted_text(
+                                                                &text, 160,
+                                                            ),
+                                                        ),
+                                                    });
+                                                    run_state.on_user_clarification(question, text);
+                                                    actions_since_ask = Some(0);
+                                                    anti_ping_pong_used = false;
+                                                    break;
+                                                }
+                                                AskUserReply::ResumedAfterManualAction => {
+                                                    self.emit_trace(TraceEvent::UserDecision {
+                                                        timestamp_ms: now_timestamp_ms(),
+                                                        turn,
+                                                        kind: "ask_user".to_string(),
+                                                        decision: "resumed_after_manual_action"
+                                                            .to_string(),
+                                                        detail: None,
+                                                    });
+                                                    run_state.on_user_clarification(
+                                                        question,
+                                                        "User adjusted the screen manually",
+                                                    );
+                                                    actions_since_ask = Some(0);
+                                                    anti_ping_pong_used = false;
+                                                    break;
+                                                }
+                                                AskUserReply::Cancel => {
+                                                    self.emit_trace(TraceEvent::UserDecision {
+                                                        timestamp_ms: now_timestamp_ms(),
+                                                        turn,
+                                                        kind: "ask_user".to_string(),
+                                                        decision: "cancel".to_string(),
+                                                        detail: None,
+                                                    });
+                                                    run_state.phase = RunPhase::Aborted;
+                                                    done_summary = Some("Cancelled by user".into());
+                                                    finished = true;
+                                                    break;
+                                                }
                                             }
+                                        } else {
+                                            run_state.phase = RunPhase::AwaitingUser;
+                                            done_summary = Some(question);
+                                            finished = true;
+                                            break;
                                         }
-                                    } else {
-                                        run_state.phase = RunPhase::AwaitingUser;
-                                        done_summary = Some(question);
+                                    }
+                                    SupervisorOutcome::Abort { reason } => {
+                                        run_state.phase = RunPhase::Aborted;
+                                        self.emit_trace(TraceEvent::SupervisorDecision {
+                                            turn,
+                                            kind: "abort".to_string(),
+                                            level: run_state.recovery_level,
+                                            reason: reason.clone(),
+                                            timestamp_ms: now_timestamp_ms(),
+                                        });
+                                        self.emit_trace(TraceEvent::PhaseChanged {
+                                            turn,
+                                            phase: run_state.phase,
+                                            recovery_level: run_state.recovery_level,
+                                            timestamp_ms: now_timestamp_ms(),
+                                        });
+                                        done_summary = Some(format!("Stopped: {reason}"));
                                         finished = true;
                                         break;
                                     }
-                                }
-                                SupervisorOutcome::Abort { reason } => {
-                                    run_state.phase = RunPhase::Aborted;
-                                    self.emit_trace(TraceEvent::SupervisorDecision {
-                                        turn,
-                                        kind: "abort".to_string(),
-                                        level: run_state.recovery_level,
-                                        reason: reason.clone(),
-                                        timestamp_ms: now_timestamp_ms(),
-                                    });
-                                    self.emit_trace(TraceEvent::PhaseChanged {
-                                        turn,
-                                        phase: run_state.phase,
-                                        recovery_level: run_state.recovery_level,
-                                        timestamp_ms: now_timestamp_ms(),
-                                    });
-                                    done_summary = Some(format!("Stopped: {reason}"));
-                                    finished = true;
-                                    break;
                                 }
                             }
                         }
@@ -2193,7 +2221,8 @@ impl GlideRunner {
             }
         }
 
-        let needs_pre_frame = is_live_os && action_needs_pre_frame(&action);
+        let needs_pre_frame =
+            !safety_input.skip_settle && is_live_os && action_needs_pre_frame(&action);
         let pre_frame = if needs_pre_frame {
             match safety_input.reused_pre_frame {
                 Some(frame) => Some(frame),
@@ -2203,7 +2232,7 @@ impl GlideRunner {
             None
         };
 
-        let post_check = if is_live_os {
+        let post_check = if !safety_input.skip_settle && is_live_os {
             post_action_check_for(&action, safety_input.display.map(|d| d.input_space))
         } else {
             None
@@ -2211,7 +2240,9 @@ impl GlideRunner {
         let probe = ProbeTarget::new()
             .with_screen(&*self.backend)
             .with_windows(&*self.backend);
-        let pre_snapshot = if let Some(check) = &post_check {
+        let pre_snapshot = if safety_input.skip_settle {
+            None
+        } else if let Some(check) = &post_check {
             if let Some(frame) = pre_frame.clone() {
                 Some(axp_cu::PreActionSnapshot {
                     frame: Some(frame),
@@ -2245,7 +2276,9 @@ impl GlideRunner {
                 m.begin_synthetic_escape();
             }
         }
-        let exec_res = self.execute_action(&action).await;
+        let exec_res = self
+            .execute_action(&action, &safety_input.prompt_context.to_ascii_lowercase())
+            .await;
         if let Some(m) = safety_input.monitor {
             if is_escape_hotkey {
                 m.end_synthetic_escape();
@@ -2385,7 +2418,8 @@ impl GlideRunner {
                 }
             }
         }
-        if changed != Some(true)
+        if !safety_input.skip_settle
+            && changed != Some(true)
             && let (Some(pre_snap), Some(check)) = (&pre_snapshot, &post_check)
             && let Ok(outcome) = verify_post_action(&probe, pre_snap, check, 120, 40).await
             && outcome.passed
@@ -2425,9 +2459,9 @@ impl GlideRunner {
         })
     }
 
-    async fn ensure_non_gliderun_focus(&self) -> GlideResult<()> {
+    async fn ensure_non_gliderun_focus(&self, prompt_lower: &str) -> GlideResult<()> {
         if let Ok(Some(active)) = self.backend.active_window().await
-            && is_gliderun_window(&active)
+            && is_gliderun_protected_window(&active, prompt_lower)
         {
             let mut focused = false;
             if let Some(target) = &self.preferred_target_window {
@@ -2440,7 +2474,7 @@ impl GlideRunner {
                 && let Ok(windows) = self.backend.list_windows().await
                 && let Some(target) = windows.into_iter().find(|w| {
                     let title = w.title.trim();
-                    !is_gliderun_window(w)
+                    !is_gliderun_protected_window(w, prompt_lower)
                         && !title.is_empty()
                         && !matches!(title, "Program Manager" | "Default IME" | "MSCTFIME UI")
                 })
@@ -2455,7 +2489,7 @@ impl GlideRunner {
             let mut switched = false;
             for _ in 0..8 {
                 if let Ok(Some(win)) = self.backend.active_window().await
-                    && !is_gliderun_window(&win)
+                    && !is_gliderun_protected_window(&win, prompt_lower)
                 {
                     switched = true;
                     break;
@@ -2464,7 +2498,7 @@ impl GlideRunner {
             }
             if !switched
                 && let Ok(Some(still_active)) = self.backend.active_window().await
-                && is_gliderun_window(&still_active)
+                && is_gliderun_protected_window(&still_active, prompt_lower)
             {
                 return Err(GlideError::Blocked(
                     "refused to send input to Gliderun's own window — focus a target app first"
@@ -2475,7 +2509,7 @@ impl GlideRunner {
         Ok(())
     }
 
-    async fn execute_action(&self, action: &Action) -> GlideResult<String> {
+    async fn execute_action(&self, action: &Action, prompt_lower: &str) -> GlideResult<String> {
         match action {
             Action::Click {
                 x,
@@ -2514,14 +2548,14 @@ impl GlideRunner {
             }
             Action::TypeText { text, press_enter } => {
                 if self.mode != ExecutionMode::DryRun {
-                    self.ensure_non_gliderun_focus().await?;
+                    self.ensure_non_gliderun_focus(prompt_lower).await?;
                 }
                 let res = self.backend.type_text(text, *press_enter).await?;
                 Ok(res.output)
             }
             Action::Hotkey { keys } => {
                 if self.mode != ExecutionMode::DryRun {
-                    self.ensure_non_gliderun_focus().await?;
+                    self.ensure_non_gliderun_focus(prompt_lower).await?;
                 }
                 let _guard = axp_cu::OwnedInputGuard::new(Arc::clone(&self.backend));
                 let res = self.backend.hotkey(keys).await?;
@@ -2529,7 +2563,7 @@ impl GlideRunner {
             }
             Action::Scroll { x, y, clicks } => {
                 if self.mode != ExecutionMode::DryRun {
-                    self.ensure_non_gliderun_focus().await?;
+                    self.ensure_non_gliderun_focus(prompt_lower).await?;
                 }
                 let res = self.backend.scroll(*x, *y, *clicks).await?;
                 Ok(res.output)
@@ -2861,6 +2895,19 @@ pub fn is_gliderun_window(win: &axp_cu::WindowInfo) -> bool {
         "gliderun" | "gliderun settings" | "gliderun overlay" | "gliderun hud"
     );
     app_matches || title_matches
+}
+
+/// Returns `true` if `win` is a protected Gliderun window that should not be focused/captured,
+/// while allowing `"gliderun settings"` when the user's prompt explicitly asks for Gliderun settings.
+pub fn is_gliderun_protected_window(win: &axp_cu::WindowInfo, prompt_lower: &str) -> bool {
+    let title_lower = win.title.trim().to_ascii_lowercase();
+    if title_lower == "gliderun settings"
+        && prompt_lower.contains("gliderun")
+        && (prompt_lower.contains("settings") || prompt_lower.contains("preferences"))
+    {
+        return false;
+    }
+    is_gliderun_window(win)
 }
 
 #[cfg(test)]

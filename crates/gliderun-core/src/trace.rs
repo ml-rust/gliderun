@@ -78,6 +78,7 @@ pub enum TraceEvent {
         timestamp_ms: u64,
     },
     UserDecision {
+        #[serde(alias = "ts_ms")]
         timestamp_ms: u64,
         turn: usize,
         kind: String,
@@ -183,9 +184,29 @@ pub fn default_traces_dir() -> PathBuf {
     default_sessions_dir().join("traces")
 }
 
+fn event_timestamp_ms(ev: &TraceEvent) -> u64 {
+    match ev {
+        TraceEvent::RunStarted { timestamp_ms, .. }
+        | TraceEvent::RunFinished { timestamp_ms, .. }
+        | TraceEvent::TurnStarted { timestamp_ms, .. }
+        | TraceEvent::ActionPlanned { timestamp_ms, .. }
+        | TraceEvent::GuardianChecked { timestamp_ms, .. }
+        | TraceEvent::ActionExecuted { timestamp_ms, .. }
+        | TraceEvent::SupervisorDecision { timestamp_ms, .. }
+        | TraceEvent::PhaseChanged { timestamp_ms, .. }
+        | TraceEvent::UserDecision { timestamp_ms, .. }
+        | TraceEvent::SessionEvent { timestamp_ms, .. } => *timestamp_ms,
+    }
+}
+
 /// Formats a slice of [`TraceEvent`]s as a human-readable timestamped plain-text log.
 pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
     let mut out = String::new();
+    let base_ts = events.first().map(event_timestamp_ms).unwrap_or(0);
+    let fmt_rel = |ts: u64| -> String {
+        let elapsed_s = ts.saturating_sub(base_ts) as f64 / 1000.0;
+        format!("+{elapsed_s:.1}s")
+    };
     for ev in events {
         match ev {
             TraceEvent::RunStarted {
@@ -196,9 +217,10 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
                 provider,
                 timestamp_ms,
             } => {
+                let rel = fmt_rel(*timestamp_ms);
                 let _ = writeln!(
                     out,
-                    "[{timestamp_ms}ms] run={run_id} started source={input_source:?} mode={mode:?} provider={provider} prompt={prompt:?}"
+                    "[{rel}] run={run_id} started source={input_source:?} mode={mode:?} provider={provider} prompt={prompt:?}"
                 );
             }
             TraceEvent::RunFinished {
@@ -208,10 +230,11 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
                 reason,
                 timestamp_ms,
             } => {
+                let rel = fmt_rel(*timestamp_ms);
                 let reason_str = reason.as_deref().unwrap_or("none");
                 let _ = writeln!(
                     out,
-                    "[{timestamp_ms}ms] run={run_id} finished outcome={outcome:?} turns={turns} reason={reason_str}"
+                    "[{rel}] run={run_id} finished outcome={outcome:?} turns={turns} reason={reason_str}"
                 );
             }
             TraceEvent::TurnStarted {
@@ -219,9 +242,10 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
                 structural_hash,
                 timestamp_ms,
             } => {
+                let rel = fmt_rel(*timestamp_ms);
                 let _ = writeln!(
                     out,
-                    "[{timestamp_ms}ms] turn={turn} turn_started hash={structural_hash:?}"
+                    "[{rel}] turn={turn} turn_started hash={structural_hash:?}"
                 );
             }
             TraceEvent::ActionPlanned {
@@ -230,10 +254,8 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
                 dsl,
                 timestamp_ms,
             } => {
-                let _ = writeln!(
-                    out,
-                    "[{timestamp_ms}ms] turn={turn} step={step} action_planned: {dsl}"
-                );
+                let rel = fmt_rel(*timestamp_ms);
+                let _ = writeln!(out, "[{rel}] turn={turn} step={step} action_planned: {dsl}");
             }
             TraceEvent::GuardianChecked {
                 turn,
@@ -246,7 +268,8 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
             } => {
                 let _ = writeln!(
                     out,
-                    "[{timestamp_ms}ms] turn={turn} step={step} guardian={risk:?}: {dsl} ({reason})"
+                    "[{}] turn={turn} step={step} guardian={risk:?}: {dsl} ({reason})",
+                    fmt_rel(*timestamp_ms)
                 );
             }
             TraceEvent::ActionExecuted {
@@ -260,7 +283,8 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
             } => {
                 let _ = writeln!(
                     out,
-                    "[{timestamp_ms}ms] turn={turn} step={step} action_executed={outcome:?} ({latency_ms}ms): {dsl}"
+                    "[{}] turn={turn} step={step} action_executed={outcome:?} ({latency_ms}ms): {dsl}",
+                    fmt_rel(*timestamp_ms)
                 );
             }
             TraceEvent::SupervisorDecision {
@@ -272,7 +296,8 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
             } => {
                 let _ = writeln!(
                     out,
-                    "[{timestamp_ms}ms] turn={turn} supervisor={kind} ({level:?}): {reason}"
+                    "[{}] turn={turn} supervisor={kind} ({level:?}): {reason}",
+                    fmt_rel(*timestamp_ms)
                 );
             }
             TraceEvent::PhaseChanged {
@@ -283,7 +308,8 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
             } => {
                 let _ = writeln!(
                     out,
-                    "[{timestamp_ms}ms] turn={turn} phase={phase:?} recovery={recovery_level:?}"
+                    "[{}] turn={turn} phase={phase:?} recovery={recovery_level:?}",
+                    fmt_rel(*timestamp_ms)
                 );
             }
             TraceEvent::UserDecision {
@@ -299,7 +325,8 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
                     .unwrap_or_default();
                 let _ = writeln!(
                     out,
-                    "[{timestamp_ms}ms] turn={turn} user_decision kind={kind}: {decision}{detail_str}"
+                    "[{}] turn={turn} user_decision kind={kind}: {decision}{detail_str}",
+                    fmt_rel(*timestamp_ms)
                 );
             }
             TraceEvent::SessionEvent {
@@ -309,7 +336,8 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
             } => {
                 let _ = writeln!(
                     out,
-                    "[{timestamp_ms}ms] session_event kind={kind} reason={reason}"
+                    "[{}] session_event kind={kind} reason={reason}",
+                    fmt_rel(*timestamp_ms)
                 );
             }
         }
@@ -318,7 +346,7 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
 }
 
 /// Exports `events` to a `.jsonl` or `.txt` file, creating parent directories if needed.
-/// When `dest_path` is `None`, writes to `default_traces_dir()/trace-<unix_ts>.<ext>`.
+/// When `dest_path` is `None`, writes to `default_traces_dir()/exports/export-<unix_ts>.<ext>`.
 pub fn export_session_log_to_file(
     events: &[TraceEvent],
     format: &str,
@@ -341,7 +369,9 @@ pub fn export_session_log_to_file(
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            default_traces_dir().join(format!("trace-{ts}.{ext}"))
+            default_traces_dir()
+                .join("exports")
+                .join(format!("export-{ts}.{ext}"))
         }
     };
 
@@ -497,5 +527,28 @@ mod tests {
 
         let _ = std::fs::remove_file(&jsonl_path);
         let _ = std::fs::remove_file(&txt_path);
+    }
+
+    #[test]
+    fn format_trace_events_txt_uses_relative_timestamps() {
+        let events = vec![
+            TraceEvent::RunStarted {
+                run_id: 1,
+                prompt: "test".into(),
+                input_source: InputSource::Typed,
+                mode: ExecutionMode::Confirm,
+                provider: "demo".into(),
+                timestamp_ms: 1_797_547_900_000,
+            },
+            TraceEvent::TurnStarted {
+                turn: 1,
+                structural_hash: None,
+                timestamp_ms: 1_797_547_904_600,
+            },
+        ];
+        let txt = format_trace_events_txt(&events);
+        assert!(txt.contains("[+0.0s]"), "got: {txt}");
+        assert!(txt.contains("[+4.6s]"), "got: {txt}");
+        assert!(!txt.contains("1797547900000ms"), "got: {txt}");
     }
 }

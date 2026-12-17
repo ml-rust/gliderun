@@ -996,6 +996,23 @@ fn is_private_or_loopback_host(host: &str) -> bool {
     if h == "localhost" || h.ends_with(".local") || h == "::1" || h == "0.0.0.0" {
         return true;
     }
+    // Reject integer/hex IP hosts (e.g. 2130706433, 0x7f000001) and dotted octal/hex segments (e.g. 0177.0.0.1, 0x7f.0.0.1).
+    if !h.is_empty() && h.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if h.strip_prefix("0x")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return true;
+    }
+    if h.split('.').any(|seg| {
+        (seg.len() > 1 && seg.starts_with('0') && seg.chars().all(|c| c.is_ascii_digit()))
+            || seg
+                .strip_prefix("0x")
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()))
+    }) {
+        return true;
+    }
     if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
         let o = ip.octets();
         return o[0] == 127
@@ -1175,7 +1192,85 @@ pub fn evaluate_web_url_with_origin(
 }
 
 fn detect_domain_spoof(host: &str, trusted_hosts: &[String], goal_lower: &str) -> Option<String> {
+    const TRUSTED_BRAND_ROOTS: &[&str] = &[
+        "google",
+        "github",
+        "microsoft",
+        "apple",
+        "openai",
+        "anthropic",
+        "paypal",
+        "stripe",
+        "amazon",
+        "facebook",
+        "instagram",
+        "linkedin",
+        "dropbox",
+        "slack",
+        "discord",
+        "notion",
+        "icloud",
+        "gmail",
+        "outlook",
+        "bank",
+    ];
+
     let host_labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    if host_labels.len() < 2 {
+        return None;
+    }
+
+    const CC_SLDS: &[&str] = &["co", "com", "org", "net", "gov", "edu", "ac"];
+    let registrable_idx = if host_labels.len() >= 3
+        && host_labels.last().is_some_and(|tld| tld.len() == 2)
+        && CC_SLDS.contains(&host_labels[host_labels.len() - 2])
+    {
+        host_labels.len() - 3
+    } else {
+        host_labels.len().saturating_sub(2)
+    };
+    for &brand in TRUSTED_BRAND_ROOTS {
+        let is_actual_brand_domain = host_labels.get(registrable_idx) == Some(&brand);
+        if !is_actual_brand_domain
+            && host_labels.iter().enumerate().any(|(idx, label)| {
+                (*label == brand && idx != registrable_idx)
+                    || (*label != brand && label.split('-').any(|part| part == brand))
+            })
+        {
+            return Some(brand.to_string());
+        }
+    }
+
+    // For arbitrary un-dotted words from the user goal (e.g. "open mybank"),
+    // flag classic `<word>.<tld>.<attacker>` subdomain spoofs without false-
+    // triggering on benign registrable labels like `play2048.co` for `"play 2048"`.
+    if host_labels.len() >= 3 {
+        const COMMON_TLDS: &[&str] = &["com", "org", "net", "io", "co", "app", "dev", "gov", "edu"];
+        for token in goal_lower.split(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '<' | '>')
+        }) {
+            let cleaned =
+                token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+            if !cleaned.contains('.')
+                && cleaned.len() >= 4
+                && cleaned.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                let is_actual_domain = host_labels.get(registrable_idx) == Some(&cleaned);
+                if !is_actual_domain {
+                    for i in 0..registrable_idx {
+                        if host_labels[i] == cleaned
+                            && host_labels
+                                .get(i + 1)
+                                .is_some_and(|next| COMMON_TLDS.contains(next))
+                        {
+                            return Some(format!("{cleaned}.{}", host_labels[i + 1]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if host_labels.len() < 3 {
         return None;
     }
@@ -1225,6 +1320,26 @@ fn is_reserved_or_test_tld(host: &str) -> bool {
     RESERVED_TLDS.iter().any(|tld| host.ends_with(tld))
 }
 
+fn percent_decode_ascii_lower(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push((val as char).to_ascii_lowercase());
+            i += 3;
+            continue;
+        }
+        out.push((bytes[i] as char).to_ascii_lowercase());
+        i += 1;
+    }
+    out
+}
+
 fn is_sensitive_url_path(lower_url: &str) -> bool {
     let Some(after_scheme) = lower_url
         .strip_prefix("https://")
@@ -1236,14 +1351,34 @@ fn is_sensitive_url_path(lower_url: &str) -> bool {
         return false;
     };
     let path_and_rest = &after_scheme[slash_idx..];
-    let path = path_and_rest
+    let raw_path = path_and_rest
         .split(['?', '#'])
         .next()
         .unwrap_or(path_and_rest);
+    let path = percent_decode_ascii_lower(raw_path);
     path.split('/').any(|s| {
         matches!(
             s,
-            "login" | "signin" | "oauth" | "authorize" | "checkout" | "pay"
+            "login"
+                | "log-in"
+                | "signin"
+                | "sign-in"
+                | "oauth"
+                | "authorize"
+                | "sso"
+                | "auth"
+                | "verify"
+                | "checkout"
+                | "pay"
+                | "payment"
+                | "billing"
+                | "wallet"
+                | "account"
+                | "password"
+                | "reset-password"
+                | "delete"
+                | "transfer"
+                | "withdraw"
         )
     })
 }
@@ -1867,6 +2002,10 @@ mod tests {
             RiskLevel::Safe
         );
         assert_eq!(
+            evaluate_web_url("https://www.google.co.uk/", "search gliderun", &balanced).risk,
+            RiskLevel::Safe
+        );
+        assert_eq!(
             evaluate_web_url(
                 "https://www.google.com/search?q=gliderun",
                 "search gliderun",
@@ -2075,5 +2214,74 @@ mod tests {
             &ctx,
         );
         assert_eq!(decision.risk, RiskLevel::ConfirmStrict);
+    }
+
+    #[test]
+    fn web_url_safety_rejects_integer_hex_octal_ips_and_encoded_sensitive_paths_and_spoofs() {
+        let policy = TrustPolicy::default();
+        let ctx = SafetyContext {
+            prompt_context: "open page",
+            trust_policy: policy.clone(),
+            ..SafetyContext::default()
+        };
+
+        // Integer / hex / octal IP hosts -> ConfirmStrict (private/loopback)
+        for url in [
+            "https://2130706433/",
+            "https://0x7f000001/",
+            "https://0177.0.0.1/",
+            "https://0x7f.0.0.1/",
+        ] {
+            let d = evaluate_action_with_context(&Action::OpenTarget { target: url.into() }, &ctx);
+            assert_eq!(
+                d.risk,
+                RiskLevel::ConfirmStrict,
+                "expected ConfirmStrict for {url}"
+            );
+        }
+
+        // Percent-encoded sensitive path -> ConfirmStrict
+        let d_login = evaluate_action_with_context(
+            &Action::OpenTarget {
+                target: "https://example.org/log%69n".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(d_login.risk, RiskLevel::ConfirmStrict);
+
+        // Hyphenated / concatenated brand spoofs -> ConfirmStrict
+        for spoof in [
+            "https://google-login.attacker.com/",
+            "https://accounts-google.com/",
+            "https://google.com-auth.net/",
+        ] {
+            let d = evaluate_action_with_context(
+                &Action::OpenTarget {
+                    target: spoof.into(),
+                },
+                &ctx,
+            );
+            assert_eq!(
+                d.risk,
+                RiskLevel::ConfirmStrict,
+                "expected ConfirmStrict for {spoof}"
+            );
+        }
+
+        // Benign hosts remain Safe in Balanced
+        for benign in [
+            "https://play2048.co/",
+            "https://news.ycombinator.com/",
+            "https://en.wikipedia.org/",
+            "https://docs.rs/",
+        ] {
+            let d = evaluate_action_with_context(
+                &Action::OpenTarget {
+                    target: benign.into(),
+                },
+                &ctx,
+            );
+            assert_eq!(d.risk, RiskLevel::Safe, "expected Safe for {benign}");
+        }
     }
 }

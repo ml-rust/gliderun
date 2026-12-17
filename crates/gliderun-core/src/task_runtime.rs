@@ -181,16 +181,20 @@ impl TaskHandle {
 /// Pure reducer mapping internal [`RunEvent`]s to [`WorkerEvent`]s.
 pub struct EventReducer {
     run_id: RunId,
+    interrupted_reason: Option<String>,
 }
 
 impl EventReducer {
     #[must_use]
     pub fn new(run_id: RunId) -> Self {
-        Self { run_id }
+        Self {
+            run_id,
+            interrupted_reason: None,
+        }
     }
 
     #[must_use]
-    pub fn reduce_run_event(&self, event: &RunEvent) -> Option<WorkerEvent> {
+    pub fn reduce_run_event(&mut self, event: &RunEvent) -> Option<WorkerEvent> {
         match event {
             RunEvent::TurnStarted { .. } => Some(WorkerEvent::StatusChanged {
                 run_id: self.run_id,
@@ -241,11 +245,14 @@ impl EventReducer {
                     target_xy,
                 })
             }
-            RunEvent::Interrupted { reason } => Some(WorkerEvent::StatusChanged {
-                run_id: self.run_id,
-                phase: TaskPhase::Cancelled,
-                label: format!("Paused — {reason}"),
-            }),
+            RunEvent::Interrupted { reason } => {
+                self.interrupted_reason = Some(reason.clone());
+                Some(WorkerEvent::StatusChanged {
+                    run_id: self.run_id,
+                    phase: TaskPhase::Cancelled,
+                    label: format!("Paused — {reason}"),
+                })
+            }
             RunEvent::Planned { .. } | RunEvent::AwaitingUser(_) | RunEvent::Finished { .. } => {
                 None
             }
@@ -268,10 +275,19 @@ impl EventReducer {
                     }
                 }
             }
-            Err(GlideError::Cancelled) => WorkerEvent::RunCancelled {
-                run_id: self.run_id,
-                reason: None,
-            },
+            Err(GlideError::Cancelled) => {
+                let reason = self.interrupted_reason.as_ref().map(|r| {
+                    if r.to_ascii_lowercase().contains("takeover") {
+                        "user_takeover".to_string()
+                    } else {
+                        r.clone()
+                    }
+                });
+                WorkerEvent::RunCancelled {
+                    run_id: self.run_id,
+                    reason,
+                }
+            }
             Err(err) => WorkerEvent::RunFailed {
                 run_id: self.run_id,
                 message: err.to_string(),
@@ -507,6 +523,7 @@ impl TaskSupervisor {
                 Some(desktop_lease.acquire_owned().await)
             };
 
+            let mut reducer = EventReducer::new(run_id);
             let result = if cancel.is_cancelled() {
                 if let Some(bus) = spec.trace_bus.as_ref() {
                     let now_ms = std::time::SystemTime::now()
@@ -603,11 +620,11 @@ impl TaskSupervisor {
                         if let Some(ocr) = spec.cached_ocr {
                             runner = runner.with_cached_ocr(ocr);
                         }
+                        runner = runner.with_run_id(run_id);
                         if let Some(bus) = spec.trace_bus {
                             runner = runner.with_trace_bus(bus);
                         }
 
-                        let reducer = EventReducer::new(run_id);
                         runner
                             .run_with_events_and_source(&spec.prompt, spec.source, |ev| {
                                 if let Some(worker_ev) = reducer.reduce_run_event(ev) {
@@ -633,7 +650,6 @@ impl TaskSupervisor {
                 }
             };
 
-            let reducer = EventReducer::new(run_id);
             let terminal = reducer.reduce_terminal(&result);
 
             drop(_permit);
@@ -968,7 +984,7 @@ mod tests {
 
     #[test]
     fn event_reducer_suppresses_raw_clicks_and_maps_aborted_to_cancelled() {
-        let reducer = EventReducer::new(7);
+        let mut reducer = EventReducer::new(7);
         let step_ev = RunEvent::StepCompleted(StepReport {
             turn: 1,
             action: Action::Click {
@@ -1077,5 +1093,32 @@ mod tests {
         let h2 = supervisor.submit_computer_use(make_spec("second")).unwrap();
         let _ = h1.wait().await;
         let _ = h2.wait().await;
+    }
+
+    #[test]
+    fn event_reducer_preserves_user_takeover_reason() {
+        let mut reducer = EventReducer::new(42);
+        let _ = reducer.reduce_run_event(&RunEvent::Interrupted {
+            reason: "User takeover detected".to_string(),
+        });
+        match reducer.reduce_terminal(&Err(GlideError::Cancelled)) {
+            WorkerEvent::RunCancelled { run_id, reason } => {
+                assert_eq!(run_id, 42);
+                assert_eq!(reason.as_deref(), Some("user_takeover"));
+            }
+            other => panic!("unexpected terminal event: {other:?}"),
+        }
+
+        let mut other_reducer = EventReducer::new(43);
+        let _ = other_reducer.reduce_run_event(&RunEvent::Interrupted {
+            reason: "hotkey".to_string(),
+        });
+        match other_reducer.reduce_terminal(&Err(GlideError::Cancelled)) {
+            WorkerEvent::RunCancelled { run_id, reason } => {
+                assert_eq!(run_id, 43);
+                assert_eq!(reason.as_deref(), Some("hotkey"));
+            }
+            other => panic!("unexpected terminal event: {other:?}"),
+        }
     }
 }
