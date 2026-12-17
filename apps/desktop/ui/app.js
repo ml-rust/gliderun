@@ -487,6 +487,7 @@ if (listen) {
       if (confirmAllowAll) {
         confirmAllowAll.hidden = req.safety?.risk === "confirm_strict";
       }
+      if (onboardingCard) onboardingCard.classList.add("hidden");
       confirmBar.classList.remove("hidden");
       setExecutionState("awaiting_confirm", "Confirm action");
       appendActivityMsg("meta", `Confirm: ${req.description}`);
@@ -511,6 +512,7 @@ if (listen) {
         input.placeholder = "Reply to Gliderun...";
         input.focus();
       }
+      if (onboardingCard) onboardingCard.classList.add("hidden");
       askUserBar.classList.remove("hidden");
       setExecutionState("awaiting_ask_user", "Waiting for reply");
       appendActivityMsg("assistant", req.question || "Input required");
@@ -1044,7 +1046,9 @@ async function enableListening() {
     conversationState = "listening";
   } catch (err) {
     await disableListening();
-    showReply("Microphone off. Check microphone access in system settings and try again. " + (err?.message || String(err)));
+    if (!onboardingCard || onboardingCard.classList.contains("hidden")) {
+      showReply("Microphone off. Check microphone access in system settings and try again. " + (err?.message || String(err)));
+    }
   } finally {
     micPending = false;
     updateSubtitle();
@@ -1063,9 +1067,10 @@ micBtn.addEventListener("click", async () => {
 let lastSize = "";
 function resizePill() {
   if (!invoke) return;
+  const mainEl = document.querySelector("main");
   const height = collapsed
     ? 96
-    : Math.ceil(document.querySelector("main").getBoundingClientRect().height) + 26;
+    : Math.min(680, Math.ceil(Math.max(mainEl.scrollHeight, mainEl.getBoundingClientRect().height)) + 26);
   const width = collapsed ? 96 : 560;
   const key = width + "x" + height;
   if (key === lastSize) return;

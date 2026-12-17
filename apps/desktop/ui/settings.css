@@ -17,10 +17,10 @@ footer { margin-top: auto; padding: 20px 10px 0; color: var(--muted); font-size:
 main { overflow: auto; padding: 30px clamp(20px, 4vw, 52px); }
 section { max-width: 660px; margin: auto; }
 h1 { margin: 0; font-size: 25px; letter-spacing: -.7px; }
-h2 { font-size: 14px; margin: 25px 0 10px; }
+h2 { font-size: 14px; margin: 18px 0 8px; }
 p { color: var(--muted); margin: 6px 0 20px; font-size: 13px; }
 .group, select, kbd { border: 1px solid var(--line); border-radius: 13px; background: var(--surface); }
-.group, select, #voice-language { margin-bottom: 14px; }
+.group, select, #voice-language { margin-bottom: 10px; }
 .group:empty { display: none; }
 .group > * { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 14px; width: 100%; text-align: left; }
 .group > :first-child { border-radius: 12px 12px 0 0; }

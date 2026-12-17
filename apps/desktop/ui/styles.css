@@ -2,7 +2,7 @@ body { padding: 12px; overflow: hidden; background: transparent; }
 main {
   display: flex;
   flex-direction: column;
-  max-height: calc(100vh - 24px);
+  max-height: 654px;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 24px;
@@ -27,7 +27,7 @@ input:focus-visible { outline: none; }
 main:focus-within { border-color: color-mix(in srgb, var(--accent) 42%, var(--line)); }
 .meta { gap: 7px; margin-top: 2px; font-size: 12px; color: var(--muted); white-space: nowrap; }
 #status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--good); flex: none; }
-#status-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#status-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #provider { flex: 0 1 auto; min-width: 0; max-width: 110px; overflow: hidden; text-overflow: ellipsis; }
 #mode { flex: none; font-weight: 600; color: var(--accent); }
 #mode::before { content: "·"; margin-right: 7px; color: var(--muted); }
@@ -52,11 +52,11 @@ button:hover { color: var(--ink); }
 .compact form { padding: 0; width: 100%; height: 100%; justify-content: center; }
 .compact #orb-btn { display: grid; width: 44px; height: 44px; border-radius: 50%; }
 .compact :is(.brand, .entry, #collapse-btn, #settings-btn, #mic-btn, #stop-btn, #run-btn, #reply-bar, #confirm-bar, #ask-user-bar, #onboarding-card, #activity-panel) { display: none; }
-.compact.listening main { box-shadow: 0 0 0 2px var(--accent), 0 6px 18px #00000045; animation: orb-pulse 1.3s ease-out infinite; }
+.compact.listening main { box-shadow: 0 0 0 2px var(--accent), 0 4px 12px #00000045; animation: orb-pulse 1.3s ease-out infinite; }
 @keyframes orb-pulse {
-  0% { box-shadow: 0 0 0 0 #38caff88, 0 6px 18px #00000045; }
-  70% { box-shadow: 0 0 0 9px #38caff00, 0 6px 18px #00000045; }
-  100% { box-shadow: 0 0 0 0 #38caff00, 0 6px 18px #00000045; }
+  0% { box-shadow: 0 0 0 0 #38caff88, 0 4px 12px #00000045; }
+  70% { box-shadow: 0 0 0 8px #38caff00, 0 4px 12px #00000045; }
+  100% { box-shadow: 0 0 0 0 #38caff00, 0 4px 12px #00000045; }
 }
 .busy #status-dot { background: var(--accent); }
 .speech #status-dot { width: 17px; height: 17px; border-radius: 0; background: var(--accent); -webkit-mask: url(icons/listening.svg) center / contain no-repeat; mask: url(icons/listening.svg) center / contain no-repeat; }
@@ -94,7 +94,8 @@ ol { padding-left: 22px; margin: 6px 0; }
 .onboarding-header { font-size: 13px; font-weight: 600; color: var(--ink); }
 .onboarding-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .onboarding-actions button { width: auto; height: auto; display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line); border-radius: 8px; padding: 5px 12px; font-size: 12px; cursor: pointer; background-color: transparent; color: inherit; }
-#onboard-try { background: var(--primary); color: #fff; border-color: transparent; font-weight: 600; }
+#onboard-try { background: var(--primary); color: #fff; border-color: transparent; font-weight: 600; padding: 6px 12px; gap: 6px; }
+#onboard-try code { background: rgba(255, 255, 255, 0.22); color: #fff; padding: 1px 6px; border-radius: 5px; margin-left: 2px; font-weight: 500; }
 #confirm-bar { display: flex; flex-direction: column; gap: 8px; padding-bottom: 12px; }
 #confirm-text { font-size: 13px; color: var(--ink); line-height: 1.4; }
 .confirm-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
