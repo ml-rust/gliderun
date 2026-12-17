@@ -1,7 +1,7 @@
-//! Core runtime for Gliderun, built on `axp-cu` 0.8.
+//! Core runtime for Gliderun, built on `axp-cu` 0.12.
 //!
 //! Gliderun provides an extensible desktop-automation harness:
-//! - [`backend`]: Native `axp-cu` 0.8 backends (`linux`, `macos`, `windows`) + offline `Demo`.
+//! - [`backend`]: Native `axp-cu` 0.12 backends (`linux`, `macos`, `windows`) + offline `Demo`.
 //! - [`instant`]: Zero-API-key local command grammar.
 //! - [`safety`]: Default-safe action gate (`Safe`, `Confirm`, `Blocked`).
 //! - [`provider`]: Pluggable [`Planner`] trait and [`PlannerRegistry`] (official API keys,
@@ -30,7 +30,8 @@ pub mod whisper_install;
 pub use action::{Action, ActionKind};
 pub use axp_cu::reactive::OcrEngine;
 pub use axp_cu::{
-    BoxFuture, InputInjector, ScreenCapture, WindowManager, capture_jpeg, open_target,
+    A11yEvent, A11yEventKind, A11yEventSubscription, A11yReader, BoxFuture, InputInjector,
+    MonitorInfo, ScreenCapture, WindowManager, capture_jpeg, open_target,
 };
 pub use backend::{BackendKind, DesktopBackend};
 pub use config::{
@@ -70,7 +71,7 @@ pub use voice::{AxpVoicePluginProvider, register_axp_voice_plugin};
 pub use voice::{
     GeminiVoiceProvider, OpenAiCompatibleVoiceProvider, SpeakOptions, TranscribeRequest,
     TranscribeResult, VoiceProvider, VoiceRegistry, VoiceStatus, WhisperHttpVoiceProvider,
-    detect_voice_engines,
+    clear_voice_caches, detect_voice_engines,
 };
 pub use whisper_install::{
     WhisperModelKind, default_whisper_models_dir, has_whisper_models, install_whisper_dir,

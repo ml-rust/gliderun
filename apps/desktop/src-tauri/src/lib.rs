@@ -1,4 +1,5 @@
-//! Tauri v2 desktop shell embedding `gliderun-core` (`axp-cu` 0.8) in-process.
+//! Tauri v2 desktop shell embedding `gliderun-core` (`axp-cu` 0.12) in-process.
+
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,7 +88,16 @@ impl ConfirmHandler for TauriConfirmHandler {
                     && let Some(backend) = &shared.0
                 {
                     let _ = WindowManager::focus_window(backend.as_ref(), &target).await;
-                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    for _ in 0..6 {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        if let Ok(Some(win)) =
+                            gliderun_core::ScreenCapture::active_window(backend.as_ref()).await
+                            && !is_gliderun_window(&win)
+                        {
+                            break;
+                        }
+                    }
+
                 }
             }
             Ok(decision)
@@ -189,9 +199,11 @@ struct HudOverlayPayload {
 
 fn action_hud_verb(action: &Action) -> &'static str {
     match action {
-        Action::Click { .. } => "Clicking…",
+        Action::Click { .. } | Action::A11yInvoke { .. } => "Clicking…",
         Action::Drag { .. } => "Dragging…",
         Action::TypeText { .. } => "Editing…",
+        Action::A11ySetValue { .. } => "Typing…",
+
         Action::Hotkey { .. } => "Running shortcut…",
         Action::OpenTarget { .. } => "Opening…",
         Action::Scroll { .. } => "Scrolling…",
@@ -692,10 +704,23 @@ async fn execute_live_action(
                 shot.bytes.len()
             ))
         }
+        Action::A11yInvoke { node_id } => {
+            gliderun_core::A11yReader::a11y_invoke(backend, node_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(format!("invoked a11y node {node_id}"))
+        }
+        Action::A11ySetValue { node_id, text } => {
+            gliderun_core::A11yReader::a11y_set_value(backend, node_id, text)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(format!("set value on a11y node {node_id}"))
+        }
         Action::AskUser { question } => Ok(question.clone()),
         Action::Done { summary } => Ok(summary.clone()),
     }
 }
+
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
@@ -1556,9 +1581,23 @@ async fn install_whisper_models(
     let dir = install_whisper_model(kind, dir_opt)
         .await
         .map_err(|err| err.to_string())?;
+    gliderun_core::clear_voice_caches();
     warm.reload_voice();
     Ok(dir.display().to_string())
 }
+
+#[tauri::command]
+async fn list_monitors(
+    shared_backend: State<'_, SharedBackend>,
+) -> Result<Vec<gliderun_core::MonitorInfo>, String> {
+    let Some(backend) = &shared_backend.0 else {
+        return Err("desktop backend unavailable".into());
+    };
+    gliderun_core::ScreenCapture::list_monitors(backend.as_ref())
+        .await
+        .map_err(|err| err.to_string())
+}
+
 
 #[tauri::command]
 fn reset_session(session: State<'_, SharedSession>) -> String {
@@ -1629,7 +1668,9 @@ async fn run_prompt(
     mode: ExecutionMode,
     provider: String,
     use_demo_backend: bool,
+    monitor_id: Option<String>,
 ) -> Result<RunOutcome, String> {
+
     let _esc_guard = EscKillSwitchGuard::new(app.clone());
     cancel.0.store(false, Ordering::Relaxed);
     if let Ok(mut guard) = confirm.0.lock() {
@@ -1657,9 +1698,14 @@ async fn run_prompt(
     }))
     .with_cached_ocr(warm.ocr_snapshot().await)
     .with_session(Arc::clone(session.inner()))
-    .with_target_window(target_window);
+    .with_target_window(target_window)
+    .with_config(gliderun_core::RunConfig {
+        monitor_id,
+        ..Default::default()
+    });
     runner
         .run_with_events(&prompt, |ev| {
+
             let _ = app.emit("gliderun://run-event", ev);
             match ev {
                 RunEvent::TurnStarted { .. } => {
@@ -1704,7 +1750,9 @@ async fn run_audio(
     mode: ExecutionMode,
     provider: String,
     use_demo_backend: bool,
+    monitor_id: Option<String>,
 ) -> Result<RunOutcome, String> {
+
     let _esc_guard = EscKillSwitchGuard::new(app.clone());
     cancel.0.store(false, Ordering::Relaxed);
     if let Ok(mut guard) = confirm.0.lock() {
@@ -1732,8 +1780,13 @@ async fn run_audio(
     }))
     .with_cached_ocr(warm.ocr_snapshot().await)
     .with_session(Arc::clone(session.inner()))
-    .with_target_window(target_window);
+    .with_target_window(target_window)
+    .with_config(gliderun_core::RunConfig {
+        monitor_id,
+        ..Default::default()
+    });
     let model_dir = model_dir.and_then(|s| {
+
         let t = s.trim().to_string();
         if t.is_empty() { None } else { Some(t) }
     });
@@ -1831,8 +1884,10 @@ async fn run_audio_bytes(
         mode,
         provider,
         use_demo_backend,
+        None,
     )
     .await;
+
     let _ = std::fs::remove_file(&tmp_path);
     res
 }
@@ -1948,18 +2003,42 @@ pub fn run() {
                 else {
                     return;
                 };
-                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(600));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    ticker.tick().await;
-                    let unfocused = app_focus
-                        .get_webview_window("main")
-                        .is_some_and(|w| matches!(w.is_focused(), Ok(false)));
-                    if !unfocused {
-                        continue;
+                let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+                match gliderun_core::A11yReader::subscribe_a11y_events(backend.as_ref(), tx)
+                {
+                    Ok(Some(_subscription)) => {
+                        while let Some(ev) = rx.recv().await {
+                            if matches!(
+                                ev.kind,
+                                gliderun_core::A11yEventKind::WindowActivated
+                                    | gliderun_core::A11yEventKind::FocusChanged
+                            ) {
+                                let unfocused = app_focus
+                                    .get_webview_window("main")
+                                    .is_some_and(|w| matches!(w.is_focused(), Ok(false)));
+                                if unfocused {
+                                    capture_last_target_window(&app_focus, backend.as_ref()).await;
+                                }
+                            }
+                        }
                     }
-                    capture_last_target_window(&app_focus, backend.as_ref()).await;
+                    Ok(None) | Err(_) => {
+                        let mut ticker =
+                            tokio::time::interval(std::time::Duration::from_millis(600));
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            ticker.tick().await;
+                            let unfocused = app_focus
+                                .get_webview_window("main")
+                                .is_some_and(|w| matches!(w.is_focused(), Ok(false)));
+                            if !unfocused {
+                                continue;
+                            }
+                            capture_last_target_window(&app_focus, backend.as_ref()).await;
+                        }
+                    }
                 }
+
             });
             Ok(())
         })
@@ -1989,6 +2068,7 @@ pub fn run() {
             providers,
             voice_engines,
             live_providers,
+            list_monitors,
             run_prompt,
             run_audio,
             run_audio_bytes,

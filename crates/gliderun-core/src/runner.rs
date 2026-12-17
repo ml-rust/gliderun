@@ -90,6 +90,8 @@ pub struct RunConfig {
     pub system1_provider: Option<String>,
     /// Record compact [`TrajectoryRecord`] entries to local JSONL for offline System-1 training.
     pub record_trajectories: bool,
+    /// Optional monitor identifier for multi-monitor capture (`capture_monitor` / `capture_monitor_raw`).
+    pub monitor_id: Option<String>,
 }
 
 impl Default for RunConfig {
@@ -108,6 +110,7 @@ impl Default for RunConfig {
             record_trajectories: std::env::var("GLIDERUN_RECORD_TRAJECTORIES")
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes")),
+            monitor_id: None,
         }
     }
 }
@@ -386,8 +389,12 @@ impl GlideRunner {
                 .await?
                 .step;
             on_event(&RunEvent::StepCompleted(step.clone()));
-            self.record_session_turn(trimmed, None, vec![step.description.clone()])
-                .await;
+            self.record_session_turn(
+                trimmed,
+                None,
+                vec![crate::session::describe_action_redacted(&step.action)],
+            )
+            .await;
             on_event(&RunEvent::Finished {
                 turns: 1,
                 summary: None,
@@ -801,7 +808,10 @@ impl GlideRunner {
             }
         }
 
-        let step_descriptions: Vec<String> = steps.iter().map(|s| s.description.clone()).collect();
+        let step_descriptions: Vec<String> = steps
+            .iter()
+            .map(|s| crate::session::describe_action_redacted(&s.action))
+            .collect();
         self.record_session_turn(trimmed, done_summary.clone(), step_descriptions)
             .await;
 
@@ -866,12 +876,20 @@ impl GlideRunner {
         let mut a11y_json = None;
         let mut a11y_count = 0;
         let mut compact_a11y = None;
+        let monitor_id = self.config.monitor_id.as_deref();
         let (raw_a11y_res, prefetched_raw) = if self.config.observe_a11y
             && self.config.observe_screen
             && !(self.config.a11y_first && turn == 1)
         {
-            let (a11y_res, raw_res) =
-                tokio::join!(self.backend.read_a11y(), self.backend.capture_raw());
+            let (a11y_res, raw_res) = match monitor_id {
+                Some(id) => {
+                    tokio::join!(
+                        self.backend.read_a11y(),
+                        self.backend.capture_monitor_raw(id)
+                    )
+                }
+                None => tokio::join!(self.backend.read_a11y(), self.backend.capture_raw()),
+            };
             (Some(a11y_res), Some(raw_res))
         } else {
             let a11y_res = if self.config.observe_a11y {
@@ -911,7 +929,10 @@ impl GlideRunner {
         if self.config.observe_screen && !skip_vision {
             let raw_res = match prefetched_raw {
                 Some(res) => res,
-                None => self.backend.capture_raw().await,
+                None => match monitor_id {
+                    Some(id) => self.backend.capture_monitor_raw(id).await,
+                    None => self.backend.capture_raw().await,
+                },
             };
             if let Ok(Some(raw)) = raw_res {
                 if let Ok((raw, encode_res)) = tokio::task::spawn_blocking(move || {
@@ -936,7 +957,8 @@ impl GlideRunner {
                     }
                     raw_frame = Some(raw);
                 }
-            } else if let Ok(encoded) = axp_cu::capture_jpeg(&self.backend, 1280, 75).await
+            } else if monitor_id.is_none()
+                && let Ok(encoded) = axp_cu::capture_jpeg(&self.backend, 1280, 75).await
                 && !encoded.bytes.is_empty()
             {
                 let h_val = fnv1a_hash(&encoded.bytes);
@@ -949,8 +971,10 @@ impl GlideRunner {
                 screen_mime = Some(encoded.mime_type);
                 screen_base64 =
                     Some(base64::engine::general_purpose::STANDARD.encode(&encoded.bytes));
-            } else if let Ok(shot) = self.backend.capture_screen().await
-                && !shot.bytes.is_empty()
+            } else if let Ok(shot) = match monitor_id {
+                Some(id) => self.backend.capture_monitor(id).await,
+                None => self.backend.capture_screen().await,
+            } && !shot.bytes.is_empty()
             {
                 let h_val = fnv1a_hash(&shot.bytes);
                 frame_hash = Some(h_val);
@@ -1094,6 +1118,8 @@ impl GlideRunner {
                     | Action::Drag { .. }
                     | Action::Scroll { .. }
                     | Action::TypeText { .. }
+                    | Action::A11yInvoke { .. }
+                    | Action::A11ySetValue { .. }
             ) {
             self.backend.capture_raw().await.ok().flatten()
         } else {
@@ -1143,7 +1169,9 @@ impl GlideRunner {
                     Action::Click { .. }
                     | Action::Drag { .. }
                     | Action::Scroll { .. }
-                    | Action::TypeText { .. } => 450,
+                    | Action::TypeText { .. }
+                    | Action::A11yInvoke { .. }
+                    | Action::A11ySetValue { .. } => 450,
                     _ => 200,
                 };
                 let opts = axp_cu::SettleOptions {
@@ -1161,7 +1189,11 @@ impl GlideRunner {
             } else {
                 let settle_ms = match &action {
                     Action::OpenTarget { .. } => 1800,
-                    Action::Click { .. } | Action::Drag { .. } | Action::TypeText { .. } => 150,
+                    Action::Click { .. }
+                    | Action::Drag { .. }
+                    | Action::TypeText { .. }
+                    | Action::A11yInvoke { .. }
+                    | Action::A11ySetValue { .. } => 150,
                     Action::Hotkey { .. } => 60,
                     _ => 0,
                 };
@@ -1186,6 +1218,8 @@ impl GlideRunner {
                     | Action::Drag { .. }
                     | Action::Scroll { .. }
                     | Action::TypeText { .. }
+                    | Action::A11yInvoke { .. }
+                    | Action::A11ySetValue { .. }
             )
         {
             output.push_str(" [no visual change detected]");
@@ -1230,21 +1264,25 @@ impl GlideRunner {
                     .await;
                 focused = true;
             }
-            if focused {
-                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let _ = focused;
+            let mut switched = false;
+            for _ in 0..8 {
+                if let Ok(Some(win)) = self.backend.active_window().await
+                    && !is_gliderun_window(&win)
+                {
+                    switched = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            if let Ok(Some(still_active)) = self.backend.active_window().await
+            if !switched
+                && let Ok(Some(still_active)) = self.backend.active_window().await
                 && is_gliderun_window(&still_active)
             {
-                tokio::time::sleep(std::time::Duration::from_millis(260)).await;
-                if let Ok(Some(still_active_retry)) = self.backend.active_window().await
-                    && is_gliderun_window(&still_active_retry)
-                {
-                    return Err(GlideError::Blocked(
-                        "refused to send input to Gliderun's own window — focus a target app first"
-                            .into(),
-                    ));
-                }
+                return Err(GlideError::Blocked(
+                    "refused to send input to Gliderun's own window — focus a target app first"
+                        .into(),
+                ));
             }
         }
         Ok(())
@@ -1306,6 +1344,14 @@ impl GlideRunner {
                 }
                 let res = self.backend.scroll(*x, *y, *clicks).await?;
                 Ok(res.output)
+            }
+            Action::A11yInvoke { node_id } => {
+                self.backend.a11y_invoke(node_id).await?;
+                Ok(format!("a11y_invoke \"{node_id}\""))
+            }
+            Action::A11ySetValue { node_id, text } => {
+                self.backend.a11y_set_value(node_id, text).await?;
+                Ok(format!("a11y_set_value \"{node_id}\""))
             }
             Action::OpenTarget { target } => {
                 let res = self.backend.open_target(target).await?;
@@ -1455,6 +1501,14 @@ fn action_to_candidate(action: &Action) -> Option<ActionCandidate> {
             capability: format!("open:{target}"),
             params: serde_json::Value::Null,
         },
+        Action::A11yInvoke { node_id } => CandidateAction::Semantic {
+            capability: format!("a11y_invoke:{node_id}"),
+            params: serde_json::Value::Null,
+        },
+        Action::A11ySetValue { node_id, text } => CandidateAction::Semantic {
+            capability: format!("a11y_set_value:{node_id}"),
+            params: serde_json::Value::String(text.clone()),
+        },
         _ => return None,
     };
     Some(ActionCandidate {
@@ -1470,9 +1524,11 @@ fn action_to_candidate(action: &Action) -> Option<ActionCandidate> {
 
 fn post_action_check_for(action: &Action) -> Option<PostActionCheck> {
     match action {
-        Action::OpenTarget { .. } | Action::Hotkey { .. } | Action::TypeText { .. } => {
-            Some(PostActionCheck::ActiveWindowChanged)
-        }
+        Action::OpenTarget { .. }
+        | Action::Hotkey { .. }
+        | Action::TypeText { .. }
+        | Action::A11yInvoke { .. }
+        | Action::A11ySetValue { .. } => Some(PostActionCheck::ActiveWindowChanged),
         Action::Click { x, y, .. } => Some(PostActionCheck::Any(vec![
             PostActionCheck::ActiveWindowChanged,
             PostActionCheck::PatchChanged {
@@ -2416,5 +2472,36 @@ mod tests {
                 RepeatVerdict::Allow
             );
         }
+    }
+
+    #[tokio::test]
+    async fn demo_executes_a11y_invoke_and_set_value() {
+        let mut planners = crate::provider::PlannerRegistry::new();
+        planners.register(Arc::new(ScriptedPlanner::new(vec![vec![
+            Action::A11yInvoke {
+                node_id: "n1".into(),
+            },
+            Action::A11ySetValue {
+                node_id: "n2".into(),
+                text: "hello".into(),
+            },
+            Action::Done {
+                summary: "done".into(),
+            },
+        ]])));
+        let spec = ProviderSpec::parse("scripted:test").expect("valid scripted spec");
+        let runner = GlideRunner::with_registries(
+            DesktopBackend::Demo,
+            spec,
+            ExecutionMode::Live,
+            Arc::new(planners),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+        );
+        let outcome = runner.run("test semantic a11y").await.expect("run");
+        assert_eq!(outcome.steps.len(), 3);
+        assert!(outcome.steps[0].executed);
+        assert_eq!(outcome.steps[0].output, "a11y_invoke \"n1\"");
+        assert!(outcome.steps[1].executed);
+        assert_eq!(outcome.steps[1].output, "a11y_set_value \"n2\"");
     }
 }

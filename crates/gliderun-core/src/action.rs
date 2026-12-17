@@ -12,6 +12,8 @@ pub enum ActionKind {
     TypeText,
     Hotkey,
     Scroll,
+    A11yInvoke,
+    A11ySetValue,
     OpenTarget,
     Label,
     Capture,
@@ -56,6 +58,10 @@ pub enum Action {
     },
     /// Scroll at coordinates (positive = up, negative = down).
     Scroll { x: i32, y: i32, clicks: i32 },
+    /// Invoke the default accessibility action on a node by its a11y `node_id` (focus-free).
+    A11yInvoke { node_id: String },
+    /// Set the text/value of an editable accessibility node by its a11y `node_id` (focus-free).
+    A11ySetValue { node_id: String, text: String },
     /// Open an application, folder, or URL via the OS launcher.
     OpenTarget { target: String },
     /// Display a non-destructive on-screen callout/label (zero-key safe demo).
@@ -105,6 +111,8 @@ impl Action {
             Self::TypeText { .. } => ActionKind::TypeText,
             Self::Hotkey { .. } => ActionKind::Hotkey,
             Self::Scroll { .. } => ActionKind::Scroll,
+            Self::A11yInvoke { .. } => ActionKind::A11yInvoke,
+            Self::A11ySetValue { .. } => ActionKind::A11ySetValue,
             Self::OpenTarget { .. } => ActionKind::OpenTarget,
             Self::Label { .. } => ActionKind::Label,
             Self::Capture => ActionKind::Capture,
@@ -157,11 +165,34 @@ impl Action {
                 let dir = if *clicks >= 0 { "up" } else { "down" };
                 format!("scroll {dir} {} at ({x}, {y})", clicks.unsigned_abs())
             }
+            Self::A11yInvoke { node_id } => format!("a11y_invoke \"{node_id}\""),
+            Self::A11ySetValue { node_id, text } => {
+                format!("a11y_set_value \"{node_id}\" = \"{text}\"")
+            }
             Self::OpenTarget { target } => format!("open \"{target}\""),
             Self::Label { text } => format!("label \"{text}\""),
             Self::Capture => "capture screen".to_string(),
             Self::AskUser { question } => format!("ask user: {question}"),
             Self::Done { summary } => format!("done: {summary}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a11y_actions_serde_and_kind_round_trip() {
+        let invoke: Action = serde_json::from_str(r#"{"kind":"a11y_invoke","node_id":"n1"}"#)
+            .expect("parse a11y_invoke");
+        assert_eq!(invoke.kind(), ActionKind::A11yInvoke);
+        assert_eq!(invoke.describe(), "a11y_invoke \"n1\"");
+
+        let set_val: Action =
+            serde_json::from_str(r#"{"kind":"a11y_set_value","node_id":"n2","text":"hello"}"#)
+                .expect("parse a11y_set_value");
+        assert_eq!(set_val.kind(), ActionKind::A11ySetValue);
+        assert_eq!(set_val.describe(), "a11y_set_value \"n2\" = \"hello\"");
     }
 }

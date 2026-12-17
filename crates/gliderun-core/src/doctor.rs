@@ -119,6 +119,22 @@ fn build_doctor_report(
             });
         }
 
+        let portal_input_enabled = std::env::var("AXP_CU_WAYLAND_PORTAL_INPUT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        if has_wayland {
+            checks.push(DoctorCheck {
+                name: "Linux Wayland Portal".into(),
+                status: CheckStatus::Ok,
+                detail: if portal_input_enabled {
+                    "built-in ashpd portal screenshot support active; RemoteDesktop input enabled (AXP_CU_WAYLAND_PORTAL_INPUT=1)".into()
+                } else {
+                    "built-in ashpd portal screenshot support active; set AXP_CU_WAYLAND_PORTAL_INPUT=1 for opt-in RemoteDesktop input".into()
+                },
+                settings_uri: None,
+            });
+        }
+
         let input_tool = if command_succeeds("xdotool", &["--version"]) {
             Some("xdotool")
         } else if command_succeeds("ydotool", &["--help"]) {
@@ -133,10 +149,20 @@ fn build_doctor_report(
                 detail: format!("{tool} available"),
                 settings_uri: None,
             },
+            None if has_wayland && portal_input_enabled => DoctorCheck {
+                name: "linux input automation".into(),
+                status: CheckStatus::Ok,
+                detail: "Wayland RemoteDesktop portal input enabled via AXP_CU_WAYLAND_PORTAL_INPUT=1".into(),
+                settings_uri: None,
+            },
             None => DoctorCheck {
                 name: "linux input automation".into(),
                 status: CheckStatus::Warn,
-                detail: "neither xdotool nor ydotool found in PATH".into(),
+                detail: if has_wayland {
+                    "neither xdotool nor ydotool found in PATH; set AXP_CU_WAYLAND_PORTAL_INPUT=1 for opt-in Wayland RemoteDesktop portal input".into()
+                } else {
+                    "neither xdotool nor ydotool found in PATH".into()
+                },
                 settings_uri: None,
             },
         });

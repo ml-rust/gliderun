@@ -182,6 +182,25 @@ fn next_session_id(now_secs: u64) -> String {
     format!("axp-ses-{now_secs}-{seq}")
 }
 
+/// Formats an [`crate::action::Action`] for session persistence, redacting typed text
+/// (`TypeText` and `A11ySetValue`) so user-entered text is never written to disk.
+#[must_use]
+pub fn describe_action_redacted(action: &crate::action::Action) -> String {
+    match action {
+        crate::action::Action::TypeText { press_enter, .. } => {
+            if *press_enter {
+                "type [REDACTED] + Enter".to_string()
+            } else {
+                "type [REDACTED]".to_string()
+            }
+        }
+        crate::action::Action::A11ySetValue { node_id, .. } => {
+            format!("a11y_set_value \"{node_id}\" = [REDACTED]")
+        }
+        other => other.describe(),
+    }
+}
+
 fn redact_action_line(line: String) -> String {
     let lower = line.to_ascii_lowercase();
     if lower.contains("password") || lower.contains("secret") || lower.contains("token") {
@@ -387,5 +406,29 @@ mod tests {
         assert_eq!(turns[1].assistant_reply.as_deref(), Some("typed hello"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn describe_action_redacted_never_persists_typed_text() {
+        use crate::action::Action;
+
+        let typed = describe_action_redacted(&Action::TypeText {
+            text: "super-secret-value".into(),
+            press_enter: true,
+        });
+        assert!(!typed.contains("super-secret-value"));
+        assert_eq!(typed, "type [REDACTED] + Enter");
+
+        let a11y_set = describe_action_redacted(&Action::A11ySetValue {
+            node_id: "n42".into(),
+            text: "my-private-input".into(),
+        });
+        assert!(!a11y_set.contains("my-private-input"));
+        assert_eq!(a11y_set, "a11y_set_value \"n42\" = [REDACTED]");
+
+        let a11y_invoke = describe_action_redacted(&Action::A11yInvoke {
+            node_id: "n7".into(),
+        });
+        assert_eq!(a11y_invoke, "a11y_invoke \"n7\"");
     }
 }

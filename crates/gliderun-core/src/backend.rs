@@ -1,11 +1,13 @@
-//! Platform desktop backend wrapper built on `axp-cu` 0.4.
+//! Platform desktop backend wrapper built on `axp-cu` 0.12.
 
 use axp_cu::linux::LinuxBackend;
 use axp_cu::macos::MacOsBackend;
 use axp_cu::windows::WindowsBackend;
 use axp_cu::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, ExecResult,
-    InputInjector, RawFrame, ScreenCapture, Screenshot, ShellExecutor, WindowInfo, WindowManager,
+    A11yEvent, A11yEventSubscription, A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard,
+    CuError, CuResult, DisplayGeometry, ExecResult, InputCoordSpace, InputInjector, MonitorInfo,
+    PermissionCheck, PermissionReport, RawFrame, ScreenCapture, Screenshot, ShellExecutor,
+    WindowInfo, WindowManager,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -46,7 +48,7 @@ impl<T> MockBackend for T where
 {
 }
 
-/// Unified desktop backend delegating to `axp-cu` 0.4 or an offline demo stub.
+/// Unified desktop backend delegating to `axp-cu` 0.12 or an offline demo stub.
 pub enum DesktopBackend {
     Linux(LinuxBackend),
     Macos(MacOsBackend),
@@ -83,9 +85,9 @@ impl DesktopBackend {
     /// Short human-readable label for this backend.
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Linux(_) => "linux (axp-cu 0.8)",
-            Self::Macos(_) => "macos (axp-cu 0.8)",
-            Self::Windows(_) => "windows (axp-cu 0.8)",
+            Self::Linux(_) => "linux (axp-cu 0.12)",
+            Self::Macos(_) => "macos (axp-cu 0.12)",
+            Self::Windows(_) => "windows (axp-cu 0.12)",
             Self::Demo => "demo (offline)",
             #[cfg(test)]
             Self::Mock(_) => "mock (test)",
@@ -117,7 +119,7 @@ impl DesktopBackend {
             || (trimmed.len() >= 3 && trimmed.as_bytes()[1] == b':');
 
         if !is_url_or_path {
-            // If an existing window already matches this app name, focus it immediately via axp-cu 0.8 WindowManager.
+            // If an existing window already matches this app name, focus it immediately via axp-cu 0.12 WindowManager.
             if let Ok(win) = self.focus_window(trimmed).await {
                 return Ok(ExecResult {
                     status: "ok".to_string(),
@@ -127,7 +129,7 @@ impl DesktopBackend {
                 });
             }
             if let Some((launched, focus_hint)) = try_launch_app_by_name(trimmed)? {
-                // Poll axp-cu 0.8 WindowManager up to ~2.4s to bring the newly launched window to the foreground.
+                // Poll axp-cu 0.12 WindowManager up to ~2.4s to bring the newly launched window to the foreground.
                 for _ in 0..20 {
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                     if self.focus_window(trimmed).await.is_ok()
@@ -642,6 +644,81 @@ impl ScreenCapture for DesktopBackend {
             Self::Demo => Ok(None),
         }
     }
+
+    fn check_permissions(&self) -> BoxFuture<'_, CuResult<PermissionReport>> {
+        match self {
+            Self::Linux(b) => b.check_permissions(),
+            Self::Macos(b) => b.check_permissions(),
+            Self::Windows(b) => b.check_permissions(),
+            #[cfg(test)]
+            Self::Mock(b) => b.check_permissions(),
+            Self::Demo => Box::pin(async {
+                let ok = PermissionCheck::granted("demo backend requires no OS permissions");
+                Ok(PermissionReport {
+                    host_os: std::env::consts::OS.to_string(),
+                    backend: "demo".to_string(),
+                    screen_capture: ok.clone(),
+                    accessibility: ok.clone(),
+                    input_injection: ok,
+                    ready: true,
+                })
+            }),
+        }
+    }
+
+    fn list_monitors(&self) -> BoxFuture<'_, CuResult<Vec<MonitorInfo>>> {
+        match self {
+            Self::Linux(b) => b.list_monitors(),
+            Self::Macos(b) => b.list_monitors(),
+            Self::Windows(b) => b.list_monitors(),
+            #[cfg(test)]
+            Self::Mock(b) => b.list_monitors(),
+            Self::Demo => Box::pin(async {
+                Ok(vec![MonitorInfo {
+                    id: "primary".to_string(),
+                    name: "Demo Display".to_string(),
+                    is_primary: true,
+                    geometry: DisplayGeometry {
+                        origin_x: 0,
+                        origin_y: 0,
+                        width_pt: 1280,
+                        height_pt: 720,
+                        scale_factor: 1.0,
+                        physical_origin_x: 0,
+                        physical_origin_y: 0,
+                        physical_width: 1280,
+                        physical_height: 720,
+                        input_space: InputCoordSpace::LogicalPoints,
+                    },
+                }])
+            }),
+        }
+    }
+
+    fn capture_monitor<'a>(&'a self, monitor_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        match self {
+            Self::Linux(b) => b.capture_monitor(monitor_id),
+            Self::Macos(b) => b.capture_monitor(monitor_id),
+            Self::Windows(b) => b.capture_monitor(monitor_id),
+            #[cfg(test)]
+            Self::Mock(b) => b.capture_monitor(monitor_id),
+            Self::Demo => self.capture_screen(),
+        }
+    }
+
+    fn capture_monitor_raw<'a>(
+        &'a self,
+        monitor_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        match self {
+            Self::Linux(b) => b.capture_monitor_raw(monitor_id),
+            Self::Macos(b) => b.capture_monitor_raw(monitor_id),
+            Self::Windows(b) => b.capture_monitor_raw(monitor_id),
+            #[cfg(test)]
+            Self::Mock(b) => b.capture_monitor_raw(monitor_id),
+            Self::Demo => self.capture_raw(),
+        }
+    }
 }
 
 impl InputInjector for DesktopBackend {
@@ -1005,6 +1082,51 @@ impl A11yReader for DesktopBackend {
             }),
         }
     }
+
+    fn a11y_invoke(&self, node_id: &str) -> BoxFuture<'_, CuResult<()>> {
+        match self {
+            Self::Linux(b) => b.a11y_invoke(node_id),
+            Self::Macos(b) => b.a11y_invoke(node_id),
+            Self::Windows(b) => b.a11y_invoke(node_id),
+            #[cfg(test)]
+            Self::Mock(b) => b.a11y_invoke(node_id),
+            Self::Demo => {
+                let _ = node_id;
+                Box::pin(async { Ok(()) })
+            }
+        }
+    }
+
+    fn a11y_set_value(&self, node_id: &str, text: &str) -> BoxFuture<'_, CuResult<()>> {
+        match self {
+            Self::Linux(b) => b.a11y_set_value(node_id, text),
+            Self::Macos(b) => b.a11y_set_value(node_id, text),
+            Self::Windows(b) => b.a11y_set_value(node_id, text),
+            #[cfg(test)]
+            Self::Mock(b) => b.a11y_set_value(node_id, text),
+            Self::Demo => {
+                let _ = (node_id, text);
+                Box::pin(async { Ok(()) })
+            }
+        }
+    }
+
+    fn subscribe_a11y_events(
+        &self,
+        tx: tokio::sync::mpsc::Sender<A11yEvent>,
+    ) -> CuResult<Option<A11yEventSubscription>> {
+        match self {
+            Self::Linux(b) => b.subscribe_a11y_events(tx),
+            Self::Macos(b) => b.subscribe_a11y_events(tx),
+            Self::Windows(b) => b.subscribe_a11y_events(tx),
+            #[cfg(test)]
+            Self::Mock(b) => b.subscribe_a11y_events(tx),
+            Self::Demo => {
+                let _ = tx;
+                Ok(None)
+            }
+        }
+    }
 }
 
 impl ShellExecutor for DesktopBackend {
@@ -1155,5 +1277,23 @@ mod tests {
         assert_eq!(find_windows_shortcut_in_dirs("nonexistent", &dirs), None);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn demo_list_monitors_and_a11y_actions_succeed() {
+        let backend = DesktopBackend::Demo;
+        let monitors = backend.list_monitors().await.expect("list_monitors");
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].id, "primary");
+        assert_eq!(monitors[0].name, "Demo Display");
+        assert!(monitors[0].is_primary);
+        assert_eq!(monitors[0].geometry.width_pt, 1280);
+        assert_eq!(monitors[0].geometry.height_pt, 720);
+
+        backend.a11y_invoke("n1").await.expect("a11y_invoke");
+        backend
+            .a11y_set_value("n2", "hello")
+            .await
+            .expect("a11y_set_value");
     }
 }

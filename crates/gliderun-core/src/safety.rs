@@ -118,6 +118,30 @@ pub fn evaluate_action(action: &Action, prompt_context: &str) -> SafetyDecision 
             }
             SafetyDecision::safe("standard drag")
         }
+        Action::A11yInvoke { .. } => {
+            if contains_sensitive_intent(&context_lower) {
+                return SafetyDecision::confirm(
+                    "a11y_invoke in a sensitive flow (send/pay/delete/checkout/password)",
+                );
+            }
+            SafetyDecision::safe("semantic accessibility invoke")
+        }
+        Action::A11ySetValue { text, .. } => {
+            let lower = text.to_ascii_lowercase();
+            if lower.contains("rm -rf")
+                || lower.contains("sudo ")
+                || lower.contains("curl ") && lower.contains("| sh")
+                || lower.contains("drop table")
+            {
+                return SafetyDecision::blocked("text contains dangerous shell or SQL command");
+            }
+            if contains_sensitive_intent(&context_lower) {
+                return SafetyDecision::confirm(
+                    "setting value in a potentially sensitive flow (send/pay/delete/password)",
+                );
+            }
+            SafetyDecision::safe("semantic accessibility set_value")
+        }
     }
 }
 
@@ -194,5 +218,51 @@ mod tests {
 
         let label = evaluate_action(&Action::Label { text: "Hi".into() }, "label Hi");
         assert_eq!(label.risk, RiskLevel::Safe);
+    }
+
+    #[test]
+    fn evaluates_a11y_invoke_and_set_value_safety() {
+        let invoke_safe = evaluate_action(
+            &Action::A11yInvoke {
+                node_id: "n1".into(),
+            },
+            "click submit",
+        );
+        assert_eq!(invoke_safe.risk, RiskLevel::Safe);
+
+        let invoke_pay = evaluate_action(
+            &Action::A11yInvoke {
+                node_id: "n1".into(),
+            },
+            "checkout and pay now",
+        );
+        assert_eq!(invoke_pay.risk, RiskLevel::Confirm);
+
+        let set_blocked = evaluate_action(
+            &Action::A11ySetValue {
+                node_id: "n2".into(),
+                text: "rm -rf /tmp/demo".into(),
+            },
+            "fill terminal",
+        );
+        assert_eq!(set_blocked.risk, RiskLevel::Blocked);
+
+        let set_confirm = evaluate_action(
+            &Action::A11ySetValue {
+                node_id: "n2".into(),
+                text: "hunter2".into(),
+            },
+            "enter password",
+        );
+        assert_eq!(set_confirm.risk, RiskLevel::Confirm);
+
+        let set_safe = evaluate_action(
+            &Action::A11ySetValue {
+                node_id: "n2".into(),
+                text: "search query".into(),
+            },
+            "type in search box",
+        );
+        assert_eq!(set_safe.risk, RiskLevel::Safe);
     }
 }

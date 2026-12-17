@@ -772,6 +772,12 @@ pub fn register_axp_voice_plugin(registry: &mut axp_cu::PluginRegistry) -> axp_c
     registry.register(Arc::new(axp_cu_plugin_voice::VoicePlugin::new()))
 }
 
+/// Clears any cached in-process voice models (no-op when `plugin-voice` is disabled).
+pub fn clear_voice_caches() {
+    #[cfg(feature = "plugin-voice")]
+    axp_cu_plugin_voice::clear_model_caches();
+}
+
 /// Pluggable OpenAI-compatible TTS + STT voice provider (`/audio/speech` & `/audio/transcriptions`).
 pub struct OpenAiCompatibleVoiceProvider {
     id: String,
