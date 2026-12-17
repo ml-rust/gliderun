@@ -1210,5 +1210,27 @@ if (invoke && localStorage.getItem("gliderun.autoCheckUpdates") !== "0") {
   runUpdateCheck({ silent: true });
 }
 
+const exportLogJsonlBtn = document.getElementById("export-log-jsonl-btn");
+const exportLogTxtBtn = document.getElementById("export-log-txt-btn");
+const exportLogStatus = document.getElementById("export-log-status");
+
+async function handleExportSessionLog(format) {
+  if (!invoke || !exportLogStatus) return;
+  exportLogStatus.textContent = "Exporting…";
+  try {
+    const res = await invoke("export_session_log", { format });
+    exportLogStatus.textContent = `Saved ${res.event_count} events to ${res.path}`;
+  } catch (err) {
+    exportLogStatus.textContent = `Export failed: ${err}`;
+  }
+}
+
+if (exportLogJsonlBtn) {
+  exportLogJsonlBtn.onclick = () => handleExportSessionLog("jsonl");
+}
+if (exportLogTxtBtn) {
+  exportLogTxtBtn.onclick = () => handleExportSessionLog("txt");
+}
+
 refresh.onclick = load;
 load();

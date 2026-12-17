@@ -289,8 +289,6 @@ const askUserInput = document.getElementById("ask-user-input");
 const askUserSend = document.getElementById("ask-user-send");
 const askUserResume = document.getElementById("ask-user-resume");
 const askUserCancel = document.getElementById("ask-user-cancel");
-const tracePanel = document.getElementById("trace-panel");
-const traceLog = document.getElementById("trace-log");
 let pendingAskUserId = null;
 
 function hideAskUserBar() {
@@ -316,19 +314,6 @@ askUserInput.addEventListener("keydown", (e) => {
     sendAskUserReply("reply", askUserInput.value);
   }
 });
-
-function appendTraceLine(text) {
-  if (!traceLog || !tracePanel) return;
-  const line = document.createElement("span");
-  line.className = "trace-line";
-  line.textContent = text;
-  traceLog.append(line);
-  while (traceLog.childElementCount > 80) {
-    traceLog.firstElementChild.remove();
-  }
-  tracePanel.hidden = false;
-  traceLog.scrollTop = traceLog.scrollHeight;
-}
 
 async function initProvider() {
   if (!invoke) return;
@@ -379,48 +364,14 @@ if (listen) {
     resizePill();
   });
 
-  listen("gliderun://trace-event", (event) => {
-    const ev = event.payload;
-    if (!ev) return;
-    switch (ev.event) {
-      case "turn_started":
-        if (ev.turn === 1 && traceLog) {
-          traceLog.replaceChildren();
-        }
-        break;
-      case "action_planned":
-        appendTraceLine(`· ${ev.dsl}`);
-        break;
-      case "guardian_checked":
-        appendTraceLine(`  [${ev.risk}] ${ev.dsl} (${ev.reason})`);
-        break;
-      case "action_executed": {
-        const icon = ev.outcome === "succeeded" ? "✓" : (ev.outcome === "no_op" || ev.outcome === "stale_flushed") ? "⚠" : "✗";
-        const delta = typeof ev.patch_delta === "number" ? ` Δ${(ev.patch_delta * 100).toFixed(1)}%` : "";
-        appendTraceLine(`${icon} ${ev.dsl}${delta} ${ev.latency_ms}ms`);
-        break;
-      }
-      case "supervisor_decision":
-        appendTraceLine(`↺ ${ev.kind} (${ev.level}): ${ev.reason}`);
-        break;
-    }
-  });
 
   listen("gliderun://run-event", (event) => {
     const ev = event.payload;
     if (!ev) return;
     if (ev.type === "turn_started") {
-      if (ev.turn === 1 && traceLog && tracePanel) {
-        traceLog.replaceChildren();
-        tracePanel.hidden = true;
-      }
       updateSubtitle(`Turn ${ev.turn}…`);
     } else if (ev.type === "step_completed") {
-      const item = document.createElement("li");
-      item.textContent = ev.description;
-      steps.append(item);
-      historyPanel.hidden = false;
-      showReply(ev.description);
+      // Keep routine actions silent in the compact Pill UI.
     } else if (ev.type === "interrupted") {
       if (bargeInRunId !== activeRunId) {
         showReply(`Interrupted: ${ev.reason}`);

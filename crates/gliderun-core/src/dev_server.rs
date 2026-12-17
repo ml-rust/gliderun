@@ -41,7 +41,7 @@ use crate::whisper_install::{WhisperModelKind, install_whisper_model};
 
 const MAX_TRACE_EVENTS: usize = 512;
 
-const TOOL_NAMES: [&str; 32] = [
+const TOOL_NAMES: [&str; 33] = [
     "gliderun.doctor",
     "gliderun.run",
     "gliderun.stop",
@@ -74,6 +74,7 @@ const TOOL_NAMES: [&str; 32] = [
     "gliderun.session_seed",
     "gliderun.run_state_seed",
     "gliderun.install_models",
+    "gliderun.export_session_log",
 ];
 
 /// Configuration for the headless AXP / MCP dev server.
@@ -203,6 +204,11 @@ impl DevServerState {
     fn bump_config_rev(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.config_rev += 1;
+    }
+
+    fn trace_events_snapshot(&self) -> Vec<crate::TraceEvent> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.trace_events.iter().cloned().collect()
     }
 
     fn push_trace(&self, event: TraceEvent) {
@@ -696,6 +702,7 @@ pub fn build_gliderun_provider(
     let confirm_state = Arc::clone(&state);
     let ask_state = Arc::clone(&state);
     let trace_state = Arc::clone(&state);
+    let export_log_state = Arc::clone(&state);
 
     let provider = InProcessProvider::builder("gliderun")
         .capability(
@@ -1936,6 +1943,53 @@ pub fn build_gliderun_provider(
                         }
                     };
                     json_out(&json!({ "path": path.display().to_string() }))
+                })
+            },
+        )
+        .capability(
+            "gliderun.export_session_log",
+            "Write buffered trace events to a JSONL or plain-text file",
+            "export_session_log(format?: \"jsonl\" | \"txt\", path?: string) -> { path: string, format: string, event_count: integer }",
+            json!({
+                "type": "object",
+                "properties": {
+                    "format": { "type": "string", "enum": ["jsonl", "txt"] },
+                    "path": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                let state = Arc::clone(&export_log_state);
+                Box::pin(async move {
+                    #[derive(Deserialize)]
+                    struct Args {
+                        format: Option<String>,
+                        path: Option<String>,
+                    }
+                    let parsed: Args = serde_json::from_value(args.clone())
+                        .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                    let fmt = parsed
+                        .format
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("jsonl")
+                        .to_ascii_lowercase();
+                    let dest_opt = parsed
+                        .path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::Path::new);
+                    let events = state.trace_events_snapshot();
+                    let event_count = events.len();
+                    let path = crate::trace::export_session_log_to_file(&events, &fmt, dest_opt)
+                        .map_err(|e| axp_exec_err(e.to_string()))?;
+                    json_out(&json!({
+                        "path": path.display().to_string(),
+                        "format": fmt,
+                        "event_count": event_count,
+                    }))
                 })
             },
         )

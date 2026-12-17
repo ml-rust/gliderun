@@ -1,6 +1,7 @@
 //! Passive trace event broadcast bus and JSONL replay writer.
 
-use std::path::PathBuf;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::error::{GlideError, GlideResult};
 use crate::safety::RiskLevel;
 use crate::state::{RecoveryLevel, RunPhase, StepOutcomeKind};
 
@@ -138,6 +140,152 @@ pub fn spawn_jsonl_trace_writer(
     })
 }
 
+/// Returns the default directory for persisted session logs (`$XDG_CONFIG_HOME/gliderun/sessions`
+/// or `$HOME/.gliderun/sessions`).
+pub fn default_sessions_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("gliderun").join("sessions");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".gliderun").join("sessions");
+    }
+    std::env::temp_dir().join("gliderun").join("sessions")
+}
+
+/// Formats a slice of [`TraceEvent`]s as a human-readable timestamped plain-text log.
+pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
+    let mut out = String::new();
+    for ev in events {
+        match ev {
+            TraceEvent::TurnStarted {
+                turn,
+                structural_hash,
+                timestamp_ms,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "[{timestamp_ms}ms] turn={turn} turn_started hash={structural_hash:?}"
+                );
+            }
+            TraceEvent::ActionPlanned {
+                turn,
+                step,
+                dsl,
+                timestamp_ms,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "[{timestamp_ms}ms] turn={turn} step={step} action_planned: {dsl}"
+                );
+            }
+            TraceEvent::GuardianChecked {
+                turn,
+                step,
+                dsl,
+                risk,
+                reason,
+                timestamp_ms,
+                ..
+            } => {
+                let _ = writeln!(
+                    out,
+                    "[{timestamp_ms}ms] turn={turn} step={step} guardian={risk:?}: {dsl} ({reason})"
+                );
+            }
+            TraceEvent::ActionExecuted {
+                turn,
+                step,
+                dsl,
+                outcome,
+                latency_ms,
+                timestamp_ms,
+                ..
+            } => {
+                let _ = writeln!(
+                    out,
+                    "[{timestamp_ms}ms] turn={turn} step={step} action_executed={outcome:?} ({latency_ms}ms): {dsl}"
+                );
+            }
+            TraceEvent::SupervisorDecision {
+                turn,
+                kind,
+                level,
+                reason,
+                timestamp_ms,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "[{timestamp_ms}ms] turn={turn} supervisor={kind} ({level:?}): {reason}"
+                );
+            }
+            TraceEvent::PhaseChanged {
+                turn,
+                phase,
+                recovery_level,
+                timestamp_ms,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "[{timestamp_ms}ms] turn={turn} phase={phase:?} recovery={recovery_level:?}"
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Exports `events` to a `.jsonl` or `.txt` file, creating parent directories if needed.
+/// When `dest_path` is `None`, writes to `default_sessions_dir()/gliderun-session-<unix_ts>.<ext>`.
+pub fn export_session_log_to_file(
+    events: &[TraceEvent],
+    format: &str,
+    dest_path: Option<&Path>,
+) -> GlideResult<PathBuf> {
+    let ext = match format.trim().to_ascii_lowercase().as_str() {
+        "jsonl" => "jsonl",
+        "txt" | "text" => "txt",
+        other => {
+            return Err(GlideError::InvalidInput(format!(
+                "unsupported session log format '{other}' (expected 'jsonl' or 'txt')"
+            )));
+        }
+    };
+
+    let path = match dest_path {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            default_sessions_dir().join(format!("gliderun-session-{ts}.{ext}"))
+        }
+    };
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| crate::GlideError::Trajectory(e.to_string()))?;
+    }
+
+    let content = if ext == "jsonl" {
+        let mut buf = String::new();
+        for ev in events {
+            let line = serde_json::to_string(ev)
+                .map_err(|e| crate::GlideError::Trajectory(e.to_string()))?;
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        buf
+    } else {
+        format_trace_events_txt(events)
+    };
+
+    std::fs::write(&path, content).map_err(|e| crate::GlideError::Trajectory(e.to_string()))?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +367,48 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn export_session_log_roundtrip_jsonl_and_txt() {
+        let events = vec![
+            TraceEvent::TurnStarted {
+                turn: 1,
+                structural_hash: Some(99),
+                timestamp_ms: 1_700_000_000_000,
+            },
+            TraceEvent::ActionExecuted {
+                turn: 1,
+                step: 0,
+                dsl: "click \"Dark\"".to_string(),
+                outcome: StepOutcomeKind::Succeeded,
+                patch_changed: Some(true),
+                patch_delta: Some(0.4),
+                latency_ms: 15,
+                timestamp_ms: 1_700_000_000_050,
+            },
+        ];
+
+        let pid = std::process::id();
+        let jsonl_path = std::env::temp_dir().join(format!("gliderun_export_test_{pid}.jsonl"));
+        let txt_path = std::env::temp_dir().join(format!("gliderun_export_test_{pid}.txt"));
+
+        let written_jsonl =
+            export_session_log_to_file(&events, "jsonl", Some(&jsonl_path)).unwrap();
+        assert_eq!(written_jsonl, jsonl_path);
+        let jsonl_raw = std::fs::read_to_string(&jsonl_path).unwrap();
+        let lines: Vec<&str> = jsonl_raw.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let parsed: TraceEvent = serde_json::from_str(lines[1]).unwrap();
+        assert!(matches!(parsed, TraceEvent::ActionExecuted { .. }));
+
+        let written_txt = export_session_log_to_file(&events, "txt", Some(&txt_path)).unwrap();
+        assert_eq!(written_txt, txt_path);
+        let txt_raw = std::fs::read_to_string(&txt_path).unwrap();
+        assert!(txt_raw.contains("click \"Dark\""));
+        assert!(txt_raw.contains("turn=1"));
+
+        let _ = std::fs::remove_file(&jsonl_path);
+        let _ = std::fs::remove_file(&txt_path);
     }
 }

@@ -62,6 +62,19 @@
         </div>
         <label><b>Check for updates on launch</b><input id="auto-check-updates" type="checkbox" checked></label>
       </div>
+      <h2>Session Log</h2>
+      <div class="group">
+        <div>
+          <div>
+            <b>Export Session Log</b>
+            <small id="export-log-status">Auto-saved to sessions directory</small>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" id="export-log-jsonl-btn" class="secondary-btn">Export .jsonl</button>
+            <button type="button" id="export-log-txt-btn" class="secondary-btn">Export .txt</button>
+          </div>
+        </div>
+      </div>
       <div id="update-banner" class="update-banner hidden" role="status">
         <div class="update-banner-head">
           <b id="update-title"></b>

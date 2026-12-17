@@ -1629,7 +1629,46 @@ fn resize_pill(app: tauri::AppHandle, width: u32, height: u32) -> Result<(), Str
 }
 
 #[allow(clippy::too_many_arguments)]
+fn spawn_session_trace_capture(
+    app: tauri::AppHandle,
+    session_trace: SessionTraceState,
+) -> (
+    gliderun_core::TraceBus,
+    tauri::async_runtime::JoinHandle<()>,
+) {
+    let trace_bus = gliderun_core::TraceBus::default();
+    let mut trace_rx = trace_bus.subscribe();
+    let handle = tauri::async_runtime::spawn(async move {
+        loop {
+            match trace_rx.recv().await {
+                Ok(ev) => {
+                    if let Ok(mut guard) = session_trace.events.lock() {
+                        if guard.len() >= 2000 {
+                            guard.remove(0);
+                        }
+                        guard.push(ev.clone());
+                    }
+                    if let Ok(line) = serde_json::to_string(&ev)
+                        && let Ok(mut file) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&session_trace.jsonl_path)
+                    {
+                        use std::io::Write as _;
+                        let _ = writeln!(file, "{line}");
+                    }
+                    let _ = app.emit("gliderun://trace-event", &ev);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    (trace_bus, handle)
+}
+
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn run_prompt(
     app: tauri::AppHandle,
     cancel: State<'_, CancelState>,
@@ -1638,6 +1677,7 @@ async fn run_prompt(
     warm: State<'_, WarmRegistries>,
     session: State<'_, SharedSession>,
     last_target: State<'_, LastTargetWindow>,
+    session_trace: State<'_, SessionTraceState>,
     prompt: String,
     mode: ExecutionMode,
     provider: String,
@@ -1665,20 +1705,8 @@ async fn run_prompt(
     };
     let backend = DesktopBackend::resolve(backend_kind).map_err(|err| err.to_string())?;
     let target_window = last_target.0.lock().ok().and_then(|g| g.clone());
-    let trace_bus = gliderun_core::TraceBus::default();
-    let mut trace_rx = trace_bus.subscribe();
-    let trace_app = app.clone();
-    let _trace_task = tauri::async_runtime::spawn(async move {
-        loop {
-            match trace_rx.recv().await {
-                Ok(ev) => {
-                    let _ = trace_app.emit("gliderun://trace-event", &ev);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
+    let (trace_bus, _trace_task) =
+        spawn_session_trace_capture(app.clone(), session_trace.inner().clone());
     let runner = GlideRunner::with_registries(
         backend,
         spec,
@@ -1746,6 +1774,7 @@ async fn run_audio(
     warm: State<'_, WarmRegistries>,
     session: State<'_, SharedSession>,
     last_target: State<'_, LastTargetWindow>,
+    session_trace: State<'_, SessionTraceState>,
     audio_path: String,
     voice_engine: Option<String>,
     model_dir: Option<String>,
@@ -1773,6 +1802,8 @@ async fn run_audio(
     };
     let backend = DesktopBackend::resolve(backend_kind).map_err(|err| err.to_string())?;
     let target_window = last_target.0.lock().ok().and_then(|g| g.clone());
+    let (trace_bus, _trace_task) =
+        spawn_session_trace_capture(app.clone(), session_trace.inner().clone());
     let runner = GlideRunner::with_registries(
         backend,
         spec,
@@ -1785,6 +1816,7 @@ async fn run_audio(
         app: app.clone(),
         pending: Arc::clone(&confirm.0),
     }))
+    .with_trace_bus(trace_bus)
     .with_cached_ocr(warm.ocr_snapshot().await)
     .with_session(Arc::clone(session.inner()))
     .with_target_window(target_window)
@@ -1867,6 +1899,7 @@ async fn run_audio_bytes(
     warm: State<'_, WarmRegistries>,
     session: State<'_, SharedSession>,
     last_target: State<'_, LastTargetWindow>,
+    session_trace: State<'_, SessionTraceState>,
     vad_gate: State<'_, SharedVadGate>,
     wav_base64: String,
     voice_engine: Option<String>,
@@ -1950,6 +1983,7 @@ async fn run_audio_bytes(
                 warm,
                 session,
                 last_target,
+                session_trace,
                 text,
                 mode,
                 provider,
@@ -1969,6 +2003,7 @@ async fn run_audio_bytes(
         warm,
         session,
         last_target,
+        session_trace,
         tmp_path.to_string_lossy().into_owned(),
         voice_engine,
         model_dir,
@@ -1982,6 +2017,38 @@ async fn run_audio_bytes(
 
     let _ = std::fs::remove_file(&tmp_path);
     res
+}
+
+#[derive(Clone)]
+struct SessionTraceState {
+    events: Arc<std::sync::Mutex<Vec<gliderun_core::TraceEvent>>>,
+    jsonl_path: std::path::PathBuf,
+}
+
+#[tauri::command]
+fn export_session_log(
+    format: Option<String>,
+    trace_state: tauri::State<'_, SessionTraceState>,
+) -> Result<serde_json::Value, String> {
+    let fmt = format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("jsonl")
+        .to_ascii_lowercase();
+    let events = trace_state
+        .events
+        .lock()
+        .map_err(|_| "session trace state lock poisoned".to_string())?
+        .clone();
+    let event_count = events.len();
+    let path = gliderun_core::export_session_log_to_file(&events, &fmt, None)
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "path": path.display().to_string(),
+        "format": fmt,
+        "event_count": event_count,
+    }))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2006,7 +2073,21 @@ pub fn run() {
     let shared_session: SharedSession =
         Arc::new(std::sync::Mutex::new(ConversationSession::new_default()));
 
+    let session_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let session_jsonl_path =
+        gliderun_core::default_sessions_dir().join(format!("session-{session_ts}.jsonl"));
+    if let Some(parent) = session_jsonl_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
     let builder = tauri::Builder::default()
+        .manage(SessionTraceState {
+            events: Arc::new(std::sync::Mutex::new(Vec::new())),
+            jsonl_path: session_jsonl_path,
+        })
         .manage(CancelState(std::sync::Mutex::new(gliderun_core::CancelSignal::new())))
         .manage(PillCollapsed(AtomicBool::new(false)))
         .manage(OverlayReady(AtomicBool::new(false)))
@@ -2209,7 +2290,8 @@ pub fn run() {
             set_autostart,
             app_version,
             check_update,
-            install_update
+            install_update,
+            export_session_log
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

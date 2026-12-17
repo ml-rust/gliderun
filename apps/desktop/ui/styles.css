@@ -106,20 +106,3 @@ ol { padding-left: 22px; margin: 6px 0; }
 .ask-user-actions button { width: auto; height: auto; border: 1px solid var(--line); border-radius: 8px; padding: 5px 12px; font-size: 12px; cursor: pointer; background: transparent; color: inherit; }
 #ask-user-send { background: var(--accent); color: #0b111a; border-color: var(--accent); font-weight: 600; }
 #ask-user-cancel { color: #ff6b81; border-color: #ff6b8155; }
-
-#trace-log {
-  margin: 6px 0 0;
-  padding: 6px 8px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--base);
-  color: var(--ink);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11px;
-  line-height: 1.4;
-  max-height: 120px;
-  overflow: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-#trace-log .trace-line { display: block; }

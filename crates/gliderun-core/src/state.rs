@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::action::Action;
-use crate::safety::{RiskLevel, sanitize_untrusted_text};
+use crate::safety::{RiskLevel, TargetInfo, sanitize_untrusted_text};
 
 const MAX_JOURNAL_ENTRIES: usize = 30;
 const MAX_DEAD_ENDS: usize = 16;
@@ -279,6 +279,41 @@ pub fn format_action_dsl(action: &Action) -> String {
             let safe = sanitize_untrusted_text(summary, 60);
             format!("done(\"{safe}\")")
         }
+    }
+}
+
+/// Formats an [`Action`] as a human-readable label, using [`TargetInfo`] when available
+/// to display semantic element names/roles instead of raw accessibility node IDs.
+pub fn format_action_human(action: &Action, target: Option<&TargetInfo>) -> String {
+    match action {
+        Action::A11yInvoke { .. } => {
+            if let Some(t) = target {
+                if let Some(name) = t.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let safe_name = sanitize_untrusted_text(name, 48);
+                    return format!("click \"{safe_name}\"");
+                }
+                if let Some(role) = t.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let safe_role = sanitize_untrusted_text(role, 24);
+                    return format!("click {safe_role}");
+                }
+            }
+            format_action_dsl(action)
+        }
+        Action::A11ySetValue { text, .. } => {
+            let safe_text = sanitize_untrusted_text(text, 40);
+            if let Some(t) = target {
+                if let Some(name) = t.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let safe_name = sanitize_untrusted_text(name, 48);
+                    return format!("set \"{safe_name}\" = \"{safe_text}\"");
+                }
+                if let Some(role) = t.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let safe_role = sanitize_untrusted_text(role, 24);
+                    return format!("set {safe_role} = \"{safe_text}\"");
+                }
+            }
+            format_action_dsl(action)
+        }
+        _ => format_action_dsl(action),
     }
 }
 

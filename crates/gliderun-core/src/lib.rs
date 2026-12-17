@@ -82,10 +82,13 @@ pub use safety::{
 pub use session::{ConversationSession, ConversationTurn, SharedSession};
 pub use state::{
     CoachDirective, DeadEnd, JournalEntry, RecoveryLevel, RunPhase, RunState, StepOutcomeKind,
-    format_action_dsl,
+    format_action_dsl, format_action_human,
 };
 pub use supervisor::{RecoveryEngine, SupervisorOutcome};
-pub use trace::{TraceBus, TraceEvent, spawn_jsonl_trace_writer};
+pub use trace::{
+    TraceBus, TraceEvent, default_sessions_dir, export_session_log_to_file,
+    format_trace_events_txt, spawn_jsonl_trace_writer,
+};
 pub use vad_gate::{
     VoicePreGate, default_vad_model_dir, default_vad_model_path, has_vad_model, install_vad_model,
 };

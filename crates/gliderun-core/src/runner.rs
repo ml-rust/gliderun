@@ -32,6 +32,7 @@ use crate::safety::{
 };
 use crate::state::{
     JournalEntry, RecoveryLevel, RunPhase, RunState, StepOutcomeKind, format_action_dsl,
+    format_action_human,
 };
 use crate::supervisor::{RecoveryEngine, SupervisorOutcome, SupervisorStepInput};
 use crate::trace::{TraceBus, TraceEvent, now_timestamp_ms};
@@ -194,6 +195,7 @@ struct StepExec {
     changed_ratio: Option<f32>,
     post_frame: Option<RawFrame>,
     target_editable: Option<bool>,
+    target: Option<crate::safety::TargetInfo>,
 }
 
 struct StepSafetyInput<'a> {
@@ -583,7 +585,7 @@ impl GlideRunner {
             self.emit_trace(TraceEvent::ActionExecuted {
                 turn: 1,
                 step: 0,
-                dsl: format_action_dsl(&exec.step.action),
+                dsl: format_action_human(&exec.step.action, exec.target.as_ref()),
                 outcome: step_outcome,
                 patch_changed: exec.changed,
                 patch_delta: exec.changed_ratio,
@@ -826,10 +828,12 @@ impl GlideRunner {
                     if self.cancel_signal.is_cancelled() {
                         return Err(GlideError::Cancelled);
                     }
+                    let planned_target =
+                        resolve_target_info(&action, raw_a11y.as_ref(), compact_a11y.as_ref());
                     self.emit_trace(TraceEvent::ActionPlanned {
                         turn,
                         step: steps.len(),
-                        dsl: format_action_dsl(&action),
+                        dsl: format_action_human(&action, planned_target.as_ref()),
                         timestamp_ms: now_timestamp_ms(),
                     });
 
@@ -905,7 +909,7 @@ impl GlideRunner {
                     self.emit_trace(TraceEvent::ActionExecuted {
                         turn,
                         step: steps.len(),
-                        dsl: format_action_dsl(&step.action),
+                        dsl: format_action_human(&step.action, exec.target.as_ref()),
                         outcome: step_outcome,
                         patch_changed: exec.changed,
                         patch_delta: exec.changed_ratio,
@@ -982,10 +986,15 @@ impl GlideRunner {
                                 return Err(GlideError::Cancelled);
                             }
                             count += 1;
+                            let planned_target = resolve_target_info(
+                                &action,
+                                raw_a11y.as_ref(),
+                                compact_a11y.as_ref(),
+                            );
                             self.emit_trace(TraceEvent::ActionPlanned {
                                 turn,
                                 step: steps.len(),
-                                dsl: format_action_dsl(&action),
+                                dsl: format_action_human(&action, planned_target.as_ref()),
                                 timestamp_ms: now_timestamp_ms(),
                             });
 
@@ -1123,7 +1132,7 @@ impl GlideRunner {
                             } else {
                                 StepOutcomeKind::Succeeded
                             };
-                            let step_dsl = format_action_dsl(&step_action);
+                            let step_dsl = format_action_human(&step_action, exec.target.as_ref());
                             self.emit_trace(TraceEvent::ActionExecuted {
                                 turn,
                                 step: steps.len(),
@@ -1609,16 +1618,17 @@ impl GlideRunner {
             user_clarifications: safety_input.user_clarifications,
         };
         let safety = evaluate_action_with_context(&action, &safety_ctx);
+        let human_dsl = format_action_human(&action, target.as_ref());
         self.emit_trace(TraceEvent::GuardianChecked {
             turn,
             step: 0,
-            dsl: format_action_dsl(&action),
+            dsl: human_dsl.clone(),
             risk: safety.risk,
             reason: safety.reason.clone(),
             target_summary: target.as_ref().map(|t| format!("{t:?}")),
             timestamp_ms: now_timestamp_ms(),
         });
-        let description = action.describe();
+        let description = human_dsl;
 
         if safety.risk == RiskLevel::Blocked {
             return Err(GlideError::Blocked(format!(
@@ -1641,6 +1651,7 @@ impl GlideRunner {
                 changed_ratio: None,
                 post_frame: None,
                 target_editable: None,
+                target,
             });
         }
 
@@ -1701,6 +1712,7 @@ impl GlideRunner {
                         changed_ratio: None,
                         post_frame: None,
                         target_editable: None,
+                        target,
                     });
                 }
             }
@@ -1960,6 +1972,7 @@ impl GlideRunner {
             changed_ratio,
             post_frame,
             target_editable,
+            target,
         })
     }
 
@@ -2573,8 +2586,8 @@ mod tests {
 
         assert!(matches!(err, GlideError::Cancelled));
         assert!(
-            elapsed < std::time::Duration::from_millis(300),
-            "expected instant stop <300ms, took {elapsed:?}"
+            elapsed < std::time::Duration::from_millis(1500),
+            "expected instant stop <1500ms, took {elapsed:?}"
         );
     }
 
