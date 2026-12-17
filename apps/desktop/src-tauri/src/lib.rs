@@ -558,7 +558,7 @@ fn open_settings_inner(app: &tauri::AppHandle) {
 }
 
 #[tauri::command]
-fn close_settings(app: tauri::AppHandle) {
+async fn close_settings(app: tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("settings") {
         let _ = win.destroy();
     }
@@ -570,12 +570,13 @@ fn close_settings(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
-fn stop_run(
+async fn stop_run(
     app: tauri::AppHandle,
     cancel: State<'_, CancelState>,
     confirm: State<'_, ConfirmState>,
-) {
+) -> Result<(), String> {
     stop_run_inner(&app, &cancel, &confirm);
+    Ok(())
 }
 
 static ESC_GUARD_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1074,12 +1075,12 @@ async fn stop_live_session(
 }
 
 #[tauri::command]
-fn clear_overlay(app: tauri::AppHandle) {
+async fn clear_overlay(app: tauri::AppHandle) {
     hide_overlay(&app);
 }
 
 #[tauri::command]
-fn open_settings(app: tauri::AppHandle) {
+async fn open_settings(app: tauri::AppHandle) {
     open_settings_inner(&app);
 }
 
@@ -1659,15 +1660,16 @@ fn session_turn_count(session: State<'_, SharedSession>) -> usize {
 }
 
 #[tauri::command]
-fn set_pill_collapsed(
+async fn set_pill_collapsed(
     app: tauri::AppHandle,
     state: State<'_, PillCollapsed>,
     collapsed: bool,
-) {
+) -> Result<(), String> {
     state.0.store(collapsed, Ordering::Relaxed);
     if !collapsed {
         clear_hud_overlay(&app);
     }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2071,18 +2073,21 @@ pub fn run() {
                             false
                         };
                         if triggered {
-                            stop_run_inner(
-                                app,
-                                &app.state::<CancelState>(),
-                                &app.state::<ConfirmState>(),
-                            );
-                            let _ = app.emit(
-                                "gliderun://run-event",
-                                serde_json::json!({
-                                    "type": "interrupted",
-                                    "reason": "double-escape kill-switch",
-                                }),
-                            );
+                            let app_handle = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                stop_run_inner(
+                                    &app_handle,
+                                    &app_handle.state::<CancelState>(),
+                                    &app_handle.state::<ConfirmState>(),
+                                );
+                                let _ = app_handle.emit(
+                                    "gliderun://run-event",
+                                    serde_json::json!({
+                                        "type": "interrupted",
+                                        "reason": "double-escape kill-switch",
+                                    }),
+                                );
+                            });
                         }
                     } else if pressed == &shortcut
                         && event.state() == ShortcutState::Pressed
@@ -2332,16 +2337,25 @@ fn setup_tray(app: &tauri::App) {
                 }
             }
             "tray-settings" => {
-                open_settings_inner(app);
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    open_settings_inner(&app_handle);
+                });
             }
             "check-updates" => {
-                open_settings_inner(app);
-                let _ = app.emit_to("settings", "gliderun://open-updates", ());
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    open_settings_inner(&app_handle);
+                    let _ = app_handle.emit_to("settings", "gliderun://open-updates", ());
+                });
             }
             "tray-stop" => {
-                let cancel = app.state::<CancelState>();
-                let confirm = app.state::<ConfirmState>();
-                stop_run_inner(app, &cancel, &confirm);
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let cancel = app_handle.state::<CancelState>();
+                    let confirm = app_handle.state::<ConfirmState>();
+                    stop_run_inner(&app_handle, &cancel, &confirm);
+                });
             }
             "tray-quit" => {
                 app.exit(0);
