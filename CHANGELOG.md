@@ -5,6 +5,18 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-17
+
+### Added
+- **Bundled Orlo Typography:** Bundled `Orlo Sans` (`119 KB`) and `Orlo Mono` (`77 KB`) variable WOFF2 fonts (SIL OFL) across Pill, HUD, and Settings for crisp, consistent cross-OS typography on Windows, macOS, and Linux.
+
+### Fixed
+- **Pill First-Open Clipping (`100vh` Deadlock):** Replaced `max-height: calc(100vh - 24px)` with `max-height: 654px` and `scrollHeight`-based `resizePill()` so the Pill never collapses or slices the status row on first open.
+- **Dedicated HUD vs. Click Overlay Windows & Tauri v2 ACL:** Split the top-center live HUD (`hud`, `420×168` with 4-line caption clamp) from the click/label indicator (`overlay`), added `"hud"` to `capabilities/default.json`, and wired `emit_overlay` for `Action::Label`.
+- **Offline Demo, Preview & Onboarding Flow:** Fixed **Try offline demo** to force `demo` provider without mutating user settings, rendered Preview (`dry_run`) step lists cleanly, removed competing dual onboarding windows, hid onboarding above Confirm/AskUser bars, and excluded optional add-ons from required Setup counts.
+- **Provider Sync, Gemini Models/Credentials & Anthropic Thinking:** Synced auto-selected providers between Pill and Settings, fixed Gemini `Fetch Models` URL normalization (`/v1beta/models`) and `api_override` routing, fixed Gemini **Clear saved key** clearing both `GEMINI_API_KEY` and `GOOGLE_API_KEY`, and wired `thinking` budgets on custom Anthropic planners.
+- **Voice, Live Audio & Settings Polish:** Defaulted mic OFF on first launch until enabled, expanded wake words (`"hey gliderun"`, `"hey glide"`, `"hey computer"`, `"computer"`), wired Live `reply_audio` playback with `AudioContext.resume()` and watchdog recovery, tailored Live safety block notices by risk level, raised hidden Pill on `Confirm`/`AskUser` and unfocused `Ctrl+Space`, and polished Provider modal `640×480` layout, scroll reset, Orb collapse focus ring, and `Open Releases Page`.
+
 ## [0.2.1] - 2026-12-17
 
 ### Architecture & Runtime
