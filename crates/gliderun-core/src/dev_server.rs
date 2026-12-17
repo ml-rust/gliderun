@@ -495,6 +495,31 @@ struct ScriptedPlanConfig {
     turns: Vec<Vec<Action>>,
     #[serde(default)]
     repeat_last: bool,
+    #[serde(default)]
+    semantic_judge_mode: Option<String>,
+}
+
+struct DevSemanticJudge {
+    mode: String,
+}
+
+impl crate::safety::SemanticSafetyJudge for DevSemanticJudge {
+    fn judge<'a>(
+        &'a self,
+        _action: &'a Action,
+        _ctx: &'a crate::safety::SafetyContext<'a>,
+    ) -> axp_cu::BoxFuture<'a, crate::safety::SemanticJudgeVerdict> {
+        let mode = self.mode.clone();
+        Box::pin(async move {
+            if mode == "confirm_strict" {
+                crate::safety::SemanticJudgeVerdict::ConfirmStrict {
+                    reason: "dev semantic judge flagged action".into(),
+                }
+            } else {
+                crate::safety::SemanticJudgeVerdict::Safe
+            }
+        })
+    }
 }
 
 struct ScriptedDevPlanner {
@@ -567,6 +592,8 @@ struct RunArgs {
     backend: Option<String>,
     monitor_id: Option<String>,
     max_turns: Option<usize>,
+    l2_thinking_override: Option<String>,
+    fallback_provider: Option<String>,
     #[serde(default)]
     yes: bool,
     #[serde(default = "default_true")]
@@ -647,6 +674,8 @@ struct RunExecParams {
     backend_kind: BackendKind,
     monitor_id: Option<String>,
     max_turns: Option<usize>,
+    l2_thinking_override: Option<String>,
+    fallback_provider: Option<String>,
     auto_yes: bool,
     use_session: bool,
     cancel: crate::CancelSignal,
@@ -700,6 +729,10 @@ async fn execute_run(
         }
     });
 
+    let semantic_judge_mode = params
+        .scripted
+        .as_ref()
+        .and_then(|s| s.semantic_judge_mode.clone());
     let mut runner =
         if params.scripted.is_some() || params.provider.as_deref() == Some("dev-scripted") {
             let scripted_cfg = params.scripted.unwrap_or_default();
@@ -725,10 +758,31 @@ async fn execute_run(
         }
         .with_trace_bus(trace_bus)
         .with_cancel_signal(params.cancel);
-    if params.max_turns.is_some() || params.monitor_id.is_some() {
+    if let Some(mode) = semantic_judge_mode {
+        runner = runner.with_semantic_judge(Arc::new(DevSemanticJudge { mode }));
+    }
+    let l2_thinking_override = params
+        .l2_thinking_override
+        .as_deref()
+        .map(crate::config_ops::parse_thinking_level)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let fallback_provider = params
+        .fallback_provider
+        .as_deref()
+        .map(ProviderSpec::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    if params.max_turns.is_some()
+        || params.monitor_id.is_some()
+        || l2_thinking_override.is_some()
+        || fallback_provider.is_some()
+    {
         runner = runner.with_config(RunConfig {
             max_turns: params.max_turns.unwrap_or(RunConfig::default().max_turns),
             monitor_id: params.monitor_id,
+            fallback_provider,
+            l2_thinking_override,
             ..Default::default()
         });
     }
@@ -831,7 +885,7 @@ pub fn build_gliderun_provider(
         .capability(
             "gliderun.run",
             "Execute a desktop automation prompt with optional mode and backend",
-            "run(prompt: string, mode?: string, provider?: string, backend?: string, monitor_id?: string, max_turns?: integer, yes?: bool, wait?: bool, use_session?: bool)",
+            "run(prompt: string, mode?: string, provider?: string, backend?: string, monitor_id?: string, max_turns?: integer, l2_thinking_override?: string, fallback_provider?: string, yes?: bool, wait?: bool, use_session?: bool)",
             json!({
                 "type": "object",
                 "properties": {
@@ -841,6 +895,8 @@ pub fn build_gliderun_provider(
                     "backend": { "type": "string", "enum": ["demo", "auto", "linux", "macos", "windows"] },
                     "monitor_id": { "type": "string" },
                     "max_turns": { "type": "integer", "minimum": 1 },
+                    "l2_thinking_override": { "type": "string", "enum": ["off", "low", "medium", "high"] },
+                    "fallback_provider": { "type": "string" },
                     "yes": { "type": "boolean" },
                     "wait": { "type": "boolean" },
                     "use_session": { "type": "boolean" },
@@ -849,7 +905,8 @@ pub fn build_gliderun_provider(
                         "properties": {
                             "delay_ms": { "type": "integer", "minimum": 0 },
                             "turns": { "type": "array" },
-                            "repeat_last": { "type": "boolean" }
+                            "repeat_last": { "type": "boolean" },
+                            "semantic_judge_mode": { "type": "string", "enum": ["confirm_strict", "safe"] }
                         },
                         "additionalProperties": false
                     }
@@ -903,6 +960,8 @@ pub fn build_gliderun_provider(
                                 backend_kind,
                                 monitor_id: parsed.monitor_id,
                                 max_turns: parsed.max_turns,
+                                l2_thinking_override: parsed.l2_thinking_override,
+                                fallback_provider: parsed.fallback_provider,
                                 auto_yes: parsed.yes,
                                 use_session: parsed.use_session,
                                 cancel,
@@ -926,6 +985,8 @@ pub fn build_gliderun_provider(
                                     backend_kind,
                                     monitor_id: parsed.monitor_id,
                                     max_turns: parsed.max_turns,
+                                    l2_thinking_override: parsed.l2_thinking_override,
+                                    fallback_provider: parsed.fallback_provider,
                                     auto_yes: parsed.yes,
                                     use_session: parsed.use_session,
                                     cancel,

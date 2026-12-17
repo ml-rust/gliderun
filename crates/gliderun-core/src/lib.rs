@@ -76,8 +76,9 @@ pub use runner::{
     is_gliderun_window, load_default_ocr_engine,
 };
 pub use safety::{
-    RiskLevel, SafetyContext, SafetyDecision, TargetInfo, TargetSource, evaluate_action,
-    evaluate_action_with_context, fence_untrusted_text, sanitize_untrusted_text,
+    RiskLevel, SafetyContext, SafetyDecision, SemanticJudgeVerdict, SemanticSafetyJudge,
+    TargetInfo, TargetSource, evaluate_action, evaluate_action_with_context, fence_untrusted_text,
+    needs_semantic_review, sanitize_untrusted_text,
 };
 pub use session::{ConversationSession, ConversationTurn, SharedSession};
 pub use state::{

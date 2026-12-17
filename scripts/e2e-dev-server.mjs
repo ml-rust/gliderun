@@ -305,6 +305,28 @@ try {
     const models = await callTool("gliderun.provider_models", { provider_id: "codex" });
     assert(Array.isArray(models) && models.length > 0, "expected non-empty codex model list");
   });
+
+  // 8. SOTA Semantic Safety Judge
+  await runScenario("8. SOTA Semantic Safety Judge", async () => {
+    const runPromise = callTool("gliderun.run", {
+      prompt: "click Continue",
+      mode: "confirm",
+      provider: "dev-scripted",
+      max_turns: 1,
+      scripted: {
+        semantic_judge_mode: "confirm_strict",
+        turns: [[{ kind: "click", x: 100, y: 100, button: "left" }]],
+      },
+    });
+    const status = await pollStatus((s) => s.state === "awaiting_confirm");
+    assert(status?.state === "awaiting_confirm", `expected awaiting_confirm, got ${JSON.stringify(status)}`);
+    await callTool("gliderun.confirm", { id: status.pending_confirm.id, decision: "deny" });
+    const outcome = await runPromise;
+    assert(
+      Array.isArray(outcome?.steps) && outcome.steps.some((s) => s.executed === false),
+      `expected denied step in outcome, got ${JSON.stringify(outcome)}`
+    );
+  });
 } finally {
   if (proc) {
     try {

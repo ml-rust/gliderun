@@ -109,6 +109,8 @@ pub struct PlanContext {
     pub observation: Observation,
     #[serde(default)]
     pub conversation_history: Vec<crate::session::ConversationTurn>,
+    #[serde(default)]
+    pub thinking_override: Option<ThinkingLevel>,
 }
 
 impl PlanContext {
@@ -121,6 +123,7 @@ impl PlanContext {
                 ..Observation::default()
             },
             conversation_history: Vec::new(),
+            thinking_override: None,
         }
     }
 
@@ -635,7 +638,10 @@ impl Planner for OpenAiCompatiblePlanner {
     ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
         let url = self.endpoint_url.clone();
         let api_key_env = self.api_key_env.clone();
-        let thinking = self.thinking.unwrap_or_else(ThinkingLevel::from_env);
+        let thinking = ctx
+            .thinking_override
+            .or(self.thinking)
+            .unwrap_or_else(ThinkingLevel::from_env);
         let mut body = build_openai_payload(model, ctx);
         if let Some(effort) = thinking.as_openai_effort()
             && let Some(obj) = body.as_object_mut()
@@ -673,7 +679,10 @@ impl Planner for OpenAiCompatiblePlanner {
     ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
         let url = self.endpoint_url.clone();
         let api_key_env = self.api_key_env.clone();
-        let thinking = self.thinking.unwrap_or_else(ThinkingLevel::from_env);
+        let thinking = ctx
+            .thinking_override
+            .or(self.thinking)
+            .unwrap_or_else(ThinkingLevel::from_env);
         let mut body = build_openai_payload(model, ctx);
         if let Some(obj) = body.as_object_mut() {
             obj.insert("stream".to_string(), serde_json::json!(true));
@@ -878,7 +887,10 @@ impl Planner for GeminiPlanner {
         );
         let api_key_env = self.api_key_env.clone();
         let screen_dims = (ctx.observation.screen_width, ctx.observation.screen_height);
-        let thinking = self.thinking.unwrap_or_else(ThinkingLevel::from_env);
+        let thinking = ctx
+            .thinking_override
+            .or(self.thinking)
+            .unwrap_or_else(ThinkingLevel::from_env);
         let body = build_gemini_payload_with_thinking(ctx, thinking);
 
         Box::pin(async move {
@@ -947,7 +959,10 @@ impl Planner for GeminiPlanner {
         );
         let api_key_env = self.api_key_env.clone();
         let screen_dims = (ctx.observation.screen_width, ctx.observation.screen_height);
-        let thinking = self.thinking.unwrap_or_else(ThinkingLevel::from_env);
+        let thinking = ctx
+            .thinking_override
+            .or(self.thinking)
+            .unwrap_or_else(ThinkingLevel::from_env);
         let body = build_gemini_payload_with_thinking(ctx, thinking);
 
         Box::pin(async move {
@@ -2148,6 +2163,7 @@ mod tests {
                 ..Observation::default()
             },
             conversation_history: Vec::new(),
+            thinking_override: None,
         };
 
         let openai = build_openai_payload("gpt-5-mini", &ctx);
@@ -2375,6 +2391,7 @@ mod tests {
                 actions: vec!["open_target Notes".into()],
                 active_app: Some("Notes".into()),
             }],
+            thinking_override: None,
         };
 
         let prompt = build_planner_user_prompt(&ctx);

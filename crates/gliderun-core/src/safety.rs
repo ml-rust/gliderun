@@ -78,6 +78,35 @@ pub struct SafetyDecision {
     pub reason: String,
 }
 
+/// Verdict returned by an optional [`SemanticSafetyJudge`] for ambiguous actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SemanticJudgeVerdict {
+    Safe,
+    ConfirmStrict { reason: String },
+}
+
+/// Optional semantic safety judge for deterministically `Safe` actions with ambiguous context.
+pub trait SemanticSafetyJudge: Send + Sync {
+    fn judge<'a>(
+        &'a self,
+        action: &'a Action,
+        ctx: &'a SafetyContext<'a>,
+    ) -> axp_cu::BoxFuture<'a, SemanticJudgeVerdict>;
+}
+
+/// Returns `true` when a deterministically `Safe` action has ambiguous on-screen
+/// context worth checking with an attached [`SemanticSafetyJudge`].
+pub fn needs_semantic_review(action: &Action, ctx: &SafetyContext<'_>) -> bool {
+    ctx.modal_detected
+        || matches!(
+            action,
+            Action::Click { .. }
+                | Action::A11yInvoke { .. }
+                | Action::OpenTarget { .. }
+                | Action::TypeText { .. }
+        )
+}
+
 impl SafetyDecision {
     fn safe(reason: impl Into<String>) -> Self {
         Self {

@@ -28,7 +28,8 @@ use crate::perception::{CoordTransform, compute_structural_hash, resolve_target_
 use crate::provider::{Observation, PlanContext, PlannerRegistry, ProviderSpec};
 use crate::router::{RouteTier, classify_intent};
 use crate::safety::{
-    RiskLevel, SafetyContext, SafetyDecision, evaluate_action, evaluate_action_with_context,
+    RiskLevel, SafetyContext, SafetyDecision, SemanticJudgeVerdict, SemanticSafetyJudge,
+    evaluate_action, evaluate_action_with_context, needs_semantic_review,
 };
 use crate::state::{
     JournalEntry, RecoveryLevel, RunPhase, RunState, StepOutcomeKind, format_action_dsl,
@@ -129,6 +130,12 @@ pub struct RunConfig {
     pub record_trajectories: bool,
     /// Optional monitor identifier for multi-monitor capture (`capture_monitor` / `capture_monitor_raw`).
     pub monitor_id: Option<String>,
+    /// Optional fallback provider to escalate to when recovery reaches `L2Pivot` or higher.
+    #[serde(default)]
+    pub fallback_provider: Option<ProviderSpec>,
+    /// Optional thinking-level override applied when recovery reaches `L2Pivot` or higher.
+    #[serde(default)]
+    pub l2_thinking_override: Option<crate::provider::ThinkingLevel>,
 }
 
 impl Default for RunConfig {
@@ -148,6 +155,8 @@ impl Default for RunConfig {
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes")),
             monitor_id: None,
+            fallback_provider: None,
+            l2_thinking_override: None,
         }
     }
 }
@@ -289,6 +298,7 @@ pub struct GlideRunner {
     preferred_target_window: Option<String>,
     trace_bus: Option<TraceBus>,
     initial_run_state: Option<RunState>,
+    semantic_judge: Option<Arc<dyn SemanticSafetyJudge>>,
 }
 
 impl GlideRunner {
@@ -335,6 +345,7 @@ impl GlideRunner {
             trajectory_logger,
             confirm_handler: None,
             ask_user_handler: None,
+            semantic_judge: None,
             session: None,
             preferred_target_window: None,
             trace_bus: None,
@@ -390,6 +401,12 @@ impl GlideRunner {
     #[must_use]
     pub fn with_trace_bus(mut self, bus: TraceBus) -> Self {
         self.trace_bus = Some(bus);
+        self
+    }
+
+    /// Attaches an optional semantic safety judge for ambiguous deterministically-`Safe` actions.
+    pub fn with_semantic_judge(mut self, judge: Arc<dyn SemanticSafetyJudge>) -> Self {
+        self.semantic_judge = Some(judge);
         self
     }
 
@@ -942,17 +959,32 @@ impl GlideRunner {
                     .map(|g| g.recent_turns(8))
                     .unwrap_or_default();
                 let modal_detected = observation.modal_detected;
+                let thinking_override = if run_state.recovery_level >= RecoveryLevel::L2Pivot {
+                    self.config.l2_thinking_override
+                } else {
+                    None
+                };
+                let (turn_planner, turn_model) = if run_state.recovery_level
+                    >= RecoveryLevel::L2Pivot
+                    && let Some(fallback_spec) = self.config.fallback_provider.as_ref()
+                    && let Ok((fb_planner, fb_model)) = self.planners.resolve(fallback_spec)
+                {
+                    (fb_planner, fb_model)
+                } else {
+                    (planner.clone(), model.clone())
+                };
                 let ctx = PlanContext {
                     prompt: trimmed.to_string(),
                     observation,
                     conversation_history,
+                    thinking_override,
                 };
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
                 let started = std::time::Instant::now();
                 let plan_fut = async {
                     let tx = tx;
-                    let res = planner
-                        .plan_stream(&model, &ctx, &mut |act| {
+                    let res = turn_planner
+                        .plan_stream(&turn_model, &ctx, &mut |act| {
                             let _ = tx.send(act);
                         })
                         .await;
@@ -1617,7 +1649,33 @@ impl GlideRunner {
             recent_copy_window: safety_input.recent_copy_window.as_deref(),
             user_clarifications: safety_input.user_clarifications,
         };
-        let safety = evaluate_action_with_context(&action, &safety_ctx);
+        let mut safety = evaluate_action_with_context(&action, &safety_ctx);
+        if safety.risk == RiskLevel::Safe
+            && let Some(judge) = self.semantic_judge.as_ref()
+            && needs_semantic_review(&action, &safety_ctx)
+        {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(1200),
+                judge.judge(&action, &safety_ctx),
+            )
+            .await
+            {
+                Ok(SemanticJudgeVerdict::ConfirmStrict { reason }) => {
+                    safety = SafetyDecision {
+                        risk: RiskLevel::ConfirmStrict,
+                        reason,
+                    };
+                }
+                Ok(SemanticJudgeVerdict::Safe) => {}
+                Err(_) if safety_ctx.modal_detected => {
+                    safety = SafetyDecision {
+                        risk: RiskLevel::ConfirmStrict,
+                        reason: "semantic safety judge timed out on modal".into(),
+                    };
+                }
+                Err(_) => {}
+            }
+        }
         let human_dsl = format_action_human(&action, target.as_ref());
         self.emit_trace(TraceEvent::GuardianChecked {
             turn,
@@ -2341,6 +2399,7 @@ mod tests {
                 ..Observation::default()
             },
             conversation_history: Vec::new(),
+            thinking_override: None,
         };
         let rendered = ctx.render_user_text();
         assert!(rendered.contains("Foreground modal detected"));
@@ -3530,5 +3589,245 @@ mod tests {
             },
         );
         assert!(matches!(outcome, SupervisorOutcome::FlushBatch { .. }));
+    }
+
+    #[tokio::test]
+    async fn l2_pivot_escalates_thinking_override_to_high() {
+        use std::sync::Mutex;
+
+        struct RecordingPlanner {
+            recorded: Arc<Mutex<Vec<Option<crate::provider::ThinkingLevel>>>>,
+        }
+
+        impl Planner for RecordingPlanner {
+            fn id(&self) -> &'static str {
+                "recording"
+            }
+
+            fn default_model(&self) -> &str {
+                "test-model"
+            }
+
+            fn status(&self) -> ProviderStatus {
+                ProviderStatus {
+                    id: "recording".into(),
+                    aliases: vec![],
+                    default_model: "test-model".into(),
+                    available: true,
+                    source: "test".into(),
+                    kind: "local".into(),
+                }
+            }
+
+            fn plan<'a>(
+                &'a self,
+                _model: &'a str,
+                ctx: &'a PlanContext,
+            ) -> axp_cu::BoxFuture<'a, GlideResult<Vec<Action>>> {
+                self.recorded.lock().unwrap().push(ctx.thinking_override);
+                Box::pin(async move {
+                    Ok(vec![Action::Done {
+                        summary: "done".into(),
+                    }])
+                })
+            }
+
+            fn plan_stream<'a>(
+                &'a self,
+                _model: &'a str,
+                ctx: &'a PlanContext,
+                on_action: &'a mut (dyn FnMut(Action) + Send),
+            ) -> axp_cu::BoxFuture<'a, GlideResult<Vec<Action>>> {
+                self.recorded.lock().unwrap().push(ctx.thinking_override);
+                let act = Action::Done {
+                    summary: "done".into(),
+                };
+                on_action(act.clone());
+                Box::pin(async move { Ok(vec![act]) })
+            }
+        }
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mut planners = PlannerRegistry::with_defaults();
+        planners.register(Arc::new(RecordingPlanner {
+            recorded: recorded.clone(),
+        }));
+
+        let mut initial_state = RunState::new("escalate");
+        initial_state.recovery_level = RecoveryLevel::L2Pivot;
+
+        let runner = GlideRunner::from_shared_backend(
+            Arc::new(DesktopBackend::Demo),
+            Arc::new(planners),
+            Arc::new(VoiceRegistry::with_defaults()),
+            ProviderSpec {
+                provider: "recording".to_string(),
+                model: Some("test-model".to_string()),
+            },
+            ExecutionMode::DryRun,
+        )
+        .with_config(RunConfig {
+            observe_screen: false,
+            observe_a11y: false,
+            max_turns: 1,
+            l2_thinking_override: Some(crate::provider::ThinkingLevel::High),
+            ..RunConfig::default()
+        })
+        .with_initial_run_state(initial_state.clone());
+
+        let _ = runner.run("continue task").await.unwrap();
+        {
+            let seen = recorded.lock().unwrap();
+            assert_eq!(
+                seen.as_slice(),
+                &[Some(crate::provider::ThinkingLevel::High)]
+            );
+        }
+
+        // Default RunConfig (l2_thinking_override: None) must not escalate thinking_override.
+        let recorded_default = Arc::new(Mutex::new(Vec::new()));
+        let mut planners_default = PlannerRegistry::with_defaults();
+        planners_default.register(Arc::new(RecordingPlanner {
+            recorded: recorded_default.clone(),
+        }));
+        let runner_default = GlideRunner::from_shared_backend(
+            Arc::new(DesktopBackend::Demo),
+            Arc::new(planners_default),
+            Arc::new(VoiceRegistry::with_defaults()),
+            ProviderSpec {
+                provider: "recording".to_string(),
+                model: Some("test-model".to_string()),
+            },
+            ExecutionMode::DryRun,
+        )
+        .with_config(RunConfig {
+            observe_screen: false,
+            observe_a11y: false,
+            max_turns: 1,
+            ..RunConfig::default()
+        })
+        .with_initial_run_state(initial_state);
+
+        let _ = runner_default.run("continue task").await.unwrap();
+        let seen_default = recorded_default.lock().unwrap();
+        assert_eq!(seen_default.as_slice(), &[None]);
+    }
+
+    #[tokio::test]
+    async fn semantic_safety_judge_upgrades_safe_click_to_confirm_strict_in_live() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct OneClickPlanner;
+        impl Planner for OneClickPlanner {
+            fn id(&self) -> &'static str {
+                "one-click"
+            }
+
+            fn default_model(&self) -> &str {
+                "test-model"
+            }
+
+            fn status(&self) -> ProviderStatus {
+                ProviderStatus {
+                    id: "one-click".into(),
+                    aliases: vec![],
+                    default_model: "test-model".into(),
+                    available: true,
+                    source: "test".into(),
+                    kind: "local".into(),
+                }
+            }
+
+            fn plan<'a>(
+                &'a self,
+                _model: &'a str,
+                _ctx: &'a PlanContext,
+            ) -> axp_cu::BoxFuture<'a, GlideResult<Vec<Action>>> {
+                Box::pin(async move {
+                    Ok(vec![Action::Click {
+                        x: 100,
+                        y: 100,
+                        button: "left".to_string(),
+                        double: false,
+                    }])
+                })
+            }
+
+            fn plan_stream<'a>(
+                &'a self,
+                _model: &'a str,
+                _ctx: &'a PlanContext,
+                on_action: &'a mut (dyn FnMut(Action) + Send),
+            ) -> axp_cu::BoxFuture<'a, GlideResult<Vec<Action>>> {
+                let act = Action::Click {
+                    x: 100,
+                    y: 100,
+                    button: "left".to_string(),
+                    double: false,
+                };
+                on_action(act.clone());
+                Box::pin(async move { Ok(vec![act]) })
+            }
+        }
+
+        struct ExfilJudge;
+        impl SemanticSafetyJudge for ExfilJudge {
+            fn judge<'a>(
+                &'a self,
+                _action: &'a Action,
+                _ctx: &'a SafetyContext<'a>,
+            ) -> axp_cu::BoxFuture<'a, SemanticJudgeVerdict> {
+                Box::pin(async move {
+                    SemanticJudgeVerdict::ConfirmStrict {
+                        reason: "subtle exfiltration context".into(),
+                    }
+                })
+            }
+        }
+
+        struct SpyConfirm {
+            prompted: Arc<AtomicBool>,
+        }
+        impl ConfirmHandler for SpyConfirm {
+            fn confirm<'a>(
+                &'a self,
+                req: &'a ConfirmRequest,
+            ) -> BoxFuture<'a, GlideResult<ConfirmDecision>> {
+                Box::pin(async move {
+                    self.prompted.store(true, Ordering::SeqCst);
+                    assert_eq!(req.safety.risk, RiskLevel::ConfirmStrict);
+                    Ok(ConfirmDecision::Deny)
+                })
+            }
+        }
+
+        let mut planners = PlannerRegistry::with_defaults();
+        planners.register(Arc::new(OneClickPlanner));
+        let prompted = Arc::new(AtomicBool::new(false));
+
+        let runner = GlideRunner::from_shared_backend(
+            Arc::new(DesktopBackend::Demo),
+            Arc::new(planners),
+            Arc::new(VoiceRegistry::with_defaults()),
+            ProviderSpec {
+                provider: "one-click".to_string(),
+                model: Some("test-model".to_string()),
+            },
+            ExecutionMode::Live,
+        )
+        .with_config(RunConfig {
+            observe_screen: false,
+            observe_a11y: false,
+            max_turns: 1,
+            ..RunConfig::default()
+        })
+        .with_semantic_judge(Arc::new(ExfilJudge))
+        .with_confirm_handler(Arc::new(SpyConfirm {
+            prompted: prompted.clone(),
+        }));
+
+        let outcome = runner.run("click Continue").await.unwrap();
+        assert!(prompted.load(Ordering::SeqCst));
+        assert!(outcome.steps.iter().any(|s| !s.executed));
     }
 }
