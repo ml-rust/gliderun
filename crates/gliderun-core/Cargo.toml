@@ -14,10 +14,14 @@ plugin-voice = ["dep:axp-cu-plugin-voice"]
 plugin-voice-whisper = ["plugin-voice", "axp-cu-plugin-voice/whisper"]
 plugin-voice-vad = ["plugin-voice", "axp-cu-plugin-voice/vad"]
 plugin-voice-wgpu = ["plugin-voice-whisper", "axp-cu-plugin-voice/wgpu"]
+dev-server = ["dep:axp-core", "dep:axp-proto", "dep:axp-transport"]
 
 [dependencies]
 axp-cu = { workspace = true }
 axp-cu-plugin-voice = { workspace = true, optional = true }
+axp-core = { workspace = true, optional = true }
+axp-proto = { workspace = true, optional = true }
+axp-transport = { workspace = true, optional = true }
 base64 = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

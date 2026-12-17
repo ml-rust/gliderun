@@ -132,6 +132,18 @@ enum Commands {
         #[arg(long)]
         trace_file: Option<std::path::PathBuf>,
     },
+    /// Run a headless AXP / MCP dev server for Gliderun.
+    #[cfg(feature = "dev-server")]
+    DevServer {
+        #[arg(long, default_value = "127.0.0.1:0")]
+        bind: std::net::SocketAddr,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long, default_value_t = false)]
+        no_discovery: bool,
+        #[arg(long, default_value_t = false)]
+        allow_live: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -448,6 +460,25 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         },
         Commands::Update { check, version } => {
             update::run_update(check, version.as_deref()).await?;
+        }
+        #[cfg(feature = "dev-server")]
+        Commands::DevServer {
+            bind,
+            token,
+            no_discovery,
+            allow_live,
+        } => {
+            let config = gliderun_core::dev_server::DevServerConfig {
+                bind,
+                bootstrap_token: token,
+                publish_discovery: !no_discovery,
+                allow_live,
+                ..gliderun_core::dev_server::DevServerConfig::default()
+            };
+            gliderun_core::dev_server::serve_dev_server(config, async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await?;
         }
         Commands::Demo { prompt } => {
             let runner = GlideRunner::new(
