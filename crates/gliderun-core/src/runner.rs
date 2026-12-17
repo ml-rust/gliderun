@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use axp_cu::reactive::{
     ActionCandidate, ActionPolicy, CandidateAction, CandidateSource, ExecutionTier,
-    LabelMatchPolicy, OcrEngine, PolicyState, QppOcrConfig, QppOcrEngine, QppOcrTier, RepeatGuard,
-    RepeatGuardConfig, SceneConfig, SceneInput, TieredConfig, TieredController, TieredOutcome,
-    TrajectoryRecord, analyze_scene, candidates_from_a11y, extract_and_merge_ocr,
+    LabelMatchPolicy, OcrEngine, PolicyState, QppOcrConfig, QppOcrEngine, QppOcrTier, SceneConfig,
+    SceneInput, TieredConfig, TieredController, TieredOutcome, TrajectoryRecord, analyze_scene,
+    candidates_from_a11y, extract_and_merge_ocr,
 };
 use axp_cu::{
     A11yFilter, A11yReader, A11ySnapshot, CompactA11ySnapshot, CoordSpace, InputInjector,
@@ -29,6 +29,8 @@ use crate::router::{RouteTier, classify_intent};
 use crate::safety::{
     RiskLevel, SafetyContext, SafetyDecision, evaluate_action, evaluate_action_with_context,
 };
+use crate::state::{JournalEntry, RunPhase, RunState, StepOutcomeKind, format_action_dsl};
+use crate::supervisor::{RecoveryEngine, SupervisorOutcome, SupervisorStepInput};
 use crate::voice::{TranscribeRequest, VoiceRegistry};
 
 /// Controls how actions execute after passing the safety gate.
@@ -71,6 +73,32 @@ pub trait ConfirmHandler: Send + Sync {
         &'a self,
         req: &'a ConfirmRequest,
     ) -> axp_cu::BoxFuture<'a, GlideResult<ConfirmDecision>>;
+}
+
+/// Request payload passed to [`AskUserHandler::ask_user`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskUserRequest {
+    pub id: String,
+    pub question: String,
+    pub diagnosis: Option<String>,
+    pub turn: usize,
+}
+
+/// User response to an [`AskUserRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AskUserReply {
+    Reply { text: String },
+    ResumedAfterManualAction,
+    Cancel,
+}
+
+/// Interactive callback for `Action::AskUser` and L3 supervisor escalations.
+pub trait AskUserHandler: Send + Sync {
+    fn ask_user<'a>(
+        &'a self,
+        req: &'a AskUserRequest,
+    ) -> axp_cu::BoxFuture<'a, GlideResult<AskUserReply>>;
 }
 
 /// Runtime parameters controlling the multi-turn observation loop.
@@ -145,6 +173,7 @@ pub enum RunEvent {
         count: usize,
     },
     StepCompleted(StepReport),
+    AwaitingUser(AskUserRequest),
     Interrupted {
         reason: String,
     },
@@ -160,6 +189,7 @@ struct StepExec {
     changed: Option<bool>,
     changed_ratio: Option<f32>,
     post_frame: Option<RawFrame>,
+    target_editable: Option<bool>,
 }
 
 struct StepSafetyInput<'a> {
@@ -169,6 +199,7 @@ struct StepSafetyInput<'a> {
     active_window: Option<&'a WindowInfo>,
     modal_detected: bool,
     recent_copy_window: &'a mut Option<String>,
+    user_clarifications: &'a [(String, String)],
     monitor: Option<&'a UserTakeoverMonitor>,
     reused_pre_frame: Option<RawFrame>,
 }
@@ -204,6 +235,7 @@ pub struct GlideRunner {
     ocr: OcrSlot,
     trajectory_logger: Option<TrajectoryLogger>,
     confirm_handler: Option<Arc<dyn ConfirmHandler>>,
+    ask_user_handler: Option<Arc<dyn AskUserHandler>>,
     session: Option<crate::session::SharedSession>,
     preferred_target_window: Option<String>,
 }
@@ -251,6 +283,7 @@ impl GlideRunner {
             ocr: OcrSlot::Uninitialized,
             trajectory_logger,
             confirm_handler: None,
+            ask_user_handler: None,
             session: None,
             preferred_target_window: None,
         }
@@ -270,6 +303,12 @@ impl GlideRunner {
     /// Attaches an interactive [`ConfirmHandler`] for `ExecutionMode::Confirm`.
     pub fn with_confirm_handler(mut self, handler: Arc<dyn ConfirmHandler>) -> Self {
         self.confirm_handler = Some(handler);
+        self
+    }
+
+    /// Attaches an interactive [`AskUserHandler`] for `Action::AskUser` and L3 escalations.
+    pub fn with_ask_user_handler(mut self, handler: Arc<dyn AskUserHandler>) -> Self {
+        self.ask_user_handler = Some(handler);
         self
     }
 
@@ -420,6 +459,7 @@ impl GlideRunner {
                         active_window: None,
                         modal_detected: false,
                         recent_copy_window: &mut recent_copy_window,
+                        user_clarifications: &[],
                         monitor: None,
                         reused_pre_frame: None,
                     },
@@ -488,13 +528,11 @@ impl GlideRunner {
         } else {
             None
         };
-        let mut repeat_guard = RepeatGuard::new(RepeatGuardConfig {
-            oscillation_window: 8,
-            max_actions_per_window: Some((10, 2_000)),
-            ..RepeatGuardConfig::default()
-        });
         let mut repeat_obs_hash: u64 = 1;
         let mut recent_copy_window: Option<String> = None;
+        let mut run_state = RunState::new(trimmed);
+        let mut supervisor = RecoveryEngine::new();
+        let mut last_structural_hash: Option<u64> = None;
 
         for turn in 1..=max_turns {
             if self.cancel.load(Ordering::Relaxed) {
@@ -502,9 +540,15 @@ impl GlideRunner {
                 return Err(GlideError::Cancelled);
             }
 
+            run_state.begin_turn(turn);
+            run_state.phase = RunPhase::Planning;
             let (mut observation, a11y_count, frame_hash, raw_a11y, compact_a11y, raw_frame) =
                 self.observe(turn, &history, last_frame_hash).await;
             last_frame_hash = frame_hash;
+            let wm = run_state.render_prompt_window(last_structural_hash);
+            if !wm.is_empty() {
+                observation.working_memory = Some(wm);
+            }
             let has_screen = observation.screen_base64.is_some();
             let frame_dims = observation.screen_width.zip(observation.screen_height);
             on_event(&RunEvent::TurnStarted {
@@ -622,6 +666,7 @@ impl GlideRunner {
 
                 let mut turn_changed: Option<bool> = None;
                 let mut turn_changed_ratio: Option<f32> = None;
+                run_state.phase = RunPhase::Executing;
 
                 for action in actions {
                     if self.cancel.load(Ordering::Relaxed) {
@@ -660,6 +705,7 @@ impl GlideRunner {
                                 active_window: active_win.as_ref(),
                                 modal_detected: observation.modal_detected,
                                 recent_copy_window: &mut recent_copy_window,
+                                user_clarifications: &run_state.user_clarifications,
                                 monitor: monitor.as_ref(),
                                 reused_pre_frame: raw_frame.as_ref().cloned(),
                             },
@@ -738,15 +784,14 @@ impl GlideRunner {
                 let mut takeover_rx = monitor.as_ref().map(UserTakeoverMonitor::subscribe);
                 let inner_res: GlideResult<()> = {
                     let exec_fut = async {
+                        run_state.phase = RunPhase::Executing;
                         while let Some(action) = rx.recv().await {
                             if self.cancel.load(Ordering::Relaxed) {
                                 return Err(GlideError::Cancelled);
                             }
                             count += 1;
 
-                            if let Action::Done { summary: text }
-                            | Action::AskUser { question: text } = &action
-                            {
+                            if let Action::Done { summary: text } = &action {
                                 let step = StepReport {
                                     turn,
                                     description: action.describe(),
@@ -760,6 +805,58 @@ impl GlideRunner {
                                 steps.push(step);
                                 finished = true;
                                 break;
+                            }
+
+                            if let Action::AskUser { question } = &action {
+                                let step = StepReport {
+                                    turn,
+                                    description: action.describe(),
+                                    safety: evaluate_action(&action, trimmed),
+                                    executed: self.mode != ExecutionMode::DryRun,
+                                    output: question.clone(),
+                                    action: action.clone(),
+                                };
+                                on_event(&RunEvent::StepCompleted(step.clone()));
+                                steps.push(step);
+                                if let Some(handler) = &self.ask_user_handler {
+                                    let req = AskUserRequest {
+                                        id: format!("ask-{turn}-{count}"),
+                                        question: question.clone(),
+                                        diagnosis: None,
+                                        turn,
+                                    };
+                                    on_event(&RunEvent::AwaitingUser(req.clone()));
+                                    if let Some(m) = monitor.as_ref() {
+                                        m.set_suspended(true);
+                                    }
+                                    let reply = handler.ask_user(&req).await;
+                                    if let Some(m) = monitor.as_ref() {
+                                        m.set_suspended(false);
+                                        m.clear_expected_cursor();
+                                    }
+                                    match reply? {
+                                        AskUserReply::Reply { text } => {
+                                            run_state.on_user_clarification(question.clone(), text);
+                                            break;
+                                        }
+                                        AskUserReply::ResumedAfterManualAction => {
+                                            run_state.on_user_clarification(
+                                                question.clone(),
+                                                "User adjusted the screen manually",
+                                            );
+                                            break;
+                                        }
+                                        AskUserReply::Cancel => {
+                                            done_summary = Some("Cancelled by user".into());
+                                            finished = true;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    done_summary = Some(question.clone());
+                                    finished = true;
+                                    break;
+                                }
                             }
 
                             let exec = self
@@ -776,6 +873,7 @@ impl GlideRunner {
                                         active_window: active_win.as_ref(),
                                         modal_detected,
                                         recent_copy_window: &mut recent_copy_window,
+                                        user_clarifications: &run_state.user_clarifications,
                                         monitor: monitor.as_ref(),
                                         reused_pre_frame: last_post_frame.take(),
                                     },
@@ -797,26 +895,123 @@ impl GlideRunner {
                             }
                             on_event(&RunEvent::StepCompleted(step.clone()));
                             let step_action = step.action.clone();
+                            let step_risk = step.safety.risk;
+                            let step_executed = step.executed;
                             steps.push(step);
 
                             if exec.changed == Some(true) {
                                 repeat_obs_hash = repeat_obs_hash.wrapping_add(1);
                             }
-                            if let Some(cand) = action_to_candidate(&step_action) {
-                                let (fw, fh) = frame_dims.unwrap_or((1280, 720));
-                                let obs_hash = compute_structural_hash(
-                                    last_post_frame.as_ref(),
-                                    active_win.as_ref(),
-                                    a11y_count,
-                                )
-                                .unwrap_or(repeat_obs_hash);
-                                let verdict =
-                                    repeat_guard.check_and_record(&cand, fw, fh, obs_hash);
-                                if verdict.is_blocked() {
-                                    let reason = verdict.reason().unwrap_or("repeat loop detected");
-                                    done_summary = Some(format!(
-                                        "Stopped due to repeat loop: {reason}. Try a different target or approach."
-                                    ));
+                            let (fw, fh) = frame_dims.unwrap_or((1280, 720));
+                            let post_struct_hash = compute_structural_hash(
+                                last_post_frame.as_ref(),
+                                active_win.as_ref(),
+                                a11y_count,
+                            );
+                            let obs_hash = post_struct_hash.unwrap_or(repeat_obs_hash);
+                            let post_win = self.backend.active_window().await.ok().flatten();
+                            let window_changed = match (&active_win, &post_win) {
+                                (Some(a), Some(b)) => {
+                                    a.title != b.title || a.app_name != b.app_name
+                                }
+                                _ => false,
+                            };
+
+                            run_state.record_step(JournalEntry {
+                                step: steps.len(),
+                                turn,
+                                action_dsl: format_action_dsl(&step_action),
+                                target_summary: None,
+                                risk: step_risk,
+                                structural_hash_before: last_structural_hash,
+                                structural_hash_after: post_struct_hash,
+                                patch_changed: exec.changed,
+                                patch_delta: exec.changed_ratio,
+                                window_before: active_win.as_ref().map(|w| w.title.clone()),
+                                window_after: post_win.as_ref().map(|w| w.title.clone()),
+                                latency_ms: 0,
+                                outcome: if !step_executed {
+                                    StepOutcomeKind::Denied
+                                } else if exec.changed == Some(false) {
+                                    StepOutcomeKind::NoOp
+                                } else {
+                                    StepOutcomeKind::Succeeded
+                                },
+                            });
+                            last_structural_hash = post_struct_hash;
+
+                            let cand = action_to_candidate(&step_action);
+                            let remaining_in_batch = !rx.is_empty();
+                            match supervisor.evaluate_step(
+                                &mut run_state,
+                                &SupervisorStepInput {
+                                    action: &step_action,
+                                    action_candidate: cand.as_ref(),
+                                    frame_dims: (fw, fh),
+                                    obs_hash,
+                                    structural_hash: post_struct_hash,
+                                    patch_changed: exec.changed,
+                                    window_changed,
+                                    target_editable: exec.target_editable,
+                                    remaining_in_batch,
+                                },
+                            ) {
+                                SupervisorOutcome::Continue => {}
+                                SupervisorOutcome::FlushBatch { .. }
+                                | SupervisorOutcome::Replan(_) => {
+                                    run_state.phase = RunPhase::Recovering;
+                                    break;
+                                }
+                                SupervisorOutcome::AskUser {
+                                    question,
+                                    diagnosis,
+                                } => {
+                                    if let Some(handler) = &self.ask_user_handler {
+                                        run_state.phase = RunPhase::AwaitingUser;
+                                        let req = AskUserRequest {
+                                            id: format!("ask-{turn}-{count}"),
+                                            question: question.clone(),
+                                            diagnosis: Some(diagnosis),
+                                            turn,
+                                        };
+                                        on_event(&RunEvent::AwaitingUser(req.clone()));
+                                        if let Some(m) = monitor.as_ref() {
+                                            m.set_suspended(true);
+                                        }
+                                        let reply = handler.ask_user(&req).await;
+                                        if let Some(m) = monitor.as_ref() {
+                                            m.set_suspended(false);
+                                            m.clear_expected_cursor();
+                                        }
+                                        match reply? {
+                                            AskUserReply::Reply { text } => {
+                                                run_state.on_user_clarification(question, text);
+                                                break;
+                                            }
+                                            AskUserReply::ResumedAfterManualAction => {
+                                                run_state.on_user_clarification(
+                                                    question,
+                                                    "User adjusted the screen manually",
+                                                );
+                                                break;
+                                            }
+                                            AskUserReply::Cancel => {
+                                                run_state.phase = RunPhase::Aborted;
+                                                done_summary = Some("Cancelled by user".into());
+                                                finished = true;
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        run_state.phase = RunPhase::AwaitingUser;
+                                        done_summary = Some(question);
+                                        finished = true;
+                                        break;
+                                    }
+                                }
+                                SupervisorOutcome::Abort { reason } => {
+                                    run_state.phase = RunPhase::Aborted;
+                                    done_summary = Some(format!("Stopped: {reason}"));
                                     finished = true;
                                     break;
                                 }
@@ -899,6 +1094,9 @@ impl GlideRunner {
             }
         }
 
+        if !matches!(run_state.phase, RunPhase::Aborted | RunPhase::AwaitingUser) {
+            run_state.phase = RunPhase::Done;
+        }
         let step_descriptions: Vec<String> = steps
             .iter()
             .map(|s| crate::session::describe_action_redacted(&s.action))
@@ -1101,6 +1299,7 @@ impl GlideRunner {
                 modal_detected: false,
                 history: history.to_vec(),
                 screen_unchanged,
+                working_memory: None,
             },
             a11y_count,
             frame_hash,
@@ -1120,6 +1319,7 @@ impl GlideRunner {
         safety_input: StepSafetyInput<'_>,
     ) -> GlideResult<StepExec> {
         let target = resolve_target_info(&action, safety_input.raw_a11y, safety_input.compact_a11y);
+        let target_editable = target.as_ref().and_then(|t| t.editable);
         let safety_ctx = SafetyContext {
             prompt_context: safety_input.prompt_context,
             target: target.as_ref(),
@@ -1129,7 +1329,7 @@ impl GlideRunner {
                 .and_then(|w| w.app_name.as_deref()),
             modal_detected: safety_input.modal_detected,
             recent_copy_window: safety_input.recent_copy_window.as_deref(),
-            user_clarifications: &[],
+            user_clarifications: safety_input.user_clarifications,
         };
         let safety = evaluate_action_with_context(&action, &safety_ctx);
         let description = action.describe();
@@ -1154,6 +1354,7 @@ impl GlideRunner {
                 changed: None,
                 changed_ratio: None,
                 post_frame: None,
+                target_editable: None,
             });
         }
 
@@ -1213,6 +1414,7 @@ impl GlideRunner {
                         changed: None,
                         changed_ratio: None,
                         post_frame: None,
+                        target_editable: None,
                     });
                 }
             }
@@ -1471,6 +1673,7 @@ impl GlideRunner {
             changed,
             changed_ratio,
             post_frame,
+            target_editable,
         })
     }
 
@@ -1715,7 +1918,7 @@ fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-fn action_to_candidate(action: &Action) -> Option<ActionCandidate> {
+pub(crate) fn action_to_candidate(action: &Action) -> Option<ActionCandidate> {
     let candidate_action = match action {
         Action::Click { x, y, .. } => CandidateAction::Click {
             x: *x as f32,
@@ -1850,6 +2053,7 @@ mod tests {
     use crate::provider::{Planner, ProviderStatus};
     use crate::voice::{TranscribeResult, VoiceProvider, VoiceStatus};
     use axp_cu::BoxFuture;
+    use axp_cu::reactive::{RepeatGuard, RepeatGuardConfig};
 
     struct StaticVoice;
 
@@ -2598,6 +2802,7 @@ mod tests {
                     active_window: None,
                     modal_detected: false,
                     recent_copy_window: &mut recent_copy_window,
+                    user_clarifications: &[],
                     monitor: None,
                     reused_pre_frame: None,
                 },
@@ -2677,48 +2882,25 @@ mod tests {
             ],
             Some(same),
         );
-        let runner = runner_with_scripted(
-            backend,
-            vec![vec![
-                Action::Click {
-                    x: 100,
-                    y: 100,
-                    button: "left".into(),
-                    double: false,
-                },
-                Action::Click {
-                    x: 100,
-                    y: 100,
-                    button: "left".into(),
-                    double: false,
-                },
-                Action::Click {
-                    x: 100,
-                    y: 100,
-                    button: "left".into(),
-                    double: false,
-                },
-                Action::Click {
-                    x: 100,
-                    y: 100,
-                    button: "left".into(),
-                    double: false,
-                },
-                Action::Click {
-                    x: 100,
-                    y: 100,
-                    button: "left".into(),
-                    double: false,
-                },
-            ]],
-        );
+        let click = Action::Click {
+            x: 100,
+            y: 100,
+            button: "left".into(),
+            double: false,
+        };
+        let mut runner = runner_with_scripted(backend, vec![vec![click; 5]; 4]);
+        runner.config.max_turns = 6;
         let outcome = runner.run("stuck click").await.expect("run completes");
         let summary = outcome.done_summary.as_deref().unwrap_or("");
         assert!(
-            summary.contains("Stopped due to repeat loop"),
-            "expected repeat loop summary, got: {summary}"
+            !summary.is_empty(),
+            "expected non-empty done_summary from L3 AskUser or L4 Abort, got empty"
         );
-        assert_eq!(outcome.steps.len(), 4);
+        assert!(
+            outcome.steps.len() < 12,
+            "expected early stop before 12 steps, got {}",
+            outcome.steps.len()
+        );
 
         let mut guard = RepeatGuard::new(RepeatGuardConfig::default());
         let scroll = action_to_candidate(&Action::Scroll {
@@ -2816,6 +2998,7 @@ mod tests {
                         active_window: None,
                         modal_detected: false,
                         recent_copy_window: &mut recent_copy_window,
+                        user_clarifications: &[],
                         monitor: None,
                         reused_pre_frame: None,
                     },
@@ -2883,6 +3066,7 @@ mod tests {
                     active_window: None,
                     modal_detected: false,
                     recent_copy_window: &mut recent_copy_window,
+                    user_clarifications: &[],
                     monitor: None,
                     reused_pre_frame: None,
                 },
@@ -2891,5 +3075,79 @@ mod tests {
             .expect_err("click on Share my contacts must require ConfirmStrict");
 
         assert!(matches!(err, GlideError::ConfirmationRequired(_)));
+    }
+
+    struct FixedAskUserHandler(AskUserReply);
+
+    impl AskUserHandler for FixedAskUserHandler {
+        fn ask_user<'a>(
+            &'a self,
+            _req: &'a AskUserRequest,
+        ) -> axp_cu::BoxFuture<'a, GlideResult<AskUserReply>> {
+            let reply = self.0.clone();
+            Box::pin(async move { Ok(reply) })
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_user_handler_preserves_state_and_resumes_run() {
+        let mut planners = crate::provider::PlannerRegistry::new();
+        planners.register(Arc::new(ScriptedPlanner::new(vec![
+            vec![Action::AskUser {
+                question: "Which color?".into(),
+            }],
+            vec![Action::Done {
+                summary: "painted pink".into(),
+            }],
+        ])));
+        let spec = ProviderSpec::parse("scripted:test").expect("valid scripted spec");
+        let runner = GlideRunner::with_registries(
+            DesktopBackend::Demo,
+            spec,
+            ExecutionMode::Live,
+            Arc::new(planners),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+        )
+        .with_ask_user_handler(Arc::new(FixedAskUserHandler(AskUserReply::Reply {
+            text: "use pink".into(),
+        })));
+
+        let mut saw_awaiting = false;
+        let outcome = runner
+            .run_with_events("paint button", |ev| {
+                if matches!(ev, RunEvent::AwaitingUser(_)) {
+                    saw_awaiting = true;
+                }
+            })
+            .await
+            .expect("run");
+
+        assert!(saw_awaiting, "expected RunEvent::AwaitingUser");
+        assert_eq!(outcome.turns, 2);
+        assert_eq!(outcome.done_summary.as_deref(), Some("painted pink"));
+    }
+
+    #[tokio::test]
+    async fn mid_batch_window_change_flushes_stale_actions() {
+        let mut engine = RecoveryEngine::new();
+        let mut state = RunState::new("switch and click");
+        let first = Action::Hotkey {
+            keys: vec!["alt".into(), "tab".into()],
+        };
+        let outcome = engine.evaluate_step(
+            &mut state,
+            &SupervisorStepInput {
+                action: &first,
+                action_candidate: None,
+                frame_dims: (1280, 720),
+                obs_hash: 1,
+                structural_hash: Some(0x10),
+                patch_changed: Some(true),
+                window_changed: true,
+                target_editable: None,
+                remaining_in_batch: true,
+            },
+        );
+        assert!(matches!(outcome, SupervisorOutcome::FlushBatch { .. }));
     }
 }

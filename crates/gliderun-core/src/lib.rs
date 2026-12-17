@@ -25,6 +25,8 @@ pub mod router;
 pub mod runner;
 pub mod safety;
 pub mod session;
+pub mod state;
+pub mod supervisor;
 pub mod vad_gate;
 pub mod voice;
 pub mod whisper_install;
@@ -65,14 +67,20 @@ pub use router::{
     filter_addressed_utterance,
 };
 pub use runner::{
-    ConfirmDecision, ConfirmHandler, ConfirmRequest, ExecutionMode, GlideRunner, RunConfig,
-    RunEvent, RunOutcome, StepReport, is_gliderun_window, load_default_ocr_engine,
+    AskUserHandler, AskUserReply, AskUserRequest, ConfirmDecision, ConfirmHandler, ConfirmRequest,
+    ExecutionMode, GlideRunner, RunConfig, RunEvent, RunOutcome, StepReport, is_gliderun_window,
+    load_default_ocr_engine,
 };
 pub use safety::{
     RiskLevel, SafetyContext, SafetyDecision, TargetInfo, TargetSource, evaluate_action,
     evaluate_action_with_context, fence_untrusted_text, sanitize_untrusted_text,
 };
 pub use session::{ConversationSession, ConversationTurn, SharedSession};
+pub use state::{
+    CoachDirective, DeadEnd, JournalEntry, RecoveryLevel, RunPhase, RunState, StepOutcomeKind,
+    format_action_dsl,
+};
+pub use supervisor::{RecoveryEngine, SupervisorOutcome};
 pub use vad_gate::{
     VoicePreGate, default_vad_model_dir, default_vad_model_path, has_vad_model, install_vad_model,
 };

@@ -98,6 +98,8 @@ pub struct Observation {
     pub modal_detected: bool,
     pub history: Vec<String>,
     pub screen_unchanged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_memory: Option<String>,
 }
 
 /// Complete planning input for a single turn.
@@ -157,7 +159,16 @@ pub fn build_planner_user_prompt(ctx: &PlanContext) -> String {
     if let (Some(w), Some(h)) = (ctx.observation.screen_width, ctx.observation.screen_height) {
         out.push_str(&format!("\nScreen: {w}x{h} pixels"));
     }
-    if !ctx.observation.history.is_empty() {
+    if let Some(mem) = ctx
+        .observation
+        .working_memory
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+    {
+        out.push_str("\n\nWorking memory:\n");
+        out.push_str(mem.trim_end());
+        out.push('\n');
+    } else if !ctx.observation.history.is_empty() {
         out.push_str("\n\nPrevious steps:\n");
         for (idx, item) in ctx.observation.history.iter().enumerate() {
             out.push_str(&format!("{}. {item}\n", idx + 1));
