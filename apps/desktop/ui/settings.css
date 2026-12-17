@@ -238,8 +238,8 @@ dialog.modal form {
 .modal-footer {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px 20px;
+  gap: 8px;
+  padding: 10px 16px;
   border-top: 1px solid var(--line);
   background: var(--base);
 }
@@ -255,10 +255,10 @@ dialog.modal form {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 6px;
+  flex-wrap: nowrap;
 }
-.modal-actions button { font-size: 13px; }
+.modal-actions button { font-size: 12px; padding: 6px 10px; white-space: nowrap; }
 #m-delete-btn { margin-right: auto; }
 .hidden { display: none !important; }
 .nav-badge {

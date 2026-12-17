@@ -178,6 +178,10 @@ function stopSpeaking() {
     clearTimeout(voiceCooldownTimer);
     voiceCooldownTimer = null;
   }
+  if (liveAudioWatchdog) {
+    clearTimeout(liveAudioWatchdog);
+    liveAudioWatchdog = null;
+  }
   voiceOutputState = "silent";
   window.speechSynthesis?.cancel();
   if (activeReplyAudio) {
@@ -197,7 +201,7 @@ function stopSpeaking() {
   }
 }
 
-function playLiveAudio(ev) {
+async function playLiveAudio(ev) {
   const enabled =
     localStorage.getItem("gliderun.speak") === "1" ||
     localStorage.getItem("gliderun.speak_replies") === "1";
@@ -227,8 +231,9 @@ function playLiveAudio(ev) {
     }
     const ctx = livePlaybackCtx;
     if (ctx.state === "suspended") {
-      ctx.resume().catch(() => {});
+      await ctx.resume().catch(() => {});
     }
+    if (livePlaybackCtx !== ctx || ctx.state === "closed") return;
     const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
     const audioBuf = ctx.createBuffer(1, sampleCount, sampleRate);
     const chan = audioBuf.getChannelData(0);
@@ -241,8 +246,23 @@ function playLiveAudio(ev) {
     const startAt = Math.max(ctx.currentTime, liveNextPlayTime);
     liveNextPlayTime = startAt + audioBuf.duration;
     voiceOutputState = "speaking";
+    if (liveAudioWatchdog) {
+      clearTimeout(liveAudioWatchdog);
+      liveAudioWatchdog = null;
+    }
+    const watchdogMs = Math.max(200, (liveNextPlayTime - ctx.currentTime) * 1000 + 350);
+    liveAudioWatchdog = setTimeout(() => {
+      liveAudioWatchdog = null;
+      if (voiceOutputState === "speaking") {
+        startVoiceCooldown();
+      }
+    }, watchdogMs);
     src.onended = () => {
       if (livePlaybackCtx === ctx && ctx.currentTime >= liveNextPlayTime - 0.02) {
+        if (liveAudioWatchdog) {
+          clearTimeout(liveAudioWatchdog);
+          liveAudioWatchdog = null;
+        }
         startVoiceCooldown();
       }
     };
@@ -532,6 +552,9 @@ async function initProvider() {
     if (chosen) {
       activeProvider = chosen.id;
       activeModel = chosen.default_model;
+      if (!hasSavedProvider) {
+        localStorage.setItem("gliderun.provider", chosen.id);
+      }
       updateSubtitle();
     }
   } catch {
@@ -690,6 +713,9 @@ if (listen) {
       playLiveAudio(ev);
     } else if (ev.type === "actions") {
       updateSubtitle("Running live action…");
+    } else if (ev.type === "notice" && typeof ev.text === "string" && ev.text.trim()) {
+      if (isActivityEnabled()) appendActivityMsg("meta", ev.text);
+      else showReply(ev.text);
     } else if (ev.type === "closed") {
       if (liveActivityBubble) {
         lastLiveReply = liveReplyBuf;
@@ -829,6 +855,7 @@ let runFailedRenderedForId = 0;
 let pendingRunOverride = null;
 let livePlaybackCtx = null;
 let liveNextPlayTime = 0;
+let liveAudioWatchdog = null;
 let liveActivityBubble = null;
 let bargeInRunId = 0;
 let pendingUtterance = null;
@@ -1340,6 +1367,9 @@ window.addEventListener("storage", () => {
     onboardingCard.classList.add("hidden");
     resizePill();
   }
+  if (invoke) {
+    invoke("set_hud_captions_enabled", { enabled: localStorage.getItem("gliderun.hudCaptions") !== "0" }).catch(() => {});
+  }
   updateSubtitle();
 });
 
@@ -1347,6 +1377,9 @@ updateSubtitle();
 initProvider();
 refreshSessionTurns();
 syncActivityPanelVisibility();
+if (invoke) {
+  invoke("set_hud_captions_enabled", { enabled: localStorage.getItem("gliderun.hudCaptions") !== "0" }).catch(() => {});
+}
 if (localStorage.getItem("gliderun.default_mic") === "1") enableListening();
 function markOnboarded() {
   localStorage.setItem("gliderun.onboarded", "1");

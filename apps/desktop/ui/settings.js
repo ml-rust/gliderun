@@ -123,7 +123,10 @@ if (!window.speechSynthesis && !invoke) {
 const hudCaptionsToggle = byId("hud-captions-toggle");
 if (hudCaptionsToggle) {
   hudCaptionsToggle.checked = get("hudCaptions") !== "0";
-  hudCaptionsToggle.onchange = () => save("hudCaptions", hudCaptionsToggle.checked ? "1" : "0");
+  hudCaptionsToggle.onchange = () => {
+    save("hudCaptions", hudCaptionsToggle.checked ? "1" : "0");
+    if (invoke) invoke("set_hud_captions_enabled", { enabled: hudCaptionsToggle.checked }).catch(() => {});
+  };
 }
 
 const showActivityPill = byId("show-activity-pill");
@@ -211,7 +214,7 @@ if (ttsSpeed) {
 }
 
 function loadProviderState() {
-  let rawProvider = (localStorage.getItem("gliderun.provider") || "demo").trim();
+  let rawProvider = (localStorage.getItem("gliderun.provider") || "").trim();
   let map = {};
   try {
     const parsed = JSON.parse(localStorage.getItem("gliderun.modelsByProvider") || "{}");
@@ -379,9 +382,13 @@ async function load() {
       option.disabled = !item.available;
       provider.add(option);
     }
-    const choice = providers.find(p => p.id === savedProviderId && p.available)
+    const choice = (savedProviderId ? providers.find(p => p.id === savedProviderId && p.available) : null)
+      || providers.find(p => p.id !== "demo" && p.available)
       || providers.find(p => p.available);
     provider.value = choice?.id || "";
+    if (!savedProviderId && choice) {
+      save("provider", choice.id);
+    }
     syncModelOverrideInput();
     showProvider();
 
@@ -474,19 +481,22 @@ async function load() {
     }
     byId("engines").replaceChildren(...engines.map(e => {
       const r = row(e.id, e.detail, e.available ? "Ready" : "Unavailable", e.available);
-      r.classList.add("provider-item");
-      r.title = "Click to edit in Voice Endpoint form";
-      r.onclick = () => {
-        const idInput = byId("vcfg-id");
-        const endpointInput = byId("vcfg-endpoint");
-        if (idInput) idInput.value = e.id;
-        if (endpointInput) {
-          const urlMatch = e.detail?.match(/https?:\/\/\S+/);
-          endpointInput.value = urlMatch ? urlMatch[0] : "";
-        }
-        byId("voice-provider-form")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        (endpointInput && !endpointInput.value ? endpointInput : idInput)?.focus();
-      };
+      const isBuiltinLocal = e.id === "axp-voice" || e.id.toLowerCase().includes("whisper");
+      if (!isBuiltinLocal) {
+        r.classList.add("provider-item");
+        r.title = "Click to edit in Voice Endpoint form";
+        r.onclick = () => {
+          const idInput = byId("vcfg-id");
+          const endpointInput = byId("vcfg-endpoint");
+          if (idInput) idInput.value = e.id;
+          if (endpointInput) {
+            const urlMatch = e.detail?.match(/https?:\/\/[^\s)]+/);
+            endpointInput.value = urlMatch ? urlMatch[0] : "";
+          }
+          byId("voice-provider-form")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          (endpointInput && !endpointInput.value ? endpointInput : idInput)?.focus();
+        };
+      }
       return r;
     }));
     byId("checks").replaceChildren(...checks.map(c => {
@@ -525,9 +535,15 @@ async function load() {
       }
       return r;
     }));
-    const issues = checks.filter(c => c.status !== "ok").length;
+    const requiredChecks = checks.filter(c => {
+      const lower = c.name.toLowerCase();
+      return !lower.includes("ocr") && !lower.includes("whisper") && !lower.includes("vad");
+    });
+    const issues = requiredChecks.filter(c => c.status !== "ok").length;
     byId("health").textContent = issues ? issues + " to review" : "All clear";
-    byId("report").textContent = report.host_os + " · " + report.backend;
+    byId("report").textContent = report.host_os === report.backend
+      ? report.host_os
+      : `${report.host_os} · ${report.backend}`;
 
     const permChecks = checks.filter(c => {
       const lower = c.name.toLowerCase();
@@ -888,7 +904,13 @@ async function openProviderModal(p) {
   mBinaryPath.value = entry?.binary_path || "";
   mCodexHome.value = entry?.codex_home || "";
   mEndpoint.value = entry?.endpoint_url || defaults?.endpoint || "";
-  mKeyEnv.value = entry?.api_key_env ?? defaults?.keyEnv ?? "";
+  if (id === "gemini") {
+    mKeyEnv.value = entry?.api_key_env ?? "";
+    mKeyEnv.placeholder = "GEMINI_API_KEY (or GOOGLE_API_KEY)";
+  } else {
+    mKeyEnv.value = entry?.api_key_env ?? defaults?.keyEnv ?? "";
+    mKeyEnv.placeholder = defaults?.keyEnv || "";
+  }
   mApiKey.value = "";
   mApiKey.placeholder = hasSavedKey
     ? "Saved ✓ (leave blank to keep)"
@@ -945,8 +967,8 @@ async function saveModalConfig() {
   if (!defaultModel) {
     throw new Error("Default Model is required.");
   }
-  const apiKeyEnv = mKeyEnv.value.trim();
   const apiKey = mApiKey.value;
+  const apiKeyEnv = mKeyEnv.value.trim() || (apiKey.trim() && id === "gemini" ? "GEMINI_API_KEY" : "");
   if (apiKey.trim() && !apiKeyEnv) {
     throw new Error("API Key Env Var is required to store a secret.");
   }
@@ -1231,7 +1253,7 @@ function renderUpdateState(info, { silent = false } = {}) {
   if (info.available) {
     updateTitle.textContent = `Update available: v${info.version}`;
     if (updateBadge) {
-      updateBadge.classList.toggle("hidden", !silent);
+      updateBadge.classList.remove("hidden");
     }
     if (updateNotes) {
       const rawNotes = (info.notes || "").trim();

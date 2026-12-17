@@ -117,6 +117,14 @@
         box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
       }
 
+      .hud-caption-text {
+        display: -webkit-box;
+        -webkit-line-clamp: 4;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
       .hidden {
         display: none !important;
       }
@@ -125,7 +133,7 @@
   <body>
     <div id="hud-stack" class="hud-stack">
       <div id="hud-chip" class="hud-chip hidden"></div>
-      <div id="hud-caption" class="hud-caption hidden"></div>
+      <div id="hud-caption" class="hud-caption hidden"><span id="hud-caption-text" class="hud-caption-text"></span></div>
     </div>
     <div id="hud" class="hud hidden">
       <span class="event-icon" aria-hidden="true"></span>

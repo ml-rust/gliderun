@@ -3,6 +3,7 @@ const hud = document.getElementById("hud");
 const hudText = document.getElementById("hud-text");
 const hudChip = document.getElementById("hud-chip");
 const hudCaption = document.getElementById("hud-caption");
+const hudCaptionText = document.getElementById("hud-caption-text") || hudCaption;
 
 let hideTimer = null;
 let hudHideTimer = null;
@@ -14,7 +15,7 @@ function hudCaptionsEnabled() {
 function clearHud() {
   clearTimeout(hudHideTimer);
   hudChip.textContent = "";
-  hudCaption.textContent = "";
+  hudCaptionText.textContent = "";
   hudChip.classList.add("hidden");
   hudCaption.classList.add("hidden");
 }
@@ -38,10 +39,10 @@ function showHud(status, caption) {
     hudChip.classList.add("hidden");
   }
   if (cleanCaption) {
-    hudCaption.textContent = cleanCaption;
+    hudCaptionText.textContent = cleanCaption;
     hudCaption.classList.remove("hidden");
   } else {
-    hudCaption.textContent = "";
+    hudCaptionText.textContent = "";
     hudCaption.classList.add("hidden");
   }
   clearTimeout(hudHideTimer);
