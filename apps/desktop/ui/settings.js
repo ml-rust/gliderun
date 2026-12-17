@@ -249,7 +249,7 @@ function loadProviderState() {
     localStorage.setItem("gliderun.modelsByProvider", JSON.stringify(map));
   }
 
-  return { providerId: rawProvider || "demo", modelsByProvider: map };
+  return { providerId: rawProvider || "", modelsByProvider: map };
 }
 
 function saveModelsByProvider(map) {
@@ -384,10 +384,13 @@ async function load() {
     }
     const choice = (savedProviderId ? providers.find(p => p.id === savedProviderId && p.available) : null)
       || providers.find(p => p.id !== "demo" && p.available)
-      || providers.find(p => p.available);
+      || providers.find(p => p.id === "demo" && p.available)
+      || providers.find(p => p.available)
+      || providers[0];
     provider.value = choice?.id || "";
-    if (!savedProviderId && choice) {
+    if (choice && choice.id !== savedProviderId) {
       save("provider", choice.id);
+      save("model", choice.default_model || "");
     }
     syncModelOverrideInput();
     showProvider();
@@ -599,8 +602,8 @@ async function load() {
     setupItems.push(provRow);
 
     const ocrRow = row(
-      "Local OCR (6.2 MB)",
-      ocrOk ? "Local OCR models installed" : "Optional — offline screen text recognition",
+      "Local OCR",
+      ocrOk ? "Local OCR models installed" : "Optional — offline screen text recognition (6.2 MB)",
       ocrOk ? "Ready" : "Optional",
       true
     );
@@ -609,7 +612,7 @@ async function load() {
       btn.type = "button";
       btn.className = "open-settings-btn";
       btn.disabled = installingOcr;
-      btn.textContent = installingOcr ? "Downloading…" : "Install Local OCR (6.2 MB)";
+      btn.textContent = installingOcr ? "Downloading…" : "Install OCR";
       btn.onclick = async () => {
         if (installingOcr) return;
         installingOcr = true;
@@ -622,7 +625,7 @@ async function load() {
         } catch (err) {
           installingOcr = false;
           btn.disabled = false;
-          btn.textContent = "Install Local OCR (6.2 MB)";
+          btn.textContent = "Install OCR";
           const small = ocrRow.querySelector("small");
           if (small) small.textContent = String(err);
         }
@@ -642,7 +645,7 @@ async function load() {
       btn.type = "button";
       btn.className = "open-settings-btn";
       btn.disabled = installingWhisper;
-      btn.textContent = installingWhisper ? "Downloading…" : "Install Local Whisper";
+      btn.textContent = installingWhisper ? "Downloading…" : "Install Whisper";
       btn.onclick = () => runInstallWhisper(btn, whisperRow.querySelector("small"));
       whisperRow.append(btn);
     }
@@ -650,7 +653,7 @@ async function load() {
 
     const vadRow = row(
       "Local Silero VAD",
-      vadOk ? "Silero VAD speech pre-gate ready" : "Optional — filters non-speech before live/Whisper STT",
+      vadOk ? "Silero VAD speech pre-gate ready" : "Optional — filters non-speech before live/Whisper STT (1.2 MB)",
       vadOk ? "Ready" : "Optional",
       true
     );
@@ -659,7 +662,7 @@ async function load() {
       btn.type = "button";
       btn.className = "open-settings-btn";
       btn.disabled = installingVad;
-      btn.textContent = installingVad ? "Downloading…" : "Install Silero VAD (1.2 MB)";
+      btn.textContent = installingVad ? "Downloading…" : "Install VAD";
       btn.onclick = () => runInstallVad(btn, vadRow.querySelector("small"));
       vadRow.append(btn);
     }
@@ -930,6 +933,7 @@ async function openProviderModal(p) {
 
   updateModalFieldVisibility(kind, isNew);
   providerModal.showModal();
+  providerModal.querySelector(".modal-body")?.scrollTo(0, 0);
 }
 
 const addProviderBtn = byId("add-provider-btn");

@@ -1033,10 +1033,18 @@ async fn start_live_session(
                             gliderun_core::RiskLevel::Safe => true,
                         };
                         if !allowed {
-                            let notice = format!(
-                                "Blocked ({:?}): {} — switch to Live mode or confirm in Pill",
-                                safety.risk, desc
-                            );
+                            let notice = match safety.risk {
+                                gliderun_core::RiskLevel::Confirm => format!(
+                                    "Blocked: {} — switch execution mode to Live, or run this from the Pill to confirm.",
+                                    action.describe()
+                                ),
+                                gliderun_core::RiskLevel::ConfirmStrict
+                                | gliderun_core::RiskLevel::Blocked => format!(
+                                    "Blocked (high risk): {} — cannot run autonomously in Live voice; run from the Pill to review and confirm.",
+                                    action.describe()
+                                ),
+                                gliderun_core::RiskLevel::Safe => unreachable!(),
+                            };
                             emit_hud_overlay(&app, "Blocked", notice.clone());
                             let _ = app.emit(
                                 "gliderun://live-event",

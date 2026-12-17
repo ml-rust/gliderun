@@ -179,7 +179,7 @@ pub fn upsert_provider_config(req: SaveProviderRequest) -> GlideResult<String> {
     cfg.validate()?;
 
     if req.clear_key == Some(true) {
-        if let Some(env_name) = api_key_env.as_deref() {
+        for env_name in clear_key_env_names(&trimmed_id, api_key_env.as_deref()) {
             save_credential(env_name, "", None)?;
         }
     } else if let Some(secret) = req
@@ -196,6 +196,21 @@ pub fn upsert_provider_config(req: SaveProviderRequest) -> GlideResult<String> {
 
     save_providers_config(&cfg, None)?;
     Ok(trimmed_id)
+}
+
+/// Returns the environment variable names whose stored credentials should be cleared
+/// when `clear_key` is requested for `provider_id`.
+pub fn clear_key_env_names<'a>(provider_id: &str, api_key_env: Option<&'a str>) -> Vec<&'a str> {
+    let mut names = Vec::new();
+    if let Some(env_name) = api_key_env {
+        names.push(env_name);
+    } else if let Some(default_env) = builtin_default_api_key_env(provider_id) {
+        names.push(default_env);
+    }
+    if provider_id.eq_ignore_ascii_case("gemini") && !names.contains(&"GOOGLE_API_KEY") {
+        names.push("GOOGLE_API_KEY");
+    }
+    names
 }
 
 /// Deletes a custom provider configuration by ID.
@@ -565,6 +580,18 @@ fn build_gemini_models_url(endpoint: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clear_key_env_names_clears_builtin_and_gemini_google_key() {
+        assert_eq!(
+            clear_key_env_names("gemini", None),
+            vec!["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+        );
+        assert_eq!(clear_key_env_names("openai", None), vec!["OPENAI_API_KEY"]);
+        assert_eq!(
+            clear_key_env_names("custom", Some("CUSTOM_KEY")),
+            vec!["CUSTOM_KEY"]
+        );
+    }
 
     #[test]
     fn builtin_default_api_key_env_maps_known_providers() {

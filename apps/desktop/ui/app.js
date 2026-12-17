@@ -1256,7 +1256,7 @@ function setCollapsed(next) {
     invoke("set_pill_collapsed", { collapsed }).catch(() => {});
   }
   resizePill();
-  (collapsed ? orbBtn : input).focus();
+  if (!collapsed) input.focus();
 }
 
 collapseBtn.addEventListener("click", () => setCollapsed(true));
