@@ -19,6 +19,7 @@ pub mod instant;
 pub mod live;
 pub mod memory;
 pub mod ocr_install;
+pub mod perception;
 pub mod provider;
 pub mod router;
 pub mod runner;
@@ -52,6 +53,7 @@ pub use live::{
 };
 pub use memory::{TrajectoryLogger, candidate_to_action, default_trajectory_path};
 pub use ocr_install::{install_ocr_dir, install_tiny_ocr_models};
+pub use perception::{CoordTransform, compute_structural_hash, resolve_target_info};
 pub use provider::{
     AnthropicPlanner, CodexPlanner, DemoPlanner, GeminiPlanner, Observation,
     OpenAiCompatiblePlanner, PlanContext, Planner, PlannerRegistry, ProviderSpec, ProviderStatus,
@@ -65,7 +67,6 @@ pub use router::{
 pub use runner::{
     ConfirmDecision, ConfirmHandler, ConfirmRequest, ExecutionMode, GlideRunner, RunConfig,
     RunEvent, RunOutcome, StepReport, is_gliderun_window, load_default_ocr_engine,
-    resolve_target_info,
 };
 pub use safety::{
     RiskLevel, SafetyContext, SafetyDecision, TargetInfo, TargetSource, evaluate_action,

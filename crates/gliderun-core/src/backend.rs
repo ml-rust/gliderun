@@ -94,6 +94,11 @@ impl DesktopBackend {
         }
     }
 
+    /// Returns `true` when backed by a real native OS desktop (Linux, macOS, or Windows).
+    pub fn is_native_os(&self) -> bool {
+        matches!(self, Self::Linux(_) | Self::Macos(_) | Self::Windows(_))
+    }
+
     /// Launches a local application, folder, or URL using the native OS opener.
     pub async fn open_target(&self, target: &str) -> CuResult<ExecResult> {
         let trimmed = target.trim();

@@ -12,8 +12,9 @@ use axp_cu::reactive::{
 };
 use axp_cu::{
     A11yFilter, A11yReader, A11ySnapshot, CompactA11ySnapshot, CoordSpace, InputInjector,
-    PostActionCheck, ProbeTarget, RawFrame, ScreenCapture, WindowInfo, WindowManager,
-    capture_pre_action, compact_a11y_snapshot, verify_post_action,
+    PatchVerifyConfig, PostActionCheck, ProbeTarget, RawFrame, ScreenCapture, TakeoverConfig,
+    UserTakeoverMonitor, WindowInfo, WindowManager, capture_pre_action, compact_a11y_snapshot,
+    verify_patch, verify_post_action,
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -22,11 +23,11 @@ use crate::action::Action;
 use crate::backend::DesktopBackend;
 use crate::error::{GlideError, GlideResult};
 use crate::memory::{TrajectoryLogger, candidate_to_action};
+use crate::perception::{CoordTransform, compute_structural_hash, resolve_target_info};
 use crate::provider::{Observation, PlanContext, PlannerRegistry, ProviderSpec};
 use crate::router::{RouteTier, classify_intent};
 use crate::safety::{
-    RiskLevel, SafetyContext, SafetyDecision, TargetInfo, TargetSource, evaluate_action,
-    evaluate_action_with_context, sanitize_untrusted_text,
+    RiskLevel, SafetyContext, SafetyDecision, evaluate_action, evaluate_action_with_context,
 };
 use crate::voice::{TranscribeRequest, VoiceRegistry};
 
@@ -158,6 +159,7 @@ struct StepExec {
     step: StepReport,
     changed: Option<bool>,
     changed_ratio: Option<f32>,
+    post_frame: Option<RawFrame>,
 }
 
 struct StepSafetyInput<'a> {
@@ -167,102 +169,8 @@ struct StepSafetyInput<'a> {
     active_window: Option<&'a WindowInfo>,
     modal_detected: bool,
     recent_copy_window: &'a mut Option<String>,
-}
-
-pub fn resolve_target_info(
-    action: &Action,
-    raw_a11y: Option<&A11ySnapshot>,
-    compact_a11y: Option<&CompactA11ySnapshot>,
-) -> Option<TargetInfo> {
-    match action {
-        Action::A11yInvoke { node_id } | Action::A11ySetValue { node_id, .. } => {
-            let node = compact_a11y?.node_by_id(node_id)?;
-            let cx = node.bounds[0] + node.bounds[2] / 2;
-            let cy = node.bounds[1] + node.bounds[3] / 2;
-            let nearby = raw_a11y
-                .and_then(|raw| raw.nearby_text(cx, cy, 160, 120))
-                .filter(|s| !s.is_empty())
-                .map(|s| sanitize_untrusted_text(&s, 240));
-            Some(TargetInfo {
-                source: TargetSource::A11yNode,
-                role: Some(sanitize_untrusted_text(&node.role, 64)),
-                name: Some(sanitize_untrusted_text(&node.name, 160)),
-                nearby_text: nearby,
-                editable: None,
-                bounds: Some(node.bounds),
-            })
-        }
-        Action::Click { x, y, .. } | Action::Scroll { x, y, .. } => {
-            let hit = compact_a11y.and_then(|c| c.hit_test(*x, *y));
-            let nearby = raw_a11y
-                .and_then(|raw| raw.nearby_text(*x, *y, 160, 120))
-                .filter(|s| !s.is_empty())
-                .map(|s| sanitize_untrusted_text(&s, 240));
-            if hit.is_none() && nearby.is_none() {
-                return None;
-            }
-            Some(TargetInfo {
-                source: TargetSource::A11yHitTest,
-                role: hit.map(|n| sanitize_untrusted_text(&n.role, 64)),
-                name: hit.map(|n| sanitize_untrusted_text(&n.name, 160)),
-                nearby_text: nearby,
-                editable: None,
-                bounds: hit.map(|n| n.bounds),
-            })
-        }
-        Action::Drag {
-            from_x,
-            from_y,
-            to_x,
-            to_y,
-            ..
-        } => {
-            let hit = compact_a11y.and_then(|c| {
-                c.hit_test(*to_x, *to_y)
-                    .or_else(|| c.hit_test(*from_x, *from_y))
-            });
-            let from_nearby = raw_a11y
-                .and_then(|raw| raw.nearby_text(*from_x, *from_y, 160, 120))
-                .filter(|s| !s.is_empty());
-            let to_nearby = raw_a11y
-                .and_then(|raw| raw.nearby_text(*to_x, *to_y, 160, 120))
-                .filter(|s| !s.is_empty());
-            let nearby = match (from_nearby, to_nearby) {
-                (Some(f), Some(t)) => Some(sanitize_untrusted_text(&format!("{f} | {t}"), 240)),
-                (Some(s), None) | (None, Some(s)) => Some(sanitize_untrusted_text(&s, 240)),
-                (None, None) => None,
-            };
-            if hit.is_none() && nearby.is_none() {
-                return None;
-            }
-            Some(TargetInfo {
-                source: TargetSource::A11yHitTest,
-                role: hit.map(|n| sanitize_untrusted_text(&n.role, 64)),
-                name: hit.map(|n| sanitize_untrusted_text(&n.name, 160)),
-                nearby_text: nearby,
-                editable: None,
-                bounds: hit.map(|n| n.bounds),
-            })
-        }
-        Action::TypeText { .. } => {
-            let node = raw_a11y?.focused_node()?;
-            let cx = node.x + node.w / 2;
-            let cy = node.y + node.h / 2;
-            let nearby = raw_a11y
-                .and_then(|raw| raw.nearby_text(cx, cy, 160, 120))
-                .filter(|s| !s.is_empty())
-                .map(|s| sanitize_untrusted_text(&s, 240));
-            Some(TargetInfo {
-                source: TargetSource::FocusedNode,
-                role: Some(sanitize_untrusted_text(&node.role, 64)),
-                name: Some(sanitize_untrusted_text(&node.name, 160)),
-                nearby_text: nearby,
-                editable: Some(node.editable),
-                bounds: Some([node.x, node.y, node.w, node.h]),
-            })
-        }
-        _ => None,
-    }
+    monitor: Option<&'a UserTakeoverMonitor>,
+    reused_pre_frame: Option<RawFrame>,
 }
 
 /// Final result of running a user prompt.
@@ -285,7 +193,7 @@ enum OcrSlot {
 }
 
 pub struct GlideRunner {
-    backend: DesktopBackend,
+    backend: Arc<DesktopBackend>,
     provider: ProviderSpec,
     mode: ExecutionMode,
     config: RunConfig,
@@ -314,13 +222,13 @@ impl GlideRunner {
         )
     }
 
-    /// Creates a runner with caller-supplied planner and voice registries.
-    pub fn with_registries(
-        backend: DesktopBackend,
-        provider: ProviderSpec,
-        mode: ExecutionMode,
+    /// Creates a runner with a shared `Arc<DesktopBackend>` and caller-supplied registries.
+    pub fn from_shared_backend(
+        backend: Arc<DesktopBackend>,
         planners: Arc<PlannerRegistry>,
         voice: Arc<VoiceRegistry>,
+        provider: ProviderSpec,
+        mode: ExecutionMode,
     ) -> Self {
         let config = RunConfig::default();
         let trajectory_logger = if config.record_trajectories {
@@ -346,6 +254,17 @@ impl GlideRunner {
             session: None,
             preferred_target_window: None,
         }
+    }
+
+    /// Creates a runner with caller-supplied planner and voice registries.
+    pub fn with_registries(
+        backend: DesktopBackend,
+        provider: ProviderSpec,
+        mode: ExecutionMode,
+        planners: Arc<PlannerRegistry>,
+        voice: Arc<VoiceRegistry>,
+    ) -> Self {
+        Self::from_shared_backend(Arc::new(backend), planners, voice, provider, mode)
     }
 
     /// Attaches an interactive [`ConfirmHandler`] for `ExecutionMode::Confirm`.
@@ -501,6 +420,8 @@ impl GlideRunner {
                         active_window: None,
                         modal_detected: false,
                         recent_copy_window: &mut recent_copy_window,
+                        monitor: None,
+                        reused_pre_frame: None,
                     },
                 )
                 .await?
@@ -562,7 +483,16 @@ impl GlideRunner {
         let takeover = AtomicBool::new(false);
         let mut last_frame_hash: Option<u64> = None;
         let approve_all = AtomicBool::new(false);
-        let mut repeat_guard = RepeatGuard::new(RepeatGuardConfig::default());
+        let monitor = if self.backend.is_native_os() {
+            UserTakeoverMonitor::start(Arc::clone(&self.backend), TakeoverConfig::default()).ok()
+        } else {
+            None
+        };
+        let mut repeat_guard = RepeatGuard::new(RepeatGuardConfig {
+            oscillation_window: 8,
+            max_actions_per_window: Some((10, 2_000)),
+            ..RepeatGuardConfig::default()
+        });
         let mut repeat_obs_hash: u64 = 1;
         let mut recent_copy_window: Option<String> = None;
 
@@ -730,6 +660,8 @@ impl GlideRunner {
                                 active_window: active_win.as_ref(),
                                 modal_detected: observation.modal_detected,
                                 recent_copy_window: &mut recent_copy_window,
+                                monitor: monitor.as_ref(),
+                                reused_pre_frame: raw_frame.as_ref().cloned(),
                             },
                         )
                         .await
@@ -802,6 +734,8 @@ impl GlideRunner {
                 let mut count = 0usize;
                 let mut turn_changed: Option<bool> = None;
                 let mut turn_changed_ratio: Option<f32> = None;
+                let mut last_post_frame = raw_frame.clone();
+                let mut takeover_rx = monitor.as_ref().map(UserTakeoverMonitor::subscribe);
                 let inner_res: GlideResult<()> = {
                     let exec_fut = async {
                         while let Some(action) = rx.recv().await {
@@ -842,6 +776,8 @@ impl GlideRunner {
                                         active_window: active_win.as_ref(),
                                         modal_detected,
                                         recent_copy_window: &mut recent_copy_window,
+                                        monitor: monitor.as_ref(),
+                                        reused_pre_frame: last_post_frame.take(),
                                     },
                                 )
                                 .await?;
@@ -852,6 +788,7 @@ impl GlideRunner {
                                 turn_changed_ratio =
                                     Some(turn_changed_ratio.map_or(r, |prev| prev.max(r)));
                             }
+                            last_post_frame = exec.post_frame;
                             let step = exec.step;
                             let out_preview: String = step.output.chars().take(100).collect();
                             history.push(format!("{} => {out_preview}", step.description));
@@ -867,8 +804,14 @@ impl GlideRunner {
                             }
                             if let Some(cand) = action_to_candidate(&step_action) {
                                 let (fw, fh) = frame_dims.unwrap_or((1280, 720));
+                                let obs_hash = compute_structural_hash(
+                                    last_post_frame.as_ref(),
+                                    active_win.as_ref(),
+                                    a11y_count,
+                                )
+                                .unwrap_or(repeat_obs_hash);
                                 let verdict =
-                                    repeat_guard.check_and_record(&cand, fw, fh, repeat_obs_hash);
+                                    repeat_guard.check_and_record(&cand, fw, fh, obs_hash);
                                 if verdict.is_blocked() {
                                     let reason = verdict.reason().unwrap_or("repeat loop detected");
                                     done_summary = Some(format!(
@@ -894,6 +837,19 @@ impl GlideRunner {
                             }
                             res = &mut exec_fut => {
                                 break res;
+                            }
+                            Some(Ok(())) = async {
+                                match takeover_rx.as_mut() {
+                                    Some(rx) => Some(rx.changed().await),
+                                    None => std::future::pending().await,
+                                }
+                            } => {
+                                if monitor.as_ref().and_then(|m| m.latest()).is_some() {
+                                    takeover.store(true, Ordering::Relaxed);
+                                    self.cancel.store(true, Ordering::Relaxed);
+                                    let _ = self.backend.release_all_inputs().await;
+                                    break Err(GlideError::Cancelled);
+                                }
                             }
                         }
                     }
@@ -1087,8 +1043,10 @@ impl GlideRunner {
                         if prev_frame_hash == Some(h_val) && !history.is_empty() {
                             screen_unchanged = true;
                         }
-                        screen_width = Some(encoded.source_width);
-                        screen_height = Some(encoded.source_height);
+                        let (mw, mh) = CoordTransform::new(raw.display, (raw.width, raw.height))
+                            .model_screen_dims();
+                        screen_width = Some(mw);
+                        screen_height = Some(mh);
                         screen_mime = Some(encoded.mime_type);
                         screen_base64 =
                             Some(base64::engine::general_purpose::STANDARD.encode(&encoded.bytes));
@@ -1096,7 +1054,7 @@ impl GlideRunner {
                     raw_frame = Some(raw);
                 }
             } else if monitor_id.is_none()
-                && let Ok(encoded) = axp_cu::capture_jpeg(&self.backend, 1280, 75).await
+                && let Ok(encoded) = axp_cu::capture_jpeg(self.backend.as_ref(), 1280, 75).await
                 && !encoded.bytes.is_empty()
             {
                 let h_val = fnv1a_hash(&encoded.bytes);
@@ -1195,6 +1153,7 @@ impl GlideRunner {
                 },
                 changed: None,
                 changed_ratio: None,
+                post_frame: None,
             });
         }
 
@@ -1222,7 +1181,15 @@ impl GlideRunner {
                 return Err(GlideError::Cancelled);
             }
             *expected_cursor = None;
-            let decision = handler.confirm(&req).await?;
+            if let Some(m) = safety_input.monitor {
+                m.set_suspended(true);
+            }
+            let decision = handler.confirm(&req).await;
+            if let Some(m) = safety_input.monitor {
+                m.set_suspended(false);
+                m.clear_expected_cursor();
+            }
+            let decision = decision?;
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(GlideError::Cancelled);
             }
@@ -1245,13 +1212,21 @@ impl GlideRunner {
                         },
                         changed: None,
                         changed_ratio: None,
+                        post_frame: None,
                     });
                 }
             }
         }
 
-        let is_live_os = !matches!(self.backend, DesktopBackend::Demo);
-        if is_live_os
+        let is_live_os = !matches!(*self.backend, DesktopBackend::Demo);
+        if let Some(m) = safety_input.monitor {
+            if m.latest().is_some() {
+                takeover.store(true, Ordering::Relaxed);
+                self.cancel.store(true, Ordering::Relaxed);
+                let _ = self.backend.release_all_inputs().await;
+                return Err(GlideError::Cancelled);
+            }
+        } else if is_live_os
             && let Some((ex, ey)) = *expected_cursor
             && let Ok(Some(cur)) = self.backend.cursor_state().await
         {
@@ -1265,7 +1240,7 @@ impl GlideRunner {
             }
         }
 
-        let pre_frame = if is_live_os
+        let needs_pre_frame = is_live_os
             && matches!(
                 action,
                 Action::OpenTarget { .. }
@@ -1275,8 +1250,12 @@ impl GlideRunner {
                     | Action::TypeText { .. }
                     | Action::A11yInvoke { .. }
                     | Action::A11ySetValue { .. }
-            ) {
-            self.backend.capture_raw().await.ok().flatten()
+            );
+        let pre_frame = if needs_pre_frame {
+            match safety_input.reused_pre_frame {
+                Some(frame) => Some(frame),
+                None => self.backend.capture_raw().await.ok().flatten(),
+            }
         } else {
             None
         };
@@ -1287,15 +1266,47 @@ impl GlideRunner {
             None
         };
         let probe = ProbeTarget::new()
-            .with_screen(&self.backend)
-            .with_windows(&self.backend);
+            .with_screen(&*self.backend)
+            .with_windows(&*self.backend);
         let pre_snapshot = if let Some(check) = &post_check {
             capture_pre_action(&probe, check).await.ok()
         } else {
             None
         };
 
-        let mut output = self.execute_action(&action).await?;
+        let is_pointer_action = matches!(
+            action,
+            Action::Click { .. } | Action::Drag { .. } | Action::Scroll { .. }
+        );
+        let is_escape_hotkey = matches!(
+            &action,
+            Action::Hotkey { keys }
+                if keys
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case("escape") || k.eq_ignore_ascii_case("esc"))
+        );
+        if let Some(m) = safety_input.monitor {
+            if is_pointer_action {
+                m.begin_agent_motion();
+            }
+            if is_escape_hotkey {
+                m.begin_synthetic_escape();
+            }
+        }
+        let exec_res = self.execute_action(&action).await;
+        if let Some(m) = safety_input.monitor {
+            if is_escape_hotkey {
+                m.end_synthetic_escape();
+            }
+            if is_pointer_action {
+                if let Ok(Some(cs)) = self.backend.cursor_state().await {
+                    m.end_agent_motion(f64::from(cs.x), f64::from(cs.y), cs.coord_space);
+                } else {
+                    m.end_agent_motion(f64::NAN, f64::NAN, axp_cu::InputCoordSpace::PhysicalPixels);
+                }
+            }
+        }
+        let mut output = exec_res?;
         if let Action::Hotkey { keys } = &action
             && keys.iter().any(|k| k.eq_ignore_ascii_case("c"))
             && keys.iter().any(|k| {
@@ -1340,6 +1351,7 @@ impl GlideRunner {
 
         let mut changed = None;
         let mut changed_ratio = None;
+        let mut post_frame = None;
         if is_live_os {
             if let Some(pre) = pre_frame {
                 let max_wait_ms = match &action {
@@ -1359,10 +1371,55 @@ impl GlideRunner {
                     stable_polls: 1,
                     ..axp_cu::SettleOptions::default()
                 };
-                if let Ok(outcome) = axp_cu::wait_for_frame_settle(&self.backend, &pre, opts).await
+                if let Ok(outcome) = axp_cu::wait_for_frame_settle(&*self.backend, &pre, opts).await
                 {
-                    changed = Some(outcome.changed);
+                    let tf = CoordTransform::new(pre.display, (pre.width, pre.height));
+                    let patch_cfg = PatchVerifyConfig::default();
+                    let patch_changed = match &action {
+                        Action::Click { x, y, .. } | Action::Scroll { x, y, .. } => tf
+                            .input_to_frame_px(*x, *y)
+                            .and_then(|(px, py)| {
+                                verify_patch(&pre, &outcome.frame, px, py, patch_cfg).ok()
+                            })
+                            .map(|r| !r.unchanged),
+                        Action::Drag {
+                            from_x,
+                            from_y,
+                            to_x,
+                            to_y,
+                            ..
+                        } => {
+                            let c1 = tf
+                                .input_to_frame_px(*from_x, *from_y)
+                                .and_then(|(px, py)| {
+                                    verify_patch(&pre, &outcome.frame, px, py, patch_cfg).ok()
+                                })
+                                .map(|r| !r.unchanged);
+                            let c2 = tf
+                                .input_to_frame_px(*to_x, *to_y)
+                                .and_then(|(px, py)| {
+                                    verify_patch(&pre, &outcome.frame, px, py, patch_cfg).ok()
+                                })
+                                .map(|r| !r.unchanged);
+                            match (c1, c2) {
+                                (Some(a), Some(b)) => Some(a || b),
+                                (Some(a), None) | (None, Some(a)) => Some(a),
+                                (None, None) => None,
+                            }
+                        }
+                        Action::A11yInvoke { .. } | Action::A11ySetValue { .. } => target
+                            .as_ref()
+                            .and_then(|t| t.bounds)
+                            .and_then(|b| tf.input_to_frame_px(b[0] + b[2] / 2, b[1] + b[3] / 2))
+                            .and_then(|(px, py)| {
+                                verify_patch(&pre, &outcome.frame, px, py, patch_cfg).ok()
+                            })
+                            .map(|r| !r.unchanged),
+                        _ => None,
+                    };
+                    changed = Some(outcome.changed || patch_changed.unwrap_or(false));
                     changed_ratio = Some(outcome.diff.changed_ratio);
+                    post_frame = Some(outcome.frame);
                 }
             } else {
                 let settle_ms = match &action {
@@ -1413,6 +1470,7 @@ impl GlideRunner {
             },
             changed,
             changed_ratio,
+            post_frame,
         })
     }
 
@@ -1674,6 +1732,18 @@ fn action_to_candidate(action: &Action) -> Option<ActionCandidate> {
             y: *y as f32,
             dx: 0,
             dy: *clicks,
+        },
+        Action::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            ..
+        } => CandidateAction::Drag {
+            from_x: *from_x as f32,
+            from_y: *from_y as f32,
+            to_x: *to_x as f32,
+            to_y: *to_y as f32,
         },
         Action::OpenTarget { target } => CandidateAction::Semantic {
             capability: format!("open:{target}"),
@@ -2528,6 +2598,8 @@ mod tests {
                     active_window: None,
                     modal_detected: false,
                     recent_copy_window: &mut recent_copy_window,
+                    monitor: None,
+                    reused_pre_frame: None,
                 },
             )
             .await
@@ -2744,6 +2816,8 @@ mod tests {
                         active_window: None,
                         modal_detected: false,
                         recent_copy_window: &mut recent_copy_window,
+                        monitor: None,
+                        reused_pre_frame: None,
                     },
                 )
                 .await
@@ -2809,6 +2883,8 @@ mod tests {
                     active_window: None,
                     modal_detected: false,
                     recent_copy_window: &mut recent_copy_window,
+                    monitor: None,
+                    reused_pre_frame: None,
                 },
             )
             .await

@@ -1,0 +1,317 @@
+use axp_cu::{
+    A11ySnapshot, CompactA11ySnapshot, CoordSpace, DisplayGeometry, InputCoordSpace, LumaGrid,
+    RawFrame, WindowInfo,
+};
+
+use crate::action::Action;
+use crate::safety::{TargetInfo, TargetSource, sanitize_untrusted_text};
+
+/// Coordinate transformer between model/input space and captured frame pixels.
+#[derive(Debug, Clone, Copy)]
+pub struct CoordTransform {
+    pub display: Option<DisplayGeometry>,
+    pub frame_dims: (u32, u32),
+}
+
+impl CoordTransform {
+    #[must_use]
+    pub const fn new(display: Option<DisplayGeometry>, frame_dims: (u32, u32)) -> Self {
+        Self {
+            display,
+            frame_dims,
+        }
+    }
+
+    #[must_use]
+    pub fn model_screen_dims(&self) -> (u32, u32) {
+        if let Some(d) = self.display
+            && d.input_space == InputCoordSpace::LogicalPoints
+            && d.width_pt > 0
+            && d.height_pt > 0
+        {
+            return (d.width_pt, d.height_pt);
+        }
+        self.frame_dims
+    }
+
+    #[must_use]
+    pub fn input_to_frame_px(&self, x: i32, y: i32) -> Option<(u32, u32)> {
+        let (fw, fh) = self.frame_dims;
+        if fw == 0 || fh == 0 {
+            return None;
+        }
+        if let Some(d) = self.display {
+            let space = match d.input_space {
+                InputCoordSpace::LogicalPoints => CoordSpace::Logical,
+                InputCoordSpace::PhysicalPixels => CoordSpace::Physical,
+            };
+            if let Some((px, py)) =
+                d.to_frame_pixel(f64::from(x), f64::from(y), space, fw, fh, None)
+            {
+                return Some((px, py));
+            }
+            return None;
+        }
+        if x >= 0 && y >= 0 {
+            let px = u32::try_from(x).ok()?;
+            let py = u32::try_from(y).ok()?;
+            if px < fw && py < fh {
+                return Some((px, py));
+            }
+        }
+        None
+    }
+}
+
+/// Resolves target metadata for an [`Action`] from raw and compact accessibility snapshots.
+#[must_use]
+pub fn resolve_target_info(
+    action: &Action,
+    raw_a11y: Option<&A11ySnapshot>,
+    compact_a11y: Option<&CompactA11ySnapshot>,
+) -> Option<TargetInfo> {
+    match action {
+        Action::A11yInvoke { node_id } | Action::A11ySetValue { node_id, .. } => {
+            let node = compact_a11y?.node_by_id(node_id)?;
+            let cx = node.bounds[0] + node.bounds[2] / 2;
+            let cy = node.bounds[1] + node.bounds[3] / 2;
+            let nearby = raw_a11y
+                .and_then(|raw| raw.nearby_text(cx, cy, 160, 120))
+                .filter(|s| !s.is_empty())
+                .map(|s| sanitize_untrusted_text(&s, 240));
+            Some(TargetInfo {
+                source: TargetSource::A11yNode,
+                role: Some(sanitize_untrusted_text(&node.role, 64)),
+                name: Some(sanitize_untrusted_text(&node.name, 160)),
+                nearby_text: nearby,
+                editable: None,
+                bounds: Some(node.bounds),
+            })
+        }
+        Action::Click { x, y, .. } | Action::Scroll { x, y, .. } => {
+            let hit = compact_a11y.and_then(|c| c.hit_test(*x, *y));
+            let nearby = raw_a11y
+                .and_then(|raw| raw.nearby_text(*x, *y, 160, 120))
+                .filter(|s| !s.is_empty())
+                .map(|s| sanitize_untrusted_text(&s, 240));
+            if hit.is_none() && nearby.is_none() {
+                return None;
+            }
+            Some(TargetInfo {
+                source: TargetSource::A11yHitTest,
+                role: hit.map(|n| sanitize_untrusted_text(&n.role, 64)),
+                name: hit.map(|n| sanitize_untrusted_text(&n.name, 160)),
+                nearby_text: nearby,
+                editable: None,
+                bounds: hit.map(|n| n.bounds),
+            })
+        }
+        Action::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            ..
+        } => {
+            let hit = compact_a11y.and_then(|c| {
+                c.hit_test(*to_x, *to_y)
+                    .or_else(|| c.hit_test(*from_x, *from_y))
+            });
+            let from_nearby = raw_a11y
+                .and_then(|raw| raw.nearby_text(*from_x, *from_y, 160, 120))
+                .filter(|s| !s.is_empty());
+            let to_nearby = raw_a11y
+                .and_then(|raw| raw.nearby_text(*to_x, *to_y, 160, 120))
+                .filter(|s| !s.is_empty());
+            let nearby = match (from_nearby, to_nearby) {
+                (Some(f), Some(t)) => Some(sanitize_untrusted_text(&format!("{f} | {t}"), 240)),
+                (Some(s), None) | (None, Some(s)) => Some(sanitize_untrusted_text(&s, 240)),
+                (None, None) => None,
+            };
+            if hit.is_none() && nearby.is_none() {
+                return None;
+            }
+            Some(TargetInfo {
+                source: TargetSource::A11yHitTest,
+                role: hit.map(|n| sanitize_untrusted_text(&n.role, 64)),
+                name: hit.map(|n| sanitize_untrusted_text(&n.name, 160)),
+                nearby_text: nearby,
+                editable: None,
+                bounds: hit.map(|n| n.bounds),
+            })
+        }
+        Action::TypeText { .. } => {
+            let node = raw_a11y?.focused_node()?;
+            let cx = node.x + node.w / 2;
+            let cy = node.y + node.h / 2;
+            let nearby = raw_a11y
+                .and_then(|raw| raw.nearby_text(cx, cy, 160, 120))
+                .filter(|s| !s.is_empty())
+                .map(|s| sanitize_untrusted_text(&s, 240));
+            Some(TargetInfo {
+                source: TargetSource::FocusedNode,
+                role: Some(sanitize_untrusted_text(&node.role, 64)),
+                name: Some(sanitize_untrusted_text(&node.name, 160)),
+                nearby_text: nearby,
+                editable: Some(node.editable),
+                bounds: Some([node.x, node.y, node.w, node.h]),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Computes a structural state hash ignoring top/bottom chrome bars, mixed with window & a11y metadata.
+#[must_use]
+pub fn compute_structural_hash(
+    raw_frame: Option<&RawFrame>,
+    active_window: Option<&WindowInfo>,
+    a11y_node_count: usize,
+) -> Option<u64> {
+    let frame = raw_frame?;
+    let grid = LumaGrid::from_raw(&frame.bytes, frame.width, frame.height, frame.format).ok()?;
+    let frame_hash = grid.structural_hash(0.06, 0.06, 16);
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+
+    mix(&frame_hash.to_le_bytes());
+    if let Some(win) = active_window {
+        mix(win.title.as_bytes());
+        mix(&[0xff]);
+        if let Some(app) = &win.app_name {
+            mix(app.as_bytes());
+        }
+    }
+    mix(&[0xfe]);
+    mix(&a11y_node_count.to_le_bytes());
+
+    Some(hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axp_cu::{A11yNode, PixelFormat};
+
+    #[test]
+    fn coord_transform_handles_retina_and_negative_origin_monitors() {
+        let display = DisplayGeometry {
+            origin_x: -1440,
+            origin_y: 0,
+            width_pt: 1440,
+            height_pt: 900,
+            physical_origin_x: -2880,
+            physical_origin_y: 0,
+            physical_width: 2880,
+            physical_height: 1800,
+            scale_factor: 2.0,
+            input_space: InputCoordSpace::LogicalPoints,
+        };
+        let tf = CoordTransform::new(Some(display), (2880, 1800));
+        assert_eq!(tf.model_screen_dims(), (1440, 900));
+        assert_eq!(tf.input_to_frame_px(-1440, 0), Some((0, 0)));
+        assert_eq!(tf.input_to_frame_px(-720, 450), Some((1440, 900)));
+        assert_eq!(tf.input_to_frame_px(100, 100), None);
+    }
+
+    #[test]
+    fn resolve_target_info_captures_static_nearby_text_and_focused_editable() {
+        let raw_a11y = A11ySnapshot {
+            truncated: false,
+            nodes: vec![
+                A11yNode {
+                    role: "StaticText".to_string(),
+                    name: "API Key".to_string(),
+                    text: String::new(),
+                    x: 100,
+                    y: 200,
+                    w: 80,
+                    h: 24,
+                    editable: false,
+                    focused: false,
+                },
+                A11yNode {
+                    role: "TextField".to_string(),
+                    name: "Key Input".to_string(),
+                    text: String::new(),
+                    x: 190,
+                    y: 200,
+                    w: 200,
+                    h: 28,
+                    editable: true,
+                    focused: true,
+                },
+            ],
+        };
+        let info = resolve_target_info(
+            &Action::TypeText {
+                text: "secret".to_string(),
+                press_enter: false,
+            },
+            Some(&raw_a11y),
+            None,
+        )
+        .expect("focused node should resolve");
+        assert_eq!(info.source, TargetSource::FocusedNode);
+        assert_eq!(info.editable, Some(true));
+        assert!(
+            info.nearby_text
+                .as_deref()
+                .is_some_and(|t| t.contains("API Key"))
+        );
+    }
+
+    #[test]
+    fn structural_hash_ignores_top_bar_changes_but_detects_content_changes() {
+        let w = 100u32;
+        let h = 100u32;
+        let mut buf_a = vec![128u8; (w * h * 4) as usize];
+        // Modify top 4 rows (within top 6% = 6 rows)
+        let mut buf_top_changed = buf_a.clone();
+        for pixel in buf_top_changed[..(w * 4 * 4) as usize]
+            .as_chunks_mut::<4>()
+            .0
+        {
+            pixel[0] = 250;
+            pixel[1] = 10;
+            pixel[2] = 10;
+        }
+        // Modify center content (row 50)
+        let mut buf_center_changed = buf_a.clone();
+        let center_start = (w * 50 * 4) as usize;
+        for pixel in buf_center_changed[center_start..center_start + (w * 4) as usize]
+            .as_chunks_mut::<4>()
+            .0
+        {
+            pixel[0] = 10;
+            pixel[1] = 250;
+            pixel[2] = 10;
+        }
+
+        let make_frame = |bytes: Vec<u8>| RawFrame {
+            width: w,
+            height: h,
+            format: PixelFormat::Rgba8,
+            bytes,
+            display: None,
+        };
+
+        let f_a = make_frame(std::mem::take(&mut buf_a));
+        let f_top = make_frame(buf_top_changed);
+        let f_center = make_frame(buf_center_changed);
+
+        let h_a = compute_structural_hash(Some(&f_a), None, 5);
+        let h_top = compute_structural_hash(Some(&f_top), None, 5);
+        let h_center = compute_structural_hash(Some(&f_center), None, 5);
+
+        assert!(h_a.is_some());
+        assert_eq!(h_a, h_top, "top bar change should be ignored");
+        assert_ne!(h_a, h_center, "center content change should be detected");
+    }
+}
