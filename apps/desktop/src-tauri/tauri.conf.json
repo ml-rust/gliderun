@@ -23,7 +23,7 @@
         "shadow": false,
         "alwaysOnTop": true,
         "center": true,
-        "additionalBrowserArgs": "--disable-gpu-compositing"
+        "create": false
       }
     ],
     "security": {

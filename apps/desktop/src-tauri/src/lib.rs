@@ -1,7 +1,7 @@
 //! Tauri v2 desktop shell embedding `gliderun-core` (`axp-cu` 0.13) in-process.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use base64::Engine;
 use gliderun_core::{
@@ -12,7 +12,12 @@ use gliderun_core::{
     load_providers_config, run_doctor_async_with_registry,
 };
 use serde::Serialize;
-use tauri::menu::MenuBuilder;
+use tauri::menu::{MenuBuilder, PredefinedMenuItem};
+
+#[cfg(target_os = "windows")]
+const WIN_WEBVIEW2_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --disable-gpu-compositing";
+
+const INIT_DISABLE_CONTEXT_MENU_JS: &str = "window.addEventListener('contextmenu', function(e){ e.preventDefault(); }, { capture: true });";
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
     Emitter, LogicalSize, Manager, PhysicalPosition, Position, Size, State, WebviewUrl,
@@ -26,7 +31,11 @@ struct PillCollapsed(AtomicBool);
 
 struct OverlayReady(AtomicBool);
 
+struct OverlayEpoch(AtomicU64);
+
 struct HudReady(AtomicBool);
+
+struct HudEpoch(AtomicU64);
 
 struct HudCaptionsEnabled(AtomicBool);
 
@@ -154,16 +163,20 @@ fn ensure_settings_window(app: &tauri::AppHandle) -> Result<WebviewWindow, Strin
     if let Some(win) = app.get_webview_window("settings") {
         return Ok(win);
     }
-    WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
-        .title("Gliderun Settings")
-        .inner_size(720.0, 700.0)
-        .min_inner_size(640.0, 480.0)
-        .center()
-        .resizable(true)
-        .decorations(true)
-        .visible(false)
-        .build()
-        .map_err(|err| err.to_string())
+    let builder =
+        WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
+            .title("Gliderun Settings")
+            .inner_size(720.0, 700.0)
+            .min_inner_size(640.0, 480.0)
+            .center()
+            .resizable(true)
+            .decorations(true)
+            .visible(false)
+            .browser_accelerator_keys(false)
+            .initialization_script(INIT_DISABLE_CONTEXT_MENU_JS);
+    #[cfg(target_os = "windows")]
+    let builder = builder.additional_browser_args(WIN_WEBVIEW2_ARGS);
+    builder.build().map_err(|err| err.to_string())
 }
 
 fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
@@ -187,9 +200,11 @@ fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String
         .focusable(false)
         .resizable(false)
         .visible(false)
-        .content_protected(hide);
+        .content_protected(hide)
+        .browser_accelerator_keys(false)
+        .initialization_script(INIT_DISABLE_CONTEXT_MENU_JS);
     #[cfg(target_os = "windows")]
-    let builder = builder.additional_browser_args("--disable-gpu-compositing");
+    let builder = builder.additional_browser_args(WIN_WEBVIEW2_ARGS);
     let win = builder
         .on_page_load(|window, payload| {
             if !matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
@@ -259,9 +274,11 @@ fn ensure_hud_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
         .focusable(false)
         .resizable(false)
         .visible(false)
-        .content_protected(hide);
+        .content_protected(hide)
+        .browser_accelerator_keys(false)
+        .initialization_script(INIT_DISABLE_CONTEXT_MENU_JS);
     #[cfg(target_os = "windows")]
-    let builder = builder.additional_browser_args("--disable-gpu-compositing");
+    let builder = builder.additional_browser_args(WIN_WEBVIEW2_ARGS);
     let win = builder
         .on_page_load(|window, payload| {
             if !matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
@@ -332,6 +349,9 @@ fn set_hud_captions_enabled(app: tauri::AppHandle, enabled: bool) {
 }
 
 fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: impl Into<String>) {
+    if let Some(ep) = app.try_state::<HudEpoch>() {
+        ep.0.fetch_add(1, Ordering::Relaxed);
+    }
     let captions_enabled = app
         .try_state::<HudCaptionsEnabled>()
         .is_none_or(|s| s.0.load(Ordering::Relaxed));
@@ -515,6 +535,18 @@ fn emit_overlay(app: &tauri::AppHandle, text: String, pos: Option<(i32, i32)>) {
         *guard = serde_json::to_value(&payload).ok();
     }
     let _ = app.emit_to("overlay", "gliderun://overlay", payload);
+    if let Some(epoch_state) = app.try_state::<OverlayEpoch>() {
+        let epoch = epoch_state.0.fetch_add(1, Ordering::Relaxed) + 1;
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
+            if let Some(state) = app_handle.try_state::<OverlayEpoch>()
+                && state.0.load(Ordering::Relaxed) == epoch
+            {
+                destroy_overlay_window(&app_handle);
+            }
+        });
+    }
 }
 
 fn hide_overlay(app: &tauri::AppHandle) {
@@ -598,9 +630,9 @@ fn stop_run_inner(app: &tauri::AppHandle, supervisor: &SharedTaskSupervisor) {
 
 fn open_settings_inner(app: &tauri::AppHandle) {
     if let Ok(win) = ensure_settings_window(app) {
-        // The centered command bar would otherwise cover the settings controls.
+        // Hide main cleanly so it never fights settings or native OS dialogs.
         if let Some(main) = app.get_webview_window("main") {
-            let _ = main.set_always_on_top(false);
+            let _ = main.hide();
         }
         let _ = win.show();
         let _ = win.set_focus();
@@ -664,7 +696,7 @@ async fn execute_live_action(
     app: &tauri::AppHandle,
     backend: &DesktopBackend,
     action: &Action,
-    description: &str,
+    _description: &str,
 ) -> Result<String, String> {
     let injects_input = matches!(
         action,
@@ -712,7 +744,6 @@ async fn execute_live_action(
             )
             .await
             .map_err(|e| e.to_string())?;
-            emit_overlay(app, description.to_string(), Some((*x, *y)));
             Ok(res.output)
         }
         Action::Drag {
@@ -735,7 +766,6 @@ async fn execute_live_action(
             )
             .await
             .map_err(|e| e.to_string())?;
-            emit_overlay(app, description.to_string(), Some((*to_x, *to_y)));
             Ok(res.output)
         }
         Action::TypeText { text, press_enter } => {
@@ -1640,11 +1670,24 @@ async fn list_monitors(
 }
 
 #[tauri::command]
-fn reset_session(session: State<'_, SharedSession>) -> String {
-    match session.lock() {
+fn reset_session(app: tauri::AppHandle, session: State<'_, SharedSession>) -> String {
+    let reply = match session.lock() {
         Ok(mut guard) => guard.reset(),
         Err(poisoned) => poisoned.into_inner().reset(),
-    }
+    };
+    let timestamp_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    record_live_trace_event(
+        &app,
+        gliderun_core::TraceEvent::SessionEvent {
+            kind: "reset".to_string(),
+            reason: "user_new_chat".to_string(),
+            timestamp_ms,
+        },
+    );
+    reply
 }
 
 #[tauri::command]
@@ -1838,7 +1881,9 @@ async fn run_prompt_inner(
         .0
         .submit_computer_use(run_spec)
         .map_err(|err| err.to_string())?;
-    handle.wait().await.map_err(|err| err.to_string())
+    let outcome = handle.wait().await.map_err(|err| err.to_string());
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), _trace_task).await;
+    outcome
 }
 
 #[tauri::command]
@@ -2271,6 +2316,383 @@ fn export_session_log(
 }
 
 #[tauri::command]
+fn show_pill_context_menu(
+    app: tauri::AppHandle,
+    window: WebviewWindow,
+    collapsed: bool,
+) -> Result<(), String> {
+    let toggle_label = if collapsed {
+        "Expand Bar"
+    } else {
+        "Collapse to Orb"
+    };
+    let menu = MenuBuilder::new(&app)
+        .text("pill-hide", "Hide to Tray")
+        .text("pill-toggle-collapse", toggle_label)
+        .text("pill-settings", "Settings")
+        .separator()
+        .text("pill-quit", "Quit")
+        .build()
+        .map_err(|e| e.to_string())?;
+    window.popup_menu(&menu).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn show_edit_context_menu(app: tauri::AppHandle, window: WebviewWindow) -> Result<(), String> {
+    let cut = PredefinedMenuItem::cut(&app, None).map_err(|e| e.to_string())?;
+    let copy = PredefinedMenuItem::copy(&app, None).map_err(|e| e.to_string())?;
+    let paste = PredefinedMenuItem::paste(&app, None).map_err(|e| e.to_string())?;
+    let select_all = PredefinedMenuItem::select_all(&app, None).map_err(|e| e.to_string())?;
+    let menu = MenuBuilder::new(&app)
+        .item(&cut)
+        .item(&copy)
+        .item(&paste)
+        .separator()
+        .item(&select_all)
+        .build()
+        .map_err(|e| e.to_string())?;
+    window.popup_menu(&menu).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct SessionLogSummary {
+    id: String,
+    filename: String,
+    path: String,
+    started_at_ms: u64,
+    event_count: usize,
+    first_prompt: String,
+    outcome: String,
+    is_live: bool,
+}
+
+fn summarize_trace_events(events: &[gliderun_core::TraceEvent]) -> (u64, String, String) {
+    let mut started_at_ms = 0u64;
+    let mut first_prompt = String::new();
+    let mut outcome = String::new();
+    for ev in events {
+        match ev {
+            gliderun_core::TraceEvent::RunStarted {
+                prompt,
+                timestamp_ms,
+                ..
+            } => {
+                if started_at_ms == 0 {
+                    started_at_ms = *timestamp_ms;
+                }
+                if first_prompt.is_empty() {
+                    first_prompt = prompt.clone();
+                }
+            }
+            gliderun_core::TraceEvent::RunFinished {
+                outcome: out,
+                timestamp_ms,
+                ..
+            } => {
+                if started_at_ms == 0 {
+                    started_at_ms = *timestamp_ms;
+                }
+                outcome = format!("{out:?}").to_lowercase();
+            }
+            gliderun_core::TraceEvent::SessionEvent { timestamp_ms, .. } if started_at_ms == 0 => {
+                started_at_ms = *timestamp_ms;
+            }
+            _ => {}
+        }
+    }
+    (started_at_ms, first_prompt, outcome)
+}
+
+fn read_trace_file_events(path: &std::path::Path) -> Vec<gliderun_core::TraceEvent> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<gliderun_core::TraceEvent>(l).ok())
+        .collect()
+}
+
+fn resolve_session_events(
+    trace_state: &SessionTraceState,
+    id: &str,
+) -> Result<Vec<gliderun_core::TraceEvent>, String> {
+    if id == "__live__" {
+        return trace_state
+            .events
+            .lock()
+            .map_err(|_| "session trace state lock poisoned".to_string())
+            .map(|g| g.iter().cloned().collect());
+    }
+    validate_trace_log_id(id)?;
+    let path = gliderun_core::default_traces_dir().join(id);
+    if !path.is_file() {
+        return Err(format!("session log not found: {id}"));
+    }
+    Ok(read_trace_file_events(&path))
+}
+
+fn validate_trace_log_id(id: &str) -> Result<(), String> {
+    if !id.starts_with("trace-")
+        || !id.ends_with(".jsonl")
+        || id.contains("..")
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains(':')
+        || id.contains('\0')
+    {
+        return Err("invalid session log id".to_string());
+    }
+    let mut components = std::path::Path::new(id).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err("invalid session log id".to_string()),
+    }
+}
+
+fn format_events_by_format(events: &[gliderun_core::TraceEvent], format: &str) -> String {
+    if format.eq_ignore_ascii_case("readable") || format.eq_ignore_ascii_case("txt") {
+        gliderun_core::format_trace_events_txt(events)
+    } else {
+        events
+            .iter()
+            .filter_map(|ev| serde_json::to_string(ev).ok())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+fn validate_dest_path(dest_path: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = dest_path.trim();
+    if trimmed.is_empty() {
+        return Err("destination path is empty".to_string());
+    }
+    let path = std::path::PathBuf::from(trimmed);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("destination path must not contain '..' traversal".to_string());
+    }
+    Ok(path)
+}
+
+#[tauri::command]
+fn list_session_logs(
+    session_trace: tauri::State<'_, SessionTraceState>,
+) -> Result<Vec<SessionLogSummary>, String> {
+    let mut logs = Vec::new();
+    let live_events: Vec<gliderun_core::TraceEvent> = session_trace
+        .events
+        .lock()
+        .map_err(|_| "session trace state lock poisoned".to_string())?
+        .iter()
+        .cloned()
+        .collect();
+    let (live_ts, live_prompt, live_outcome) = summarize_trace_events(&live_events);
+    logs.push(SessionLogSummary {
+        id: "__live__".to_string(),
+        filename: "Current Live Session".to_string(),
+        path: session_trace.jsonl_path.display().to_string(),
+        started_at_ms: live_ts,
+        event_count: live_events.len(),
+        first_prompt: live_prompt,
+        outcome: live_outcome,
+        is_live: true,
+    });
+
+    let dir = gliderun_core::default_traces_dir();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut persisted = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path == session_trace.jsonl_path {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("trace-") || !name.ends_with(".jsonl") {
+                continue;
+            }
+            let events = read_trace_file_events(&path);
+            let (mut ts, prompt, outcome) = summarize_trace_events(&events);
+            if ts == 0
+                && let Ok(meta) = entry.metadata()
+                && let Ok(modified) = meta.modified()
+                && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                ts = dur.as_millis() as u64;
+            }
+            persisted.push(SessionLogSummary {
+                id: name.to_string(),
+                filename: name.to_string(),
+                path: path.display().to_string(),
+                started_at_ms: ts,
+                event_count: events.len(),
+                first_prompt: prompt,
+                outcome,
+                is_live: false,
+            });
+        }
+        persisted.sort_by(|a, b| {
+            b.started_at_ms
+                .cmp(&a.started_at_ms)
+                .then_with(|| b.filename.cmp(&a.filename))
+        });
+        logs.extend(persisted);
+    }
+    Ok(logs)
+}
+
+#[tauri::command]
+fn read_session_log(
+    session_trace: tauri::State<'_, SessionTraceState>,
+    id: String,
+    format: Option<String>,
+) -> Result<String, String> {
+    let fmt = format.as_deref().unwrap_or("readable");
+    let events = resolve_session_events(&session_trace, &id)?;
+    Ok(format_events_by_format(&events, fmt))
+}
+
+#[tauri::command]
+fn save_session_log_to_path(
+    session_trace: tauri::State<'_, SessionTraceState>,
+    id: String,
+    format: Option<String>,
+    dest_path: String,
+) -> Result<serde_json::Value, String> {
+    let path = validate_dest_path(&dest_path)?;
+    let fmt = format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("jsonl")
+        .to_ascii_lowercase();
+    let events = resolve_session_events(&session_trace, &id)?;
+    let event_count = events.len();
+    let content = format_events_by_format(&events, &fmt);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, content).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "path": path.display().to_string(),
+        "format": fmt,
+        "event_count": event_count,
+    }))
+}
+
+#[tauri::command]
+fn export_all_session_logs_to_path(
+    session_trace: tauri::State<'_, SessionTraceState>,
+    format: Option<String>,
+    dest_path: String,
+) -> Result<serde_json::Value, String> {
+    let path = validate_dest_path(&dest_path)?;
+    let fmt = format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("jsonl")
+        .to_ascii_lowercase();
+    let mut all_events = Vec::new();
+    let dir = gliderun_core::default_traces_dir();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut files: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("trace-") && n.ends_with(".jsonl"))
+            })
+            .collect();
+        files.sort();
+        for f in files {
+            if f != session_trace.jsonl_path {
+                all_events.extend(read_trace_file_events(&f));
+            }
+        }
+    }
+    let guard = session_trace
+        .events
+        .lock()
+        .map_err(|_| "session trace state lock poisoned".to_string())?;
+    all_events.extend(guard.iter().cloned());
+    drop(guard);
+    let event_count = all_events.len();
+    let content = format_events_by_format(&all_events, &fmt);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, content).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "path": path.display().to_string(),
+        "format": fmt,
+        "event_count": event_count,
+    }))
+}
+
+#[tauri::command]
+fn delete_session_log(
+    session_trace: tauri::State<'_, SessionTraceState>,
+    id: String,
+) -> Result<(), String> {
+    if id == "__live__" {
+        session_trace
+            .events
+            .lock()
+            .map_err(|_| "session trace state lock poisoned".to_string())?
+            .clear();
+        if let Err(e) = std::fs::remove_file(&session_trace.jsonl_path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.to_string());
+        }
+        return Ok(());
+    }
+    validate_trace_log_id(&id)?;
+    let path = gliderun_core::default_traces_dir().join(&id);
+    if path.is_file() {
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_all_session_logs(
+    session_trace: tauri::State<'_, SessionTraceState>,
+) -> Result<(), String> {
+    session_trace
+        .events
+        .lock()
+        .map_err(|_| "session trace state lock poisoned".to_string())?
+        .clear();
+    let dir = gliderun_core::default_traces_dir();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("trace-") && n.ends_with(".jsonl"))
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn get_hide_from_capture(state: State<'_, HideFromCapture>) -> bool {
     state.0.load(Ordering::Relaxed)
 }
@@ -2321,7 +2743,7 @@ pub fn run() {
         .unwrap_or_default()
         .as_secs();
     let session_jsonl_path =
-        gliderun_core::default_sessions_dir().join(format!("session-{session_ts}.jsonl"));
+        gliderun_core::default_traces_dir().join(format!("trace-{session_ts}.jsonl"));
     if let Some(parent) = session_jsonl_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -2342,7 +2764,9 @@ pub fn run() {
         )))
         .manage(PillCollapsed(AtomicBool::new(false)))
         .manage(OverlayReady(AtomicBool::new(false)))
+        .manage(OverlayEpoch(AtomicU64::new(0)))
         .manage(HudReady(AtomicBool::new(false)))
+        .manage(HudEpoch(AtomicU64::new(0)))
         .manage(HudCaptionsEnabled(AtomicBool::new(true)))
         .manage(HideFromCapture(AtomicBool::new(false)))
         .manage(PendingOverlayPayload(std::sync::Mutex::new(None)))
@@ -2359,6 +2783,7 @@ pub fn run() {
     #[cfg(feature = "updater")]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     let builder = builder
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
@@ -2408,6 +2833,7 @@ pub fn run() {
                                     capture_last_target_window(&app_handle, backend.as_ref()).await;
                                 }
                                 if let Some(win) = app_handle.get_webview_window("main") {
+                                    let _ = win.set_always_on_top(true);
                                     let _ = win.show();
                                     let _ = win.set_focus();
                                 }
@@ -2418,9 +2844,32 @@ pub fn run() {
                 .build()
         })
         .setup(move |app| {
-            if let Some(main) = app.get_webview_window("main") {
+            if let Some(cfg) = app.config().app.windows.first() {
+                let builder = WebviewWindowBuilder::from_config(app.handle(), cfg)?
+                    .browser_accelerator_keys(false)
+                    .initialization_script(INIT_DISABLE_CONTEXT_MENU_JS);
+                #[cfg(target_os = "windows")]
+                let builder = builder.additional_browser_args(WIN_WEBVIEW2_ARGS);
+                let main = builder.build()?;
                 let _ = main.set_content_protected(false);
             }
+            app.on_menu_event(move |app, event| match event.id().as_ref() {
+                "pill-hide" => {
+                    if let Some(main) = app.get_webview_window("main") {
+                        let _ = main.hide();
+                    }
+                }
+                "pill-toggle-collapse" => {
+                    let _ = app.emit_to("main", "gliderun://toggle-collapse", ());
+                }
+                "pill-settings" => {
+                    open_settings_inner(app);
+                }
+                "pill-quit" => {
+                    app.exit(0);
+                }
+                _ => {}
+            });
             let _ = app.global_shortcut().register(shortcut);
             #[cfg(target_os = "linux")]
             enable_linux_media_permissions(app);
@@ -2438,14 +2887,11 @@ pub fn run() {
                                     emit_hud_overlay(&app_events, label, "");
                                 }
                                 gliderun_core::WorkerEvent::StepSummary {
-                                    verb,
-                                    summary,
-                                    target_xy,
-                                    ..
+                                    verb, summary, ..
                                 } => {
                                     emit_hud_overlay(&app_events, verb, summary.clone());
-                                    if target_xy.is_some() || verb.eq_ignore_ascii_case("label") {
-                                        emit_overlay(&app_events, summary.clone(), *target_xy);
+                                    if verb.eq_ignore_ascii_case("label") {
+                                        emit_overlay(&app_events, summary.clone(), None);
                                     }
                                 }
                                 gliderun_core::WorkerEvent::RunFinished { outcome, .. } => {
@@ -2454,6 +2900,22 @@ pub fn run() {
                                         "Done",
                                         outcome.done_summary.clone().unwrap_or_default(),
                                     );
+                                    if let Some(epoch_state) = app_events.try_state::<HudEpoch>() {
+                                        let epoch =
+                                            epoch_state.0.fetch_add(1, Ordering::Relaxed) + 1;
+                                        let app_h = app_events.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                4500,
+                                            ))
+                                            .await;
+                                            if let Some(state) = app_h.try_state::<HudEpoch>()
+                                                && state.0.load(Ordering::Relaxed) == epoch
+                                            {
+                                                destroy_hud_window(&app_h);
+                                            }
+                                        });
+                                    }
                                 }
                                 gliderun_core::WorkerEvent::ConfirmRequested { .. }
                                 | gliderun_core::WorkerEvent::AskUserRequested { .. } => {
@@ -2467,6 +2929,9 @@ pub fn run() {
                                 gliderun_core::WorkerEvent::RunCancelled { .. }
                                 | gliderun_core::WorkerEvent::RunFailed { .. } => {
                                     clear_hud_overlay(&app_events);
+                                    if let Some(epoch_state) = app_events.try_state::<HudEpoch>() {
+                                        epoch_state.0.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
                                 _ => {}
                             }
@@ -2497,6 +2962,7 @@ pub fn run() {
                 && let Some(main) = window.app_handle().get_webview_window("main")
             {
                 let _ = main.set_always_on_top(true);
+                let _ = main.show();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -2549,7 +3015,15 @@ pub fn run() {
             app_version,
             check_update,
             install_update,
-            export_session_log
+            export_session_log,
+            show_pill_context_menu,
+            show_edit_context_menu,
+            list_session_logs,
+            read_session_log,
+            save_session_log_to_path,
+            export_all_session_logs_to_path,
+            delete_session_log,
+            clear_all_session_logs
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
