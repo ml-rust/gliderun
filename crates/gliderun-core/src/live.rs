@@ -254,43 +254,7 @@ impl LiveProvider for GeminiLiveProvider {
             let (write, read) = ws_stream.split();
             let tx = spawn_ws_writer(write);
 
-            let model = if config.model.trim().is_empty() {
-                "models/gemini-2.5-flash-native-audio-preview-12-2025".to_string()
-            } else if config.model.starts_with("models/") {
-                config.model.clone()
-            } else {
-                format!("models/{}", config.model)
-            };
-            let modalities = if config.speak_replies {
-                json!(["AUDIO", "TEXT"])
-            } else {
-                json!(["TEXT"])
-            };
-            let mut setup = json!({
-                "model": model,
-                "generationConfig": { "responseModalities": modalities },
-                "inputAudioTranscription": {},
-                "realtimeInputConfig": {},
-                "tools": [{
-                    "functionDeclarations": [{
-                        "name": "desktop_action",
-                        "description": "Execute a desktop GUI action",
-                        "parameters": {
-                            "type": "object",
-                            "properties": { "action": { "type": "object" } }
-                        }
-                    }]
-                }]
-            });
-            if let Some(sys) = config.system_prompt.as_deref()
-                && let Some(obj) = setup.as_object_mut()
-            {
-                obj.insert(
-                    "systemInstruction".to_string(),
-                    json!({ "parts": [{ "text": sys }] }),
-                );
-            }
-            send_json_msg(&tx, &json!({ "setup": setup }))?;
+            send_json_msg(&tx, &gemini_setup_payload(config))?;
 
             let sample_rate_hz = if config.sample_rate_hz == 0 {
                 16000
@@ -304,6 +268,55 @@ impl LiveProvider for GeminiLiveProvider {
             }) as Box<dyn LiveSession>)
         })
     }
+}
+
+fn gemini_setup_payload(config: &LiveSessionConfig) -> Value {
+    let model = if config.model.trim().is_empty() {
+        "models/gemini-2.5-flash-native-audio-preview-12-2025".to_string()
+    } else if config.model.starts_with("models/") {
+        config.model.clone()
+    } else {
+        format!("models/{}", config.model)
+    };
+    let modalities = if config.speak_replies {
+        json!(["AUDIO", "TEXT"])
+    } else {
+        json!(["TEXT"])
+    };
+    let mut setup = json!({
+        "model": model,
+        "generationConfig": { "responseModalities": modalities },
+        "inputAudioTranscription": {},
+        "proactivity": { "proactiveAudio": true },
+        "realtimeInputConfig": {
+            "automaticActivityDetection": {
+                "disabled": false,
+                "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                "prefixPaddingMs": 300,
+                "silenceDurationMs": 800
+            }
+        },
+        "tools": [{
+            "functionDeclarations": [{
+                "name": "desktop_action",
+                "description": "Execute a desktop GUI action",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "action": { "type": "object" } }
+                }
+            }]
+        }]
+    });
+    if let Some(sys) = config.system_prompt.as_deref()
+        && let Some(obj) = setup.as_object_mut()
+    {
+        obj.insert(
+            "systemInstruction".to_string(),
+            json!({ "parts": [{ "text": sys }] }),
+        );
+    }
+    json!({ "setup": setup })
 }
 
 struct GeminiLiveSession {
@@ -549,32 +562,7 @@ impl LiveProvider for OpenAiRealtimeProvider {
             let (write, read) = ws_stream.split();
             let tx = spawn_ws_writer(write);
 
-            let modalities = if config.speak_replies {
-                json!(["text", "audio"])
-            } else {
-                json!(["text"])
-            };
-            let mut session = json!({
-                "modalities": modalities,
-                "input_audio_format": "pcm16",
-                "input_audio_transcription": { "model": "whisper-1" },
-                "turn_detection": { "type": "server_vad" },
-                "tools": [{
-                    "type": "function",
-                    "name": "desktop_action",
-                    "description": "Execute a desktop GUI action",
-                    "parameters": { "type": "object" }
-                }]
-            });
-            if let Some(sys) = config.system_prompt.as_deref()
-                && let Some(obj) = session.as_object_mut()
-            {
-                obj.insert("instructions".to_string(), json!(sys));
-            }
-            send_json_msg(
-                &tx,
-                &json!({ "type": "session.update", "session": session }),
-            )?;
+            send_json_msg(&tx, &openai_session_update_payload(config))?;
 
             Ok(Box::new(OpenAiRealtimeSession {
                 tx,
@@ -582,6 +570,37 @@ impl LiveProvider for OpenAiRealtimeProvider {
             }) as Box<dyn LiveSession>)
         })
     }
+}
+
+fn openai_session_update_payload(config: &LiveSessionConfig) -> Value {
+    let modalities = if config.speak_replies {
+        json!(["text", "audio"])
+    } else {
+        json!(["text"])
+    };
+    let mut session = json!({
+        "modalities": modalities,
+        "input_audio_format": "pcm16",
+        "input_audio_transcription": { "model": "whisper-1" },
+        "turn_detection": {
+            "type": "semantic_vad",
+            "eagerness": "auto",
+            "create_response": true,
+            "interrupt_response": true
+        },
+        "tools": [{
+            "type": "function",
+            "name": "desktop_action",
+            "description": "Execute a desktop GUI action",
+            "parameters": { "type": "object" }
+        }]
+    });
+    if let Some(sys) = config.system_prompt.as_deref()
+        && let Some(obj) = session.as_object_mut()
+    {
+        obj.insert("instructions".to_string(), json!(sys));
+    }
+    json!({ "type": "session.update", "session": session })
 }
 
 struct OpenAiRealtimeSession {
@@ -783,6 +802,39 @@ mod tests {
         assert!(reg.resolve("openai-realtime").is_ok());
     }
 
+    #[test]
+    fn gemini_setup_enables_proactive_audio_and_natural_vad() {
+        let payload = gemini_setup_payload(&LiveSessionConfig {
+            model: "gemini-2.5-flash-native-audio-preview-12-2025".to_string(),
+            system_prompt: Some("Ignore chatter".to_string()),
+            speak_replies: false,
+            sample_rate_hz: 16000,
+        });
+        assert_eq!(payload["setup"]["proactivity"]["proactiveAudio"], true);
+        let aad = &payload["setup"]["realtimeInputConfig"]["automaticActivityDetection"];
+        assert_eq!(aad["disabled"], false);
+        assert_eq!(aad["startOfSpeechSensitivity"], "START_SENSITIVITY_HIGH");
+        assert_eq!(aad["endOfSpeechSensitivity"], "END_SENSITIVITY_LOW");
+        assert_eq!(aad["prefixPaddingMs"], 300);
+        assert_eq!(aad["silenceDurationMs"], 800);
+    }
+
+    #[test]
+    fn openai_session_update_uses_semantic_vad() {
+        let payload = openai_session_update_payload(&LiveSessionConfig {
+            model: "gpt-4o-realtime-preview".to_string(),
+            system_prompt: None,
+            speak_replies: false,
+            sample_rate_hz: 16000,
+        });
+        assert_eq!(payload["type"], "session.update");
+        let vad = &payload["session"]["turn_detection"];
+        assert_eq!(vad["type"], "semantic_vad");
+        assert_eq!(vad["eagerness"], "auto");
+        assert_eq!(vad["create_response"], true);
+        assert_eq!(vad["interrupt_response"], true);
+    }
+
     #[tokio::test]
     async fn gemini_live_loopback_ws_roundtrip() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -800,6 +852,11 @@ mod tests {
             let setup_json: Value =
                 serde_json::from_str(setup_msg.to_text().expect("text")).expect("json");
             assert!(setup_json.get("setup").is_some());
+            assert_eq!(setup_json["setup"]["proactivity"]["proactiveAudio"], true);
+            assert_eq!(
+                setup_json["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["endOfSpeechSensitivity"],
+                "END_SENSITIVITY_LOW"
+            );
 
             let frame_msg = ws.next().await.expect("frame").expect("msg");
             let frame_json: Value =
@@ -909,6 +966,14 @@ mod tests {
             let update_json: Value =
                 serde_json::from_str(update_msg.to_text().expect("text")).expect("json");
             assert_eq!(update_json["type"], "session.update");
+            assert_eq!(
+                update_json["session"]["turn_detection"]["type"],
+                "semantic_vad"
+            );
+            assert_eq!(
+                update_json["session"]["turn_detection"]["eagerness"],
+                "auto"
+            );
 
             let frame_msg = ws.next().await.expect("frame").expect("msg");
             let frame_json: Value =
