@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 use crate::action::Action;
 use crate::backend::DesktopBackend;
 use crate::error::{GlideError, GlideResult};
-use crate::memory::{TrajectoryLogger, candidate_to_action};
-use crate::perception::{CoordTransform, compute_structural_hash, resolve_target_info};
+use crate::memory::{TrajectoryLogger, candidate_to_action_for_display};
+use crate::perception::{CoordTransform, compute_structural_hash, resolve_target_info_with_ocr};
 use crate::provider::{Observation, PlanContext, PlannerRegistry, ProviderSpec};
 use crate::router::{RouteTier, classify_intent};
 use crate::safety::{
@@ -217,6 +217,8 @@ struct StepSafetyInput<'a> {
     user_clarifications: &'a [(String, String)],
     monitor: Option<&'a UserTakeoverMonitor>,
     reused_pre_frame: Option<RawFrame>,
+    ocr_candidates: &'a [axp_cu::reactive::ActionCandidate],
+    display: Option<&'a axp_cu::DisplayGeometry>,
 }
 
 /// Final result of running a user prompt.
@@ -589,6 +591,8 @@ impl GlideRunner {
                         user_clarifications: &[],
                         monitor: None,
                         reused_pre_frame: None,
+                        ocr_candidates: &[],
+                        display: None,
                     },
                 )
                 .await?;
@@ -725,9 +729,13 @@ impl GlideRunner {
             });
 
             // Build ActionCandidates from a11y + optional pure-Rust local OCR (axp-cu 0.8).
+            let turn_display = raw_frame.as_ref().and_then(|r| r.display);
+            let display_for_a11y = turn_display
+                .as_ref()
+                .filter(|d| d.input_space == axp_cu::InputCoordSpace::LogicalPoints);
             let mut candidates = compact_a11y
                 .as_ref()
-                .map(|snap| candidates_from_a11y(snap, None))
+                .map(|snap| candidates_from_a11y(snap, display_for_a11y))
                 .unwrap_or_default();
             if let (Some(ocr), Some(raw)) = (&ocr_engine, raw_frame.as_ref())
                 && let Ok(merged) =
@@ -775,7 +783,9 @@ impl GlideRunner {
                             decision,
                             ..
                         } => {
-                            if let Some(act) = candidate_to_action(&candidate) {
+                            if let Some(act) =
+                                candidate_to_action_for_display(&candidate, turn_display.as_ref())
+                            {
                                 system1_actions = Some((
                                     vec![act],
                                     format!("system1-policy ({tier:?})"),
@@ -843,10 +853,16 @@ impl GlideRunner {
 
                 for action in actions {
                     if self.cancel_signal.is_cancelled() {
+                        let _ = self.backend.release_all_inputs().await;
                         return Err(GlideError::Cancelled);
                     }
-                    let planned_target =
-                        resolve_target_info(&action, raw_a11y.as_ref(), compact_a11y.as_ref());
+                    let planned_target = resolve_target_info_with_ocr(
+                        &action,
+                        compact_a11y.as_ref(),
+                        raw_a11y.as_ref(),
+                        turn_display.as_ref(),
+                        &candidates,
+                    );
                     self.emit_trace(TraceEvent::ActionPlanned {
                         turn,
                         step: steps.len(),
@@ -890,6 +906,8 @@ impl GlideRunner {
                                 user_clarifications: &run_state.user_clarifications,
                                 monitor: monitor.as_ref(),
                                 reused_pre_frame: raw_frame.as_ref().cloned(),
+                                ocr_candidates: &candidates,
+                                display: turn_display.as_ref(),
                             },
                         )
                         .await
@@ -1018,10 +1036,12 @@ impl GlideRunner {
                                 return Err(GlideError::Cancelled);
                             }
                             count += 1;
-                            let planned_target = resolve_target_info(
+                            let planned_target = resolve_target_info_with_ocr(
                                 &action,
-                                raw_a11y.as_ref(),
                                 compact_a11y.as_ref(),
+                                raw_a11y.as_ref(),
+                                turn_display.as_ref(),
+                                &candidates,
                             );
                             self.emit_trace(TraceEvent::ActionPlanned {
                                 turn,
@@ -1099,6 +1119,7 @@ impl GlideRunner {
                             }
 
                             let step_started = Instant::now();
+                            let needs_pre = action_needs_pre_frame(&action);
                             let exec = self
                                 .run_step(
                                     turn,
@@ -1115,7 +1136,13 @@ impl GlideRunner {
                                         recent_copy_window: &mut recent_copy_window,
                                         user_clarifications: &run_state.user_clarifications,
                                         monitor: monitor.as_ref(),
-                                        reused_pre_frame: last_post_frame.take(),
+                                        reused_pre_frame: if needs_pre {
+                                            last_post_frame.take()
+                                        } else {
+                                            None
+                                        },
+                                        ocr_candidates: &candidates,
+                                        display: turn_display.as_ref(),
                                     },
                                 )
                                 .await?;
@@ -1126,7 +1153,9 @@ impl GlideRunner {
                                 turn_changed_ratio =
                                     Some(turn_changed_ratio.map_or(r, |prev| prev.max(r)));
                             }
-                            last_post_frame = exec.post_frame;
+                            if exec.post_frame.is_some() {
+                                last_post_frame = exec.post_frame;
+                            }
                             let step = exec.step;
                             let out_preview: String = step.output.chars().take(100).collect();
                             history.push(format!("{} => {out_preview}", step.description));
@@ -1143,13 +1172,13 @@ impl GlideRunner {
                                 repeat_obs_hash = repeat_obs_hash.wrapping_add(1);
                             }
                             let (fw, fh) = frame_dims.unwrap_or((1280, 720));
+                            let post_win = self.backend.active_window().await.ok().flatten();
                             let post_struct_hash = compute_structural_hash(
                                 last_post_frame.as_ref(),
-                                active_win.as_ref(),
+                                post_win.as_ref(),
                                 a11y_count,
                             );
                             let obs_hash = post_struct_hash.unwrap_or(repeat_obs_hash);
-                            let post_win = self.backend.active_window().await.ok().flatten();
                             let window_changed = match (&active_win, &post_win) {
                                 (Some(a), Some(b)) => {
                                     a.title != b.title || a.app_name != b.app_name
@@ -1187,7 +1216,7 @@ impl GlideRunner {
                                 patch_delta: exec.changed_ratio,
                                 window_before: active_win.as_ref().map(|w| w.title.clone()),
                                 window_after: post_win.as_ref().map(|w| w.title.clone()),
-                                latency_ms: 0,
+                                latency_ms: step_started.elapsed().as_millis() as u64,
                                 outcome: step_outcome,
                             });
                             last_structural_hash = post_struct_hash;
@@ -1392,7 +1421,7 @@ impl GlideRunner {
 
                 on_event(&RunEvent::Planned {
                     turn,
-                    source: source.clone(),
+                    source: format!("{}:{turn_model}", turn_planner.id()),
                     count,
                 });
 
@@ -1636,7 +1665,13 @@ impl GlideRunner {
         takeover: &AtomicBool,
         safety_input: StepSafetyInput<'_>,
     ) -> GlideResult<StepExec> {
-        let target = resolve_target_info(&action, safety_input.raw_a11y, safety_input.compact_a11y);
+        let target = resolve_target_info_with_ocr(
+            &action,
+            safety_input.compact_a11y,
+            safety_input.raw_a11y,
+            safety_input.display,
+            safety_input.ocr_candidates,
+        );
         let target_editable = target.as_ref().and_then(|t| t.editable);
         let safety_ctx = SafetyContext {
             prompt_context: safety_input.prompt_context,
@@ -1798,17 +1833,7 @@ impl GlideRunner {
             }
         }
 
-        let needs_pre_frame = is_live_os
-            && matches!(
-                action,
-                Action::OpenTarget { .. }
-                    | Action::Click { .. }
-                    | Action::Drag { .. }
-                    | Action::Scroll { .. }
-                    | Action::TypeText { .. }
-                    | Action::A11yInvoke { .. }
-                    | Action::A11ySetValue { .. }
-            );
+        let needs_pre_frame = is_live_os && action_needs_pre_frame(&action);
         let pre_frame = if needs_pre_frame {
             match safety_input.reused_pre_frame {
                 Some(frame) => Some(frame),
@@ -1819,7 +1844,7 @@ impl GlideRunner {
         };
 
         let post_check = if is_live_os {
-            post_action_check_for(&action)
+            post_action_check_for(&action, safety_input.display.map(|d| d.input_space))
         } else {
             None
         };
@@ -1827,7 +1852,16 @@ impl GlideRunner {
             .with_screen(&*self.backend)
             .with_windows(&*self.backend);
         let pre_snapshot = if let Some(check) = &post_check {
-            capture_pre_action(&probe, check).await.ok()
+            if let Some(frame) = pre_frame.clone() {
+                Some(axp_cu::PreActionSnapshot {
+                    frame: Some(frame),
+                    active_window: safety_input.active_window.cloned(),
+                    clipboard_digest: None,
+                    geometry: safety_input.display.cloned(),
+                })
+            } else {
+                capture_pre_action(&probe, check).await.ok()
+            }
         } else {
             None
         };
@@ -2330,7 +2364,43 @@ pub(crate) fn action_to_candidate(action: &Action) -> Option<ActionCandidate> {
     })
 }
 
-fn post_action_check_for(action: &Action) -> Option<PostActionCheck> {
+fn is_copy_or_cut_hotkey(keys: &[String]) -> bool {
+    let has_mod = keys.iter().any(|k| {
+        let l = k.to_ascii_lowercase();
+        matches!(
+            l.as_str(),
+            "mod" | "ctrl" | "control" | "cmd" | "command" | "super" | "meta"
+        )
+    });
+    let has_cx = keys.iter().any(|k| {
+        let l = k.to_ascii_lowercase();
+        l == "c" || l == "x"
+    });
+    has_mod && has_cx
+}
+
+fn action_needs_pre_frame(action: &Action) -> bool {
+    match action {
+        Action::OpenTarget { .. }
+        | Action::Click { .. }
+        | Action::Drag { .. }
+        | Action::Scroll { .. }
+        | Action::TypeText { .. }
+        | Action::A11yInvoke { .. }
+        | Action::A11ySetValue { .. } => true,
+        Action::Hotkey { keys } => !is_copy_or_cut_hotkey(keys),
+        _ => false,
+    }
+}
+
+fn post_action_check_for(
+    action: &Action,
+    input_space: Option<axp_cu::InputCoordSpace>,
+) -> Option<PostActionCheck> {
+    let coord_space = match input_space {
+        Some(axp_cu::InputCoordSpace::PhysicalPixels) => CoordSpace::Physical,
+        _ => CoordSpace::Logical,
+    };
     match action {
         Action::OpenTarget { .. }
         | Action::Hotkey { .. }
@@ -2342,7 +2412,7 @@ fn post_action_check_for(action: &Action) -> Option<PostActionCheck> {
             PostActionCheck::PatchChanged {
                 x: f64::from(*x),
                 y: f64::from(*y),
-                coord_space: CoordSpace::Logical,
+                coord_space,
                 radius_px: 24,
                 max_diff_ratio: 0.01,
             },
@@ -3245,6 +3315,8 @@ mod tests {
                     user_clarifications: &[],
                     monitor: None,
                     reused_pre_frame: None,
+                    ocr_candidates: &[],
+                    display: None,
                 },
             )
             .await
@@ -3441,6 +3513,8 @@ mod tests {
                         user_clarifications: &[],
                         monitor: None,
                         reused_pre_frame: None,
+                        ocr_candidates: &[],
+                        display: None,
                     },
                 )
                 .await
@@ -3509,6 +3583,8 @@ mod tests {
                     user_clarifications: &[],
                     monitor: None,
                     reused_pre_frame: None,
+                    ocr_candidates: &[],
+                    display: None,
                 },
             )
             .await

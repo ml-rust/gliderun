@@ -76,7 +76,7 @@ pub fn resolve_target_info(
             let cx = node.bounds[0] + node.bounds[2] / 2;
             let cy = node.bounds[1] + node.bounds[3] / 2;
             let nearby = raw_a11y
-                .and_then(|raw| raw.nearby_text(cx, cy, 160, 120))
+                .and_then(|raw| raw.nearby_text(cx, cy, 240, 180))
                 .filter(|s| !s.is_empty())
                 .map(|s| sanitize_untrusted_text(&s, 240));
             Some(TargetInfo {
@@ -91,7 +91,7 @@ pub fn resolve_target_info(
         Action::Click { x, y, .. } | Action::Scroll { x, y, .. } => {
             let hit = compact_a11y.and_then(|c| c.hit_test(*x, *y));
             let nearby = raw_a11y
-                .and_then(|raw| raw.nearby_text(*x, *y, 160, 120))
+                .and_then(|raw| raw.nearby_text(*x, *y, 240, 180))
                 .filter(|s| !s.is_empty())
                 .map(|s| sanitize_untrusted_text(&s, 240));
             if hit.is_none() && nearby.is_none() {
@@ -118,10 +118,10 @@ pub fn resolve_target_info(
                     .or_else(|| c.hit_test(*from_x, *from_y))
             });
             let from_nearby = raw_a11y
-                .and_then(|raw| raw.nearby_text(*from_x, *from_y, 160, 120))
+                .and_then(|raw| raw.nearby_text(*from_x, *from_y, 240, 180))
                 .filter(|s| !s.is_empty());
             let to_nearby = raw_a11y
-                .and_then(|raw| raw.nearby_text(*to_x, *to_y, 160, 120))
+                .and_then(|raw| raw.nearby_text(*to_x, *to_y, 240, 180))
                 .filter(|s| !s.is_empty());
             let nearby = match (from_nearby, to_nearby) {
                 (Some(f), Some(t)) => Some(sanitize_untrusted_text(&format!("{f} | {t}"), 240)),
@@ -145,7 +145,7 @@ pub fn resolve_target_info(
             let cx = node.x + node.w / 2;
             let cy = node.y + node.h / 2;
             let nearby = raw_a11y
-                .and_then(|raw| raw.nearby_text(cx, cy, 160, 120))
+                .and_then(|raw| raw.nearby_text(cx, cy, 240, 180))
                 .filter(|s| !s.is_empty())
                 .map(|s| sanitize_untrusted_text(&s, 240));
             Some(TargetInfo {
@@ -159,6 +159,82 @@ pub fn resolve_target_info(
         }
         _ => None,
     }
+}
+
+/// Resolves target metadata for an [`Action`] from accessibility snapshots, falling back
+/// to `ocr_candidates` (in desktop-physical coordinates) when A11y hit-testing returns `None`.
+#[must_use]
+pub fn resolve_target_info_with_ocr(
+    action: &Action,
+    compact: Option<&CompactA11ySnapshot>,
+    raw_a11y: Option<&A11ySnapshot>,
+    display: Option<&DisplayGeometry>,
+    ocr_candidates: &[axp_cu::reactive::ActionCandidate],
+) -> Option<TargetInfo> {
+    if let Some(info) = resolve_target_info(action, raw_a11y, compact)
+        && (info.name.is_some() || info.role.is_some())
+    {
+        return Some(info);
+    }
+
+    let (ix, iy) = match action {
+        Action::Click { x, y, .. } | Action::Scroll { x, y, .. } => (*x, *y),
+        Action::Drag { from_x, from_y, .. } => (*from_x, *from_y),
+        _ => return resolve_target_info(action, raw_a11y, compact),
+    };
+
+    let (dpx, dpy) = match display {
+        Some(d) if d.physical_width > 0 && d.physical_height > 0 => {
+            let ct = CoordTransform::new(Some(*d), (d.physical_width, d.physical_height));
+            match ct.input_to_frame_px(ix, iy) {
+                Some((px, py)) => (
+                    px as f32 + d.physical_origin_x as f32,
+                    py as f32 + d.physical_origin_y as f32,
+                ),
+                None => (ix as f32, iy as f32),
+            }
+        }
+        _ => (ix as f32, iy as f32),
+    };
+
+    let best = ocr_candidates
+        .iter()
+        .filter(|c| c.source == axp_cu::reactive::CandidateSource::Visual)
+        .filter_map(|c| {
+            let bb = c.bbox?;
+            if dpx >= bb.x && dpx <= bb.x + bb.width && dpy >= bb.y && dpy <= bb.y + bb.height {
+                let area = bb.width.max(0.0) * bb.height.max(0.0);
+                Some((c, bb, area))
+            } else {
+                None
+            }
+        })
+        .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+
+    if let Some((cand, bb, _)) = best {
+        let nearby = raw_a11y
+            .and_then(|raw| raw.nearby_text(ix, iy, 240, 180))
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_untrusted_text(&s, 240));
+        return Some(TargetInfo {
+            source: TargetSource::OcrHit,
+            name: cand
+                .label
+                .as_deref()
+                .map(|s| sanitize_untrusted_text(s, 160)),
+            role: Some("ocr".to_string()),
+            editable: None,
+            nearby_text: nearby,
+            bounds: Some([
+                bb.x.round() as i32,
+                bb.y.round() as i32,
+                bb.width.round() as i32,
+                bb.height.round() as i32,
+            ]),
+        });
+    }
+
+    resolve_target_info(action, raw_a11y, compact)
 }
 
 /// Computes a structural state hash ignoring top/bottom chrome bars, mixed with window & a11y metadata.
@@ -197,6 +273,52 @@ pub fn compute_structural_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resolve_target_info_with_ocr_handles_negative_origin_secondary_monitor() {
+        use axp_cu::reactive::{ActionCandidate, BoundingBox, CandidateAction, CandidateSource};
+
+        let display = DisplayGeometry {
+            origin_x: -1920,
+            origin_y: 0,
+            width_pt: 1920,
+            height_pt: 1080,
+            scale_factor: 1.0,
+            physical_origin_x: -1920,
+            physical_origin_y: 0,
+            physical_width: 1920,
+            physical_height: 1080,
+            input_space: InputCoordSpace::PhysicalPixels,
+        };
+        let ocr_candidates = vec![ActionCandidate {
+            id: "ocr:7".to_string(),
+            action: CandidateAction::Click {
+                x: -1760.0,
+                y: 105.0,
+            },
+            source: CandidateSource::Visual,
+            role: None,
+            label: Some("Delete Account".to_string()),
+            bbox: Some(BoundingBox {
+                x: -1820.0,
+                y: 90.0,
+                width: 120.0,
+                height: 30.0,
+            }),
+            prior_confidence: 0.95,
+        }];
+        let action = Action::Click {
+            x: -1760,
+            y: 105,
+            button: "left".to_string(),
+            double: false,
+        };
+        let info =
+            resolve_target_info_with_ocr(&action, None, None, Some(&display), &ocr_candidates)
+                .expect("should hit OCR candidate on negative-origin monitor");
+        assert_eq!(info.source, TargetSource::OcrHit);
+        assert_eq!(info.name.as_deref(), Some("Delete Account"));
+        assert_eq!(info.role.as_deref(), Some("ocr"));
+    }
     use axp_cu::{A11yNode, PixelFormat};
 
     #[test]

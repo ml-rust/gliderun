@@ -929,16 +929,14 @@ impl Planner for GeminiPlanner {
                 }
                 Err(err) => return Err(err),
             };
-            let text = payload
-                .pointer("/candidates/0/content/parts/0/text")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    GlideError::Provider(
-                        "missing candidates[0].content.parts[0].text in Gemini response".into(),
-                    )
-                })?;
+            let text = extract_gemini_non_thought_text(&payload);
+            if text.is_empty() {
+                return Err(GlideError::Provider(
+                    "missing non-thought text in Gemini response".into(),
+                ));
+            }
 
-            let mut actions = parse_action_plan(text)?;
+            let mut actions = parse_action_plan(&text)?;
             if let (Some(w), Some(h)) = screen_dims {
                 rescale_normalized_actions(&mut actions, w, h);
             }
@@ -1035,18 +1033,21 @@ impl Planner for GeminiPlanner {
                     if data.is_empty() || data == "[DONE]" {
                         continue;
                     }
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
-                        && let Some(delta) = val
-                            .pointer("/candidates/0/content/parts/0/text")
-                            .and_then(|v| v.as_str())
-                    {
-                        raw_text.push_str(delta);
-                        for mut act in parser.push(delta) {
-                            if let (Some(w), Some(h)) = screen_dims {
-                                rescale_normalized_actions(std::slice::from_mut(&mut act), w, h);
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                        let delta = extract_gemini_non_thought_text(&val);
+                        if !delta.is_empty() {
+                            raw_text.push_str(&delta);
+                            for mut act in parser.push(&delta) {
+                                if let (Some(w), Some(h)) = screen_dims {
+                                    rescale_normalized_actions(
+                                        std::slice::from_mut(&mut act),
+                                        w,
+                                        h,
+                                    );
+                                }
+                                on_action(act.clone());
+                                all_actions.push(act);
                             }
-                            on_action(act.clone());
-                            all_actions.push(act);
                         }
                     }
                 }
@@ -1098,6 +1099,21 @@ pub fn rescale_normalized_actions(actions: &mut [Action], width: u32, height: u3
             _ => {}
         }
     }
+}
+
+fn extract_gemini_non_thought_text(payload: &serde_json::Value) -> String {
+    payload
+        .pointer("/candidates/0/content/parts")
+        .and_then(|v| v.as_array())
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|p| p.get("thought").and_then(|t| t.as_bool()) != Some(true))
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default()
 }
 
 /// Builds a Gemini `generateContent` multimodal JSON payload using default thinking settings.
@@ -1156,6 +1172,7 @@ pub struct AnthropicPlanner {
     endpoint_url: String,
     default_model: String,
     api_key_env: String,
+    thinking: Option<ThinkingLevel>,
 }
 
 impl AnthropicPlanner {
@@ -1167,6 +1184,7 @@ impl AnthropicPlanner {
             endpoint_url: "https://api.anthropic.com/v1/messages".to_string(),
             default_model: "claude-sonnet-4-5".to_string(),
             api_key_env: "ANTHROPIC_API_KEY".to_string(),
+            thinking: None,
         }
     }
 
@@ -1183,7 +1201,15 @@ impl AnthropicPlanner {
             endpoint_url: endpoint_url.into(),
             default_model: default_model.into(),
             api_key_env: api_key_env.unwrap_or_else(|| "ANTHROPIC_API_KEY".to_string()),
+            thinking: None,
         }
+    }
+
+    /// Sets an explicit [`ThinkingLevel`] override from `providers.toml`.
+    #[must_use]
+    pub fn with_thinking(mut self, thinking: Option<ThinkingLevel>) -> Self {
+        self.thinking = thinking;
+        self
     }
 }
 
@@ -1224,18 +1250,40 @@ impl Planner for AnthropicPlanner {
     ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
         let url = self.endpoint_url.clone();
         let api_key_env = self.api_key_env.clone();
-        let body = build_anthropic_payload(model, ctx);
+        let thinking = ctx
+            .thinking_override
+            .or(self.thinking)
+            .unwrap_or_else(ThinkingLevel::from_env);
+        let body = build_anthropic_payload_with_thinking(model, ctx, thinking);
 
         Box::pin(async move {
             let api_key = read_env(&api_key_env)?;
             let client = http_client()?;
             let req = client
                 .post(&url)
-                .header("x-api-key", api_key)
+                .header("x-api-key", &api_key)
                 .header("anthropic-version", "2023-06-01")
                 .json(&body);
 
-            let payload = send_json_request(req, &url).await?;
+            let payload = match send_json_request(req, &url).await {
+                Ok(p) => p,
+                Err(GlideError::Provider(msg))
+                    if thinking != ThinkingLevel::Default && msg.contains("HTTP 400") =>
+                {
+                    let mut fallback = body;
+                    if let Some(obj) = fallback.as_object_mut() {
+                        obj.remove("thinking");
+                        obj.insert("max_tokens".to_string(), serde_json::json!(1024));
+                    }
+                    let retry = client
+                        .post(&url)
+                        .header("x-api-key", &api_key)
+                        .header("anthropic-version", "2023-06-01")
+                        .json(&fallback);
+                    send_json_request(retry, &url).await?
+                }
+                Err(err) => return Err(err),
+            };
             let text = payload
                 .get("content")
                 .and_then(|v| v.as_array())
@@ -1257,6 +1305,15 @@ impl Planner for AnthropicPlanner {
 
 /// Builds an Anthropic Messages API multimodal JSON payload.
 pub fn build_anthropic_payload(model: &str, ctx: &PlanContext) -> serde_json::Value {
+    build_anthropic_payload_with_thinking(model, ctx, ThinkingLevel::Default)
+}
+
+/// Builds an Anthropic Messages API multimodal JSON payload with an explicit [`ThinkingLevel`].
+pub fn build_anthropic_payload_with_thinking(
+    model: &str,
+    ctx: &PlanContext,
+    thinking: ThinkingLevel,
+) -> serde_json::Value {
     let mut blocks = vec![serde_json::json!({
         "type": "text",
         "text": ctx.render_user_text()
@@ -1276,14 +1333,33 @@ pub fn build_anthropic_payload(model: &str, ctx: &PlanContext) -> serde_json::Va
         }));
     }
 
-    serde_json::json!({
+    let (max_tokens, budget_tokens) = match thinking {
+        ThinkingLevel::Medium => (2048, Some(1024)),
+        ThinkingLevel::High => (4096, Some(2048)),
+        ThinkingLevel::Default
+        | ThinkingLevel::Off
+        | ThinkingLevel::Minimal
+        | ThinkingLevel::Low => (1024, None),
+    };
+
+    let mut payload = serde_json::json!({
         "model": model,
-        "max_tokens": 1024,
+        "max_tokens": max_tokens,
         "system": PLANNER_SYSTEM_PROMPT,
         "messages": [
             { "role": "user", "content": blocks }
         ]
-    })
+    });
+    if let (Some(budget), Some(obj)) = (budget_tokens, payload.as_object_mut()) {
+        obj.insert(
+            "thinking".to_string(),
+            serde_json::json!({
+                "type": "enabled",
+                "budget_tokens": budget
+            }),
+        );
+    }
+    payload
 }
 
 /// Official Codex CLI adapter (`codex exec --sandbox read-only`).
@@ -2039,6 +2115,43 @@ fn resolve_codex_binary(binary: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn anthropic_thinking_payload_sets_max_tokens_above_budget() {
+        let ctx = PlanContext {
+            prompt: "click ok".to_string(),
+            observation: Observation::default(),
+            conversation_history: Vec::new(),
+            thinking_override: None,
+        };
+        let med =
+            build_anthropic_payload_with_thinking("claude-sonnet-4-5", &ctx, ThinkingLevel::Medium);
+        assert_eq!(med["max_tokens"], 2048);
+        assert_eq!(med["thinking"]["budget_tokens"], 1024);
+
+        let high =
+            build_anthropic_payload_with_thinking("claude-sonnet-4-5", &ctx, ThinkingLevel::High);
+        assert_eq!(high["max_tokens"], 4096);
+        assert_eq!(high["thinking"]["budget_tokens"], 2048);
+    }
+
+    #[test]
+    fn gemini_non_thought_text_skips_thought_parts_and_joins_rest() {
+        let payload = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "internal reasoning" },
+                        { "text": "{\"actions\":" },
+                        { "thought": false, "text": "[]}" }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_gemini_non_thought_text(&payload),
+            "{\"actions\":[]}"
+        );
+    }
 
     struct CustomEchoPlanner;
 

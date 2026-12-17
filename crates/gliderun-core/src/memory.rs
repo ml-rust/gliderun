@@ -132,6 +132,70 @@ impl TrajectoryLogger {
     }
 }
 
+/// Converts an `axp-cu-reactive` [`ActionCandidate`] into a Gliderun [`Action`],
+/// converting physical candidate coordinates into input coordinates when `display`
+/// uses [`axp_cu::InputCoordSpace::LogicalPoints`] (e.g. macOS Retina).
+#[must_use]
+pub fn candidate_to_action_for_display(
+    candidate: &ActionCandidate,
+    display: Option<&axp_cu::DisplayGeometry>,
+) -> Option<Action> {
+    let to_input = |x: f32, y: f32| -> (i32, i32) {
+        match display {
+            Some(d) if d.input_space == axp_cu::InputCoordSpace::LogicalPoints => d
+                .to_input_coords(
+                    f64::from(x),
+                    f64::from(y),
+                    axp_cu::CoordSpace::Physical,
+                    None,
+                ),
+            _ => (x.round() as i32, y.round() as i32),
+        }
+    };
+    match &candidate.action {
+        CandidateAction::Click { x, y } => {
+            let (ix, iy) = to_input(*x, *y);
+            Some(Action::Click {
+                x: ix,
+                y: iy,
+                button: "left".to_string(),
+                double: false,
+            })
+        }
+        CandidateAction::Type { text, .. } => Some(Action::TypeText {
+            text: text.clone().unwrap_or_default(),
+            press_enter: false,
+        }),
+        CandidateAction::Hotkey { keys } => Some(Action::Hotkey { keys: keys.clone() }),
+        CandidateAction::Scroll { x, y, dy, .. } => {
+            let (ix, iy) = to_input(*x, *y);
+            Some(Action::Scroll {
+                x: ix,
+                y: iy,
+                clicks: *dy,
+            })
+        }
+        CandidateAction::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        } => {
+            let (fx, fy) = to_input(*from_x, *from_y);
+            let (tx, ty) = to_input(*to_x, *to_y);
+            Some(Action::Drag {
+                from_x: fx,
+                from_y: fy,
+                to_x: tx,
+                to_y: ty,
+                button: "left".to_string(),
+                duration_ms: 250,
+            })
+        }
+        CandidateAction::Semantic { .. } => None,
+    }
+}
+
 /// Converts an `axp-cu-reactive` [`ActionCandidate`] into a Gliderun [`Action`].
 #[must_use]
 pub fn candidate_to_action(candidate: &ActionCandidate) -> Option<Action> {
@@ -171,9 +235,71 @@ pub fn candidate_to_action(candidate: &ActionCandidate) -> Option<Action> {
 
 #[cfg(test)]
 mod tests {
-    use axp_cu::reactive::{CandidateSource, ExecutionTier};
+    use axp_cu::reactive::{BoundingBox, CandidateSource, ExecutionTier};
 
     use super::*;
+
+    #[test]
+    fn candidate_to_action_for_display_scales_only_logical_points() {
+        let cand = ActionCandidate {
+            id: "1".to_string(),
+            action: CandidateAction::Click { x: 200.0, y: 400.0 },
+            source: CandidateSource::Visual,
+            role: Some("button".to_string()),
+            label: Some("Save".to_string()),
+            bbox: Some(BoundingBox {
+                x: 190.0,
+                y: 390.0,
+                width: 20.0,
+                height: 20.0,
+            }),
+            prior_confidence: 0.9,
+        };
+
+        let retina = axp_cu::DisplayGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            width_pt: 1440,
+            height_pt: 900,
+            physical_origin_x: 0,
+            physical_origin_y: 0,
+            physical_width: 2880,
+            physical_height: 1800,
+            scale_factor: 2.0,
+            input_space: axp_cu::InputCoordSpace::LogicalPoints,
+        };
+        assert_eq!(
+            candidate_to_action_for_display(&cand, Some(&retina)),
+            Some(Action::Click {
+                x: 100,
+                y: 200,
+                button: "left".to_string(),
+                double: false,
+            })
+        );
+
+        let win_hidpi = axp_cu::DisplayGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            width_pt: 1280,
+            height_pt: 720,
+            physical_origin_x: 0,
+            physical_origin_y: 0,
+            physical_width: 1920,
+            physical_height: 1080,
+            scale_factor: 1.5,
+            input_space: axp_cu::InputCoordSpace::PhysicalPixels,
+        };
+        assert_eq!(
+            candidate_to_action_for_display(&cand, Some(&win_hidpi)),
+            Some(Action::Click {
+                x: 200,
+                y: 400,
+                button: "left".to_string(),
+                double: false,
+            })
+        );
+    }
 
     #[test]
     fn trajectory_logger_round_trips_records() {

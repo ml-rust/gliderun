@@ -36,6 +36,7 @@ pub struct SupervisorStepInput<'a> {
 pub struct RecoveryEngine {
     repeat_guard: RepeatGuard,
     consecutive_no_ops: u32,
+    prev_structural_hash: Option<u64>,
 }
 
 impl Default for RecoveryEngine {
@@ -56,6 +57,7 @@ impl RecoveryEngine {
                 ..RepeatGuardConfig::default()
             }),
             consecutive_no_ops: 0,
+            prev_structural_hash: None,
         }
     }
 
@@ -68,6 +70,7 @@ impl RecoveryEngine {
         if input.window_changed {
             state.on_window_changed();
             self.consecutive_no_ops = 0;
+            self.prev_structural_hash = input.structural_hash;
             state.recovery_level = RecoveryLevel::L0Healthy;
             state.active_directive = None;
             if input.remaining_in_batch {
@@ -183,10 +186,20 @@ impl RecoveryEngine {
             return SupervisorOutcome::Replan(dir);
         }
 
+        let struct_changed = self.prev_structural_hash != input.structural_hash;
+        if input.structural_hash.is_some() {
+            self.prev_structural_hash = input.structural_hash;
+        }
         if input.patch_changed == Some(true) {
-            self.consecutive_no_ops = 0;
-            state.recovery_level = RecoveryLevel::L0Healthy;
-            state.active_directive = None;
+            let allow_reset = input.window_changed
+                || struct_changed
+                || input.structural_hash.is_none()
+                || matches!(input.action, Action::TypeText { .. });
+            if allow_reset {
+                self.consecutive_no_ops = 0;
+                state.recovery_level = RecoveryLevel::L0Healthy;
+                state.active_directive = None;
+            }
             return SupervisorOutcome::Continue;
         }
 
@@ -240,6 +253,40 @@ impl RecoveryEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_engine_does_not_reset_on_identical_structural_hash() {
+        let mut engine = RecoveryEngine::new();
+        let mut state = RunState::new("test");
+        state.recovery_level = RecoveryLevel::L2Pivot;
+        engine.prev_structural_hash = Some(0xDEAD_BEEF);
+
+        let click = Action::Click {
+            x: 100,
+            y: 200,
+            button: "left".to_string(),
+            double: false,
+        };
+        let outcome = engine.evaluate_step(
+            &mut state,
+            &SupervisorStepInput {
+                action: &click,
+                action_candidate: None,
+                frame_dims: (1280, 720),
+                obs_hash: 42,
+                structural_hash: Some(0xDEAD_BEEF),
+                patch_changed: Some(true),
+                window_changed: false,
+                target_editable: None,
+                remaining_in_batch: false,
+            },
+        );
+        assert!(matches!(outcome, SupervisorOutcome::Continue));
+        assert_eq!(
+            state.recovery_level,
+            RecoveryLevel::L2Pivot,
+            "identical structural_hash + non-TypeText click must not reset recovery_level"
+        );
+    }
     use crate::runner::action_to_candidate;
 
     #[test]
