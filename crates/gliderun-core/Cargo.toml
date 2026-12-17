@@ -12,6 +12,8 @@ description = "Core runtime, instant commands, safety gate, and provider adapter
 default = []
 plugin-voice = ["dep:axp-cu-plugin-voice"]
 plugin-voice-whisper = ["plugin-voice", "axp-cu-plugin-voice/whisper"]
+plugin-voice-vad = ["plugin-voice", "axp-cu-plugin-voice/vad"]
+plugin-voice-wgpu = ["plugin-voice-whisper", "axp-cu-plugin-voice/wgpu"]
 
 [dependencies]
 axp-cu = { workspace = true }

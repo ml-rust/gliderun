@@ -113,6 +113,8 @@ struct ActiveLiveHandle {
 
 struct LiveSessionState(Arc<tokio::sync::Mutex<Option<ActiveLiveHandle>>>);
 
+struct SharedVadGate(Arc<tokio::sync::Mutex<gliderun_core::VoicePreGate>>);
+
 struct SharedBackend(Option<Arc<DesktopBackend>>);
 
 type CachedOcrSlot = Arc<std::sync::RwLock<Option<Option<Arc<dyn gliderun_core::OcrEngine>>>>>;
@@ -728,6 +730,7 @@ async fn start_live_session(
     app: tauri::AppHandle,
     warm: State<'_, WarmRegistries>,
     live_state: State<'_, LiveSessionState>,
+    vad_gate: State<'_, SharedVadGate>,
     provider: Option<String>,
     model: Option<String>,
     model_override: Option<String>,
@@ -996,6 +999,7 @@ async fn start_live_session(
         }
         let _ = prev.session.close().await;
     }
+    vad_gate.0.lock().await.reset();
 
     Ok(())
 }
@@ -1003,11 +1007,22 @@ async fn start_live_session(
 #[tauri::command]
 async fn send_live_audio(
     live_state: State<'_, LiveSessionState>,
+    vad_gate: State<'_, SharedVadGate>,
     pcm16_b64: String,
 ) -> Result<(), String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(pcm16_b64.trim())
         .map_err(|err| format!("invalid base64 PCM16: {err}"))?;
+    let gate_arc = Arc::clone(&vad_gate.0);
+    let filtered = tokio::task::spawn_blocking(move || {
+        let mut gate = gate_arc.blocking_lock();
+        gate.filter_live_pcm16(&bytes)
+    })
+    .await
+    .map_err(|err| format!("vad filter task failed: {err}"))?;
+    if filtered.is_empty() {
+        return Ok(());
+    }
     let session = {
         let guard = live_state.0.lock().await;
         guard.as_ref().map(|h| Arc::clone(&h.session))
@@ -1015,7 +1030,10 @@ async fn send_live_audio(
     let Some(session) = session else {
         return Err("no active live session".to_string());
     };
-    session.send_audio(&bytes).await.map_err(|e| e.to_string())
+    session
+        .send_audio(&filtered)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1040,8 +1058,10 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
 async fn stop_live_session(
     app: tauri::AppHandle,
     live_state: State<'_, LiveSessionState>,
+    vad_gate: State<'_, SharedVadGate>,
 ) -> Result<(), String> {
     clear_hud_overlay(&app);
+    vad_gate.0.lock().await.reset();
     let handle = live_state.0.lock().await.take();
     if let Some(handle) = handle {
         handle.reader.abort();
@@ -1857,6 +1877,7 @@ async fn run_audio_bytes(
     warm: State<'_, WarmRegistries>,
     session: State<'_, SharedSession>,
     last_target: State<'_, LastTargetWindow>,
+    vad_gate: State<'_, SharedVadGate>,
     wav_base64: String,
     voice_engine: Option<String>,
     model_dir: Option<String>,
@@ -1868,6 +1889,81 @@ async fn run_audio_bytes(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(wav_base64.trim())
         .map_err(|err| format!("invalid base64 WAV: {err}"))?;
+
+    let vad_arc = Arc::clone(&vad_gate.0);
+    let bytes_for_vad = bytes.clone();
+    let has_speech = tokio::task::spawn_blocking(move || {
+        let mut gate = vad_arc.blocking_lock();
+        gate.wav_contains_speech(&bytes_for_vad)
+    })
+    .await
+    .map_err(|err| format!("VAD task failed: {err}"))?;
+
+    if !has_speech {
+        return Ok(RunOutcome {
+            prompt: String::new(),
+            source: "voice".to_string(),
+            mode,
+            backend: if use_demo_backend { "demo" } else { "auto" }.to_string(),
+            turns: 0,
+            done_summary: None,
+            steps: vec![],
+        });
+    }
+
+    let use_local_axp_voice = match voice_engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => id == "axp-voice",
+        None => warm
+            .voice_snapshot()
+            .default_engine()
+            .ok()
+            .is_some_and(|engine| engine.id() == "axp-voice"),
+    };
+
+    if use_local_axp_voice {
+        let bytes_for_stt = bytes.clone();
+        let model_dir_path = model_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let lang_opt = language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let in_memory = tokio::task::spawn_blocking(move || {
+            gliderun_core::transcribe_local_wav_bytes(
+                &bytes_for_stt,
+                model_dir_path.as_deref(),
+                lang_opt.as_deref(),
+            )
+        })
+        .await
+        .map_err(|err| format!("local transcription task failed: {err}"))?;
+
+        if let Some(res) = in_memory {
+            let text = res.map_err(|err| err.to_string())?;
+            if text.trim().is_empty() {
+                return Err("voice engine `axp-voice` returned an empty transcript".to_string());
+            }
+            return run_prompt(
+                app,
+                cancel,
+                confirm,
+                warm,
+                session,
+                last_target,
+                text,
+                mode,
+                provider,
+                use_demo_backend,
+                None,
+            )
+            .await;
+        }
+    }
+
     let tmp_path = std::env::temp_dir().join(format!("gliderun-mic-{}.wav", std::process::id()));
     std::fs::write(&tmp_path, &bytes).map_err(|err| format!("failed to buffer audio: {err}"))?;
     let res = run_audio(
@@ -1920,6 +2016,9 @@ pub fn run() {
             std::collections::HashMap::new(),
         ))))
         .manage(LiveSessionState(Arc::new(tokio::sync::Mutex::new(None))))
+        .manage(SharedVadGate(Arc::new(tokio::sync::Mutex::new(
+            gliderun_core::VoicePreGate::try_new(None),
+        ))))
         .manage(warm);
     #[cfg(feature = "updater")]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());

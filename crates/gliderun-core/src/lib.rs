@@ -24,6 +24,7 @@ pub mod router;
 pub mod runner;
 pub mod safety;
 pub mod session;
+pub mod vad_gate;
 pub mod voice;
 pub mod whisper_install;
 
@@ -66,12 +67,13 @@ pub use runner::{
 };
 pub use safety::{RiskLevel, SafetyDecision, evaluate_action};
 pub use session::{ConversationSession, ConversationTurn, SharedSession};
+pub use vad_gate::{VoicePreGate, default_vad_model_dir, default_vad_model_path, has_vad_model};
 #[cfg(feature = "plugin-voice")]
 pub use voice::{AxpVoicePluginProvider, register_axp_voice_plugin};
 pub use voice::{
     GeminiVoiceProvider, OpenAiCompatibleVoiceProvider, SpeakOptions, TranscribeRequest,
     TranscribeResult, VoiceProvider, VoiceRegistry, VoiceStatus, WhisperHttpVoiceProvider,
-    clear_voice_caches, detect_voice_engines,
+    clear_voice_caches, detect_voice_engines, transcribe_local_wav_bytes,
 };
 pub use whisper_install::{
     WhisperModelKind, default_whisper_models_dir, has_whisper_models, install_whisper_dir,

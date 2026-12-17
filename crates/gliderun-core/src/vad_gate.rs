@@ -1,0 +1,372 @@
+//! Local Silero VAD pre-gate filtering non-speech before live streams or Whisper STT.
+
+use std::path::{Path, PathBuf};
+
+use crate::error::{GlideError, GlideResult};
+
+const VAD_CHUNK_SAMPLES: usize = 512;
+const VAD_FILE_CANDIDATES: [&str; 2] = ["silero_vad_16k.safetensors", "model.safetensors"];
+
+/// Returns the default Silero VAD model directory:
+/// `~/.local/share/gliderun/vad` on Unix, or `%LOCALAPPDATA%\gliderun\vad` on Windows.
+pub fn default_vad_model_dir() -> GlideResult<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local_app_data.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(trimmed).join("gliderun").join("vad"));
+            }
+        }
+        if let Ok(user_profile) = std::env::var("USERPROFILE") {
+            let trimmed = user_profile.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(trimmed)
+                    .join(".local")
+                    .join("share")
+                    .join("gliderun")
+                    .join("vad"));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(trimmed).join(".local/share/gliderun/vad"));
+            }
+        }
+    }
+    Err(GlideError::InvalidInput(
+        "could not determine default VAD model directory".into(),
+    ))
+}
+
+fn find_vad_file_in_dir(dir: &Path) -> Option<PathBuf> {
+    for name in VAD_FILE_CANDIDATES {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolves the Silero VAD `.safetensors` model path if installed.
+///
+/// Checks `AXP_CU_VOICE_VAD_MODEL` (file or directory) first, then [`default_vad_model_dir`]
+/// for `silero_vad_16k.safetensors` or `model.safetensors`.
+pub fn default_vad_model_path() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("AXP_CU_VOICE_VAD_MODEL") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.is_file() {
+                return Some(path);
+            }
+            if path.is_dir()
+                && let Some(found) = find_vad_file_in_dir(&path)
+            {
+                return Some(found);
+            }
+        }
+    }
+    default_vad_model_dir()
+        .ok()
+        .and_then(|dir| find_vad_file_in_dir(&dir))
+}
+
+/// Returns `true` if a Silero VAD model file is available locally.
+pub fn has_vad_model() -> bool {
+    default_vad_model_path().is_some()
+}
+
+/// Parses a standard 16 kHz, 16-bit, mono PCM WAV buffer and returns its raw PCM `data` payload.
+///
+/// Returns `None` if `wav_bytes` is not a valid 16 kHz mono PCM16 RIFF/WAVE buffer.
+#[cfg(any(test, feature = "plugin-voice-vad", feature = "plugin-voice-whisper"))]
+pub(crate) fn parse_wav_pcm16_16k_mono(wav_bytes: &[u8]) -> Option<&[u8]> {
+    if wav_bytes.len() < 12 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+        return None;
+    }
+
+    let mut offset = 12usize;
+    let mut fmt_ok = false;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while offset + 8 <= wav_bytes.len() {
+        let chunk_id = &wav_bytes[offset..offset + 4];
+        let chunk_size = u32::from_le_bytes([
+            wav_bytes[offset + 4],
+            wav_bytes[offset + 5],
+            wav_bytes[offset + 6],
+            wav_bytes[offset + 7],
+        ]) as usize;
+        let payload_start = offset + 8;
+        let payload_end = payload_start
+            .saturating_add(chunk_size)
+            .min(wav_bytes.len());
+        let payload = &wav_bytes[payload_start..payload_end];
+
+        if chunk_id == b"fmt " {
+            if payload.len() < 16 {
+                return None;
+            }
+            let audio_format = u16::from_le_bytes([payload[0], payload[1]]);
+            let channels = u16::from_le_bytes([payload[2], payload[3]]);
+            let sample_rate = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            let bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]);
+            if audio_format != 1 || channels != 1 || sample_rate != 16_000 || bits_per_sample != 16
+            {
+                return None;
+            }
+            fmt_ok = true;
+        } else if chunk_id == b"data" {
+            data_slice = Some(payload);
+        }
+
+        let padded = (chunk_size.saturating_add(1)) & !1;
+        let next = payload_start.saturating_add(padded);
+        if next <= offset {
+            break;
+        }
+        offset = next;
+    }
+
+    if fmt_ok { data_slice } else { None }
+}
+
+#[cfg(feature = "plugin-voice-vad")]
+fn encode_f32_to_pcm16_le(samples: &[f32], out: &mut Vec<u8>) {
+    for &sample in samples {
+        let scaled = (sample * 32768.0).clamp(-32768.0, 32767.0) as i16;
+        out.extend_from_slice(&scaled.to_le_bytes());
+    }
+}
+
+/// Streaming Silero VAD pre-gate for live PCM16 audio and buffered WAV speech checks.
+///
+/// Acts as a transparent pass-through when `plugin-voice-vad` is disabled or no VAD model is present.
+pub struct VoicePreGate {
+    #[cfg(feature = "plugin-voice-vad")]
+    gate: Option<axp_cu_plugin_voice::StreamingVadGate>,
+    pending: Vec<f32>,
+}
+
+impl VoicePreGate {
+    /// Initializes a [`VoicePreGate`] from `model_path` (or [`default_vad_model_path`] if `None`).
+    ///
+    /// Falls back to an inactive pass-through if the feature is disabled or loading fails.
+    pub fn try_new(model_path: Option<&Path>) -> Self {
+        #[cfg(feature = "plugin-voice-vad")]
+        {
+            let resolved = model_path
+                .map(Path::to_path_buf)
+                .or_else(default_vad_model_path);
+            let gate = resolved
+                .and_then(|path| axp_cu_plugin_voice::StreamingVadGate::from_dir(&path).ok());
+            Self {
+                gate,
+                pending: Vec::new(),
+            }
+        }
+        #[cfg(not(feature = "plugin-voice-vad"))]
+        {
+            let _ = model_path;
+            Self {
+                pending: Vec::new(),
+            }
+        }
+    }
+
+    /// Returns `true` when Silero VAD filtering is active.
+    pub fn is_active(&self) -> bool {
+        #[cfg(feature = "plugin-voice-vad")]
+        {
+            self.gate.is_some()
+        }
+        #[cfg(not(feature = "plugin-voice-vad"))]
+        {
+            false
+        }
+    }
+
+    /// Clears buffered PCM remainder and resets the underlying VAD state.
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        #[cfg(feature = "plugin-voice-vad")]
+        if let Some(gate) = self.gate.as_mut() {
+            let _ = gate.reset();
+        }
+    }
+
+    /// Filters a live 16 kHz mono PCM16 LE frame, dropping non-speech chunks before streaming.
+    ///
+    /// Returns `pcm16_le.to_vec()` unchanged when inactive.
+    pub fn filter_live_pcm16(&mut self, pcm16_le: &[u8]) -> Vec<u8> {
+        #[cfg(feature = "plugin-voice-vad")]
+        {
+            let Some(gate) = self.gate.as_mut() else {
+                return pcm16_le.to_vec();
+            };
+            for pair in pcm16_le.chunks_exact(2) {
+                let sample = i16::from_le_bytes([pair[0], pair[1]]);
+                self.pending.push(f32::from(sample) / 32768.0);
+            }
+            let full_chunks = self.pending.len() / VAD_CHUNK_SAMPLES;
+            if full_chunks == 0 {
+                return Vec::new();
+            }
+            let processed = full_chunks * VAD_CHUNK_SAMPLES;
+            let mut out = Vec::with_capacity(processed * 2);
+            for chunk in self.pending[..processed].chunks_exact(VAD_CHUNK_SAMPLES) {
+                match gate.process_chunk(chunk) {
+                    Ok(
+                        axp_cu_plugin_voice::VadGateEvent::Silence { .. }
+                        | axp_cu_plugin_voice::VadGateEvent::SpeechCancel { .. },
+                    ) => {}
+                    Ok(axp_cu_plugin_voice::VadGateEvent::SpeechStart { audio, .. }) => {
+                        encode_f32_to_pcm16_le(&audio, &mut out);
+                    }
+                    Ok(
+                        axp_cu_plugin_voice::VadGateEvent::SpeechChunk { .. }
+                        | axp_cu_plugin_voice::VadGateEvent::SpeechEnd { .. },
+                    ) => {
+                        encode_f32_to_pcm16_le(chunk, &mut out);
+                    }
+                    Err(_) => {
+                        encode_f32_to_pcm16_le(chunk, &mut out);
+                    }
+                }
+            }
+            self.pending.drain(..processed);
+            out
+        }
+        #[cfg(not(feature = "plugin-voice-vad"))]
+        {
+            let _ = VAD_CHUNK_SAMPLES;
+            pcm16_le.to_vec()
+        }
+    }
+
+    /// Returns `true` if `wav_bytes` contains detected speech (or when inactive / non-16k-PCM16).
+    pub fn wav_contains_speech(&mut self, wav_bytes: &[u8]) -> bool {
+        #[cfg(feature = "plugin-voice-vad")]
+        {
+            if self.gate.is_none() {
+                return true;
+            }
+            let Some(pcm_bytes) = parse_wav_pcm16_16k_mono(wav_bytes) else {
+                return true;
+            };
+            self.reset();
+            let Some(gate) = self.gate.as_mut() else {
+                return true;
+            };
+            let mut samples = Vec::with_capacity(pcm_bytes.len() / 2);
+            for pair in pcm_bytes.chunks_exact(2) {
+                let sample = i16::from_le_bytes([pair[0], pair[1]]);
+                samples.push(f32::from(sample) / 32768.0);
+            }
+
+            let mut speech_detected = false;
+            let mut chunk_buf = [0.0f32; VAD_CHUNK_SAMPLES];
+            for chunk in samples.chunks(VAD_CHUNK_SAMPLES) {
+                let slice = if chunk.len() == VAD_CHUNK_SAMPLES {
+                    chunk
+                } else {
+                    chunk_buf.fill(0.0);
+                    chunk_buf[..chunk.len()].copy_from_slice(chunk);
+                    &chunk_buf[..]
+                };
+                if let Ok(
+                    axp_cu_plugin_voice::VadGateEvent::SpeechStart { .. }
+                    | axp_cu_plugin_voice::VadGateEvent::SpeechChunk { .. }
+                    | axp_cu_plugin_voice::VadGateEvent::SpeechEnd { .. },
+                ) = gate.process_chunk(slice)
+                {
+                    speech_detected = true;
+                }
+            }
+            if let Some(
+                axp_cu_plugin_voice::VadGateEvent::SpeechStart { .. }
+                | axp_cu_plugin_voice::VadGateEvent::SpeechChunk { .. }
+                | axp_cu_plugin_voice::VadGateEvent::SpeechEnd { .. },
+            ) = gate.flush()
+            {
+                speech_detected = true;
+            }
+            speech_detected
+        }
+        #[cfg(not(feature = "plugin-voice-vad"))]
+        {
+            let _ = wav_bytes;
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_wav(sample_rate: u32, channels: u16, bits_per_sample: u16, pcm: &[u8]) -> Vec<u8> {
+        let data_len = u32::try_from(pcm.len()).unwrap_or(u32::MAX);
+        let riff_len = 36u32.saturating_add(data_len);
+        let byte_rate = sample_rate
+            .saturating_mul(u32::from(channels))
+            .saturating_mul(u32::from(bits_per_sample / 8));
+        let block_align = channels.saturating_mul(bits_per_sample / 8);
+        let mut out = Vec::with_capacity(44 + pcm.len());
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_len.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits_per_sample.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(pcm);
+        out
+    }
+
+    #[test]
+    fn default_vad_model_dir_ends_with_vad() {
+        let dir = default_vad_model_dir().expect("default_vad_model_dir should succeed");
+        assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some("vad"));
+    }
+
+    #[test]
+    fn inactive_gate_passes_through_live_and_wav() {
+        let missing = PathBuf::from("/nonexistent/gliderun-vad-missing.safetensors");
+        let mut gate = VoicePreGate::try_new(Some(&missing));
+        assert!(!gate.is_active());
+
+        let pcm = vec![1u8, 2, 3, 4, 5, 6];
+        assert_eq!(gate.filter_live_pcm16(&pcm), pcm);
+
+        let wav = make_wav(16_000, 1, 16, &pcm);
+        assert!(gate.wav_contains_speech(&wav));
+    }
+
+    #[test]
+    fn parse_wav_pcm16_16k_mono_validates_format() {
+        let pcm = [0x12u8, 0x34, 0x56, 0x78];
+        let valid = make_wav(16_000, 1, 16, &pcm);
+        assert_eq!(parse_wav_pcm16_16k_mono(&valid), Some(&pcm[..]));
+
+        let wrong_rate = make_wav(44_100, 1, 16, &pcm);
+        assert_eq!(parse_wav_pcm16_16k_mono(&wrong_rate), None);
+
+        let stereo = make_wav(16_000, 2, 16, &pcm);
+        assert_eq!(parse_wav_pcm16_16k_mono(&stereo), None);
+
+        assert_eq!(parse_wav_pcm16_16k_mono(b"not-a-wav"), None);
+    }
+}

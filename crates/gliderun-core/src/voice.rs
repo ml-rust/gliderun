@@ -772,6 +772,43 @@ pub fn register_axp_voice_plugin(registry: &mut axp_cu::PluginRegistry) -> axp_c
     registry.register(Arc::new(axp_cu_plugin_voice::VoicePlugin::new()))
 }
 
+/// Transcribes a standard 16 kHz mono 16-bit PCM WAV buffer in memory via `voxr`,
+/// avoiding temporary disk files.
+///
+/// Returns `None` if `plugin-voice-whisper` is disabled, no Whisper model is resolved,
+/// or `wav_bytes` is not a standard 16 kHz mono PCM16 WAV.
+pub fn transcribe_local_wav_bytes(
+    wav_bytes: &[u8],
+    model_dir: Option<&std::path::Path>,
+    language: Option<&str>,
+) -> Option<GlideResult<String>> {
+    #[cfg(feature = "plugin-voice-whisper")]
+    {
+        let pcm_bytes = crate::vad_gate::parse_wav_pcm16_16k_mono(wav_bytes)?;
+        let resolved_dir = model_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .or_else(crate::whisper_install::default_whisper_models_dir)?;
+
+        let mut samples = Vec::with_capacity(pcm_bytes.len() / 2);
+        for pair in pcm_bytes.chunks_exact(2) {
+            let sample = i16::from_le_bytes([pair[0], pair[1]]);
+            samples.push(f32::from(sample) / 32768.0);
+        }
+
+        let lang = language.map(str::trim).filter(|s| !s.is_empty());
+        Some(
+            axp_cu_plugin_voice::transcribe_pcm_f32(&resolved_dir, &samples, 16_000, lang)
+                .map_err(GlideError::from),
+        )
+    }
+    #[cfg(not(feature = "plugin-voice-whisper"))]
+    {
+        let _ = (wav_bytes, model_dir, language);
+        None
+    }
+}
+
 /// Clears any cached in-process voice models (no-op when `plugin-voice` is disabled).
 pub fn clear_voice_caches() {
     #[cfg(feature = "plugin-voice")]

@@ -329,6 +329,27 @@ fn build_doctor_report(
         }
     }
 
+    if cfg!(feature = "plugin-voice-vad") {
+        if let Some(path) = crate::vad_gate::default_vad_model_path() {
+            checks.push(DoctorCheck {
+                name: "Local Silero VAD".into(),
+                status: CheckStatus::Ok,
+                detail: format!("ready ({})", path.display()),
+                settings_uri: None,
+            });
+        } else {
+            let hint = crate::vad_gate::default_vad_model_dir()
+                .map(|d| d.join("silero_vad_16k.safetensors").display().to_string())
+                .unwrap_or_else(|_| "silero_vad_16k.safetensors".to_string());
+            checks.push(DoctorCheck {
+                name: "Local Silero VAD".into(),
+                status: CheckStatus::Ok,
+                detail: format!("optional — drop silero_vad_16k.safetensors at {hint}"),
+                settings_uri: None,
+            });
+        }
+    }
+
     DoctorReport {
         host_os,
         backend: backend_label,

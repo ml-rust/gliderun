@@ -107,10 +107,38 @@ pub fn install_whisper_dir() -> GlideResult<PathBuf> {
     install_whisper_dir_for(WhisperModelKind::Tiny)
 }
 
-/// Returns `true` if `dir` contains `config.json`, `generation_config.json`,
-/// `tokenizer.json`, and `model.safetensors`.
-pub fn has_whisper_models(dir: &Path) -> bool {
-    WHISPER_FILES.iter().all(|file| dir.join(file).is_file())
+fn is_gguf_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+}
+
+/// Returns `true` if `path` is a `.gguf` file, a SafeTensors Whisper directory,
+/// or a directory containing a single `.gguf` file.
+pub fn has_whisper_models(path: &Path) -> bool {
+    if is_gguf_file(path) {
+        return true;
+    }
+    if WHISPER_FILES.iter().all(|file| path.join(file).is_file()) {
+        return true;
+    }
+    if path.is_dir()
+        && let Ok(entries) = std::fs::read_dir(path)
+    {
+        let mut gguf_count = 0usize;
+        for entry in entries.flatten() {
+            if is_gguf_file(&entry.path()) {
+                gguf_count += 1;
+                if gguf_count > 1 {
+                    return false;
+                }
+            }
+        }
+        return gguf_count == 1;
+    }
+    false
 }
 
 /// Returns the resolved Whisper model directory if all required files are present.
@@ -262,6 +290,25 @@ mod tests {
 
         std::fs::write(tmp.join("generation_config.json"), b"{}").expect("write gen config");
         assert!(has_whisper_models(&tmp));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn has_whisper_models_accepts_direct_gguf_and_single_gguf_dir() {
+        let tmp =
+            std::env::temp_dir().join(format!("gliderun-whisper-gguf-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let gguf = tmp.join("ggml-tiny.GGUF");
+        std::fs::write(&gguf, b"gguf").expect("write gguf");
+        assert!(has_whisper_models(&gguf));
+        assert!(has_whisper_models(&tmp));
+
+        let second = tmp.join("ggml-base.gguf");
+        std::fs::write(&second, b"gguf2").expect("write second gguf");
+        assert!(!has_whisper_models(&tmp));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
