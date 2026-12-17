@@ -2,7 +2,6 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use axp_core::{
@@ -145,7 +144,7 @@ struct DevServerStateInner {
     status: &'static str,
     status_rev: u64,
     run_id: Option<String>,
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Option<crate::CancelSignal>,
     pending_confirm: Option<(String, ConfirmRequest, oneshot::Sender<ConfirmDecision>)>,
     pending_ask_user: Option<(String, AskUserRequest, oneshot::Sender<AskUserReply>)>,
     trace_events: VecDeque<TraceEvent>,
@@ -569,7 +568,7 @@ struct RunExecParams {
     max_turns: Option<usize>,
     auto_yes: bool,
     use_session: bool,
-    cancel: Arc<AtomicBool>,
+    cancel: crate::CancelSignal,
 }
 
 struct RunActiveGuard {
@@ -625,7 +624,7 @@ async fn execute_run(
 
     let mut runner = GlideRunner::new(backend, provider_spec, params.mode)
         .with_trace_bus(trace_bus)
-        .with_cancel_flag(params.cancel);
+        .with_cancel_signal(params.cancel);
     if params.max_turns.is_some() || params.monitor_id.is_some() {
         runner = runner.with_config(RunConfig {
             max_turns: params.max_turns.unwrap_or(RunConfig::default().max_turns),
@@ -760,7 +759,7 @@ pub fn build_gliderun_provider(
                         ));
                     }
                     let backend_kind = parse_backend(parsed.backend.as_deref())?;
-                    let cancel = Arc::new(AtomicBool::new(false));
+                    let cancel = crate::CancelSignal::new();
                     let run_id = format!(
                         "run-{}",
                         CapToken::generate()
@@ -779,7 +778,7 @@ pub fn build_gliderun_provider(
                         inner.status = "running";
                         inner.status_rev += 1;
                         inner.run_id = Some(run_id.clone());
-                        inner.cancel = Some(Arc::clone(&cancel));
+                        inner.cancel = Some(cancel.clone());
                         inner.last_error = None;
                     }
 
@@ -846,8 +845,8 @@ pub fn build_gliderun_provider(
                     let (stopped, run_id) = {
                         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
                         let run_id = inner.run_id.clone();
-                        let stopped = if let Some(flag) = inner.cancel.as_ref() {
-                            flag.store(true, Ordering::SeqCst);
+                        let stopped = if let Some(signal) = inner.cancel.as_ref() {
+                            signal.cancel();
                             true
                         } else {
                             false

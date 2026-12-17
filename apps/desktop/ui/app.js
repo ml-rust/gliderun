@@ -250,7 +250,10 @@ function setRunning(next) {
   runBtn.classList.toggle("hidden", next);
   stopBtn.classList.toggle("hidden", !next);
   if (newChatBtn) newChatBtn.disabled = next;
-  if (!next) hideConfirmBar();
+  if (!next) {
+    hideConfirmBar();
+    hideAskUserBar();
+  }
   updateSubtitle(next ? "Working…" : "");
   resizePill();
 }
@@ -482,7 +485,7 @@ form.addEventListener("submit", async (event) => {
       provider: effectiveProviderSpec(),
       useDemoBackend: activeProvider === "demo" && activeMode === "dry_run",
     });
-    if (bargeInRunId === runId || pendingUtterance) return;
+    if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
     if (outcome.done_summary) {
       finishReply(outcome.done_summary);
     } else if (outcome.steps?.length) {
@@ -490,15 +493,17 @@ form.addEventListener("submit", async (event) => {
       finishReply(runMode === "dry_run" ? "Preview only · " + last.description : last.description);
     }
   } catch (err) {
-    if (bargeInRunId === runId || pendingUtterance) return;
+    if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
     showReply(`Stopped: ${err}`);
   } finally {
-    setRunning(false);
+    if (activeRunId === runId) {
+      setRunning(false);
+    }
     const next = pendingUtterance;
     pendingUtterance = null;
     if (next) {
       void flushUtterance(next.chunks, next.sampleRate);
-    } else {
+    } else if (activeRunId === runId) {
       await refreshSessionTurns();
       input.focus();
     }
@@ -507,13 +512,15 @@ form.addEventListener("submit", async (event) => {
 
 stopBtn.addEventListener("click", async () => {
   if (!invoke) return;
+  activeRunId += 1;
   pendingUtterance = null;
+  setRunning(false);
+  showReply("Stopped.");
   if (liveSessionActive) {
     liveSessionActive = false;
     invoke("stop_live_session").catch(() => {});
   }
-  await invoke("stop_run");
-  showReply("Stop requested.");
+  invoke("stop_run").catch(() => {});
 });
 
 settingsBtn.addEventListener("click", async () => {
@@ -681,7 +688,7 @@ async function flushUtterance(chunks, sampleRate) {
       provider: effectiveProviderSpec(),
       useDemoBackend: activeProvider === "demo" && activeMode === "dry_run",
     });
-    if (bargeInRunId === runId || pendingUtterance) return;
+    if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
     input.value = outcome.prompt || "";
     if (outcome.done_summary) {
       finishReply(outcome.done_summary);
@@ -696,15 +703,17 @@ async function flushUtterance(chunks, sampleRate) {
       finishReply(`Heard: "${outcome.prompt || ""}"`);
     }
   } catch (err) {
-    if (bargeInRunId === runId || pendingUtterance) return;
+    if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
     showReply(`Voice error: ${err}`);
   } finally {
-    setRunning(false);
+    if (activeRunId === runId) {
+      setRunning(false);
+    }
     const next = pendingUtterance;
     pendingUtterance = null;
     if (next) {
       void flushUtterance(next.chunks, next.sampleRate);
-    } else {
+    } else if (activeRunId === runId) {
       await refreshSessionTurns();
     }
   }

@@ -21,7 +21,7 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
-struct CancelState(Arc<AtomicBool>);
+struct CancelState(std::sync::Mutex<gliderun_core::CancelSignal>);
 
 struct PillCollapsed(AtomicBool);
 
@@ -594,7 +594,7 @@ fn respond_ask_user(
 }
 
 fn stop_run_inner(app: &tauri::AppHandle, cancel: &CancelState, confirm: &ConfirmState) {
-    cancel.0.store(true, Ordering::Relaxed);
+    cancel.0.lock().unwrap_or_else(|e| e.into_inner()).cancel();
     if let Ok(mut guard) = confirm.0.lock() {
         for (_, tx) in guard.drain() {
             let _ = tx.send(ConfirmDecision::Deny);
@@ -1327,7 +1327,7 @@ async fn install_update(
         );
     }
 
-    cancel.0.store(true, Ordering::Relaxed);
+    cancel.0.lock().unwrap_or_else(|e| e.into_inner()).cancel();
     clear_hud_overlay(&app);
     let handle = live_state.0.lock().await.take();
     if let Some(handle) = handle {
@@ -1645,7 +1645,12 @@ async fn run_prompt(
     monitor_id: Option<String>,
 ) -> Result<RunOutcome, String> {
     let _esc_guard = EscKillSwitchGuard::new(app.clone());
-    cancel.0.store(false, Ordering::Relaxed);
+    let run_cancel = gliderun_core::CancelSignal::new();
+    {
+        let mut guard = cancel.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cancel();
+        *guard = run_cancel.clone();
+    }
     if let Ok(mut guard) = confirm.0.lock() {
         guard.clear();
     }
@@ -1681,7 +1686,7 @@ async fn run_prompt(
         warm.planners_snapshot(),
         warm.voice_snapshot(),
     )
-    .with_cancel_flag(Arc::clone(&cancel.0))
+    .with_cancel_signal(run_cancel)
     .with_confirm_handler(Arc::new(TauriConfirmHandler {
         app: app.clone(),
         pending: Arc::clone(&confirm.0),
@@ -1751,7 +1756,12 @@ async fn run_audio(
     monitor_id: Option<String>,
 ) -> Result<RunOutcome, String> {
     let _esc_guard = EscKillSwitchGuard::new(app.clone());
-    cancel.0.store(false, Ordering::Relaxed);
+    let run_cancel = gliderun_core::CancelSignal::new();
+    {
+        let mut guard = cancel.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cancel();
+        *guard = run_cancel.clone();
+    }
     if let Ok(mut guard) = confirm.0.lock() {
         guard.clear();
     }
@@ -1770,7 +1780,7 @@ async fn run_audio(
         warm.planners_snapshot(),
         warm.voice_snapshot(),
     )
-    .with_cancel_flag(Arc::clone(&cancel.0))
+    .with_cancel_signal(run_cancel)
     .with_confirm_handler(Arc::new(TauriConfirmHandler {
         app: app.clone(),
         pending: Arc::clone(&confirm.0),
@@ -1997,7 +2007,7 @@ pub fn run() {
         Arc::new(std::sync::Mutex::new(ConversationSession::new_default()));
 
     let builder = tauri::Builder::default()
-        .manage(CancelState(Arc::new(AtomicBool::new(false))))
+        .manage(CancelState(std::sync::Mutex::new(gliderun_core::CancelSignal::new())))
         .manage(PillCollapsed(AtomicBool::new(false)))
         .manage(OverlayReady(AtomicBool::new(false)))
         .manage(PendingOverlayPayload(std::sync::Mutex::new(None)))

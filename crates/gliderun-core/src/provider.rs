@@ -1409,6 +1409,8 @@ impl Planner for CodexPlanner {
             #[cfg(not(windows))]
             let mut cmd = tokio::process::Command::new(&resolved);
 
+            cmd.kill_on_drop(true);
+
             cmd.arg("exec")
                 .arg("--skip-git-repo-check")
                 .arg("--sandbox")

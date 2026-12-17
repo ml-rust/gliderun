@@ -227,6 +227,49 @@ enum OcrSlot {
     Ready(Option<Arc<dyn OcrEngine>>),
 }
 
+/// Race-free cancellation signal pairing an atomic flag with a `tokio::sync::Notify`.
+#[derive(Debug, Clone, Default)]
+pub struct CancelSignal {
+    flag: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl CancelSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_flag(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            flag,
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
 pub struct GlideRunner {
     backend: Arc<DesktopBackend>,
     provider: ProviderSpec,
@@ -234,7 +277,7 @@ pub struct GlideRunner {
     config: RunConfig,
     planners: Arc<PlannerRegistry>,
     voice: Arc<VoiceRegistry>,
-    cancel: Arc<AtomicBool>,
+    cancel_signal: CancelSignal,
     tiered: Option<TieredController>,
     ocr: OcrSlot,
     trajectory_logger: Option<TrajectoryLogger>,
@@ -281,7 +324,7 @@ impl GlideRunner {
             config,
             planners,
             voice,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_signal: CancelSignal::new(),
             tiered: Some(
                 TieredController::new(TieredConfig::default())
                     .with_tier0(Arc::new(LabelMatchPolicy)),
@@ -409,13 +452,25 @@ impl GlideRunner {
     /// Attaches an external cancellation flag (e.g. wired to `Esc` or Stop button).
     #[must_use]
     pub fn with_cancel_flag(mut self, cancel: Arc<AtomicBool>) -> Self {
-        self.cancel = cancel;
+        self.cancel_signal = CancelSignal::from_flag(cancel);
+        self
+    }
+
+    /// Attaches an external [`CancelSignal`] for instant async cancellation.
+    #[must_use]
+    pub fn with_cancel_signal(mut self, signal: CancelSignal) -> Self {
+        self.cancel_signal = signal;
         self
     }
 
     /// Returns a clone of the runner's cancellation handle.
     pub fn cancel_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel)
+        self.cancel_signal.flag()
+    }
+
+    /// Returns a clone of the runner's [`CancelSignal`].
+    pub fn cancel_signal(&self) -> CancelSignal {
+        self.cancel_signal.clone()
     }
 
     /// Transcribes an audio file with the chosen voice engine and executes the resulting prompt.
@@ -428,7 +483,14 @@ impl GlideRunner {
             Some(id) => self.voice.get(id)?,
             None => self.voice.default_engine()?,
         };
-        let transcript = engine.transcribe(req).await?;
+        let transcript = tokio::select! {
+            biased;
+            _ = self.cancel_signal.cancelled() => {
+                let _ = self.backend.release_all_inputs().await;
+                return Err(GlideError::Cancelled);
+            }
+            res = engine.transcribe(req) => res?,
+        };
         if transcript.text.trim().is_empty() {
             return Err(GlideError::InvalidInput(format!(
                 "voice engine `{}` returned an empty transcript",
@@ -454,7 +516,7 @@ impl GlideRunner {
             return Err(GlideError::InvalidInput("prompt cannot be empty".into()));
         }
 
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.cancel_signal.is_cancelled() {
             return Err(GlideError::Cancelled);
         }
 
@@ -610,15 +672,21 @@ impl GlideRunner {
         let mut last_structural_hash: Option<u64> = None;
 
         for turn in 1..=max_turns {
-            if self.cancel.load(Ordering::Relaxed) {
+            if self.cancel_signal.is_cancelled() {
                 let _ = self.backend.release_all_inputs().await;
                 return Err(GlideError::Cancelled);
             }
 
             run_state.begin_turn(turn);
             run_state.phase = RunPhase::Planning;
-            let (mut observation, a11y_count, frame_hash, raw_a11y, compact_a11y, raw_frame) =
-                self.observe(turn, &history, last_frame_hash).await;
+            let (mut observation, a11y_count, frame_hash, raw_a11y, compact_a11y, raw_frame) = tokio::select! {
+                biased;
+                _ = self.cancel_signal.cancelled() => {
+                    let _ = self.backend.release_all_inputs().await;
+                    return Err(GlideError::Cancelled);
+                }
+                res = self.observe(turn, &history, last_frame_hash) => res,
+            };
             last_frame_hash = frame_hash;
             let wm = run_state.render_prompt_window(last_structural_hash);
             if !wm.is_empty() {
@@ -755,7 +823,7 @@ impl GlideRunner {
                 });
 
                 for action in actions {
-                    if self.cancel.load(Ordering::Relaxed) {
+                    if self.cancel_signal.is_cancelled() {
                         return Err(GlideError::Cancelled);
                     }
                     self.emit_trace(TraceEvent::ActionPlanned {
@@ -901,8 +969,16 @@ impl GlideRunner {
                             recovery_level: run_state.recovery_level,
                             timestamp_ms: now_timestamp_ms(),
                         });
-                        while let Some(action) = rx.recv().await {
-                            if self.cancel.load(Ordering::Relaxed) {
+                        while let Some(action) = tokio::select! {
+                            biased;
+                            _ = self.cancel_signal.cancelled() => {
+                                let _ = self.backend.release_all_inputs().await;
+                                return Err(GlideError::Cancelled);
+                            }
+                            act = rx.recv() => act,
+                        } {
+                            if self.cancel_signal.is_cancelled() {
+                                let _ = self.backend.release_all_inputs().await;
                                 return Err(GlideError::Cancelled);
                             }
                             count += 1;
@@ -1214,6 +1290,11 @@ impl GlideRunner {
                     let mut plan_done = false;
                     loop {
                         tokio::select! {
+                            biased;
+                            _ = self.cancel_signal.cancelled() => {
+                                let _ = self.backend.release_all_inputs().await;
+                                break Err(GlideError::Cancelled);
+                            }
                             res = &mut plan_fut, if !plan_done => {
                                 if let Err(err) = res {
                                     break Err(err);
@@ -1231,7 +1312,7 @@ impl GlideRunner {
                             } => {
                                 if monitor.as_ref().and_then(|m| m.latest()).is_some() {
                                     takeover.store(true, Ordering::Relaxed);
-                                    self.cancel.store(true, Ordering::Relaxed);
+                                    self.cancel_signal.cancel();
                                     let _ = self.backend.release_all_inputs().await;
                                     break Err(GlideError::Cancelled);
                                 }
@@ -1583,7 +1664,7 @@ impl GlideRunner {
                 description: description.clone(),
                 safety: safety.clone(),
             };
-            if self.cancel.load(Ordering::Relaxed) {
+            if self.cancel_signal.is_cancelled() {
                 return Err(GlideError::Cancelled);
             }
             *expected_cursor = None;
@@ -1596,7 +1677,7 @@ impl GlideRunner {
                 m.clear_expected_cursor();
             }
             let decision = decision?;
-            if self.cancel.load(Ordering::Relaxed) {
+            if self.cancel_signal.is_cancelled() {
                 return Err(GlideError::Cancelled);
             }
             match decision {
@@ -1629,7 +1710,7 @@ impl GlideRunner {
         if let Some(m) = safety_input.monitor {
             if m.latest().is_some() {
                 takeover.store(true, Ordering::Relaxed);
-                self.cancel.store(true, Ordering::Relaxed);
+                self.cancel_signal.cancel();
                 let _ = self.backend.release_all_inputs().await;
                 return Err(GlideError::Cancelled);
             }
@@ -1641,7 +1722,7 @@ impl GlideRunner {
             let dy = i64::from(cur.y) - i64::from(ey);
             if dx * dx + dy * dy > 48 * 48 {
                 takeover.store(true, Ordering::Relaxed);
-                self.cancel.store(true, Ordering::Relaxed);
+                self.cancel_signal.cancel();
                 let _ = self.backend.release_all_inputs().await;
                 return Err(GlideError::Cancelled);
             }
@@ -2413,6 +2494,88 @@ mod tests {
         runner.cancel_handle().store(true, Ordering::Relaxed);
         let err = runner.run("scroll down").await.expect_err("must cancel");
         assert!(matches!(err, GlideError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn instant_stop_aborts_in_flight_plan_stream_quickly() {
+        struct SlowPlanner;
+        impl Planner for SlowPlanner {
+            fn id(&self) -> &str {
+                "slow-mock"
+            }
+
+            fn default_model(&self) -> &str {
+                "slow-model"
+            }
+
+            fn status(&self) -> ProviderStatus {
+                ProviderStatus {
+                    id: "slow-mock".into(),
+                    aliases: vec![],
+                    default_model: "slow-model".into(),
+                    available: true,
+                    source: "test".into(),
+                    kind: "local".into(),
+                }
+            }
+
+            fn plan<'a>(
+                &'a self,
+                _model: &'a str,
+                _ctx: &'a PlanContext,
+            ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+                Box::pin(async {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    Ok(vec![])
+                })
+            }
+
+            fn plan_stream<'a>(
+                &'a self,
+                _model: &'a str,
+                _ctx: &'a PlanContext,
+                _on_action: &'a mut (dyn FnMut(Action) + Send),
+            ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+                Box::pin(async {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    Ok(vec![])
+                })
+            }
+        }
+
+        let mut planners = PlannerRegistry::with_defaults();
+        planners.register(Arc::new(SlowPlanner));
+        let signal = CancelSignal::new();
+        let runner = GlideRunner::with_registries(
+            DesktopBackend::Demo,
+            ProviderSpec {
+                provider: "slow-mock".to_string(),
+                model: Some("slow-model".to_string()),
+            },
+            ExecutionMode::Confirm,
+            Arc::new(planners),
+            Arc::new(VoiceRegistry::new()),
+        )
+        .with_cancel_signal(signal.clone());
+
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            signal.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let err = runner
+            .run("do something slow")
+            .await
+            .expect_err("must cancel");
+        let elapsed = started.elapsed();
+        let _ = cancel_task.await;
+
+        assert!(matches!(err, GlideError::Cancelled));
+        assert!(
+            elapsed < std::time::Duration::from_millis(300),
+            "expected instant stop <300ms, took {elapsed:?}"
+        );
     }
 
     #[tokio::test]

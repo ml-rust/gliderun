@@ -71,9 +71,9 @@ pub use router::{
     filter_addressed_utterance,
 };
 pub use runner::{
-    AskUserHandler, AskUserReply, AskUserRequest, ConfirmDecision, ConfirmHandler, ConfirmRequest,
-    ExecutionMode, GlideRunner, RunConfig, RunEvent, RunOutcome, StepReport, is_gliderun_window,
-    load_default_ocr_engine,
+    AskUserHandler, AskUserReply, AskUserRequest, CancelSignal, ConfirmDecision, ConfirmHandler,
+    ConfirmRequest, ExecutionMode, GlideRunner, RunConfig, RunEvent, RunOutcome, StepReport,
+    is_gliderun_window, load_default_ocr_engine,
 };
 pub use safety::{
     RiskLevel, SafetyContext, SafetyDecision, TargetInfo, TargetSource, evaluate_action,
