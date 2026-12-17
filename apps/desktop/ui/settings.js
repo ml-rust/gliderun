@@ -8,6 +8,7 @@ const engine = byId("engine");
 const refresh = byId("refresh");
 let installingOcr = false;
 let installingWhisper = false;
+let installingVad = false;
 
 function show(page, focusNav = false) {
   const current = document.querySelector("[aria-current]");
@@ -33,14 +34,37 @@ if (localStorage.getItem("gliderun.mode_migrated_v014") !== "1") {
 
 const whisperModelSelect = byId("whisper-model-select");
 if (whisperModelSelect) {
-  whisperModelSelect.value = get("whisperModel") || "base.en";
-  if (whisperModelSelect.selectedIndex < 0) whisperModelSelect.value = "base.en";
+  whisperModelSelect.value = get("whisperModel") || "base.en-q6";
+  if (whisperModelSelect.selectedIndex < 0) whisperModelSelect.value = "base.en-q6";
   whisperModelSelect.onchange = () => save("whisperModel", whisperModelSelect.value);
+}
+
+async function runInstallVad(btn, statusEl) {
+  if (installingVad || !invoke) return;
+  installingVad = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Downloading…";
+  }
+  if (statusEl) statusEl.textContent = "Downloading Silero VAD (1.2 MB)…";
+  try {
+    const path = await invoke("install_vad_model", {});
+    installingVad = false;
+    if (statusEl) statusEl.textContent = "Installed: " + path;
+    await load();
+  } catch (err) {
+    installingVad = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Install Silero VAD (1.2 MB)";
+    }
+    if (statusEl) statusEl.textContent = String(err);
+  }
 }
 
 async function runInstallWhisper(btn, statusEl) {
   if (installingWhisper || !invoke) return;
-  const model = whisperModelSelect?.value || "base.en";
+  const model = whisperModelSelect?.value || "base.en-q6";
   installingWhisper = true;
   if (btn) {
     btn.disabled = true;
@@ -419,6 +443,8 @@ async function load() {
     const whisperCheck = checks.find(c => c.name.toLowerCase().includes("whisper"));
     const whisperVoice = engines.find(e => e.id === "axp-voice");
     const whisperOk = whisperCheck?.status === "ok" || whisperVoice?.available === true;
+    const vadCheck = doctor?.checks?.find(c => c.name === "Local Silero VAD");
+    const vadOk = vadCheck?.status === "ok" && Boolean(vadCheck?.detail?.startsWith("ready"));
 
     const setupItems = [];
 
@@ -504,16 +530,33 @@ async function load() {
     }
     setupItems.push(whisperRow);
 
+    const vadRow = row(
+      "Local Silero VAD",
+      vadOk ? "Silero VAD speech pre-gate ready" : "Filters non-speech before live/Whisper STT",
+      vadOk ? "Ready" : "Not installed",
+      vadOk
+    );
+    if (!vadOk) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "open-settings-btn";
+      btn.disabled = installingVad;
+      btn.textContent = installingVad ? "Downloading…" : "Install Silero VAD (1.2 MB)";
+      btn.onclick = () => runInstallVad(btn, vadRow.querySelector("small"));
+      vadRow.append(btn);
+    }
+    setupItems.push(vadRow);
+
     const checklistEl = byId("setup-checklist");
     if (checklistEl) checklistEl.replaceChildren(...setupItems);
 
-    const readyCount = [permOk, providerOk, ocrOk, whisperOk].filter(Boolean).length;
-    const remainingCount = 4 - readyCount;
+    const readyCount = [permOk, providerOk, ocrOk, whisperOk, vadOk].filter(Boolean).length;
+    const remainingCount = 5 - readyCount;
     const summaryEl = byId("setup-summary");
     if (summaryEl) {
       summaryEl.textContent = remainingCount === 0
-        ? "All 4 steps ready — you're good to go!"
-        : `${readyCount} of 4 ready — ${remainingCount} step${remainingCount === 1 ? "" : "s"} remaining`;
+        ? "All 5 steps ready — you're good to go!"
+        : `${readyCount} of 5 ready — ${remainingCount} step${remainingCount === 1 ? "" : "s"} remaining`;
     }
     const navBadge = byId("setup-nav-badge");
     if (navBadge) {
@@ -522,7 +565,25 @@ async function load() {
     }
     const quickSetupStatus = byId("setup-quick-status");
     if (quickSetupStatus) {
-      quickSetupStatus.textContent = remainingCount === 0 ? "All 4 ready ✓" : `${readyCount} of 4 ready`;
+      quickSetupStatus.textContent = remainingCount === 0 ? "All 5 ready ✓" : `${readyCount} of 5 ready`;
+    }
+
+    const voiceVadBtn = byId("install-vad-btn");
+    const voiceVadStatus = byId("vad-install-status");
+    if (voiceVadBtn) {
+      if (installingVad) {
+        voiceVadBtn.disabled = true;
+        voiceVadBtn.textContent = "Downloading…";
+      } else if (vadOk) {
+        voiceVadBtn.disabled = false;
+        voiceVadBtn.textContent = "Install Silero VAD (1.2 MB)";
+        if (voiceVadStatus && !voiceVadStatus.textContent) {
+          voiceVadStatus.textContent = "Silero VAD is ready.";
+        }
+      } else {
+        voiceVadBtn.disabled = false;
+        voiceVadBtn.textContent = "Install Silero VAD (1.2 MB)";
+      }
     }
 
     const voiceWhisperBtn = byId("install-whisper-btn");
@@ -971,6 +1032,11 @@ if (setupFinish) {
 const installWhisperBtn = byId("install-whisper-btn");
 if (installWhisperBtn) {
   installWhisperBtn.onclick = () => runInstallWhisper(installWhisperBtn, byId("whisper-install-status"));
+}
+
+const installVadBtn = byId("install-vad-btn");
+if (installVadBtn) {
+  installVadBtn.onclick = () => runInstallVad(installVadBtn, byId("vad-install-status"));
 }
 
 if (localStorage.getItem("gliderun.onboarded") !== "1") {

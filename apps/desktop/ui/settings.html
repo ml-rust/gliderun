@@ -136,13 +136,20 @@
       </div>
       <div class="setup-row-actions">
         <select id="whisper-model-select" aria-label="Local Whisper model">
-          <option value="base.en" selected>Whisper base.en (~290 MB — English, recommended)</option>
+          <option value="base.en-q6" selected>Whisper Base English Q6_K — ~63 MB (recommended)</option>
+          <option value="base-q6">Whisper Base Multilingual Q6_K — ~63 MB</option>
+          <option value="tiny.en-q8">Whisper Tiny English Q8_0 — ~42 MB (fastest CPU)</option>
+          <option value="base.en">Whisper base.en (~290 MB — English)</option>
           <option value="base">Whisper base (~290 MB — Multilingual)</option>
-          <option value="tiny">Whisper tiny (~151 MB — Fastest)</option>
+          <option value="tiny">Whisper tiny (~151 MB — SafeTensors)</option>
           <option value="small">Whisper small (~488 MB — High accuracy)</option>
         </select>
         <button type="button" id="install-whisper-btn" class="primary-btn">Install Local Whisper</button>
         <span id="whisper-install-status"></span>
+      </div>
+      <div class="setup-row-actions">
+        <button type="button" id="install-vad-btn" class="primary-btn">Install Silero VAD (1.2 MB)</button>
+        <span id="vad-install-status"></span>
       </div>
       <h2><label for="voice-language">Speech language</label></h2>
       <input id="voice-language" type="text" list="voice-language-list" placeholder="Automatic (or any BCP-47 code, e.g. en, ms, ja)">

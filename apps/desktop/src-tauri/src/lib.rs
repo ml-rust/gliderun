@@ -1587,12 +1587,35 @@ async fn install_ocr_models(warm: State<'_, WarmRegistries>) -> Result<String, S
 }
 
 #[tauri::command]
+async fn install_vad_model(
+    vad_gate: State<'_, SharedVadGate>,
+    dir: Option<String>,
+) -> Result<String, String> {
+    let dir_opt = dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::Path::new);
+    let path = gliderun_core::install_vad_model(dir_opt)
+        .await
+        .map_err(|err| err.to_string())?;
+    let reload_path = path.clone();
+    let new_gate = tokio::task::spawn_blocking(move || {
+        gliderun_core::VoicePreGate::try_new(Some(&reload_path))
+    })
+    .await
+    .map_err(|err| format!("failed to join VAD reload task: {err}"))?;
+    *vad_gate.0.lock().await = new_gate;
+    Ok(path.display().to_string())
+}
+
+#[tauri::command]
 async fn install_whisper_models(
     warm: State<'_, WarmRegistries>,
     model: Option<String>,
     target_dir: Option<String>,
 ) -> Result<String, String> {
-    let kind = WhisperModelKind::from_str_loose(model.as_deref().unwrap_or("base.en"));
+    let kind = WhisperModelKind::from_str_loose(model.as_deref().unwrap_or("base.en-q6"));
     let dir_opt = target_dir
         .as_deref()
         .map(str::trim)
@@ -2195,6 +2218,7 @@ pub fn run() {
             list_provider_models,
             open_permission_settings,
             install_ocr_models,
+            install_vad_model,
             install_whisper_models,
             get_autostart,
             set_autostart,

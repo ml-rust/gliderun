@@ -82,6 +82,108 @@ pub fn has_vad_model() -> bool {
     default_vad_model_path().is_some()
 }
 
+const VAD_MODEL_URL: &str =
+    "https://github.com/ml-rust/gliderun/releases/download/models-v1/silero_vad_16k.safetensors";
+const VAD_MODEL_FILENAME: &str = "silero_vad_16k.safetensors";
+const VAD_MODEL_SHA256: &str = "ee977668cb432429d61f9a9ee35a80cceb0d7d9b61698edeb96cab4d6cd70cce";
+
+/// Downloads `silero_vad_16k.safetensors` from `models-v1` into `target_dir` (or
+/// [`default_vad_model_dir`] when `None`), verifies its SHA-256 checksum, and atomically
+/// installs it. Returns the installed file path.
+pub async fn install_vad_model(target_dir: Option<&Path>) -> GlideResult<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let vad_dir = match target_dir {
+        Some(p) => p.to_path_buf(),
+        None => default_vad_model_dir()?,
+    };
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_parent = vad_dir.parent().unwrap_or(&vad_dir);
+    let staging = staging_parent.join(format!(".vad-staging-{}-{}", std::process::id(), seq));
+    std::fs::create_dir_all(&staging).map_err(|err| {
+        GlideError::Provider(format!(
+            "failed to create VAD staging directory {}: {err}",
+            staging.display()
+        ))
+    })?;
+
+    let dest_path = vad_dir.join(VAD_MODEL_FILENAME);
+
+    let result: GlideResult<()> = async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .map_err(|err| GlideError::Provider(format!("failed to build HTTP client: {err}")))?;
+
+        let resp = client.get(VAD_MODEL_URL).send().await.map_err(|err| {
+            GlideError::Provider(format!("failed to download {VAD_MODEL_URL}: {err}"))
+        })?;
+        if !resp.status().is_success() {
+            return Err(GlideError::Provider(format!(
+                "download failed for {VAD_MODEL_URL}: HTTP {}",
+                resp.status()
+            )));
+        }
+        let bytes = resp.bytes().await.map_err(|err| {
+            GlideError::Provider(format!(
+                "failed to read response body from {VAD_MODEL_URL}: {err}"
+            ))
+        })?;
+        if bytes.is_empty() {
+            return Err(GlideError::Provider(format!(
+                "downloaded empty response body from {VAD_MODEL_URL}"
+            )));
+        }
+
+        let actual_sha256: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if actual_sha256 != VAD_MODEL_SHA256 {
+            return Err(GlideError::Provider(format!(
+                "SHA-256 checksum mismatch for {VAD_MODEL_FILENAME}: expected {VAD_MODEL_SHA256}, got {actual_sha256}"
+            )));
+        }
+
+        let stg_path = staging.join(VAD_MODEL_FILENAME);
+        std::fs::write(&stg_path, &bytes).map_err(|err| {
+            GlideError::Provider(format!(
+                "failed to write temporary file {}: {err}",
+                stg_path.display()
+            ))
+        })?;
+
+        std::fs::create_dir_all(&vad_dir).map_err(|err| {
+            GlideError::Provider(format!(
+                "failed to create VAD directory {}: {err}",
+                vad_dir.display()
+            ))
+        })?;
+
+        #[cfg(windows)]
+        if dest_path.exists() {
+            let _ = std::fs::remove_file(&dest_path);
+        }
+        std::fs::rename(&stg_path, &dest_path).map_err(|err| {
+            GlideError::Provider(format!(
+                "failed to move {} to {}: {err}",
+                stg_path.display(),
+                dest_path.display()
+            ))
+        })?;
+
+        Ok(())
+    }
+    .await;
+
+    let _ = std::fs::remove_dir_all(&staging);
+    result?;
+    Ok(dest_path)
+}
+
 /// Parses a standard 16 kHz, 16-bit, mono PCM WAV buffer and returns its raw PCM `data` payload.
 ///
 /// Returns `None` if `wav_bytes` is not a valid 16 kHz mono PCM16 RIFF/WAVE buffer.

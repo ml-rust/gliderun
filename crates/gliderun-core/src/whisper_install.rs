@@ -4,8 +4,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::{GlideError, GlideResult};
+
+const MODELS_V1_BASE_URL: &str = "https://github.com/ml-rust/gliderun/releases/download/models-v1";
+
+const WHISPER_METADATA_FILES: [&str; 3] =
+    ["config.json", "generation_config.json", "tokenizer.json"];
 
 const WHISPER_FILES: [&str; 4] = [
     "config.json",
@@ -22,16 +28,54 @@ pub enum WhisperModelKind {
     Base,
     BaseEn,
     Small,
+    BaseEnQ6,
+    BaseQ6,
+    TinyEnQ8,
 }
 
 impl WhisperModelKind {
+    /// Parses an exact Whisper model ID.
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tiny" | "whisper-tiny" => Some(Self::Tiny),
+            "base" | "whisper-base" => Some(Self::Base),
+            "base.en" | "base-en" | "whisper-base.en" => Some(Self::BaseEn),
+            "small" | "whisper-small" => Some(Self::Small),
+            "base.en-q6" | "whisper-base.en-q6_k" => Some(Self::BaseEnQ6),
+            "base-q6" | "whisper-base-q6_k" => Some(Self::BaseQ6),
+            "tiny.en-q8" | "whisper-tiny.en-q8_0" => Some(Self::TinyEnQ8),
+            _ => None,
+        }
+    }
+
     /// Parses a Whisper model name loosely, defaulting to [`Self::BaseEn`].
     pub fn from_str_loose(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "tiny" | "whisper-tiny" => Self::Tiny,
-            "base" | "whisper-base" => Self::Base,
-            "small" | "whisper-small" => Self::Small,
-            _ => Self::BaseEn,
+        Self::from_id(s).unwrap_or(Self::BaseEn)
+    }
+
+    /// Returns the canonical model ID.
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::Tiny => "tiny",
+            Self::Base => "base",
+            Self::BaseEn => "base.en",
+            Self::Small => "small",
+            Self::BaseEnQ6 => "base.en-q6",
+            Self::BaseQ6 => "base-q6",
+            Self::TinyEnQ8 => "tiny.en-q8",
+        }
+    }
+
+    /// Returns a human-readable display name.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Tiny => "Whisper Tiny (~150 MB)",
+            Self::Base => "Whisper Base Multilingual (~290 MB)",
+            Self::BaseEn => "Whisper Base English (~290 MB)",
+            Self::Small => "Whisper Small (~970 MB)",
+            Self::BaseEnQ6 => "Whisper Base English Q6_K (~63 MB)",
+            Self::BaseQ6 => "Whisper Base Multilingual Q6_K (~63 MB)",
+            Self::TinyEnQ8 => "Whisper Tiny English Q8_0 (~42 MB)",
         }
     }
 
@@ -42,6 +86,9 @@ impl WhisperModelKind {
             Self::Base => "openai/whisper-base",
             Self::BaseEn => "openai/whisper-base.en",
             Self::Small => "openai/whisper-small",
+            Self::BaseEnQ6 => "openai/whisper-base.en",
+            Self::BaseQ6 => "openai/whisper-base",
+            Self::TinyEnQ8 => "openai/whisper-tiny.en",
         }
     }
 
@@ -52,6 +99,28 @@ impl WhisperModelKind {
             Self::Base => "whisper-base",
             Self::BaseEn => "whisper-base.en",
             Self::Small => "whisper-small",
+            Self::BaseEnQ6 => "whisper-base.en-q6_k",
+            Self::BaseQ6 => "whisper-base-q6_k",
+            Self::TinyEnQ8 => "whisper-tiny.en-q8_0",
+        }
+    }
+
+    /// Returns `(gguf_filename, expected_sha256_hex)` for quantized GGUF variants.
+    pub fn gguf_asset(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::BaseEnQ6 => Some((
+                "whisper-base.en-q6_k.gguf",
+                "13add94d8e53a61e7c576f87172918b0cd5723b819f9d6d7b5faab38cd5df732",
+            )),
+            Self::BaseQ6 => Some((
+                "whisper-base-q6_k.gguf",
+                "8de16d9708ab142fe46e49eb63f2f892f5f2c82d4c165353381fcd0c988726a6",
+            )),
+            Self::TinyEnQ8 => Some((
+                "whisper-tiny.en-q8_0.gguf",
+                "04dc65ad0469e93b0fd144b1238e5d532615f7c0740312d7c78d016c6d2263a1",
+            )),
+            Self::Tiny | Self::Base | Self::BaseEn | Self::Small => None,
         }
     }
 }
@@ -142,7 +211,7 @@ pub fn has_whisper_models(path: &Path) -> bool {
 }
 
 /// Returns the resolved Whisper model directory if all required files are present.
-/// Checks `AXP_CU_VOICE_WHISPER_DIR` first, then `BaseEn`, `Base`, `Small`, and `Tiny`.
+/// Checks `AXP_CU_VOICE_WHISPER_DIR` first, then `BaseEnQ6`, `BaseQ6`, `TinyEnQ8`, `BaseEn`, `Base`, `Small`, and `Tiny`.
 pub fn default_whisper_models_dir() -> Option<PathBuf> {
     if let Ok(env_dir) = std::env::var("AXP_CU_VOICE_WHISPER_DIR") {
         let trimmed = env_dir.trim();
@@ -154,6 +223,9 @@ pub fn default_whisper_models_dir() -> Option<PathBuf> {
         }
     }
     for kind in [
+        WhisperModelKind::BaseEnQ6,
+        WhisperModelKind::BaseQ6,
+        WhisperModelKind::TinyEnQ8,
         WhisperModelKind::BaseEn,
         WhisperModelKind::Base,
         WhisperModelKind::Small,
@@ -227,11 +299,39 @@ pub async fn install_whisper_model(
 
         let repo = kind.hf_repo();
         let mut staged = Vec::with_capacity(WHISPER_FILES.len());
-        for file in WHISPER_FILES {
-            let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
-            let stg_path = staging.join(file);
-            download_to_file(&client, &url, &stg_path).await?;
-            staged.push((stg_path, models_dir.join(file)));
+        if let Some((gguf_file, expected_sha256)) = kind.gguf_asset() {
+            for file in WHISPER_METADATA_FILES {
+                let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
+                let stg_path = staging.join(file);
+                download_to_file(&client, &url, &stg_path).await?;
+                staged.push((stg_path, models_dir.join(file)));
+            }
+            let gguf_url = format!("{MODELS_V1_BASE_URL}/{gguf_file}");
+            let stg_gguf = staging.join(gguf_file);
+            download_to_file(&client, &gguf_url, &stg_gguf).await?;
+            let bytes = std::fs::read(&stg_gguf).map_err(|err| {
+                GlideError::Provider(format!(
+                    "failed to read staged GGUF file {}: {err}",
+                    stg_gguf.display()
+                ))
+            })?;
+            let actual_sha256: String = Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if actual_sha256 != expected_sha256 {
+                return Err(GlideError::Provider(format!(
+                    "SHA-256 checksum mismatch for {gguf_file}: expected {expected_sha256}, got {actual_sha256}"
+                )));
+            }
+            staged.push((stg_gguf, models_dir.join(gguf_file)));
+        } else {
+            for file in WHISPER_FILES {
+                let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
+                let stg_path = staging.join(file);
+                download_to_file(&client, &url, &stg_path).await?;
+                staged.push((stg_path, models_dir.join(file)));
+            }
         }
 
         std::fs::create_dir_all(&models_dir).map_err(|err| {
@@ -358,6 +458,31 @@ mod tests {
 
         assert_eq!(WhisperModelKind::BaseEn.hf_repo(), "openai/whisper-base.en");
         assert_eq!(WhisperModelKind::BaseEn.dir_slug(), "whisper-base.en");
+
+        assert_eq!(
+            WhisperModelKind::from_id("base.en-q6"),
+            Some(WhisperModelKind::BaseEnQ6)
+        );
+        assert_eq!(
+            WhisperModelKind::from_id("base-q6"),
+            Some(WhisperModelKind::BaseQ6)
+        );
+        assert_eq!(
+            WhisperModelKind::from_id("tiny.en-q8"),
+            Some(WhisperModelKind::TinyEnQ8)
+        );
+        assert_eq!(WhisperModelKind::BaseEnQ6.id(), "base.en-q6");
+        assert_eq!(
+            WhisperModelKind::BaseEnQ6.dir_slug(),
+            "whisper-base.en-q6_k"
+        );
+        assert_eq!(WhisperModelKind::BaseQ6.id(), "base-q6");
+        assert_eq!(WhisperModelKind::BaseQ6.dir_slug(), "whisper-base-q6_k");
+        assert_eq!(WhisperModelKind::TinyEnQ8.id(), "tiny.en-q8");
+        assert_eq!(
+            WhisperModelKind::TinyEnQ8.dir_slug(),
+            "whisper-tiny.en-q8_0"
+        );
     }
 
     #[test]

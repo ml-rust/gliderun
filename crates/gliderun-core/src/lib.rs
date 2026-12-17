@@ -67,7 +67,9 @@ pub use runner::{
 };
 pub use safety::{RiskLevel, SafetyDecision, evaluate_action};
 pub use session::{ConversationSession, ConversationTurn, SharedSession};
-pub use vad_gate::{VoicePreGate, default_vad_model_dir, default_vad_model_path, has_vad_model};
+pub use vad_gate::{
+    VoicePreGate, default_vad_model_dir, default_vad_model_path, has_vad_model, install_vad_model,
+};
 #[cfg(feature = "plugin-voice")]
 pub use voice::{AxpVoicePluginProvider, register_axp_voice_plugin};
 pub use voice::{

@@ -57,10 +57,15 @@ enum Commands {
         #[command(subcommand)]
         command: OcrCommand,
     },
-    /// Check or install local Whisper (`openai/whisper-tiny`) STT models
+    /// Check or install local Whisper STT models
     Whisper {
         #[command(subcommand)]
         action: WhisperAction,
+    },
+    /// Check or install local Silero VAD model
+    Vad {
+        #[command(subcommand)]
+        action: VadAction,
     },
     /// Check for or install a self-update from GitHub Releases
     Update {
@@ -143,10 +148,22 @@ enum WhisperAction {
     Status,
     /// Download OpenAI Whisper weights for local voxr STT
     Install {
-        /// Whisper model variant (tiny, base, base.en, small)
-        #[arg(long, default_value = "base.en")]
+        /// Whisper model variant (base.en-q6, base-q6, tiny.en-q8, base.en, base, tiny, small)
+        #[arg(long, default_value = "base.en-q6")]
         model: String,
         /// Optional target directory (defaults to ~/.local/share/gliderun/whisper/<model>)
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum VadAction {
+    /// Show resolved local Silero VAD model path or installation hint
+    Status,
+    /// Download Silero VAD model for local speech pre-gating
+    Install {
+        /// Optional target directory (defaults to ~/.local/share/gliderun/vad)
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
     },
@@ -400,10 +417,29 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 let kind = gliderun_core::WhisperModelKind::from_str_loose(&model);
                 let installed = gliderun_core::install_whisper_model(kind, dir.as_deref()).await?;
                 println!(
-                    "Installed {} models to {}",
-                    kind.hf_repo(),
+                    "Installed {} ({}) to {}",
+                    kind.id(),
+                    kind.display_name(),
                     installed.display()
                 );
+            }
+        },
+        Commands::Vad { action } => match action {
+            VadAction::Status => {
+                if let Some(path) = gliderun_core::default_vad_model_path() {
+                    println!("Local Silero VAD model installed at {}", path.display());
+                } else {
+                    let hint = gliderun_core::default_vad_model_dir()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_else(|_| "~/.local/share/gliderun/vad".to_string());
+                    println!(
+                        "Local Silero VAD model not installed (expected in {hint}). Run `gliderun vad install`."
+                    );
+                }
+            }
+            VadAction::Install { dir } => {
+                let installed = gliderun_core::install_vad_model(dir.as_deref()).await?;
+                println!("Installed Silero VAD model to {}", installed.display());
             }
         },
         Commands::Update { check, version } => {
