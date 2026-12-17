@@ -236,12 +236,11 @@ function finishReply(text) {
 
 function setRunning(next) {
   if (next && !running) {
+    activeRunId += 1;
     stopSpeaking();
     runMode = activeMode;
     runProvider = activeProvider;
-    speechActive = false;
-    pcmChunks = [];
-    silenceMs = 0;
+    if (!speechActive) resetVadState();
     steps.replaceChildren();
     historyPanel.hidden = true;
     historyPanel.open = false;
@@ -321,8 +320,10 @@ if (listen) {
       historyPanel.hidden = false;
       showReply(ev.description);
     } else if (ev.type === "interrupted") {
-      showReply(`Interrupted: ${ev.reason}`);
-      setRunning(false);
+      if (bargeInRunId !== activeRunId) {
+        showReply(`Interrupted: ${ev.reason}`);
+        setRunning(false);
+      }
     } else if (ev.type === "finished" && ev.summary) {
       showReply(ev.summary);
     }
@@ -372,7 +373,9 @@ form.addEventListener("submit", async (event) => {
   if (!prompt || !invoke || running) return;
   if (onboardingCard) onboardingCard.classList.add("hidden");
 
+  resetVadState();
   setRunning(true);
+  const runId = activeRunId;
   try {
     const outcome = await invoke("run_prompt", {
       prompt,
@@ -380,6 +383,7 @@ form.addEventListener("submit", async (event) => {
       provider: effectiveProviderSpec(),
       useDemoBackend: activeProvider === "demo" && activeMode === "dry_run",
     });
+    if (bargeInRunId === runId || pendingUtterance) return;
     if (outcome.done_summary) {
       finishReply(outcome.done_summary);
     } else if (outcome.steps?.length) {
@@ -387,16 +391,24 @@ form.addEventListener("submit", async (event) => {
       finishReply(runMode === "dry_run" ? "Preview only · " + last.description : last.description);
     }
   } catch (err) {
+    if (bargeInRunId === runId || pendingUtterance) return;
     showReply(`Stopped: ${err}`);
   } finally {
     setRunning(false);
-    await refreshSessionTurns();
-    input.focus();
+    const next = pendingUtterance;
+    pendingUtterance = null;
+    if (next) {
+      void flushUtterance(next.chunks, next.sampleRate);
+    } else {
+      await refreshSessionTurns();
+      input.focus();
+    }
   }
 });
 
 stopBtn.addEventListener("click", async () => {
   if (!invoke) return;
+  pendingUtterance = null;
   if (liveSessionActive) {
     liveSessionActive = false;
     invoke("stop_live_session").catch(() => {});
@@ -414,15 +426,63 @@ let audioCtx = null;
 let micStream = null;
 let micProcessor = null;
 let pcmChunks = [];
+let preRollChunks = [];
+let preRollSamples = 0;
+let onsetChunks = [];
+let loudFrameCount = 0;
 let livePcmBuf = [];
 let livePcmSamples = 0;
 let liveSessionActive = false;
 let listeningEnabled = false;
 let speechActive = false;
 let silenceMs = 0;
+let speechMs = 0;
+let activeRunId = 0;
+let bargeInRunId = 0;
+let pendingUtterance = null;
 
-const VAD_RMS_THRESHOLD = 0.018;
-const VAD_END_SILENCE_MS = 1100;
+const VAD_NOISE_FLOOR_MIN = 0.004;
+const VAD_NOISE_FLOOR_MAX = 0.06;
+const VAD_NOISE_FLOOR_INIT = 0.008;
+const VAD_NOISE_ALPHA = 0.08;
+const VAD_MIN_SPEECH_RMS = 0.014;
+const VAD_NOISE_MULTIPLIER = 2.4;
+const VAD_ONSET_FRAMES = 2;
+const VAD_PRE_ROLL_MS = 300;
+const VAD_SHORT_SPEECH_MAX_MS = 1200;
+const VAD_SILENCE_SHORT_MS = 750;
+const VAD_SILENCE_LONG_MS = 1150;
+let noiseFloor = VAD_NOISE_FLOOR_INIT;
+
+function pushPreRoll(samples, sampleRate) {
+  const maxSamples = Math.round((sampleRate * VAD_PRE_ROLL_MS) / 1000);
+  preRollChunks.push(samples);
+  preRollSamples += samples.length;
+  while (preRollChunks.length > 1 && preRollSamples - preRollChunks[0].length >= maxSamples) {
+    preRollSamples -= preRollChunks.shift().length;
+  }
+  if (preRollSamples > maxSamples && preRollChunks.length > 0) {
+    const excess = preRollSamples - maxSamples;
+    if (excess < preRollChunks[0].length) {
+      preRollChunks[0] = preRollChunks[0].subarray(excess);
+      preRollSamples -= excess;
+    }
+  }
+}
+
+function resetVadState({ resetNoiseFloor = false } = {}) {
+  speechActive = false;
+  silenceMs = 0;
+  speechMs = 0;
+  loudFrameCount = 0;
+  onsetChunks = [];
+  pcmChunks = [];
+  preRollChunks = [];
+  preRollSamples = 0;
+  if (resetNoiseFloor) {
+    noiseFloor = VAD_NOISE_FLOOR_INIT;
+  }
+}
 
 function encodeWav16k(chunks, sampleRate) {
   let total = 0;
@@ -481,9 +541,8 @@ function encodePcm16B64(chunks, totalSamples) {
 
 async function disableListening() {
   listeningEnabled = false;
-  speechActive = false;
-  silenceMs = 0;
-  pcmChunks = [];
+  resetVadState({ resetNoiseFloor: true });
+  pendingUtterance = null;
   livePcmBuf = [];
   livePcmSamples = 0;
   if (liveSessionActive && invoke) {
@@ -499,9 +558,19 @@ async function disableListening() {
 }
 
 async function flushUtterance(chunks, sampleRate) {
-  if (!invoke || running || !chunks.length) return;
+  if (!invoke || !chunks.length) return;
+  if (running) {
+    if (pendingUtterance && pendingUtterance.sampleRate === sampleRate) {
+      pendingUtterance.chunks.push(...chunks);
+    } else {
+      pendingUtterance = { chunks: [...chunks], sampleRate };
+    }
+    updateSubtitle("Coalescing speech…");
+    return;
+  }
   const wavBase64 = encodeWav16k(chunks, sampleRate);
   setRunning(true);
+  const runId = activeRunId;
   updateSubtitle("Transcribing voice…");
   try {
     const outcome = await invoke("run_audio_bytes", {
@@ -513,6 +582,7 @@ async function flushUtterance(chunks, sampleRate) {
       provider: effectiveProviderSpec(),
       useDemoBackend: activeProvider === "demo" && activeMode === "dry_run",
     });
+    if (bargeInRunId === runId || pendingUtterance) return;
     input.value = outcome.prompt || "";
     if (outcome.done_summary) {
       finishReply(outcome.done_summary);
@@ -527,10 +597,17 @@ async function flushUtterance(chunks, sampleRate) {
       finishReply(`Heard: "${outcome.prompt || ""}"`);
     }
   } catch (err) {
+    if (bargeInRunId === runId || pendingUtterance) return;
     showReply(`Voice error: ${err}`);
   } finally {
     setRunning(false);
-    await refreshSessionTurns();
+    const next = pendingUtterance;
+    pendingUtterance = null;
+    if (next) {
+      void flushUtterance(next.chunks, next.sampleRate);
+    } else {
+      await refreshSessionTurns();
+    }
   }
 }
 
@@ -563,22 +640,25 @@ async function enableListening() {
     micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
     audioCtx = new AudioContext({ sampleRate: 16000 });
     const src = audioCtx.createMediaStreamSource(micStream);
-    micProcessor = audioCtx.createScriptProcessor(4096, 1, 1);
-    pcmChunks = [];
+    micProcessor = audioCtx.createScriptProcessor(1024, 1, 1);
+    resetVadState({ resetNoiseFloor: true });
+    pendingUtterance = null;
     livePcmBuf = [];
     livePcmSamples = 0;
-    speechActive = false;
-    silenceMs = 0;
     micStream.getAudioTracks()[0].onended = () => {
       disableListening();
       showReply("Microphone disconnected. Check your input device and try again.");
     };
 
     micProcessor.onaudioprocess = (ev) => {
-      if (!listeningEnabled || running || window.speechSynthesis?.speaking) return;
+      const ttsSpeaking =
+        Boolean(window.speechSynthesis?.speaking) ||
+        Boolean(activeReplyAudio && !activeReplyAudio.paused);
+      if (!listeningEnabled || ttsSpeaking) return;
       const samples = new Float32Array(ev.inputBuffer.getChannelData(0));
 
       if (liveSessionActive) {
+        if (running) return;
         livePcmBuf.push(samples);
         livePcmSamples += samples.length;
         if (livePcmSamples >= 3200) {
@@ -593,25 +673,63 @@ async function enableListening() {
       let sumSq = 0;
       for (let i = 0; i < samples.length; i++) sumSq += samples[i] * samples[i];
       const rms = Math.sqrt(sumSq / samples.length);
-      const chunkMs = (samples.length / (audioCtx?.sampleRate || 16000)) * 1000;
+      const sampleRate = audioCtx?.sampleRate || 16000;
+      const chunkMs = (samples.length / sampleRate) * 1000;
+      const speechThreshold = Math.max(VAD_MIN_SPEECH_RMS, noiseFloor * VAD_NOISE_MULTIPLIER);
 
-      if (rms >= VAD_RMS_THRESHOLD) {
-        if (!speechActive) {
-          speechActive = true;
-          updateSubtitle();
+      if (!speechActive) {
+        if (rms > speechThreshold) {
+          loudFrameCount += 1;
+          onsetChunks.push(samples);
+          if (loudFrameCount >= VAD_ONSET_FRAMES) {
+            speechActive = true;
+            pcmChunks = [...preRollChunks, ...onsetChunks];
+            preRollChunks = [];
+            preRollSamples = 0;
+            speechMs = onsetChunks.length * chunkMs;
+            onsetChunks = [];
+            loudFrameCount = 0;
+            silenceMs = 0;
+            if (running && bargeInRunId !== activeRunId) {
+              bargeInRunId = activeRunId;
+              invoke("stop_run").catch(() => {});
+              updateSubtitle("Speech detected · cancelling…");
+            } else {
+              updateSubtitle();
+            }
+          }
+        } else {
+          if (onsetChunks.length > 0) {
+            for (const c of onsetChunks) pushPreRoll(c, sampleRate);
+            onsetChunks = [];
+            loudFrameCount = 0;
+          }
+          noiseFloor = Math.min(
+            VAD_NOISE_FLOOR_MAX,
+            Math.max(VAD_NOISE_FLOOR_MIN, noiseFloor * (1 - VAD_NOISE_ALPHA) + rms * VAD_NOISE_ALPHA)
+          );
+          pushPreRoll(samples, sampleRate);
         }
+        return;
+      }
+
+      pcmChunks.push(samples);
+      if (rms > speechThreshold) {
         silenceMs = 0;
-        pcmChunks.push(samples);
-      } else if (speechActive) {
-        pcmChunks.push(samples);
+        speechMs += chunkMs;
+      } else {
         silenceMs += chunkMs;
-        if (silenceMs >= VAD_END_SILENCE_MS) {
+        const endSilenceMs =
+          speechMs >= VAD_SHORT_SPEECH_MAX_MS ? VAD_SILENCE_LONG_MS : VAD_SILENCE_SHORT_MS;
+        if (silenceMs >= endSilenceMs) {
           const toSend = pcmChunks;
-          const rate = audioCtx?.sampleRate || 16000;
           pcmChunks = [];
           speechActive = false;
           silenceMs = 0;
-          flushUtterance(toSend, rate);
+          speechMs = 0;
+          loudFrameCount = 0;
+          onsetChunks = [];
+          flushUtterance(toSend, sampleRate);
         }
       }
     };
@@ -742,6 +860,7 @@ replyClose.addEventListener("click", () => {
 window.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
   if (running && invoke) {
+    pendingUtterance = null;
     if (liveSessionActive) {
       liveSessionActive = false;
       invoke("stop_live_session").catch(() => {});
