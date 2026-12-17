@@ -28,6 +28,7 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 struct SharedTaskSupervisor(Arc<gliderun_core::TaskSupervisor>);
 
 struct PillCollapsed(AtomicBool);
+struct TrayCollapseItem(std::sync::Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>);
 
 struct OverlayReady(AtomicBool);
 
@@ -889,6 +890,21 @@ async fn start_live_session(
     let backend_reader = Arc::clone(&backend);
     let backend_frames = Arc::clone(&backend);
     let live_state_clone = Arc::clone(&live_state.0);
+    let live_run_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    record_live_trace_event(
+        &app,
+        gliderun_core::TraceEvent::RunStarted {
+            run_id: live_run_id,
+            prompt: format!("Live voice session ({provider_id})"),
+            input_source: gliderun_core::InputSource::Voice,
+            mode,
+            provider: "live".to_string(),
+            timestamp_ms: live_run_id,
+        },
+    );
 
     let frame_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1000));
@@ -936,6 +952,36 @@ async fn start_live_session(
     let reader = tokio::spawn(async move {
         let _frame_abort_guard = AbortOnDrop(frame_abort);
         let _esc_guard = EscKillSwitchGuard::new(app.clone());
+        struct LiveRunTraceGuard {
+            app: tauri::AppHandle,
+            run_id: u64,
+            finished: bool,
+        }
+        impl Drop for LiveRunTraceGuard {
+            fn drop(&mut self) {
+                if !self.finished {
+                    let live_end_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    record_live_trace_event(
+                        &self.app,
+                        gliderun_core::TraceEvent::RunFinished {
+                            run_id: self.run_id,
+                            outcome: gliderun_core::TurnOutcome::Cancelled,
+                            turns: 1,
+                            reason: Some("live_session_stopped".to_string()),
+                            timestamp_ms: live_end_ms,
+                        },
+                    );
+                }
+            }
+        }
+        let mut live_trace_guard = LiveRunTraceGuard {
+            app: app.clone(),
+            run_id: live_run_id,
+            finished: false,
+        };
         let approve_all = false;
         let mut last_transcript = String::from("live");
         let mut live_reply_buf = String::new();
@@ -1228,6 +1274,21 @@ async fn start_live_session(
                 }
             }
         }
+        live_trace_guard.finished = true;
+        let live_end_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        record_live_trace_event(
+            &app,
+            gliderun_core::TraceEvent::RunFinished {
+                run_id: live_run_id,
+                outcome: gliderun_core::TurnOutcome::Completed,
+                turns: 1,
+                reason: None,
+                timestamp_ms: live_end_ms,
+            },
+        );
         let mut guard = live_state_clone.lock().await;
         if guard
             .as_ref()
@@ -1705,6 +1766,16 @@ async fn set_pill_collapsed(
     collapsed: bool,
 ) -> Result<(), String> {
     state.0.store(collapsed, Ordering::Relaxed);
+    if let Some(tray_item) = app.try_state::<TrayCollapseItem>()
+        && let Ok(guard) = tray_item.0.lock()
+        && let Some(item) = guard.as_ref()
+    {
+        let _ = item.set_text(if collapsed {
+            "Expand Pill"
+        } else {
+            "Collapse to Orb"
+        });
+    }
     if !collapsed {
         clear_hud_overlay(&app);
     }
@@ -1781,6 +1852,7 @@ fn spawn_session_trace_capture(
                         guard.push_back(ev.clone());
                     }
                     if let Ok(line) = serde_json::to_string(&ev)
+                        && let Ok(_write_guard) = session_trace.write_lock.lock()
                         && let Ok(mut file) = std::fs::OpenOptions::new()
                             .create(true)
                             .append(true)
@@ -1808,6 +1880,7 @@ fn record_live_trace_event(app: &tauri::AppHandle, ev: gliderun_core::TraceEvent
             guard.push_back(ev.clone());
         }
         if let Ok(line) = serde_json::to_string(&ev)
+            && let Ok(_write_guard) = session_trace.write_lock.lock()
             && let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -2285,6 +2358,7 @@ fn get_conversation_history(
 struct SessionTraceState {
     events: Arc<std::sync::Mutex<std::collections::VecDeque<gliderun_core::TraceEvent>>>,
     jsonl_path: std::path::PathBuf,
+    pub write_lock: Arc<std::sync::Mutex<()>>,
 }
 
 #[tauri::command]
@@ -2316,7 +2390,7 @@ fn export_session_log(
 }
 
 #[tauri::command]
-fn show_pill_context_menu(
+async fn show_pill_context_menu(
     app: tauri::AppHandle,
     window: WebviewWindow,
     collapsed: bool,
@@ -2338,7 +2412,10 @@ fn show_pill_context_menu(
 }
 
 #[tauri::command]
-fn show_edit_context_menu(app: tauri::AppHandle, window: WebviewWindow) -> Result<(), String> {
+async fn show_edit_context_menu(
+    app: tauri::AppHandle,
+    window: WebviewWindow,
+) -> Result<(), String> {
     let cut = PredefinedMenuItem::cut(&app, None).map_err(|e| e.to_string())?;
     let copy = PredefinedMenuItem::copy(&app, None).map_err(|e| e.to_string())?;
     let paste = PredefinedMenuItem::paste(&app, None).map_err(|e| e.to_string())?;
@@ -2349,6 +2426,16 @@ fn show_edit_context_menu(app: tauri::AppHandle, window: WebviewWindow) -> Resul
         .item(&paste)
         .separator()
         .item(&select_all)
+        .build()
+        .map_err(|e| e.to_string())?;
+    window.popup_menu(&menu).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn show_copy_context_menu(window: tauri::WebviewWindow) -> Result<(), String> {
+    let copy = PredefinedMenuItem::copy(&window, None).map_err(|e| e.to_string())?;
+    let menu = MenuBuilder::new(&window)
+        .item(&copy)
         .build()
         .map_err(|e| e.to_string())?;
     window.popup_menu(&menu).map_err(|e| e.to_string())
@@ -2443,6 +2530,19 @@ fn validate_trace_log_id(id: &str) -> Result<(), String> {
     {
         return Err("invalid session log id".to_string());
     }
+    let stem = &id["trace-".len()..id.len() - ".jsonl".len()];
+    let valid_stem = match stem.split_once('-') {
+        Some((ts, pid)) => {
+            !ts.is_empty()
+                && ts.bytes().all(|b| b.is_ascii_digit())
+                && !pid.is_empty()
+                && pid.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()),
+    };
+    if !valid_stem {
+        return Err("invalid session log id".to_string());
+    }
     let mut components = std::path::Path::new(id).components();
     match (components.next(), components.next()) {
         (Some(std::path::Component::Normal(_)), None) => Ok(()),
@@ -2478,218 +2578,248 @@ fn validate_dest_path(dest_path: &str) -> Result<std::path::PathBuf, String> {
 }
 
 #[tauri::command]
-fn list_session_logs(
+async fn list_session_logs(
     session_trace: tauri::State<'_, SessionTraceState>,
 ) -> Result<Vec<SessionLogSummary>, String> {
-    let mut logs = Vec::new();
-    let live_events: Vec<gliderun_core::TraceEvent> = session_trace
-        .events
-        .lock()
-        .map_err(|_| "session trace state lock poisoned".to_string())?
-        .iter()
-        .cloned()
-        .collect();
-    let (live_ts, live_prompt, live_outcome) = summarize_trace_events(&live_events);
-    logs.push(SessionLogSummary {
-        id: "__live__".to_string(),
-        filename: "Current Live Session".to_string(),
-        path: session_trace.jsonl_path.display().to_string(),
-        started_at_ms: live_ts,
-        event_count: live_events.len(),
-        first_prompt: live_prompt,
-        outcome: live_outcome,
-        is_live: true,
-    });
-
-    let dir = gliderun_core::default_traces_dir();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        let mut persisted = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || path == session_trace.jsonl_path {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.starts_with("trace-") || !name.ends_with(".jsonl") {
-                continue;
-            }
-            let events = read_trace_file_events(&path);
-            let (mut ts, prompt, outcome) = summarize_trace_events(&events);
-            if ts == 0
-                && let Ok(meta) = entry.metadata()
-                && let Ok(modified) = meta.modified()
-                && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
-            {
-                ts = dur.as_millis() as u64;
-            }
-            persisted.push(SessionLogSummary {
-                id: name.to_string(),
-                filename: name.to_string(),
-                path: path.display().to_string(),
-                started_at_ms: ts,
-                event_count: events.len(),
-                first_prompt: prompt,
-                outcome,
-                is_live: false,
-            });
-        }
-        persisted.sort_by(|a, b| {
-            b.started_at_ms
-                .cmp(&a.started_at_ms)
-                .then_with(|| b.filename.cmp(&a.filename))
+    let session_trace = session_trace.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let mut logs = Vec::new();
+        let live_events: Vec<gliderun_core::TraceEvent> = session_trace
+            .events
+            .lock()
+            .map_err(|_| "session trace state lock poisoned".to_string())?
+            .iter()
+            .cloned()
+            .collect();
+        let (live_ts, live_prompt, live_outcome) = summarize_trace_events(&live_events);
+        logs.push(SessionLogSummary {
+            id: "__live__".to_string(),
+            filename: "Current Live Session".to_string(),
+            path: session_trace.jsonl_path.display().to_string(),
+            started_at_ms: live_ts,
+            event_count: live_events.len(),
+            first_prompt: live_prompt,
+            outcome: live_outcome,
+            is_live: true,
         });
-        logs.extend(persisted);
-    }
-    Ok(logs)
+
+        let dir = gliderun_core::default_traces_dir();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut persisted = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() || path == session_trace.jsonl_path {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with("trace-") || !name.ends_with(".jsonl") {
+                    continue;
+                }
+                let events = read_trace_file_events(&path);
+                let (mut ts, prompt, outcome) = summarize_trace_events(&events);
+                if ts == 0
+                    && let Ok(meta) = entry.metadata()
+                    && let Ok(modified) = meta.modified()
+                    && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+                {
+                    ts = dur.as_millis() as u64;
+                }
+                persisted.push(SessionLogSummary {
+                    id: name.to_string(),
+                    filename: name.to_string(),
+                    path: path.display().to_string(),
+                    started_at_ms: ts,
+                    event_count: events.len(),
+                    first_prompt: prompt,
+                    outcome,
+                    is_live: false,
+                });
+            }
+            persisted.sort_by(|a, b| {
+                b.started_at_ms
+                    .cmp(&a.started_at_ms)
+                    .then_with(|| b.filename.cmp(&a.filename))
+            });
+            logs.extend(persisted);
+        }
+        Ok(logs)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn read_session_log(
+async fn read_session_log(
     session_trace: tauri::State<'_, SessionTraceState>,
     id: String,
     format: Option<String>,
 ) -> Result<String, String> {
-    let fmt = format.as_deref().unwrap_or("readable");
-    let events = resolve_session_events(&session_trace, &id)?;
-    Ok(format_events_by_format(&events, fmt))
+    let session_trace = session_trace.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let fmt = format.as_deref().unwrap_or("readable");
+        let events = resolve_session_events(&session_trace, &id)?;
+        Ok(format_events_by_format(&events, fmt))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn save_session_log_to_path(
+async fn save_session_log_to_path(
     session_trace: tauri::State<'_, SessionTraceState>,
     id: String,
     format: Option<String>,
     dest_path: String,
 ) -> Result<serde_json::Value, String> {
-    let path = validate_dest_path(&dest_path)?;
-    let fmt = format
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("jsonl")
-        .to_ascii_lowercase();
-    let events = resolve_session_events(&session_trace, &id)?;
-    let event_count = events.len();
-    let content = format_events_by_format(&events, &fmt);
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&path, content).map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({
-        "path": path.display().to_string(),
-        "format": fmt,
-        "event_count": event_count,
-    }))
+    let session_trace = session_trace.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let path = validate_dest_path(&dest_path)?;
+        let fmt = format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("jsonl")
+            .to_ascii_lowercase();
+        let events = resolve_session_events(&session_trace, &id)?;
+        let event_count = events.len();
+        let content = format_events_by_format(&events, &fmt);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&path, content).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "path": path.display().to_string(),
+            "format": fmt,
+            "event_count": event_count,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn export_all_session_logs_to_path(
+async fn export_all_session_logs_to_path(
     session_trace: tauri::State<'_, SessionTraceState>,
     format: Option<String>,
     dest_path: String,
 ) -> Result<serde_json::Value, String> {
-    let path = validate_dest_path(&dest_path)?;
-    let fmt = format
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("jsonl")
-        .to_ascii_lowercase();
-    let mut all_events = Vec::new();
-    let dir = gliderun_core::default_traces_dir();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        let mut files: Vec<std::path::PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("trace-") && n.ends_with(".jsonl"))
-            })
-            .collect();
-        files.sort();
-        for f in files {
-            if f != session_trace.jsonl_path {
-                all_events.extend(read_trace_file_events(&f));
+    let session_trace = session_trace.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let path = validate_dest_path(&dest_path)?;
+        let fmt = format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("jsonl")
+            .to_ascii_lowercase();
+        let mut all_events = Vec::new();
+        let dir = gliderun_core::default_traces_dir();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut files: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("trace-") && n.ends_with(".jsonl"))
+                })
+                .collect();
+            files.sort();
+            for f in files {
+                if f != session_trace.jsonl_path {
+                    all_events.extend(read_trace_file_events(&f));
+                }
             }
         }
-    }
-    let guard = session_trace
-        .events
-        .lock()
-        .map_err(|_| "session trace state lock poisoned".to_string())?;
-    all_events.extend(guard.iter().cloned());
-    drop(guard);
-    let event_count = all_events.len();
-    let content = format_events_by_format(&all_events, &fmt);
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&path, content).map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({
-        "path": path.display().to_string(),
-        "format": fmt,
-        "event_count": event_count,
-    }))
+        let guard = session_trace
+            .events
+            .lock()
+            .map_err(|_| "session trace state lock poisoned".to_string())?;
+        all_events.extend(guard.iter().cloned());
+        drop(guard);
+        let event_count = all_events.len();
+        let content = format_events_by_format(&all_events, &fmt);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&path, content).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "path": path.display().to_string(),
+            "format": fmt,
+            "event_count": event_count,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn delete_session_log(
+async fn delete_session_log(
     session_trace: tauri::State<'_, SessionTraceState>,
     id: String,
 ) -> Result<(), String> {
-    if id == "__live__" {
+    let session_trace = session_trace.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        if id == "__live__" {
+            session_trace
+                .events
+                .lock()
+                .map_err(|_| "session trace state lock poisoned".to_string())?
+                .clear();
+            if let Err(e) = std::fs::remove_file(&session_trace.jsonl_path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e.to_string());
+            }
+            return Ok(());
+        }
+        validate_trace_log_id(&id)?;
+        let path = gliderun_core::default_traces_dir().join(&id);
+        if path.is_file() {
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_all_session_logs(
+    session_trace: tauri::State<'_, SessionTraceState>,
+) -> Result<(), String> {
+    let session_trace = session_trace.inner().clone();
+    tokio::task::spawn_blocking(move || {
         session_trace
             .events
             .lock()
             .map_err(|_| "session trace state lock poisoned".to_string())?
             .clear();
-        if let Err(e) = std::fs::remove_file(&session_trace.jsonl_path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(e.to_string());
-        }
-        return Ok(());
-    }
-    validate_trace_log_id(&id)?;
-    let path = gliderun_core::default_traces_dir().join(&id);
-    if path.is_file() {
-        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn clear_all_session_logs(
-    session_trace: tauri::State<'_, SessionTraceState>,
-) -> Result<(), String> {
-    session_trace
-        .events
-        .lock()
-        .map_err(|_| "session trace state lock poisoned".to_string())?
-        .clear();
-    let dir = gliderun_core::default_traces_dir();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("trace-") && n.ends_with(".jsonl"))
-            {
-                let _ = std::fs::remove_file(&path);
+        let dir = gliderun_core::default_traces_dir();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("trace-") && n.ends_with(".jsonl"))
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2738,12 +2868,13 @@ pub fn run() {
     let shared_session: SharedSession =
         Arc::new(std::sync::Mutex::new(ConversationSession::new_default()));
 
-    let session_ts = std::time::SystemTime::now()
+    let session_ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    let session_jsonl_path =
-        gliderun_core::default_traces_dir().join(format!("trace-{session_ts}.jsonl"));
+        .as_millis();
+    let session_pid = std::process::id();
+    let session_jsonl_path = gliderun_core::default_traces_dir()
+        .join(format!("trace-{session_ts_ms}-{session_pid}.jsonl"));
     if let Some(parent) = session_jsonl_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -2752,6 +2883,7 @@ pub fn run() {
         .manage(SessionTraceState {
             events: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             jsonl_path: session_jsonl_path,
+            write_lock: Arc::new(std::sync::Mutex::new(())),
         })
         .manage(CachedTrustPolicy(std::sync::RwLock::new(
             gliderun_core::TrustPolicy::load_default(),
@@ -2763,6 +2895,7 @@ pub fn run() {
             ),
         )))
         .manage(PillCollapsed(AtomicBool::new(false)))
+        .manage(TrayCollapseItem(std::sync::Mutex::new(None)))
         .manage(OverlayReady(AtomicBool::new(false)))
         .manage(OverlayEpoch(AtomicU64::new(0)))
         .manage(HudReady(AtomicBool::new(false)))
@@ -2963,6 +3096,7 @@ pub fn run() {
             {
                 let _ = main.set_always_on_top(true);
                 let _ = main.show();
+                let _ = main.set_focus();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -3018,6 +3152,7 @@ pub fn run() {
             export_session_log,
             show_pill_context_menu,
             show_edit_context_menu,
+            show_copy_context_menu,
             list_session_logs,
             read_session_log,
             save_session_log_to_path,
@@ -3207,9 +3342,19 @@ fn setup_tray(app: &tauri::App) {
     let Some(icon) = app.default_window_icon().cloned() else {
         return;
     };
+    let Ok(collapse_item) =
+        tauri::menu::MenuItem::with_id(app, "tray-collapse", "Collapse to Orb", true, None::<&str>)
+    else {
+        return;
+    };
+    if let Some(tray_item) = app.try_state::<TrayCollapseItem>()
+        && let Ok(mut guard) = tray_item.0.lock()
+    {
+        *guard = Some(collapse_item.clone());
+    }
     let Ok(menu) = MenuBuilder::new(app)
         .text("tray-toggle", "Show / Hide")
-        .text("tray-collapse", "Collapse to Orb")
+        .item(&collapse_item)
         .text("tray-settings", "Settings")
         .text("check-updates", "Check for Updates…")
         .text("tray-stop", "Stop Run")
@@ -3231,8 +3376,16 @@ fn setup_tray(app: &tauri::App) {
                     if win.is_visible().unwrap_or(false) {
                         let _ = win.hide();
                     } else {
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(shared) = app_handle.try_state::<SharedBackend>()
+                                && let Some(backend) = &shared.0
+                            {
+                                capture_last_target_window(&app_handle, backend.as_ref()).await;
+                            }
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        });
                     }
                 }
             }
@@ -3241,10 +3394,11 @@ fn setup_tray(app: &tauri::App) {
                     if !win.is_visible().unwrap_or(false) {
                         let _ = win.show();
                     }
+                    let next_collapsed = !app.state::<PillCollapsed>().0.load(Ordering::Relaxed);
                     let _ = app.emit_to(
                         "main",
                         "gliderun://ui-state",
-                        serde_json::json!({ "collapsed": true }),
+                        serde_json::json!({ "collapsed": next_collapsed }),
                     );
                 }
             }
@@ -3293,8 +3447,16 @@ fn setup_tray(app: &tauri::App) {
                     if win.is_visible().unwrap_or(false) {
                         let _ = win.hide();
                     } else {
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(shared) = app_handle.try_state::<SharedBackend>()
+                                && let Some(backend) = &shared.0
+                            {
+                                capture_last_target_window(&app_handle, backend.as_ref()).await;
+                            }
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        });
                     }
                 }
             }
