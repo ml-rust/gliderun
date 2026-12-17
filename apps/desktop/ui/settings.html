@@ -72,14 +72,14 @@
         <p id="update-notes" class="update-notes hidden"></p>
         <div class="update-actions">
           <button type="button" id="install-update-btn" class="primary-btn hidden">Download &amp; Install</button>
-          <a id="open-releases-link" class="secondary-btn hidden" href="https://github.com/ml-rust/gliderun/releases/latest" target="_blank" rel="noopener noreferrer">Open Releases Page</a>
+          <button type="button" id="open-releases-link" class="secondary-btn hidden" data-url="https://github.com/ml-rust/gliderun/releases/latest">Open Releases Page</button>
           <span id="update-progress" class="update-progress"></span>
         </div>
       </div>
       <h2>Session Log</h2>
       <div class="group">
         <div>
-          <div>
+          <div class="row-text">
             <b>Export Session Log</b>
             <small id="export-log-status">Auto-saved to sessions directory</small>
           </div>
@@ -102,7 +102,7 @@
       <p id="model"></p>
       <h2><label for="model-override">Model</label></h2>
       <div class="provider-row">
-        <input id="model-override" type="text" list="model-suggestions" placeholder="Default for provider (or enter / fetch any model ID)">
+        <input id="model-override" type="text" list="model-suggestions" placeholder="Default model (or fetch / enter ID)">
         <datalist id="model-suggestions"></datalist>
         <button type="button" id="fetch-models-btn">Fetch Models</button>
       </div>
@@ -193,7 +193,7 @@
         <label><b>STT Model</b><input id="vcfg-stt-model" type="text" placeholder="whisper-1"></label>
         <label><b>Default Voice</b><input id="vcfg-voice" type="text" placeholder="alloy"></label>
         <label><b>API Key Env Var</b><input id="vcfg-key-env" type="text" placeholder="OPENAI_API_KEY"></label>
-        <label><b>API Key</b><input id="vcfg-api-key" type="password" autocomplete="off" placeholder="Optional — saved to credentials.env"></label>
+        <label><b>API Key</b><input id="vcfg-api-key" type="password" autocomplete="off" placeholder="Optional (saved securely)"></label>
         <div class="form-actions">
           <button type="submit" id="save-voice-provider">Save Voice Endpoint</button>
           <span id="vcfg-save-status"></span>
@@ -255,19 +255,21 @@
       </div>
       <p id="modal-status-banner" class="modal-banner"></p>
       <div class="modal-body">
-        <label class="modal-field">
-          <b>Provider ID</b>
-          <input id="m-id" type="text" placeholder="groq" required>
-        </label>
-        <label id="m-api-row" class="modal-field">
-          <b>Kind / API</b>
-          <select id="m-api">
-            <option value="openai_compatible">openai_compatible</option>
-            <option value="gemini">gemini</option>
-            <option value="anthropic">anthropic</option>
-            <option value="codex">codex</option>
-          </select>
-        </label>
+        <div class="modal-grid-2">
+          <label class="modal-field">
+            <b>Provider ID</b>
+            <input id="m-id" type="text" placeholder="groq" required>
+          </label>
+          <label id="m-api-row" class="modal-field">
+            <b>Kind / API</b>
+            <select id="m-api">
+              <option value="openai_compatible">openai_compatible</option>
+              <option value="gemini">gemini</option>
+              <option value="anthropic">anthropic</option>
+              <option value="codex">codex</option>
+            </select>
+          </label>
+        </div>
         <div id="m-cli-fields" class="modal-section hidden">
           <label class="modal-field">
             <b>Binary path</b>
@@ -284,11 +286,24 @@
             <input id="m-endpoint" type="url" placeholder="http://127.0.0.1:11434/v1 or https://api.openai.com/v1/chat/completions">
           </label>
         </div>
-        <div id="m-auth-fields" class="modal-section">
-          <label class="modal-field">
+        <div class="modal-grid-2">
+          <label id="m-key-env-field" class="modal-field">
             <b>API Key Env Var</b>
             <input id="m-key-env" type="text" placeholder="OPENAI_API_KEY">
           </label>
+          <label class="modal-field">
+            <b>Thinking level</b>
+            <select id="m-thinking">
+              <option value="">Default</option>
+              <option value="off">Off</option>
+              <option value="minimal">Minimal</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+            </select>
+          </label>
+        </div>
+        <div id="m-auth-fields" class="modal-section">
           <label class="modal-field">
             <b>API Key</b>
             <input id="m-api-key" type="password" autocomplete="off" placeholder="Optional — saved to keyring / credentials.env">
@@ -307,22 +322,11 @@
           </div>
           <small id="m-fetch-status" class="modal-hint"></small>
         </div>
-        <label class="modal-field">
-          <b>Thinking level</b>
-          <select id="m-thinking">
-            <option value="">Default</option>
-            <option value="off">Off</option>
-            <option value="minimal">Minimal</option>
-            <option value="low">Low</option>
-            <option value="medium">Medium</option>
-            <option value="high">High</option>
-          </select>
-        </label>
       </div>
       <div class="modal-footer">
         <span id="modal-test-result" class="modal-test-result"></span>
         <div class="modal-actions">
-          <button type="button" id="m-test-btn" class="secondary-btn">Test</button>
+          <button type="button" id="m-test-btn" class="secondary-btn">Save &amp; Test</button>
           <button type="button" id="m-delete-btn" class="danger-btn hidden">Delete</button>
           <button type="button" id="m-disable-btn" class="secondary-btn">Disable</button>
           <button type="button" id="m-cancel-btn" class="secondary-btn">Cancel</button>

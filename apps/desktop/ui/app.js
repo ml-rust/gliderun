@@ -129,6 +129,7 @@ function updateSubtitle(extra = activity) {
     }
   }
   statusText.textContent = extra || (speechActive ? "Speech detected" : "Ready");
+  statusText.title = statusText.textContent;
   form.classList.toggle("speech", speechActive && !running);
   form.classList.toggle("busy", running);
   micBtn.disabled = micPending;
@@ -189,6 +190,92 @@ function stopSpeaking() {
     URL.revokeObjectURL(activeReplyAudioUrl);
     activeReplyAudioUrl = null;
   }
+  if (livePlaybackCtx) {
+    livePlaybackCtx.close().catch(() => {});
+    livePlaybackCtx = null;
+    liveNextPlayTime = 0;
+  }
+}
+
+function playLiveAudio(ev) {
+  const enabled =
+    localStorage.getItem("gliderun.speak") === "1" ||
+    localStorage.getItem("gliderun.speak_replies") === "1";
+  if (!enabled || !ev?.bytes) return;
+
+  let bytes;
+  if (typeof ev.bytes === "string") {
+    const bin = atob(ev.bytes);
+    bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  } else if (Array.isArray(ev.bytes)) {
+    bytes = new Uint8Array(ev.bytes);
+  } else {
+    return;
+  }
+  if (!bytes.length) return;
+
+  const mime = String(ev.mime_type || "audio/pcm").toLowerCase();
+  if (mime.startsWith("audio/pcm") || mime.startsWith("audio/l16")) {
+    const rateMatch = mime.match(/rate=(\d+)/);
+    const sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
+    const sampleCount = Math.floor(bytes.byteLength / 2);
+    if (!sampleCount) return;
+    if (!livePlaybackCtx || livePlaybackCtx.state === "closed") {
+      livePlaybackCtx = new AudioContext({ sampleRate });
+      liveNextPlayTime = 0;
+    }
+    const ctx = livePlaybackCtx;
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+    const audioBuf = ctx.createBuffer(1, sampleCount, sampleRate);
+    const chan = audioBuf.getChannelData(0);
+    for (let i = 0; i < sampleCount; i++) {
+      chan[i] = view.getInt16(i * 2, true) / 32768;
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(ctx.destination);
+    const startAt = Math.max(ctx.currentTime, liveNextPlayTime);
+    liveNextPlayTime = startAt + audioBuf.duration;
+    voiceOutputState = "speaking";
+    src.onended = () => {
+      if (livePlaybackCtx === ctx && ctx.currentTime >= liveNextPlayTime - 0.02) {
+        startVoiceCooldown();
+      }
+    };
+    src.start(startAt);
+    return;
+  }
+
+  stopSpeaking();
+  const blob = new Blob([bytes], { type: ev.mime_type || "audio/wav" });
+  const url = URL.createObjectURL(blob);
+  const audio = new Audio(url);
+  activeReplyAudio = audio;
+  activeReplyAudioUrl = url;
+  const cleanup = () => {
+    audio.onended = null;
+    audio.onerror = null;
+    if (activeReplyAudio === audio) activeReplyAudio = null;
+    if (activeReplyAudioUrl === url) activeReplyAudioUrl = null;
+    URL.revokeObjectURL(url);
+  };
+  voiceOutputState = "speaking";
+  audio.onended = () => {
+    cleanup();
+    startVoiceCooldown();
+  };
+  audio.onerror = () => {
+    cleanup();
+    startVoiceCooldown();
+  };
+  audio.play().catch(() => {
+    cleanup();
+    startVoiceCooldown();
+  });
 }
 
 function speakWithBrowser(text, speed) {
@@ -338,15 +425,15 @@ if (activityExportBtn) {
   });
 }
 
-function setExecutionState(nextState, label = "") {
+function setExecutionState(nextState, label = "", runOverride = null) {
   const wasActive = running;
   const isActive = nextState !== "idle";
   executionState = nextState;
   if (isActive && !wasActive) {
     activeRunId += 1;
     stopSpeaking();
-    runMode = activeMode;
-    runProvider = activeProvider;
+    runMode = runOverride?.mode || activeMode;
+    runProvider = runOverride?.provider || activeProvider;
     if (!speechActive) resetVadState();
     replyBar.classList.add("hidden");
   }
@@ -434,8 +521,14 @@ async function initProvider() {
   if (!invoke) return;
   try {
     const list = await invoke("providers");
-    const saved = list.find((p) => p.id === activeProvider && p.available);
-    const chosen = saved || list.find((p) => p.available);
+    const hasSavedProvider = localStorage.getItem("gliderun.provider") !== null;
+    const saved = hasSavedProvider
+      ? list.find((p) => p.id === activeProvider && p.available)
+      : null;
+    const chosen =
+      saved ||
+      list.find((p) => p.id !== "demo" && p.available) ||
+      list.find((p) => p.available);
     if (chosen) {
       activeProvider = chosen.id;
       activeModel = chosen.default_model;
@@ -520,13 +613,25 @@ if (listen) {
     } else if (type === "RunFinished" || type === "run_finished") {
       setExecutionState("idle");
       const summary = ev.outcome?.done_summary || ev.summary;
-      if (summary) {
+      const steps = Array.isArray(ev.outcome?.steps) ? ev.outcome.steps : [];
+      let text = summary;
+      if (!text && steps.length > 0) {
+        const allPlanned = steps.every((s) => !s.executed);
+        const verb = allPlanned ? "Planned" : "Completed";
+        const lines = steps.map((s, i) => {
+          const desc = s.description || s.output || s.action?.type || "action";
+          return `${i + 1}. ${desc}`;
+        });
+        text = `${verb} ${steps.length} step${steps.length === 1 ? "" : "s"}:\n${lines.join("\n")}`;
+      }
+      if (text) {
         if (isActivityEnabled()) {
-          appendActivityMsg("assistant", summary);
-          speak(summary);
+          appendActivityMsg("assistant", text);
+          if (summary) speak(summary);
         } else {
-          finishReply(summary);
-          appendActivityMsg("assistant", summary);
+          if (summary) finishReply(text);
+          else showReply(text);
+          appendActivityMsg("assistant", text);
         }
       }
       void refreshSessionTurns();
@@ -537,8 +642,12 @@ if (listen) {
       runFailedRenderedForId = activeRunId;
       setExecutionState("idle");
       if (ev.message && !/run cancelled|cancelled by user/i.test(ev.message)) {
-        showReply(ev.message);
-        appendActivityMsg("meta", `Error: ${ev.message}`);
+        if (isActivityEnabled()) {
+          appendActivityMsg("meta", `Error: ${ev.message}`);
+        } else {
+          showReply(ev.message);
+          appendActivityMsg("meta", `Error: ${ev.message}`);
+        }
       }
       void refreshSessionTurns();
     }
@@ -550,7 +659,10 @@ if (listen) {
     const ev = event.payload;
     if (!ev) return;
     if (ev.type === "transcript" && typeof ev.text === "string") {
-      if (liveReplyBuf && liveReplyBuf !== lastLiveReply) {
+      if (liveActivityBubble) {
+        lastLiveReply = liveReplyBuf;
+        liveActivityBubble = null;
+      } else if (liveReplyBuf && liveReplyBuf !== lastLiveReply) {
         appendActivityMsg("assistant", liveReplyBuf);
         lastLiveReply = liveReplyBuf;
       }
@@ -563,9 +675,26 @@ if (listen) {
       }
     } else if (ev.type === "reply_text" && typeof ev.text === "string") {
       liveReplyBuf += ev.text;
-      showReply(liveReplyBuf);
+      if (isActivityEnabled()) {
+        if (!liveActivityBubble) {
+          appendActivityMsg("assistant", liveReplyBuf);
+          liveActivityBubble = activityList?.lastElementChild || null;
+        } else {
+          liveActivityBubble.textContent = liveReplyBuf;
+          if (activityList) activityList.scrollTop = activityList.scrollHeight;
+        }
+      } else {
+        showReply(liveReplyBuf);
+      }
+    } else if (ev.type === "reply_audio") {
+      playLiveAudio(ev);
+    } else if (ev.type === "actions") {
+      updateSubtitle("Running live action…");
     } else if (ev.type === "closed") {
-      if (liveReplyBuf && liveReplyBuf !== lastLiveReply) {
+      if (liveActivityBubble) {
+        lastLiveReply = liveReplyBuf;
+        liveActivityBubble = null;
+      } else if (liveReplyBuf && liveReplyBuf !== lastLiveReply) {
         appendActivityMsg("assistant", liveReplyBuf);
         lastLiveReply = liveReplyBuf;
       }
@@ -603,6 +732,8 @@ let activeSubmittedPrompt = "";
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
+  const override = pendingRunOverride;
+  pendingRunOverride = null;
   const prompt = input.value.trim();
   const inputSource = pendingInputSource;
   pendingInputSource = "typed";
@@ -616,16 +747,21 @@ form.addEventListener("submit", async (event) => {
   if (executionState !== "idle") return;
   if (onboardingCard) onboardingCard.classList.add("hidden");
 
+  const runModeValue = override?.mode || activeMode;
+  const runProviderValue = override?.provider || effectiveProviderSpec();
+  const useDemoBackend =
+    override?.useDemoBackend ?? (activeProvider === "demo" && activeMode === "dry_run");
+
   resetVadState();
   appendActivityMsg("user", prompt);
-  setExecutionState("running", "Working…");
+  setExecutionState("running", "Working…", override);
   const runId = activeRunId;
   try {
     const outcome = await invoke("run_prompt", {
       prompt,
-      mode: activeMode,
-      provider: effectiveProviderSpec(),
-      useDemoBackend: activeProvider === "demo" && activeMode === "dry_run",
+      mode: runModeValue,
+      provider: runProviderValue,
+      useDemoBackend,
       inputSource,
     });
     if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
@@ -634,7 +770,8 @@ form.addEventListener("submit", async (event) => {
     if (runFailedRenderedForId === runId) return;
     const msg = String(err || "");
     if (!/run cancelled|cancelled by user/i.test(msg)) {
-      showReply(`Stopped: ${msg}`);
+      if (isActivityEnabled()) appendActivityMsg("meta", `Stopped: ${msg}`);
+      else showReply(`Stopped: ${msg}`);
     }
   } finally {
     if (activeRunId === runId) {
@@ -658,7 +795,8 @@ stopBtn.addEventListener("click", async () => {
   activeRunId += 1;
   pendingUtterance = null;
   setRunning(false);
-  showReply("Stopped.");
+  if (isActivityEnabled()) appendActivityMsg("meta", "Stopped.");
+  else showReply("Stopped.");
   if (liveSessionActive) {
     liveSessionActive = false;
     invoke("stop_live_session").catch(() => {});
@@ -688,6 +826,10 @@ let silenceMs = 0;
 let speechMs = 0;
 let activeRunId = 0;
 let runFailedRenderedForId = 0;
+let pendingRunOverride = null;
+let livePlaybackCtx = null;
+let liveNextPlayTime = 0;
+let liveActivityBubble = null;
 let bargeInRunId = 0;
 let pendingUtterance = null;
 let sttInFlight = false;
@@ -902,6 +1044,8 @@ async function enableListening() {
   document.body.classList.toggle("listening", true);
   updateSubtitle();
   try {
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
     const voiceMode = localStorage.getItem("gliderun.voiceMode") || "stt";
     const isLive = voiceMode !== "stt";
     if (isLive) {
@@ -922,8 +1066,6 @@ async function enableListening() {
       });
       liveSessionActive = true;
     }
-
-    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
     audioCtx = new AudioContext({ sampleRate: 16000 });
     const src = audioCtx.createMediaStreamSource(micStream);
     micProcessor = audioCtx.createScriptProcessor(1024, 1, 1);
@@ -1152,6 +1294,7 @@ async function startNewChat() {
     }
   }
   sessionTurns = 0;
+  liveActivityBubble = null;
   replyBar.classList.add("hidden");
   if (activityList) activityList.replaceChildren();
   syncActivityPanelVisibility();
@@ -1175,7 +1318,8 @@ window.addEventListener("keydown", (event) => {
     activeRunId += 1;
     pendingUtterance = null;
     setRunning(false);
-    showReply("Stopped.");
+    if (isActivityEnabled()) appendActivityMsg("meta", "Stopped.");
+    else showReply("Stopped.");
     if (liveSessionActive) {
       liveSessionActive = false;
       invoke("stop_live_session").catch(() => {});
@@ -1203,7 +1347,7 @@ updateSubtitle();
 initProvider();
 refreshSessionTurns();
 syncActivityPanelVisibility();
-if (localStorage.getItem("gliderun.default_mic") !== "0") enableListening();
+if (localStorage.getItem("gliderun.default_mic") === "1") enableListening();
 function markOnboarded() {
   localStorage.setItem("gliderun.onboarded", "1");
   if (onboardingCard) onboardingCard.classList.add("hidden");
@@ -1223,10 +1367,8 @@ if (onboardTry) {
     markOnboarded();
     if (!invoke || running) return;
     input.value = "label Hello";
-    const prevMode = activeMode;
-    activeMode = "dry_run";
+    pendingRunOverride = { provider: "demo", mode: "confirm", useDemoBackend: true };
     form.dispatchEvent(new Event("submit", { cancelable: true }));
-    activeMode = prevMode;
   });
 }
 
@@ -1237,8 +1379,4 @@ if (onboardSkip) {
 if (onboardingCard && localStorage.getItem("gliderun.onboarded") !== "1" && !collapsed) {
   onboardingCard.classList.remove("hidden");
   resizePill();
-  if (invoke && sessionStorage.getItem("gliderun.setupOpened") !== "1") {
-    sessionStorage.setItem("gliderun.setupOpened", "1");
-    invoke("open_settings").catch(() => {});
-  }
 }

@@ -199,21 +199,17 @@ fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String
                 .and_then(|s| s.0.lock().ok().and_then(|mut g| g.take()));
             if let Some(val) = pending {
                 if val.get("clear").and_then(|v| v.as_bool()) != Some(true) {
-                    let text = val
-                        .get("text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default();
-                    let click = val
-                        .get("click")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
+                    let text = val.get("text").and_then(|v| v.as_str()).unwrap_or_default();
+                    let click = val.get("click").and_then(|v| v.as_bool()).unwrap_or(false);
                     if let Ok(t_js) = serde_json::to_string(text) {
                         let _ = window.eval(format!(
                             "if (typeof showMessage === 'function') showMessage({t_js}, {click});"
                         ));
                     }
                 }
-                let _ = window.app_handle().emit_to("overlay", "gliderun://overlay", val);
+                let _ = window
+                    .app_handle()
+                    .emit_to("overlay", "gliderun://overlay", val);
             }
         })
         .build()

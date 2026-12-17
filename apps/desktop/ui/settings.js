@@ -18,7 +18,15 @@ function show(page, focusNav = false) {
   if (navBtn) navBtn.setAttribute("aria-current", "page");
   for (const panel of document.querySelectorAll("section")) panel.hidden = panel.id !== page;
   document.querySelector("main").scrollTop = 0;
-  if (focusNav && navBtn) navBtn.focus();
+  if (focusNav && navBtn) {
+    navBtn.focus();
+  } else if (!focusNav) {
+    const heading = document.querySelector(`#${page} h1`);
+    if (heading) {
+      heading.tabIndex = -1;
+      heading.focus();
+    }
+  }
 }
 
 for (const button of document.querySelectorAll("[data-page]")) {
@@ -104,7 +112,7 @@ for (const radio of document.querySelectorAll("input[type=radio]")) {
 for (const id of ["default-mic", "speak-replies"]) {
   const box = byId(id);
   const key = id.replaceAll("-", "_");
-  box.checked = id === "default-mic" ? get(key) !== "0" : get(key) === "1";
+  box.checked = get(key) === "1";
   box.onchange = () => save(key, box.checked ? "1" : "0");
 }
 if (!window.speechSynthesis && !invoke) {
@@ -464,8 +472,23 @@ async function load() {
         save("voiceMode", "stt");
       }
     }
-    byId("engines").replaceChildren(...engines.map(e =>
-      row(e.id, e.detail, e.available ? "Ready" : "Unavailable", e.available)));
+    byId("engines").replaceChildren(...engines.map(e => {
+      const r = row(e.id, e.detail, e.available ? "Ready" : "Unavailable", e.available);
+      r.classList.add("provider-item");
+      r.title = "Click to edit in Voice Endpoint form";
+      r.onclick = () => {
+        const idInput = byId("vcfg-id");
+        const endpointInput = byId("vcfg-endpoint");
+        if (idInput) idInput.value = e.id;
+        if (endpointInput) {
+          const urlMatch = e.detail?.match(/https?:\/\/\S+/);
+          endpointInput.value = urlMatch ? urlMatch[0] : "";
+        }
+        byId("voice-provider-form")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        (endpointInput && !endpointInput.value ? endpointInput : idInput)?.focus();
+      };
+      return r;
+    }));
     byId("checks").replaceChildren(...checks.map(c => {
       const r = row(c.name, c.detail, c.status, c.status === "ok");
       if (c.status !== "ok" && c.settings_uri) {
@@ -561,9 +584,9 @@ async function load() {
 
     const ocrRow = row(
       "Local OCR (6.2 MB)",
-      ocrOk ? "Local OCR models installed" : "Offline screen text recognition",
-      ocrOk ? "Ready" : "Not installed",
-      ocrOk
+      ocrOk ? "Local OCR models installed" : "Optional — offline screen text recognition",
+      ocrOk ? "Ready" : "Optional",
+      true
     );
     if (!ocrOk) {
       const btn = document.createElement("button");
@@ -594,9 +617,9 @@ async function load() {
 
     const whisperRow = row(
       "Local Offline Whisper",
-      whisperOk ? "Local Whisper voice model ready" : "Offline speech-to-text transcription",
-      whisperOk ? "Ready" : "Not installed",
-      whisperOk
+      whisperOk ? "Local Whisper voice model ready" : "Optional — offline speech-to-text transcription",
+      whisperOk ? "Ready" : "Optional",
+      true
     );
     if (!whisperOk) {
       const btn = document.createElement("button");
@@ -611,9 +634,9 @@ async function load() {
 
     const vadRow = row(
       "Local Silero VAD",
-      vadOk ? "Silero VAD speech pre-gate ready" : "Filters non-speech before live/Whisper STT",
-      vadOk ? "Ready" : "Not installed",
-      vadOk
+      vadOk ? "Silero VAD speech pre-gate ready" : "Optional — filters non-speech before live/Whisper STT",
+      vadOk ? "Ready" : "Optional",
+      true
     );
     if (!vadOk) {
       const btn = document.createElement("button");
@@ -629,22 +652,27 @@ async function load() {
     const checklistEl = byId("setup-checklist");
     if (checklistEl) checklistEl.replaceChildren(...setupItems);
 
-    const readyCount = [permOk, providerOk, ocrOk, whisperOk, vadOk].filter(Boolean).length;
-    const remainingCount = 5 - readyCount;
+    const requiredReady = [permOk, providerOk].filter(Boolean).length;
+    const remainingRequired = 2 - requiredReady;
+    const totalReady = [permOk, providerOk, ocrOk, whisperOk, vadOk].filter(Boolean).length;
     const summaryEl = byId("setup-summary");
     if (summaryEl) {
-      summaryEl.textContent = remainingCount === 0
-        ? "All 5 steps ready — you're good to go!"
-        : `${readyCount} of 5 ready — ${remainingCount} step${remainingCount === 1 ? "" : "s"} remaining`;
+      summaryEl.textContent = remainingRequired === 0
+        ? (totalReady === 5
+            ? "All 5 steps ready — you're good to go!"
+            : `Required setup complete (${totalReady} of 5 total, optional add-ons available)`)
+        : `${requiredReady} of 2 required ready — ${remainingRequired} step${remainingRequired === 1 ? "" : "s"} remaining`;
     }
     const navBadge = byId("setup-nav-badge");
     if (navBadge) {
-      navBadge.textContent = remainingCount > 0 ? `${remainingCount} left` : "";
-      navBadge.classList.toggle("hidden", remainingCount === 0);
+      navBadge.textContent = remainingRequired > 0 ? `${remainingRequired} left` : "";
+      navBadge.classList.toggle("hidden", remainingRequired === 0);
     }
     const quickSetupStatus = byId("setup-quick-status");
     if (quickSetupStatus) {
-      quickSetupStatus.textContent = remainingCount === 0 ? "All 5 ready ✓" : `${readyCount} of 5 ready`;
+      quickSetupStatus.textContent = remainingRequired === 0
+        ? (totalReady === 5 ? "All 5 ready ✓" : "Required ready ✓")
+        : `${requiredReady} of 2 required`;
     }
 
     const voiceVadBtn = byId("install-vad-btn");
@@ -770,6 +798,7 @@ const mCodexHome = byId("m-codex-home");
 const mHttpFields = byId("m-http-fields");
 const mEndpoint = byId("m-endpoint");
 const mAuthFields = byId("m-auth-fields");
+const mKeyEnvField = byId("m-key-env-field");
 const mKeyEnv = byId("m-key-env");
 const mApiKey = byId("m-api-key");
 const mClearKeyRow = byId("m-clear-key-row");
@@ -808,6 +837,7 @@ function updateModalFieldVisibility(kind, isNew) {
   mCliFields.classList.toggle("hidden", !isCli);
   mHttpFields.classList.toggle("hidden", isCli);
   mAuthFields.classList.toggle("hidden", isCli);
+  if (mKeyEnvField) mKeyEnvField.classList.toggle("hidden", isCli);
   mFetchModels.classList.toggle("hidden", isCli && api !== "codex");
 }
 
@@ -1039,6 +1069,7 @@ if (mFetchModels) {
         providerId: id,
         endpoint,
         apiKeyEnv,
+        api: mApi?.value || null,
       });
       if (mModelSuggestions) {
         mModelSuggestions.replaceChildren(...models.map(m => {
@@ -1218,7 +1249,7 @@ function renderUpdateState(info, { silent = false } = {}) {
     } else {
       if (installUpdateBtn) installUpdateBtn.classList.add("hidden");
       if (openReleasesLink) {
-        openReleasesLink.href = info.release_url || "https://github.com/ml-rust/gliderun/releases/latest";
+        openReleasesLink.dataset.url = info.release_url || "https://github.com/ml-rust/gliderun/releases/latest";
         openReleasesLink.classList.remove("hidden");
       }
     }
@@ -1269,6 +1300,14 @@ async function runUpdateCheck({ silent = false } = {}) {
 
 if (checkUpdateBtn) {
   checkUpdateBtn.onclick = () => runUpdateCheck({ silent: false });
+}
+
+if (openReleasesLink) {
+  openReleasesLink.onclick = () => {
+    if (!invoke) return;
+    const url = openReleasesLink.dataset.url || "https://github.com/ml-rust/gliderun/releases/latest";
+    invoke("open_releases_page", { url }).catch(() => {});
+  };
 }
 
 if (installUpdateBtn) {
@@ -1334,10 +1373,30 @@ if (exportLogTxtBtn) {
   exportLogTxtBtn.onclick = () => handleExportSessionLog("txt");
 }
 
+window.addEventListener("storage", (e) => {
+  if (e.key === "gliderun_settings_tab" && e.newValue) {
+    const tab = e.newValue;
+    localStorage.removeItem("gliderun_settings_tab");
+    if (byId(tab)) show(tab, false);
+  }
+});
+
 const pendingTab = localStorage.getItem("gliderun_settings_tab");
 if (pendingTab) {
   localStorage.removeItem("gliderun_settings_tab");
-  if (byId(pendingTab)) show(pendingTab);
+  if (byId(pendingTab)) show(pendingTab, false);
+}
+
+if (invoke) {
+  invoke("take_pending_open_updates")
+    .then((pending) => {
+      if (pending) {
+        show("general", false);
+        checkUpdateBtn?.scrollIntoView({ block: "nearest" });
+        runUpdateCheck({ silent: false });
+      }
+    })
+    .catch(() => {});
 }
 
 refresh.onclick = load;
