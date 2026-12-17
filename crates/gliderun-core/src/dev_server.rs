@@ -2,13 +2,14 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use axp_core::{
     AxpRuntime, CapToken, CapabilitySet, Error as AxpError, InProcessFuture, InProcessOutput,
     InProcessProvider, InvocationContext, RuntimeCapability, StateProvider,
 };
-use axp_cu::ScreenCapture;
+use axp_cu::{BoxFuture, ScreenCapture};
 use axp_proto::{EnforcementTier, StateEntry, StateSummary};
 use axp_transport::{AppState, BasePath, LocalEndpointGuard, ServerPolicy, serve_with_shutdown};
 use base64::Engine as _;
@@ -26,7 +27,7 @@ use crate::doctor::{run_doctor, run_doctor_async_with_registry};
 use crate::error::{GlideError, GlideResult};
 use crate::live::{LiveRegistry, LiveSession, LiveSessionConfig};
 use crate::ocr_install::install_tiny_ocr_models;
-use crate::provider::{PlannerRegistry, ProviderSpec};
+use crate::provider::{PlanContext, Planner, PlannerRegistry, ProviderSpec, ProviderStatus};
 use crate::runner::{
     AskUserHandler, AskUserReply, AskUserRequest, ConfirmDecision, ConfirmHandler, ConfirmRequest,
     GlideRunner, RunConfig, RunOutcome,
@@ -486,6 +487,78 @@ struct DoctorArgs {
     async_probe: bool,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ScriptedPlanConfig {
+    #[serde(default)]
+    delay_ms: u64,
+    #[serde(default)]
+    turns: Vec<Vec<Action>>,
+    #[serde(default)]
+    repeat_last: bool,
+}
+
+struct ScriptedDevPlanner {
+    config: ScriptedPlanConfig,
+    turn_idx: AtomicUsize,
+}
+
+impl ScriptedDevPlanner {
+    fn new(config: ScriptedPlanConfig) -> Self {
+        Self {
+            config,
+            turn_idx: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Planner for ScriptedDevPlanner {
+    fn id(&self) -> &str {
+        "dev-scripted"
+    }
+
+    fn default_model(&self) -> &str {
+        "scripted"
+    }
+
+    fn status(&self) -> ProviderStatus {
+        ProviderStatus {
+            id: "dev-scripted".into(),
+            aliases: Vec::new(),
+            default_model: "scripted".into(),
+            kind: "scripted".into(),
+            available: true,
+            source: "dev-server".into(),
+        }
+    }
+
+    fn plan<'a>(
+        &'a self,
+        _model: &'a str,
+        _ctx: &'a PlanContext,
+    ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+        Box::pin(async move {
+            if self.config.delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(self.config.delay_ms)).await;
+            }
+            let idx = self.turn_idx.fetch_add(1, Ordering::SeqCst);
+            let actions = if let Some(turn) = self.config.turns.get(idx) {
+                turn.clone()
+            } else if self.config.repeat_last {
+                self.config.turns.last().cloned().unwrap_or_else(|| {
+                    vec![Action::Done {
+                        summary: "scripted complete".into(),
+                    }]
+                })
+            } else {
+                vec![Action::Done {
+                    summary: "scripted complete".into(),
+                }]
+            };
+            Ok(actions)
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct RunArgs {
     prompt: String,
@@ -500,6 +573,8 @@ struct RunArgs {
     wait: bool,
     #[serde(default = "default_true")]
     use_session: bool,
+    #[serde(default)]
+    scripted: Option<ScriptedPlanConfig>,
 }
 
 fn default_true() -> bool {
@@ -575,6 +650,7 @@ struct RunExecParams {
     auto_yes: bool,
     use_session: bool,
     cancel: crate::CancelSignal,
+    scripted: Option<ScriptedPlanConfig>,
 }
 
 struct RunActiveGuard {
@@ -609,10 +685,6 @@ async fn execute_run(
         run_id: params.run_id.clone(),
         armed: true,
     };
-    let provider_spec = match params.provider.as_deref() {
-        Some(name) => ProviderSpec::parse(name).map_err(|e| e.to_string())?,
-        None => ProviderSpec::demo(),
-    };
     let backend = DesktopBackend::resolve(params.backend_kind).map_err(|e| e.to_string())?;
     let trace_bus = TraceBus::new(256);
     let mut rx = trace_bus.subscribe();
@@ -628,7 +700,29 @@ async fn execute_run(
         }
     });
 
-    let mut runner = GlideRunner::new(backend, provider_spec, params.mode)
+    let mut runner =
+        if params.scripted.is_some() || params.provider.as_deref() == Some("dev-scripted") {
+            let scripted_cfg = params.scripted.unwrap_or_default();
+            let mut planners = PlannerRegistry::with_defaults();
+            planners.register(Arc::new(ScriptedDevPlanner::new(scripted_cfg)));
+            let provider_spec = ProviderSpec {
+                provider: "dev-scripted".into(),
+                model: Some("scripted".into()),
+            };
+            GlideRunner::with_registries(
+                backend,
+                provider_spec,
+                params.mode,
+                Arc::new(planners),
+                Arc::new(VoiceRegistry::with_defaults()),
+            )
+        } else {
+            let provider_spec = match params.provider.as_deref() {
+                Some(name) => ProviderSpec::parse(name).map_err(|e| e.to_string())?,
+                None => ProviderSpec::demo(),
+            };
+            GlideRunner::new(backend, provider_spec, params.mode)
+        }
         .with_trace_bus(trace_bus)
         .with_cancel_signal(params.cancel);
     if params.max_turns.is_some() || params.monitor_id.is_some() {
@@ -749,7 +843,16 @@ pub fn build_gliderun_provider(
                     "max_turns": { "type": "integer", "minimum": 1 },
                     "yes": { "type": "boolean" },
                     "wait": { "type": "boolean" },
-                    "use_session": { "type": "boolean" }
+                    "use_session": { "type": "boolean" },
+                    "scripted": {
+                        "type": "object",
+                        "properties": {
+                            "delay_ms": { "type": "integer", "minimum": 0 },
+                            "turns": { "type": "array" },
+                            "repeat_last": { "type": "boolean" }
+                        },
+                        "additionalProperties": false
+                    }
                 },
                 "required": ["prompt"],
                 "additionalProperties": false
@@ -803,6 +906,7 @@ pub fn build_gliderun_provider(
                                 auto_yes: parsed.yes,
                                 use_session: parsed.use_session,
                                 cancel,
+                                scripted: parsed.scripted,
                             },
                         )
                         .await
@@ -825,6 +929,7 @@ pub fn build_gliderun_provider(
                                     auto_yes: parsed.yes,
                                     use_session: parsed.use_session,
                                     cancel,
+                                    scripted: parsed.scripted,
                                 },
                             )
                             .await;
