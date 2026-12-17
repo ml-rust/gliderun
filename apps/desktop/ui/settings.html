@@ -50,6 +50,7 @@
       <div class="group">
         <label><b>Start Gliderun at login</b><input type="checkbox" id="autostart-toggle"></label>
         <label><b>Show live status &amp; reply HUD</b><input type="checkbox" id="hud-captions-toggle"></label>
+        <label><b>Show conversation activity drawer in Pill</b><input type="checkbox" id="show-activity-pill"></label>
         <label><b>Hide Gliderun from screen capture / recordings (off by default so Flameshot, OBS, and screenshots work)</b><input type="checkbox" id="hide-from-capture"></label>
       </div>
       <h2>Updates</h2>
@@ -208,6 +209,23 @@
         <label><input name="mode" type="radio" value="live"><span><b>Live</b>Run permitted actions immediately, including actions that usually require confirmation.</span></label>
       </div>
       <p>Blocked actions stay blocked in every mode.</p>
+      <h2>Web &amp; Safety Trust Policy</h2>
+      <div class="group provider-form">
+        <label><b>Safety preset</b>
+          <select id="trust-preset">
+            <option value="smooth">Smooth (Jarvis)</option>
+            <option value="balanced" selected>Balanced (Default)</option>
+            <option value="strict">Strict</option>
+          </select>
+        </label>
+        <label><b>Trusted HTTPS domains</b>
+          <textarea id="trust-hosts" rows="3" placeholder="google.com, github.com, wikipedia.org (comma or newline separated)"></textarea>
+        </label>
+        <div class="form-actions">
+          <button type="button" id="save-trust-policy" class="primary-btn">Save Trust Policy</button>
+          <span id="trust-policy-status"></span>
+        </div>
+      </div>
     </section>
     <section id="access" hidden>
       <h1>Permissions</h1>

@@ -103,7 +103,7 @@ for (const radio of document.querySelectorAll("input[type=radio]")) {
 
 for (const id of ["default-mic", "speak-replies"]) {
   const box = byId(id);
-  const key = id.replace("-", "_");
+  const key = id.replaceAll("-", "_");
   box.checked = id === "default-mic" ? get(key) !== "0" : get(key) === "1";
   box.onchange = () => save(key, box.checked ? "1" : "0");
 }
@@ -116,6 +116,48 @@ const hudCaptionsToggle = byId("hud-captions-toggle");
 if (hudCaptionsToggle) {
   hudCaptionsToggle.checked = get("hudCaptions") !== "0";
   hudCaptionsToggle.onchange = () => save("hudCaptions", hudCaptionsToggle.checked ? "1" : "0");
+}
+
+const showActivityPill = byId("show-activity-pill");
+if (showActivityPill) {
+  showActivityPill.checked = localStorage.getItem("gliderun_show_activity") === "true";
+  showActivityPill.onchange = () => {
+    localStorage.setItem("gliderun_show_activity", showActivityPill.checked ? "true" : "false");
+  };
+}
+
+const trustPresetEl = byId("trust-preset");
+const trustHostsEl = byId("trust-hosts");
+const saveTrustPolicyBtn = byId("save-trust-policy");
+const trustPolicyStatusEl = byId("trust-policy-status");
+if (invoke && trustPresetEl && trustHostsEl) {
+  invoke("get_trust_policy").then((policy) => {
+    if (!policy) return;
+    if (policy.preset) trustPresetEl.value = policy.preset;
+    if (Array.isArray(policy.trusted_hosts)) {
+      trustHostsEl.value = policy.trusted_hosts.join(", ");
+    }
+  }).catch(() => {});
+}
+if (saveTrustPolicyBtn) {
+  saveTrustPolicyBtn.onclick = async () => {
+    if (!invoke) return;
+    const preset = trustPresetEl?.value || "balanced";
+    const trusted_hosts = (trustHostsEl?.value || "")
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    saveTrustPolicyBtn.disabled = true;
+    if (trustPolicyStatusEl) trustPolicyStatusEl.textContent = "Saving…";
+    try {
+      await invoke("save_trust_policy", { preset, trustedHosts: trusted_hosts });
+      if (trustPolicyStatusEl) trustPolicyStatusEl.textContent = "Saved";
+    } catch (err) {
+      if (trustPolicyStatusEl) trustPolicyStatusEl.textContent = String(err);
+    } finally {
+      saveTrustPolicyBtn.disabled = false;
+    }
+  };
 }
 
 const ttsEngine = byId("tts-engine");
@@ -401,7 +443,7 @@ async function load() {
       row(e.id, e.detail, e.available ? "Ready" : "Unavailable", e.available)));
     byId("checks").replaceChildren(...checks.map(c => {
       const r = row(c.name, c.detail, c.status, c.status === "ok");
-      if (c.settings_uri) {
+      if (c.status !== "ok" && c.settings_uri) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "open-settings-btn";

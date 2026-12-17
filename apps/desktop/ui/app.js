@@ -78,6 +78,15 @@ let modelsByProvider = initialProviderState.modelsByProvider;
 let activeModel = localStorage.getItem("gliderun.model") || "scripted";
 let activeMode = localStorage.getItem("gliderun.mode") || "confirm";
 let running = false;
+let conversationState = "idle"; // "idle" | "listening" | "transcribing"
+let voiceOutputState = "silent"; // "silent" | "speaking" | "cooldown"
+let executionState = "idle"; // "idle" | "running" | "awaiting_confirm" | "awaiting_ask_user"
+let voiceCooldownTimer = null;
+let uiRequestSeq = 0;
+let activeRustRunId = 0;
+let modalShownAtMs = 0;
+let savedPromptBeforeAskUser = "";
+const defaultPromptPlaceholder = input?.placeholder || "Ask Gliderun…";
 let sessionTurns = 0;
 
 const MODE_LABELS = {
@@ -86,8 +95,9 @@ const MODE_LABELS = {
   live: "Live",
 };
 
-const historyPanel = document.querySelector("details");
-const steps = historyPanel.querySelector("ol");
+const activityPanel = document.getElementById("activity-panel");
+const activityList = document.getElementById("activity-list");
+const activityExportBtn = document.getElementById("activity-export-btn");
 const modeBadge = document.getElementById("mode");
 const providerLabel = document.getElementById("provider");
 let collapsed = false;
@@ -109,7 +119,7 @@ function updateSubtitle(extra = activity) {
   providerLabel.textContent = running ? runProvider : activeProvider;
   providerLabel.title = (modelsByProvider[activeProvider] || "").trim() || activeModel;
   if (sessionTurnsLabel) {
-    if (sessionTurns > 0) {
+    if (executionState === "idle" && sessionTurns > 0) {
       sessionTurnsLabel.textContent = sessionTurns === 1 ? "1 turn" : `${sessionTurns} turns`;
       sessionTurnsLabel.classList.remove("hidden");
     } else {
@@ -151,8 +161,22 @@ let activeReplyAudioUrl = null;
 
 let speakSeq = 0;
 
+function startVoiceCooldown() {
+  if (voiceCooldownTimer) clearTimeout(voiceCooldownTimer);
+  voiceOutputState = "cooldown";
+  voiceCooldownTimer = setTimeout(() => {
+    voiceCooldownTimer = null;
+    if (voiceOutputState === "cooldown") voiceOutputState = "silent";
+  }, 250);
+}
+
 function stopSpeaking() {
   speakSeq += 1;
+  if (voiceCooldownTimer) {
+    clearTimeout(voiceCooldownTimer);
+    voiceCooldownTimer = null;
+  }
+  voiceOutputState = "silent";
   window.speechSynthesis?.cancel();
   if (activeReplyAudio) {
     activeReplyAudio.onended = null;
@@ -167,10 +191,16 @@ function stopSpeaking() {
 }
 
 function speakWithBrowser(text, speed) {
-  if (!window.speechSynthesis) return;
+  if (!window.speechSynthesis) {
+    voiceOutputState = "silent";
+    return;
+  }
   window.speechSynthesis.cancel();
   const utterance = new SpeechSynthesisUtterance(text);
   utterance.rate = speed;
+  voiceOutputState = "speaking";
+  utterance.onend = () => startVoiceCooldown();
+  utterance.onerror = () => startVoiceCooldown();
   window.speechSynthesis.speak(utterance);
 }
 
@@ -216,7 +246,11 @@ async function speak(text) {
         if (activeReplyAudioUrl === url) activeReplyAudioUrl = null;
         URL.revokeObjectURL(url);
       };
-      audio.onended = cleanup;
+      voiceOutputState = "speaking";
+      audio.onended = () => {
+        cleanup();
+        startVoiceCooldown();
+      };
       audio.onerror = () => {
         cleanup();
         speakWithBrowser(text, speed);
@@ -238,28 +272,72 @@ function finishReply(text) {
   speak(text);
 }
 
-function setRunning(next) {
-  if (next && !running) {
+function isActivityEnabled() {
+  return localStorage.getItem("gliderun_show_activity") === "true";
+}
+
+function syncActivityPanelVisibility() {
+  if (!activityPanel) return;
+  activityPanel.classList.toggle("hidden", !isActivityEnabled());
+  resizePill();
+}
+
+function appendActivityMsg(role, text) {
+  if (!activityList || !text) return;
+  const div = document.createElement("div");
+  div.className = `chat-msg ${role}`;
+  div.textContent = text;
+  activityList.appendChild(div);
+  activityList.scrollTop = activityList.scrollHeight;
+  if (isActivityEnabled()) {
+    activityPanel?.classList.remove("hidden");
+    resizePill();
+  }
+}
+
+window.addEventListener("storage", (e) => {
+  if (e.key === "gliderun_show_activity") syncActivityPanelVisibility();
+});
+
+if (activityExportBtn) {
+  activityExportBtn.addEventListener("click", async () => {
+    if (!invoke) return;
+    try {
+      const res = await invoke("export_session_log", { format: "txt" });
+      const exportedPath = res?.path ?? String(res);
+      appendActivityMsg("meta", `Exported log: ${exportedPath}`);
+    } catch (err) {
+      appendActivityMsg("meta", `Export failed: ${err}`);
+    }
+  });
+}
+
+function setExecutionState(nextState, label = "") {
+  executionState = nextState;
+  const isBusy = nextState === "running";
+  if (isBusy && !running) {
     activeRunId += 1;
     stopSpeaking();
     runMode = activeMode;
     runProvider = activeProvider;
     if (!speechActive) resetVadState();
-    steps.replaceChildren();
-    historyPanel.hidden = true;
-    historyPanel.open = false;
     replyBar.classList.add("hidden");
   }
-  running = next;
-  runBtn.classList.toggle("hidden", next);
-  stopBtn.classList.toggle("hidden", !next);
-  if (newChatBtn) newChatBtn.disabled = next;
-  if (!next) {
+  running = isBusy;
+  const showStop = nextState === "running";
+  runBtn.classList.toggle("hidden", showStop);
+  stopBtn.classList.toggle("hidden", !showStop);
+  if (newChatBtn) newChatBtn.disabled = isBusy;
+  if (nextState === "idle") {
     hideConfirmBar();
     hideAskUserBar();
   }
-  updateSubtitle(next ? "Working…" : "");
+  updateSubtitle(label || (isBusy ? "Working…" : ""));
   resizePill();
+}
+
+function setRunning(next) {
+  setExecutionState(next ? "running" : "idle", next ? "Working…" : "");
 }
 
 const confirmBar = document.getElementById("confirm-bar");
@@ -289,35 +367,40 @@ confirmDeny.addEventListener("click", () => sendConfirmDecision("deny"));
 const askUserBar = document.getElementById("ask-user-bar");
 const askUserQuestion = document.getElementById("ask-user-question");
 const askUserDiagnosis = document.getElementById("ask-user-diagnosis");
-const askUserInput = document.getElementById("ask-user-input");
-const askUserSend = document.getElementById("ask-user-send");
 const askUserResume = document.getElementById("ask-user-resume");
 const askUserCancel = document.getElementById("ask-user-cancel");
 let pendingAskUserId = null;
 
 function hideAskUserBar() {
   pendingAskUserId = null;
-  askUserInput.value = "";
   askUserBar.classList.add("hidden");
+  if (input) {
+    input.placeholder = defaultPromptPlaceholder;
+    if (savedPromptBeforeAskUser) {
+      input.value = savedPromptBeforeAskUser;
+      savedPromptBeforeAskUser = "";
+    }
+  }
   resizePill();
 }
 
 async function sendAskUserReply(kind, text = null) {
   const id = pendingAskUserId;
+  if (kind === "reply" && text) {
+    appendActivityMsg("user", text);
+  }
+  if (input) input.value = "";
+  savedPromptBeforeAskUser = "";
   hideAskUserBar();
+  if (executionState === "awaiting_ask_user") {
+    setExecutionState("running", "Working…");
+  }
   if (!id) return;
   await invoke("respond_ask_user", { id, kind, text });
 }
 
-askUserSend.addEventListener("click", () => sendAskUserReply("reply", askUserInput.value));
 askUserResume.addEventListener("click", () => sendAskUserReply("resume", null));
 askUserCancel.addEventListener("click", () => sendAskUserReply("cancel", null));
-askUserInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") {
-    e.preventDefault();
-    sendAskUserReply("reply", askUserInput.value);
-  }
-});
 
 async function initProvider() {
   if (!invoke) return;
@@ -336,98 +419,84 @@ async function initProvider() {
 }
 
 if (listen) {
-  listen("gliderun://confirm-request", (event) => {
-    const req = event.payload;
-    if (!req) return;
-    if (document.body.classList.contains("compact")) {
-      setCollapsed(false);
-    }
-    pendingConfirmId = req.id;
-    confirmText.textContent = `${req.description} — ${req.safety?.reason || "Confirm action"}`;
-    if (confirmAllowAll) {
-      confirmAllowAll.hidden = req.safety?.risk === "confirm_strict";
-    }
-    confirmBar.classList.remove("hidden");
-    resizePill();
+  listen("gliderun://voice-accepted", (event) => {
+    const payload = event.payload;
+    if (!payload || payload.request_id !== uiRequestSeq) return;
+    if (input) input.value = payload.text || "";
+    if (payload.text) appendActivityMsg("user", payload.text);
+    setExecutionState("running", "Working…");
   });
 
-  listen("gliderun://ask-user", (event) => {
-    const req = event.payload;
-    if (!req) return;
-    if (document.body.classList.contains("compact")) {
-      setCollapsed(false);
-    }
-    pendingAskUserId = req.id;
-    askUserQuestion.textContent = req.question || "Input required";
-    if (req.diagnosis) {
-      askUserDiagnosis.textContent = req.diagnosis;
-      askUserDiagnosis.classList.remove("hidden");
-    } else {
-      askUserDiagnosis.textContent = "";
-      askUserDiagnosis.classList.add("hidden");
-    }
-    askUserBar.classList.remove("hidden");
-    askUserInput.focus();
-    resizePill();
-  });
-
-
-  listen("gliderun://trace-event", (event) => {
-    const ev = event.payload;
-    if (!ev || !historyPanel || !steps) return;
-    if (historyPanel.hidden) {
-      historyPanel.hidden = false;
-      resizePill();
-    }
-    if (ev.event === "action_planned") {
-      const li = document.createElement("li");
-      li.dataset.pending = "1";
-      li.textContent = `T${ev.turn} · ${ev.dsl}`;
-      steps.appendChild(li);
-    } else if (ev.event === "guardian_checked") {
-      const target = Array.from(steps.children)
-        .reverse()
-        .find((li) => li.dataset.pending === "1");
-      if (target) {
-        delete target.dataset.pending;
-        const badge = ` [${ev.risk}]`;
-        const summary = ev.target_summary ? ` (${ev.target_summary})` : "";
-        target.textContent += `${badge}${summary}`;
-      }
-    } else if (ev.event === "action_executed") {
-      const target = Array.from(steps.children)
-        .reverse()
-        .find((li) => !li.dataset.done);
-      if (target) {
-        target.dataset.done = "1";
-        target.textContent += ` · ${ev.latency_ms}ms`;
-      }
-    } else if (ev.event === "supervisor_decision") {
-      const li = document.createElement("li");
-      li.textContent = `[${ev.level}] ${ev.kind}: ${ev.reason}`;
-      steps.appendChild(li);
-    } else if (ev.event === "user_decision") {
-      const li = document.createElement("li");
-      li.textContent = `[user:${ev.kind}] ${ev.decision}`;
-      steps.appendChild(li);
-    }
-    if (historyPanel.open) resizePill();
-  });
-
-  listen("gliderun://run-event", (event) => {
+  listen("gliderun://worker-event", (event) => {
     const ev = event.payload;
     if (!ev) return;
-    if (ev.type === "turn_started") {
-      updateSubtitle(`Turn ${ev.turn}…`);
-    } else if (ev.type === "step_completed") {
-      // Keep routine actions silent in the compact Pill UI.
-    } else if (ev.type === "interrupted") {
-      if (bargeInRunId !== activeRunId) {
-        showReply(`Interrupted: ${ev.reason}`);
-        setRunning(false);
+    const type = ev.type || ev.event;
+    if (type === "RunStarted" || type === "run_started") {
+      activeRustRunId = ev.run_id ?? activeRustRunId;
+      setExecutionState("running", "Working…");
+      return;
+    }
+    if (ev.run_id != null && activeRustRunId && ev.run_id !== activeRustRunId) {
+      return;
+    }
+    if (type === "StatusChanged" || type === "status_changed") {
+      updateSubtitle(ev.label || "Working…");
+    } else if (type === "ConfirmRequested" || type === "confirm_requested") {
+      const req = ev.req || ev;
+      if (document.body.classList.contains("compact")) setCollapsed(false);
+      modalShownAtMs = Date.now();
+      resetVadState();
+      pendingConfirmId = req.id;
+      confirmText.textContent = `${req.description} — ${req.safety?.reason || "Confirm action"}`;
+      if (confirmAllowAll) {
+        confirmAllowAll.hidden = req.safety?.risk === "confirm_strict";
       }
-    } else if (ev.type === "finished" && ev.summary) {
-      showReply(ev.summary);
+      confirmBar.classList.remove("hidden");
+      setExecutionState("awaiting_confirm", "Confirm action");
+      appendActivityMsg("meta", `Confirm: ${req.description}`);
+      resizePill();
+    } else if (type === "AskUserRequested" || type === "ask_user_requested") {
+      const req = ev.req || ev;
+      if (document.body.classList.contains("compact")) setCollapsed(false);
+      modalShownAtMs = Date.now();
+      resetVadState();
+      pendingAskUserId = req.id;
+      askUserQuestion.textContent = req.question || "Input required";
+      if (req.diagnosis) {
+        askUserDiagnosis.textContent = req.diagnosis;
+        askUserDiagnosis.classList.remove("hidden");
+      } else {
+        askUserDiagnosis.textContent = "";
+        askUserDiagnosis.classList.add("hidden");
+      }
+      savedPromptBeforeAskUser = input?.value || "";
+      if (input) {
+        input.value = "";
+        input.placeholder = "Reply to Gliderun...";
+        input.focus();
+      }
+      askUserBar.classList.remove("hidden");
+      setExecutionState("awaiting_ask_user", "Waiting for reply");
+      appendActivityMsg("assistant", req.question || "Input required");
+      resizePill();
+    } else if (type === "RunFinished" || type === "run_finished") {
+      setExecutionState("idle");
+      const summary = ev.outcome?.done_summary || ev.summary;
+      if (summary) {
+        finishReply(summary);
+        appendActivityMsg("assistant", summary);
+      }
+      void refreshSessionTurns();
+    } else if (type === "RunCancelled" || type === "run_cancelled") {
+      setExecutionState("idle");
+      void refreshSessionTurns();
+    } else if (type === "RunFailed" || type === "run_failed") {
+      setExecutionState("idle");
+      if (ev.message && !/run cancelled|cancelled by user/i.test(ev.message)) {
+        showReply(ev.message);
+        appendActivityMsg("meta", `Error: ${ev.message}`);
+      }
+      void refreshSessionTurns();
     }
   });
   let liveReplyBuf = "";
@@ -472,11 +541,17 @@ if (listen) {
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const prompt = input.value.trim();
-  if (!prompt || !invoke || running) return;
+  if (!prompt || !invoke) return;
+  if (executionState === "awaiting_ask_user") {
+    await sendAskUserReply("reply", prompt);
+    return;
+  }
+  if (executionState !== "idle") return;
   if (onboardingCard) onboardingCard.classList.add("hidden");
 
   resetVadState();
-  setRunning(true);
+  appendActivityMsg("user", prompt);
+  setExecutionState("running", "Working…");
   const runId = activeRunId;
   try {
     const outcome = await invoke("run_prompt", {
@@ -486,23 +561,21 @@ form.addEventListener("submit", async (event) => {
       useDemoBackend: activeProvider === "demo" && activeMode === "dry_run",
     });
     if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
-    if (outcome.done_summary) {
-      finishReply(outcome.done_summary);
-    } else if (outcome.steps?.length) {
-      const last = outcome.steps[outcome.steps.length - 1];
-      finishReply(runMode === "dry_run" ? "Preview only · " + last.description : last.description);
-    }
   } catch (err) {
     if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
-    showReply(`Stopped: ${err}`);
+    const msg = String(err || "");
+    if (!/run cancelled|cancelled by user/i.test(msg)) {
+      showReply(`Stopped: ${msg}`);
+    }
   } finally {
     if (activeRunId === runId) {
-      setRunning(false);
+      setExecutionState("idle");
     }
     const next = pendingUtterance;
     pendingUtterance = null;
-    if (next) {
-      void flushUtterance(next.chunks, next.sampleRate);
+    if (typeof next === "string" && next.trim()) {
+      if (input) input.value = next;
+      form.dispatchEvent(new Event("submit", { cancelable: true }));
     } else if (activeRunId === runId) {
       await refreshSessionTurns();
       input.focus();
@@ -535,7 +608,7 @@ let pcmChunks = [];
 let preRollChunks = [];
 let preRollSamples = 0;
 let onsetChunks = [];
-let loudFrameCount = 0;
+let onsetMs = 0;
 let livePcmBuf = [];
 let livePcmSamples = 0;
 let liveSessionActive = false;
@@ -546,6 +619,7 @@ let speechMs = 0;
 let activeRunId = 0;
 let bargeInRunId = 0;
 let pendingUtterance = null;
+let sttInFlight = false;
 
 const VAD_NOISE_FLOOR_MIN = 0.004;
 const VAD_NOISE_FLOOR_MAX = 0.06;
@@ -553,7 +627,8 @@ const VAD_NOISE_FLOOR_INIT = 0.008;
 const VAD_NOISE_ALPHA = 0.08;
 const VAD_MIN_SPEECH_RMS = 0.014;
 const VAD_NOISE_MULTIPLIER = 2.4;
-const VAD_ONSET_FRAMES = 2;
+const VAD_ONSET_MS = 180;
+const VAD_MIN_VOICED_MS = 180;
 const VAD_PRE_ROLL_MS = 300;
 const VAD_SHORT_SPEECH_MAX_MS = 1200;
 const VAD_SILENCE_SHORT_MS = 750;
@@ -580,7 +655,7 @@ function resetVadState({ resetNoiseFloor = false } = {}) {
   speechActive = false;
   silenceMs = 0;
   speechMs = 0;
-  loudFrameCount = 0;
+  onsetMs = 0;
   onsetChunks = [];
   pcmChunks = [];
   preRollChunks = [];
@@ -625,7 +700,10 @@ function encodeWav16k(chunks, sampleRate) {
   }
   const bytes = new Uint8Array(buffer);
   let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
   return btoa(bin);
 }
 
@@ -641,12 +719,16 @@ function encodePcm16B64(chunks, totalSamples) {
     }
   }
   let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
   return btoa(bin);
 }
 
 async function disableListening() {
   listeningEnabled = false;
+  conversationState = "idle";
   resetVadState({ resetNoiseFloor: true });
   pendingUtterance = null;
   livePcmBuf = [];
@@ -663,24 +745,108 @@ async function disableListening() {
   if (context) await context.close();
 }
 
-async function flushUtterance(chunks, sampleRate) {
-  if (!invoke || !chunks.length) return;
-  if (running) {
-    if (pendingUtterance && pendingUtterance.sampleRate === sampleRate) {
-      pendingUtterance.chunks.push(...chunks);
-    } else {
-      pendingUtterance = { chunks: [...chunks], sampleRate };
+async function flushUtterance(chunks, sampleRate, speechStartedAtMs = Date.now()) {
+  if (!invoke || !chunks.length || sttInFlight) return;
+  const wavBase64 = encodeWav16k(chunks, sampleRate);
+  sttInFlight = true;
+  conversationState = "transcribing";
+
+  if (executionState === "running") {
+    try {
+      const text = await invoke("transcribe_audio_bytes", {
+        wavBase64,
+        voiceEngine: localStorage.getItem("gliderun.engine") || null,
+        modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
+        language: localStorage.getItem("gliderun.language") || null,
+      });
+      const trimmed = (text || "").trim();
+      if (!trimmed) return;
+      const norm = trimmed.toLowerCase().replace(/[.,!?]+$/g, "");
+      if (["stop", "cancel", "abort", "never mind", "stop it"].includes(norm)) {
+        pendingUtterance = null;
+        await invoke("stop_run");
+      } else {
+        pendingUtterance = trimmed;
+        updateSubtitle("Queued next request…");
+      }
+    } catch {
+      // Ignore silent transcription errors while running.
+    } finally {
+      sttInFlight = false;
+      conversationState = listeningEnabled ? "listening" : "idle";
     }
-    updateSubtitle("Coalescing speech…");
     return;
   }
-  const wavBase64 = encodeWav16k(chunks, sampleRate);
-  setRunning(true);
-  const runId = activeRunId;
-  updateSubtitle("Transcribing voice…");
+
+  if (executionState === "awaiting_ask_user") {
+    if (speechStartedAtMs < modalShownAtMs) {
+      conversationState = listeningEnabled ? "listening" : "idle";
+      return;
+    }
+    try {
+      const text = await invoke("transcribe_audio_bytes", {
+        wavBase64,
+        voiceEngine: localStorage.getItem("gliderun.engine") || null,
+        modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
+        language: localStorage.getItem("gliderun.language") || null,
+      });
+      if (!text || !text.trim()) return;
+      const trimmed = text.trim();
+      const norm = trimmed.toLowerCase().replace(/[.,!?]+$/g, "");
+      if (["stop", "cancel", "abort", "never mind"].includes(norm)) {
+        pendingUtterance = null;
+        await sendAskUserReply("cancel", null);
+      } else if (["resume", "i fixed it", "continue"].includes(norm)) {
+        await sendAskUserReply("resume", null);
+      } else {
+        if (input) input.value = trimmed;
+        await sendAskUserReply("reply", trimmed);
+      }
+    } catch {
+      // Ignore silent transcription errors during modal.
+    } finally {
+      sttInFlight = false;
+      conversationState = listeningEnabled ? "listening" : "idle";
+    }
+    return;
+  }
+
+  if (executionState === "awaiting_confirm") {
+    if (speechStartedAtMs < modalShownAtMs) {
+      sttInFlight = false;
+      conversationState = listeningEnabled ? "listening" : "idle";
+      return;
+    }
+    try {
+      const text = await invoke("transcribe_audio_bytes", {
+        wavBase64,
+        voiceEngine: localStorage.getItem("gliderun.engine") || null,
+        modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
+        language: localStorage.getItem("gliderun.language") || null,
+      });
+      if (!text || !text.trim()) return;
+      const norm = text.trim().toLowerCase().replace(/[.,!?]+$/g, "");
+      if (["yes", "allow", "approve", "go ahead", "ok"].includes(norm)) {
+        await sendConfirmDecision("approve");
+      } else if (["allow all", "always allow"].includes(norm) && confirmAllowAll && !confirmAllowAll.hidden) {
+        await sendConfirmDecision("approve_all");
+      } else if (["no", "cancel", "stop", "deny"].includes(norm)) {
+        await sendConfirmDecision("deny");
+      }
+    } catch {
+      // Ignore silent transcription errors during modal.
+    } finally {
+      sttInFlight = false;
+      conversationState = listeningEnabled ? "listening" : "idle";
+    }
+    return;
+  }
+
+  const reqSeq = ++uiRequestSeq;
   try {
     const outcome = await invoke("run_audio_bytes", {
       wavBase64,
+      requestId: reqSeq,
       voiceEngine: localStorage.getItem("gliderun.engine") || null,
       modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
       language: localStorage.getItem("gliderun.language") || null,
@@ -688,32 +854,27 @@ async function flushUtterance(chunks, sampleRate) {
       provider: effectiveProviderSpec(),
       useDemoBackend: activeProvider === "demo" && activeMode === "dry_run",
     });
-    if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
-    input.value = outcome.prompt || "";
-    if (outcome.done_summary) {
-      finishReply(outcome.done_summary);
-    } else if (outcome.steps && outcome.steps.length > 0) {
-      const last = outcome.steps[outcome.steps.length - 1];
-      finishReply(
-        runMode === "dry_run"
-          ? "Preview only (not executed) · " + last.description
-          : last.description
-      );
-    } else {
-      finishReply(`Heard: "${outcome.prompt || ""}"`);
-    }
+    if (!outcome) return;
+    if (uiRequestSeq !== reqSeq || pendingUtterance) return;
+    if (outcome.prompt) input.value = outcome.prompt;
   } catch (err) {
-    if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
-    showReply(`Voice error: ${err}`);
+    if (uiRequestSeq !== reqSeq || pendingUtterance) return;
+    const msg = String(err || "");
+    if (!/run cancelled|cancelled by user/i.test(msg)) {
+      showReply(`Voice error: ${msg}`);
+    }
   } finally {
-    if (activeRunId === runId) {
-      setRunning(false);
+    sttInFlight = false;
+    conversationState = listeningEnabled ? "listening" : "idle";
+    if (executionState === "running" && uiRequestSeq === reqSeq) {
+      setExecutionState("idle");
     }
     const next = pendingUtterance;
     pendingUtterance = null;
-    if (next) {
-      void flushUtterance(next.chunks, next.sampleRate);
-    } else if (activeRunId === runId) {
+    if (typeof next === "string" && next.trim()) {
+      if (input) input.value = next;
+      form.dispatchEvent(new Event("submit", { cancelable: true }));
+    } else if (uiRequestSeq === reqSeq) {
       await refreshSessionTurns();
     }
   }
@@ -758,8 +919,13 @@ async function enableListening() {
       showReply("Microphone disconnected. Check your input device and try again.");
     };
 
+    let speechStartedAtMs = 0;
+    let voicedMs = 0;
+    let maxPeakRmsRatio = 0;
+
     micProcessor.onaudioprocess = (ev) => {
       const ttsSpeaking =
+        voiceOutputState !== "silent" ||
         Boolean(window.speechSynthesis?.speaking) ||
         Boolean(activeReplyAudio && !activeReplyAudio.paused);
       if (!listeningEnabled || ttsSpeaking) return;
@@ -779,38 +945,43 @@ async function enableListening() {
       }
 
       let sumSq = 0;
-      for (let i = 0; i < samples.length; i++) sumSq += samples[i] * samples[i];
+      let peak = 0;
+      for (let i = 0; i < samples.length; i++) {
+        const s = samples[i];
+        sumSq += s * s;
+        const abs = s < 0 ? -s : s;
+        if (abs > peak) peak = abs;
+      }
       const rms = Math.sqrt(sumSq / samples.length);
+      const peakRmsRatio = rms > 1e-6 ? peak / rms : 0;
       const sampleRate = audioCtx?.sampleRate || 16000;
       const chunkMs = (samples.length / sampleRate) * 1000;
       const speechThreshold = Math.max(VAD_MIN_SPEECH_RMS, noiseFloor * VAD_NOISE_MULTIPLIER);
 
       if (!speechActive) {
         if (rms > speechThreshold) {
-          loudFrameCount += 1;
+          onsetMs += chunkMs;
           onsetChunks.push(samples);
-          if (loudFrameCount >= VAD_ONSET_FRAMES) {
+          if (peakRmsRatio > maxPeakRmsRatio) maxPeakRmsRatio = peakRmsRatio;
+          if (onsetMs >= VAD_ONSET_MS) {
             speechActive = true;
+            speechStartedAtMs = Date.now();
             pcmChunks = [...preRollChunks, ...onsetChunks];
             preRollChunks = [];
             preRollSamples = 0;
             speechMs = onsetChunks.length * chunkMs;
+            voicedMs = speechMs;
             onsetChunks = [];
-            loudFrameCount = 0;
+            onsetMs = 0;
             silenceMs = 0;
-            if (running && bargeInRunId !== activeRunId) {
-              bargeInRunId = activeRunId;
-              invoke("stop_run").catch(() => {});
-              updateSubtitle("Speech detected · cancelling…");
-            } else {
-              updateSubtitle();
-            }
+            updateSubtitle();
           }
         } else {
+          maxPeakRmsRatio = 0;
           if (onsetChunks.length > 0) {
             for (const c of onsetChunks) pushPreRoll(c, sampleRate);
             onsetChunks = [];
-            loudFrameCount = 0;
+            onsetMs = 0;
           }
           noiseFloor = Math.min(
             VAD_NOISE_FLOOR_MAX,
@@ -825,19 +996,29 @@ async function enableListening() {
       if (rms > speechThreshold) {
         silenceMs = 0;
         speechMs += chunkMs;
+        voicedMs += chunkMs;
+        if (peakRmsRatio > maxPeakRmsRatio) maxPeakRmsRatio = peakRmsRatio;
       } else {
         silenceMs += chunkMs;
         const endSilenceMs =
           speechMs >= VAD_SHORT_SPEECH_MAX_MS ? VAD_SILENCE_LONG_MS : VAD_SILENCE_SHORT_MS;
         if (silenceMs >= endSilenceMs) {
           const toSend = pcmChunks;
+          const isImpulse = maxPeakRmsRatio > 6.0 && voicedMs < VAD_MIN_VOICED_MS;
+          const hasEnoughSpeech = voicedMs >= VAD_MIN_VOICED_MS;
           pcmChunks = [];
           speechActive = false;
           silenceMs = 0;
           speechMs = 0;
-          loudFrameCount = 0;
+          voicedMs = 0;
+          maxPeakRmsRatio = 0;
+          onsetMs = 0;
           onsetChunks = [];
-          flushUtterance(toSend, sampleRate);
+          if (!isImpulse && hasEnoughSpeech) {
+            flushUtterance(toSend, sampleRate, speechStartedAtMs);
+          } else {
+            updateSubtitle();
+          }
         }
       }
     };
@@ -845,6 +1026,7 @@ async function enableListening() {
     src.connect(micProcessor);
     micProcessor.connect(audioCtx.destination);
     listeningEnabled = true;
+    conversationState = "listening";
   } catch (err) {
     await disableListening();
     showReply("Microphone off. Check microphone access in system settings and try again. " + (err?.message || String(err)));
@@ -866,7 +1048,7 @@ micBtn.addEventListener("click", async () => {
 let lastSize = "";
 function resizePill() {
   if (!invoke) return;
-  const height = Math.ceil(document.querySelector("main").getBoundingClientRect().height) + 24;
+  const height = Math.ceil(document.querySelector("main").getBoundingClientRect().height) + 26;
   const width = collapsed ? 76 : 560;
   const key = width + "x" + height;
   if (key === lastSize) return;
@@ -950,9 +1132,8 @@ if (newChatBtn) {
     }
     sessionTurns = 0;
     replyBar.classList.add("hidden");
-    steps.replaceChildren();
-    historyPanel.hidden = true;
-    historyPanel.open = false;
+    if (activityList) activityList.replaceChildren();
+    syncActivityPanelVisibility();
     input.value = "";
     updateSubtitle("");
     resizePill();
@@ -998,6 +1179,16 @@ window.addEventListener("storage", () => {
 updateSubtitle();
 initProvider();
 refreshSessionTurns();
+syncActivityPanelVisibility();
+if (invoke && isActivityEnabled()) {
+  invoke("get_conversation_history").then((turns) => {
+    if (!Array.isArray(turns)) return;
+    for (const t of turns) {
+      if (t.user_prompt) appendActivityMsg("user", t.user_prompt);
+      if (t.assistant_reply) appendActivityMsg("assistant", t.assistant_reply);
+    }
+  }).catch(() => {});
+}
 if (localStorage.getItem("gliderun.default_mic") !== "0") enableListening();
 function markOnboarded() {
   localStorage.setItem("gliderun.onboarded", "1");
