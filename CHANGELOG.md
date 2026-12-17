@@ -5,6 +5,28 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-17
+
+### Layered Control Plane (`axp-cu 0.13`)
+- **Explicit Working Memory & Graduated Recovery (`L0–L4`):** Added structured `RunState` tracking (phase, action journal, TTL-bounded dead-ends, user clarifications) and `RecoveryEngine` that escalates `L1 Nudge → L2 Pivot → L3 AskUser → L4 Abort` over real frame-hash oscillation and rate-limit signals instead of looping or blindly aborting.
+- **Interactive `AskUser` Pause & Stateful Resume:** When Gliderun needs clarification mid-run, it pauses cleanly (suspending takeover checks), prompts inline in the Pill or CLI, and resumes from saved `RunState` instead of restarting.
+- **Opt-In L2 Escalation & `SemanticSafetyJudge`:** Added configurable `RunConfig::{l2_thinking_override, fallback_provider}` (off by default) and optional `SemanticSafetyJudge` hook for ambiguous UI interactions.
+
+### Added
+- **Pill Activity Drawer & Session Log Export:** Added a collapsible Activity trace drawer to the Pill showing live step progress, safety verdicts, recovery level, and step latency, plus auto-persisted `.jsonl` session traces and **Export `.jsonl` / `.txt`** buttons in Settings (and CLI `--trace-file`).
+- **Voice, Live Audio & Model Discovery Parity:** Added Whisper GPU/CPU compute diagnostics to `gliderun doctor` and Settings → Voice, wired `AskUser` & tracing into voice/live sessions, added `Fetch Models` support for Gemini, Anthropic, and Codex (`~/.codex/models_cache.json`), and updated installed model buttons to `Installed ✓` / `Reinstall`.
+- **Headless AXP Dev Server (`--features dev-server`):** Added an opt-in, loopback-only, bearer-authenticated AXP/MCP dev server exposing 33 capabilities and 5 `gliderun://*` state URIs for headless E2E testing (`scripts/e2e-dev-server.mjs`).
+
+### Security
+- **Target-Aware `ConfirmStrict` & Prompt-Injection Hardening:** Upgraded safety evaluation to inspect target A11y/OCR labels and surrounding text (`nearby_text`), promoted cross-window paste, file-manager drag, ungrounded modal clicks, and non-HTTP schemes to `ConfirmStrict` (enforced even in Live mode and CLI `--yes`), fenced on-screen text in `<untrusted_screen_text>`, and sanitized second-order prompt inputs.
+- **Desktop Attack-Surface Lockdown:** Added CSPRNG bearer-token authentication + HTTP-prefix rejection to the local UI bridge, enabled a strict Tauri v2 Content Security Policy (CSP), and switched microphone capture to random-nonce `create_new` temp files.
+
+### Fixed
+- **Instant Stop & Cancellation:** Wired `CancelSignal` (`AtomicBool` + `tokio::sync::Notify`) across `observe`, `plan_stream`, and `transcribe` with `CodexPlanner::kill_on_drop(true)` and `release_all_inputs()` for immediate cancellation and instant Pill reset.
+- **HiDPI / Retina & Multi-Monitor Grounding:** Fixed HiDPI/Retina A11y-vs-OCR coordinate transforms, negative-origin multi-monitor OCR hit-testing, redundant pre-action captures, and false-positive `RepeatGuard` triggers on valid repeated hotkeys.
+- **Capturable Pill & Overlay by Default:** Made the Pill and Overlay visible to Flameshot, Snipping Tool, OBS, QuickTime, and screen recordings by default across Windows, macOS, and Linux, with an opt-in **Hide Gliderun from screen capture** toggle in Settings.
+- **Human-Readable Action Labels & Thinking Parsers:** Replaced raw hex A11y IDs with readable element names/roles in UI & traces, fixed Anthropic extended-thinking `max_tokens > budget_tokens` + HTTP 400 fallback, and filtered Gemini `"thought": true` parts from JSON responses.
+
 ## [0.1.8] - 2026-12-17
 
 ### Fixed
