@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use axp_cu::reactive::{
     ActionCandidate, ActionPolicy, CandidateAction, CandidateSource, ExecutionTier,
@@ -29,8 +30,11 @@ use crate::router::{RouteTier, classify_intent};
 use crate::safety::{
     RiskLevel, SafetyContext, SafetyDecision, evaluate_action, evaluate_action_with_context,
 };
-use crate::state::{JournalEntry, RunPhase, RunState, StepOutcomeKind, format_action_dsl};
+use crate::state::{
+    JournalEntry, RecoveryLevel, RunPhase, RunState, StepOutcomeKind, format_action_dsl,
+};
 use crate::supervisor::{RecoveryEngine, SupervisorOutcome, SupervisorStepInput};
+use crate::trace::{TraceBus, TraceEvent, now_timestamp_ms};
 use crate::voice::{TranscribeRequest, VoiceRegistry};
 
 /// Controls how actions execute after passing the safety gate.
@@ -238,6 +242,7 @@ pub struct GlideRunner {
     ask_user_handler: Option<Arc<dyn AskUserHandler>>,
     session: Option<crate::session::SharedSession>,
     preferred_target_window: Option<String>,
+    trace_bus: Option<TraceBus>,
 }
 
 impl GlideRunner {
@@ -286,6 +291,7 @@ impl GlideRunner {
             ask_user_handler: None,
             session: None,
             preferred_target_window: None,
+            trace_bus: None,
         }
     }
 
@@ -324,6 +330,19 @@ impl GlideRunner {
     pub fn with_target_window(mut self, target: Option<String>) -> Self {
         self.preferred_target_window = target;
         self
+    }
+
+    /// Attaches a passive [`TraceBus`] for real-time trace event observation.
+    #[must_use]
+    pub fn with_trace_bus(mut self, bus: TraceBus) -> Self {
+        self.trace_bus = Some(bus);
+        self
+    }
+
+    fn emit_trace(&self, event: TraceEvent) {
+        if let Some(bus) = &self.trace_bus {
+            bus.emit(event);
+        }
     }
 
     /// Attaches a custom local [`OcrEngine`] (e.g. [`QppOcrEngine`] or a test mock)
@@ -435,17 +454,35 @@ impl GlideRunner {
         if route.tier == RouteTier::Rule
             && let Some(instant_action) = route.instant_action
         {
+            self.emit_trace(TraceEvent::TurnStarted {
+                turn: 1,
+                structural_hash: None,
+                timestamp_ms: now_timestamp_ms(),
+            });
             let source = "instant (tier0)".to_string();
             on_event(&RunEvent::Planned {
                 turn: 1,
                 source: source.clone(),
                 count: 1,
             });
+            self.emit_trace(TraceEvent::PhaseChanged {
+                turn: 1,
+                phase: RunPhase::Executing,
+                recovery_level: RecoveryLevel::L0Healthy,
+                timestamp_ms: now_timestamp_ms(),
+            });
+            self.emit_trace(TraceEvent::ActionPlanned {
+                turn: 1,
+                step: 0,
+                dsl: format_action_dsl(&instant_action),
+                timestamp_ms: now_timestamp_ms(),
+            });
             let approve_all = AtomicBool::new(false);
             let mut expected_cursor: Option<(i32, i32)> = None;
             let takeover = AtomicBool::new(false);
             let mut recent_copy_window: Option<String> = None;
-            let step = self
+            let step_started = Instant::now();
+            let exec = self
                 .run_step(
                     1,
                     instant_action,
@@ -464,8 +501,25 @@ impl GlideRunner {
                         reused_pre_frame: None,
                     },
                 )
-                .await?
-                .step;
+                .await?;
+            let step_outcome = if !exec.step.executed {
+                StepOutcomeKind::Denied
+            } else if exec.changed == Some(false) {
+                StepOutcomeKind::NoOp
+            } else {
+                StepOutcomeKind::Succeeded
+            };
+            self.emit_trace(TraceEvent::ActionExecuted {
+                turn: 1,
+                step: 0,
+                dsl: format_action_dsl(&exec.step.action),
+                outcome: step_outcome,
+                patch_changed: exec.changed,
+                patch_delta: exec.changed_ratio,
+                latency_ms: step_started.elapsed().as_millis() as u64,
+                timestamp_ms: now_timestamp_ms(),
+            });
+            let step = exec.step;
             on_event(&RunEvent::StepCompleted(step.clone()));
             self.record_session_turn(
                 trimmed,
@@ -473,6 +527,12 @@ impl GlideRunner {
                 vec![crate::session::describe_action_redacted(&step.action)],
             )
             .await;
+            self.emit_trace(TraceEvent::PhaseChanged {
+                turn: 1,
+                phase: RunPhase::Done,
+                recovery_level: RecoveryLevel::L0Healthy,
+                timestamp_ms: now_timestamp_ms(),
+            });
             on_event(&RunEvent::Finished {
                 turns: 1,
                 summary: None,
@@ -555,6 +615,11 @@ impl GlideRunner {
                 turn,
                 has_screen,
                 a11y_nodes: a11y_count,
+            });
+            self.emit_trace(TraceEvent::TurnStarted {
+                turn,
+                structural_hash: last_structural_hash,
+                timestamp_ms: now_timestamp_ms(),
             });
 
             // Build ActionCandidates from a11y + optional pure-Rust local OCR (axp-cu 0.8).
@@ -667,11 +732,23 @@ impl GlideRunner {
                 let mut turn_changed: Option<bool> = None;
                 let mut turn_changed_ratio: Option<f32> = None;
                 run_state.phase = RunPhase::Executing;
+                self.emit_trace(TraceEvent::PhaseChanged {
+                    turn,
+                    phase: run_state.phase,
+                    recovery_level: run_state.recovery_level,
+                    timestamp_ms: now_timestamp_ms(),
+                });
 
                 for action in actions {
                     if self.cancel.load(Ordering::Relaxed) {
                         return Err(GlideError::Cancelled);
                     }
+                    self.emit_trace(TraceEvent::ActionPlanned {
+                        turn,
+                        step: steps.len(),
+                        dsl: format_action_dsl(&action),
+                        timestamp_ms: now_timestamp_ms(),
+                    });
 
                     if let Action::Done { summary: text } | Action::AskUser { question: text } =
                         &action
@@ -691,6 +768,7 @@ impl GlideRunner {
                         break;
                     }
 
+                    let step_started = Instant::now();
                     let exec = match self
                         .run_step(
                             turn,
@@ -734,6 +812,23 @@ impl GlideRunner {
                         history.remove(0);
                     }
                     on_event(&RunEvent::StepCompleted(step.clone()));
+                    let step_outcome = if !step.executed {
+                        StepOutcomeKind::Denied
+                    } else if exec.changed == Some(false) {
+                        StepOutcomeKind::NoOp
+                    } else {
+                        StepOutcomeKind::Succeeded
+                    };
+                    self.emit_trace(TraceEvent::ActionExecuted {
+                        turn,
+                        step: steps.len(),
+                        dsl: format_action_dsl(&step.action),
+                        outcome: step_outcome,
+                        patch_changed: exec.changed,
+                        patch_delta: exec.changed_ratio,
+                        latency_ms: step_started.elapsed().as_millis() as u64,
+                        timestamp_ms: now_timestamp_ms(),
+                    });
                     steps.push(step);
                 }
 
@@ -785,11 +880,23 @@ impl GlideRunner {
                 let inner_res: GlideResult<()> = {
                     let exec_fut = async {
                         run_state.phase = RunPhase::Executing;
+                        self.emit_trace(TraceEvent::PhaseChanged {
+                            turn,
+                            phase: run_state.phase,
+                            recovery_level: run_state.recovery_level,
+                            timestamp_ms: now_timestamp_ms(),
+                        });
                         while let Some(action) = rx.recv().await {
                             if self.cancel.load(Ordering::Relaxed) {
                                 return Err(GlideError::Cancelled);
                             }
                             count += 1;
+                            self.emit_trace(TraceEvent::ActionPlanned {
+                                turn,
+                                step: steps.len(),
+                                dsl: format_action_dsl(&action),
+                                timestamp_ms: now_timestamp_ms(),
+                            });
 
                             if let Action::Done { summary: text } = &action {
                                 let step = StepReport {
@@ -859,6 +966,7 @@ impl GlideRunner {
                                 }
                             }
 
+                            let step_started = Instant::now();
                             let exec = self
                                 .run_step(
                                     turn,
@@ -917,10 +1025,28 @@ impl GlideRunner {
                                 _ => false,
                             };
 
+                            let step_outcome = if !step_executed {
+                                StepOutcomeKind::Denied
+                            } else if exec.changed == Some(false) {
+                                StepOutcomeKind::NoOp
+                            } else {
+                                StepOutcomeKind::Succeeded
+                            };
+                            let step_dsl = format_action_dsl(&step_action);
+                            self.emit_trace(TraceEvent::ActionExecuted {
+                                turn,
+                                step: steps.len(),
+                                dsl: step_dsl.clone(),
+                                outcome: step_outcome,
+                                patch_changed: exec.changed,
+                                patch_delta: exec.changed_ratio,
+                                latency_ms: step_started.elapsed().as_millis() as u64,
+                                timestamp_ms: now_timestamp_ms(),
+                            });
                             run_state.record_step(JournalEntry {
                                 step: steps.len(),
                                 turn,
-                                action_dsl: format_action_dsl(&step_action),
+                                action_dsl: step_dsl,
                                 target_summary: None,
                                 risk: step_risk,
                                 structural_hash_before: last_structural_hash,
@@ -930,13 +1056,7 @@ impl GlideRunner {
                                 window_before: active_win.as_ref().map(|w| w.title.clone()),
                                 window_after: post_win.as_ref().map(|w| w.title.clone()),
                                 latency_ms: 0,
-                                outcome: if !step_executed {
-                                    StepOutcomeKind::Denied
-                                } else if exec.changed == Some(false) {
-                                    StepOutcomeKind::NoOp
-                                } else {
-                                    StepOutcomeKind::Succeeded
-                                },
+                                outcome: step_outcome,
                             });
                             last_structural_hash = post_struct_hash;
 
@@ -957,17 +1077,59 @@ impl GlideRunner {
                                 },
                             ) {
                                 SupervisorOutcome::Continue => {}
-                                SupervisorOutcome::FlushBatch { .. }
-                                | SupervisorOutcome::Replan(_) => {
+                                SupervisorOutcome::FlushBatch { .. } => {
                                     run_state.phase = RunPhase::Recovering;
+                                    self.emit_trace(TraceEvent::SupervisorDecision {
+                                        turn,
+                                        kind: "flush_batch".to_string(),
+                                        level: run_state.recovery_level,
+                                        reason: "flushing remaining batch".to_string(),
+                                        timestamp_ms: now_timestamp_ms(),
+                                    });
+                                    self.emit_trace(TraceEvent::PhaseChanged {
+                                        turn,
+                                        phase: run_state.phase,
+                                        recovery_level: run_state.recovery_level,
+                                        timestamp_ms: now_timestamp_ms(),
+                                    });
+                                    break;
+                                }
+                                SupervisorOutcome::Replan(reason) => {
+                                    run_state.phase = RunPhase::Recovering;
+                                    self.emit_trace(TraceEvent::SupervisorDecision {
+                                        turn,
+                                        kind: "replan".to_string(),
+                                        level: run_state.recovery_level,
+                                        reason: reason.reason,
+                                        timestamp_ms: now_timestamp_ms(),
+                                    });
+                                    self.emit_trace(TraceEvent::PhaseChanged {
+                                        turn,
+                                        phase: run_state.phase,
+                                        recovery_level: run_state.recovery_level,
+                                        timestamp_ms: now_timestamp_ms(),
+                                    });
                                     break;
                                 }
                                 SupervisorOutcome::AskUser {
                                     question,
                                     diagnosis,
                                 } => {
+                                    self.emit_trace(TraceEvent::SupervisorDecision {
+                                        turn,
+                                        kind: "ask_user".to_string(),
+                                        level: run_state.recovery_level,
+                                        reason: diagnosis.clone(),
+                                        timestamp_ms: now_timestamp_ms(),
+                                    });
                                     if let Some(handler) = &self.ask_user_handler {
                                         run_state.phase = RunPhase::AwaitingUser;
+                                        self.emit_trace(TraceEvent::PhaseChanged {
+                                            turn,
+                                            phase: run_state.phase,
+                                            recovery_level: run_state.recovery_level,
+                                            timestamp_ms: now_timestamp_ms(),
+                                        });
                                         let req = AskUserRequest {
                                             id: format!("ask-{turn}-{count}"),
                                             question: question.clone(),
@@ -1011,6 +1173,19 @@ impl GlideRunner {
                                 }
                                 SupervisorOutcome::Abort { reason } => {
                                     run_state.phase = RunPhase::Aborted;
+                                    self.emit_trace(TraceEvent::SupervisorDecision {
+                                        turn,
+                                        kind: "abort".to_string(),
+                                        level: run_state.recovery_level,
+                                        reason: reason.clone(),
+                                        timestamp_ms: now_timestamp_ms(),
+                                    });
+                                    self.emit_trace(TraceEvent::PhaseChanged {
+                                        turn,
+                                        phase: run_state.phase,
+                                        recovery_level: run_state.recovery_level,
+                                        timestamp_ms: now_timestamp_ms(),
+                                    });
                                     done_summary = Some(format!("Stopped: {reason}"));
                                     finished = true;
                                     break;
@@ -1096,6 +1271,12 @@ impl GlideRunner {
 
         if !matches!(run_state.phase, RunPhase::Aborted | RunPhase::AwaitingUser) {
             run_state.phase = RunPhase::Done;
+            self.emit_trace(TraceEvent::PhaseChanged {
+                turn: turns_completed,
+                phase: run_state.phase,
+                recovery_level: run_state.recovery_level,
+                timestamp_ms: now_timestamp_ms(),
+            });
         }
         let step_descriptions: Vec<String> = steps
             .iter()
@@ -1332,6 +1513,15 @@ impl GlideRunner {
             user_clarifications: safety_input.user_clarifications,
         };
         let safety = evaluate_action_with_context(&action, &safety_ctx);
+        self.emit_trace(TraceEvent::GuardianChecked {
+            turn,
+            step: 0,
+            dsl: format_action_dsl(&action),
+            risk: safety.risk,
+            reason: safety.reason.clone(),
+            target_summary: target.as_ref().map(|t| format!("{t:?}")),
+            timestamp_ms: now_timestamp_ms(),
+        });
         let description = action.describe();
 
         if safety.risk == RiskLevel::Blocked {

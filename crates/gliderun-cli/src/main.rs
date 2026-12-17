@@ -127,6 +127,10 @@ enum Commands {
         /// Output machine-readable JSON
         #[arg(long, default_value_t = false)]
         json: bool,
+
+        /// Write JSONL trace events to this file path
+        #[arg(long)]
+        trace_file: Option<std::path::PathBuf>,
     },
 }
 
@@ -466,15 +470,26 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             max_turns,
             json,
             yes,
+            trace_file,
         } => {
             let spec = ProviderSpec::parse(&provider)?;
             let resolved_backend = DesktopBackend::resolve(backend.into())?;
-            let runner = GlideRunner::new(resolved_backend, spec, mode.into())
+            let mut runner = GlideRunner::new(resolved_backend, spec, mode.into())
                 .with_config(RunConfig {
                     max_turns,
                     ..RunConfig::default()
                 })
-                .with_confirm_handler(std::sync::Arc::new(CliConfirmHandler { auto_yes: yes }));
+                .with_confirm_handler(std::sync::Arc::new(CliConfirmHandler { auto_yes: yes }))
+                .with_ask_user_handler(std::sync::Arc::new(CliAskUserHandler));
+
+            let trace_handle = if let Some(path) = trace_file {
+                let bus = gliderun_core::TraceBus::default();
+                let handle = gliderun_core::spawn_jsonl_trace_writer(bus.subscribe(), path);
+                runner = runner.with_trace_bus(bus);
+                Some(handle)
+            } else {
+                None
+            };
 
             let outcome = if let Some(audio_path) = voice_file {
                 runner
@@ -493,6 +508,13 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("provide either <PROMPT> or --voice-file <PATH>".into());
             };
 
+            drop(runner);
+            if let Some(handle) = trace_handle
+                && let Ok(Err(err)) = handle.await
+            {
+                eprintln!("trace writer error: {err}");
+            }
+
             if json {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
             } else {
@@ -502,6 +524,59 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+struct CliAskUserHandler;
+
+impl gliderun_core::AskUserHandler for CliAskUserHandler {
+    fn ask_user<'a>(
+        &'a self,
+        req: &'a gliderun_core::AskUserRequest,
+    ) -> gliderun_core::BoxFuture<'a, GlideResult<gliderun_core::AskUserReply>> {
+        Box::pin(async move {
+            use std::io::{IsTerminal, Write};
+
+            if !std::io::stdin().is_terminal() {
+                return Ok(gliderun_core::AskUserReply::Cancel);
+            }
+
+            let question = req.question.clone();
+            let diagnosis = req.diagnosis.clone();
+            let turn = req.turn;
+            let reply = tokio::task::spawn_blocking(move || {
+                let mut stderr = std::io::stderr();
+                if let Some(diag) = diagnosis {
+                    let _ = writeln!(stderr, "[turn {turn}] Diagnosis: {diag}");
+                }
+                let _ = write!(
+                    stderr,
+                    "[turn {turn}] {question} (Enter=resumed, 'cancel'/'q'=abort, or type reply): "
+                );
+                let _ = stderr.flush();
+
+                let mut line = String::new();
+                if std::io::stdin().read_line(&mut line).is_err() {
+                    return gliderun_core::AskUserReply::Cancel;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    gliderun_core::AskUserReply::ResumedAfterManualAction
+                } else if trimmed.eq_ignore_ascii_case("cancel")
+                    || trimmed.eq_ignore_ascii_case("q")
+                {
+                    gliderun_core::AskUserReply::Cancel
+                } else {
+                    gliderun_core::AskUserReply::Reply {
+                        text: trimmed.to_string(),
+                    }
+                }
+            })
+            .await
+            .unwrap_or(gliderun_core::AskUserReply::Cancel);
+
+            Ok(reply)
+        })
+    }
 }
 
 struct CliConfirmHandler {

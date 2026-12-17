@@ -27,6 +27,7 @@ pub mod safety;
 pub mod session;
 pub mod state;
 pub mod supervisor;
+pub mod trace;
 pub mod vad_gate;
 pub mod voice;
 pub mod whisper_install;
@@ -81,6 +82,7 @@ pub use state::{
     format_action_dsl,
 };
 pub use supervisor::{RecoveryEngine, SupervisorOutcome};
+pub use trace::{TraceBus, TraceEvent, spawn_jsonl_trace_writer};
 pub use vad_gate::{
     VoicePreGate, default_vad_model_dir, default_vad_model_path, has_vad_model, install_vad_model,
 };
