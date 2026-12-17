@@ -275,7 +275,16 @@ engine.onchange = () => save("engine", engine.value);
 
 async function load() {
   refresh.disabled = true;
+  const recheckBtn = byId("setup-recheck");
+  if (recheckBtn) {
+    recheckBtn.disabled = true;
+    recheckBtn.textContent = "Checking…";
+  }
   byId("report").textContent = "Checking this device…";
+  const summaryStart = byId("setup-summary");
+  if (summaryStart) summaryStart.textContent = "Checking your desktop setup…";
+  const quickStart = byId("setup-quick-status");
+  if (quickStart) quickStart.textContent = "Checking…";
   try {
     if (!invoke) throw Error("Open Settings in the desktop app.");
     const [report, voiceList, liveList, providersCfg] = await Promise.all([
@@ -428,9 +437,10 @@ async function load() {
     byId("health").textContent = issues ? issues + " to review" : "All clear";
     byId("report").textContent = report.host_os + " · " + report.backend;
 
-    const permChecks = checks.filter(
-      c => !c.name.toLowerCase().includes("ocr") && !c.name.toLowerCase().includes("whisper")
-    );
+    const permChecks = checks.filter(c => {
+      const lower = c.name.toLowerCase();
+      return !lower.includes("ocr") && !lower.includes("whisper") && !lower.includes("vad");
+    });
     const missingPerms = permChecks.filter(c => c.status !== "ok").length;
     const permOk = missingPerms === 0;
 
@@ -443,7 +453,7 @@ async function load() {
     const whisperCheck = checks.find(c => c.name.toLowerCase().includes("whisper"));
     const whisperVoice = engines.find(e => e.id === "axp-voice");
     const whisperOk = whisperCheck?.status === "ok" || whisperVoice?.available === true;
-    const vadCheck = doctor?.checks?.find(c => c.name === "Local Silero VAD");
+    const vadCheck = checks.find(c => c.name === "Local Silero VAD");
     const vadOk = vadCheck?.status === "ok" && Boolean(vadCheck?.detail?.startsWith("ready"));
 
     const setupItems = [];
@@ -604,11 +614,20 @@ async function load() {
       }
     }
   } catch (err) {
-    byId("report").textContent = String(err);
+    const msg = String(err);
+    byId("report").textContent = msg;
     byId("health").textContent = "Retry checks";
     byId("current-provider").textContent = "Unavailable";
+    const summaryEl = byId("setup-summary");
+    if (summaryEl) summaryEl.textContent = "Setup check failed: " + msg;
+    const quickStatusEl = byId("setup-quick-status");
+    if (quickStatusEl) quickStatusEl.textContent = "Check failed";
   } finally {
     refresh.disabled = false;
+    if (recheckBtn) {
+      recheckBtn.disabled = false;
+      recheckBtn.textContent = "Recheck All";
+    }
   }
 }
 byId("test-provider").onclick = async () => {
