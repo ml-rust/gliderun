@@ -5,6 +5,19 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-17
+
+### Architecture & Runtime
+- **TaskSupervisor & Exclusive `DesktopControlLease`:** Separated conversation control from background execution with an exclusive `Semaphore(1)` desktop lease for `ComputerUse` workers, concurrent non-GUI `Background` workers (AXP/MCP/search), and a semantic `EventReducer` so the Pill only receives clean `WorkerEvent`s (including `StepSummary` overlays) instead of raw internal debug traces.
+- **Configurable `TrustPolicy` (`Smooth` / `Balanced` / `Strict`):** Replaced hardcoded web-search nagging with user-configurable safety presets and trusted HTTPS domains (`safety.toml`, Settings → Execution) while tightening hard security floors (blocking `javascript:`/`data:text/html` in typed input, gating UNC paths, unlisted URI schemes, private/loopback IPv4+IPv6 hosts, and open redirects).
+- **Session Continuity & Voice-Aware Context:** Preserved `InputSource::Voice` end-to-end, recorded cancelled/failed runs with partial steps into `0600`-protected session JSONL so follow-ups and spoken spellings have full context, and added voice-transcript normalization guidance to the planner.
+
+### Voice & Audio
+- **Decoupled Voice Pipeline & Silero VAD Pre-Gate:** Removed raw-RMS `stop_run()` barge-in, fixed `sttInFlight` lockups so mid-run spoken `"stop"`/`"cancel"`, voice `Confirm`, and voice `AskUser` work reliably, added RIFF WAV chunk parsing + mono/16kHz resampling + `AddressingMode` (`Smart`/`WakeWord`) in STT, and silently dropped empty/noise/hallucination transcripts.
+
+### Desktop UI & Polish
+- **Unified Pill & Opt-In Conversation Drawer:** Removed the duplicate `AskUser` text input (both typing and voice answer in the single top bar), hid the Conversation drawer by default with an opt-in Settings toggle, fixed flex-column `max-height` & `96×96` compact orb sizing, added WCAG light/dark `--primary` & `--danger` contrast tokens, fixed `overlay.html` contrast/bounds clamping, and polished Settings (`Updates` banner placement, system-TTS field states, `Esc ×2` shortcut, and clean `doctor` labels).
+
 ## [0.2.0] - 2026-12-17
 
 ### Layered Control Plane (`axp-cu 0.13`)
