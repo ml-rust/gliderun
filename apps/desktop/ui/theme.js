@@ -27,6 +27,11 @@ window.addEventListener("contextmenu", (e) => {
     return;
   }
 
+  if (window.getSelection()?.toString()?.trim()) {
+    void invoke("show_copy_context_menu").catch(() => {});
+    return;
+  }
+
   if (document.getElementById("prompt-form")) {
     void invoke("show_pill_context_menu", {
       collapsed: document.body.classList.contains("compact"),

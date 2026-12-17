@@ -223,7 +223,11 @@ function isProbableTtsEcho(transcript) {
 }
 
 function startVoiceCooldown() {
-  lastTtsEndedAtMs = Date.now();
+  const now = Date.now();
+  lastTtsEndedAtMs = now;
+  for (const entry of recentSpokenReplies) {
+    entry.endedAtMs = now;
+  }
   clearTimeout(voiceCooldownTimer);
   voiceOutputState = "cooldown";
   voiceCooldownTimer = setTimeout(() => {
@@ -237,6 +241,7 @@ function startVoiceCooldown() {
 
 function stopSpeaking() {
   speakSeq += 1;
+  browserSpeakSeq += 1;
   if (voiceCooldownTimer) {
     clearTimeout(voiceCooldownTimer);
     voiceCooldownTimer = null;
@@ -264,14 +269,16 @@ function stopSpeaking() {
   }
 }
 
-async function playLiveAudio(ev) {
+async function playLiveAudio(ev, fallbackText = "") {
   const enabled =
     localStorage.getItem("gliderun.speak") === "1" ||
     localStorage.getItem("gliderun.speak_replies") === "1";
   if (!enabled || !ev?.bytes) return;
 
-  if (typeof ev.text === "string" && ev.text.trim()) {
-    recordSpokenReply(ev.text);
+  const spokenText =
+    typeof ev.text === "string" && ev.text.trim() ? ev.text : fallbackText;
+  if (typeof spokenText === "string" && spokenText.trim()) {
+    recordSpokenReply(spokenText);
   }
   voiceOutputState = "priming";
   resetVadState({ resetNoiseFloor: false });
@@ -379,11 +386,14 @@ async function playLiveAudio(ev) {
   }
 }
 
+let browserSpeakSeq = 0;
+
 function speakWithBrowser(text, speed) {
   if (!window.speechSynthesis) {
     voiceOutputState = "silent";
     return;
   }
+  const mySeq = ++browserSpeakSeq;
   recordSpokenReply(text);
   let started = false;
   try {
@@ -393,13 +403,16 @@ function speakWithBrowser(text, speed) {
     voiceOutputState = "speaking";
     started = true;
     const watchdog = setTimeout(() => {
+      if (mySeq !== browserSpeakSeq) return;
       if (voiceOutputState === "speaking") startVoiceCooldown();
     }, Math.max(4000, text.length * 120));
     utterance.onend = () => {
+      if (mySeq !== browserSpeakSeq) return;
       clearTimeout(watchdog);
       startVoiceCooldown();
     };
     utterance.onerror = () => {
+      if (mySeq !== browserSpeakSeq) return;
       clearTimeout(watchdog);
       startVoiceCooldown();
     };
@@ -763,7 +776,8 @@ if (listen) {
       }
       void refreshSessionTurns();
     } else if (type === "RunCancelled" || type === "run_cancelled") {
-      const takeover = ev.reason && /takeover|user_takeover/i.test(String(ev.reason));
+      const takeover = Boolean(ev.reason && /takeover|user_takeover/i.test(String(ev.reason)));
+      takeoverNoticeActive = takeover;
       setExecutionState("idle", takeover ? "Paused — you took control" : "");
       void refreshSessionTurns();
     } else if (type === "RunFailed" || type === "run_failed") {
@@ -818,7 +832,7 @@ if (listen) {
         showReply(liveReplyBuf);
       }
     } else if (ev.type === "reply_audio") {
-      playLiveAudio(ev);
+      playLiveAudio(ev, liveReplyBuf || lastLiveReply);
     } else if (ev.type === "actions") {
       updateSubtitle("Running live action…");
     } else if (ev.type === "notice" && typeof ev.text === "string" && ev.text.trim()) {
@@ -863,6 +877,11 @@ if (listen) {
 
 let pendingInputSource = "typed";
 let activeSubmittedPrompt = "";
+let takeoverNoticeActive = false;
+
+input?.addEventListener("input", () => {
+  takeoverNoticeActive = false;
+});
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -879,6 +898,7 @@ form.addEventListener("submit", async (event) => {
     return;
   }
   if (executionState !== "idle") return;
+  takeoverNoticeActive = false;
   if (onboardingCard) onboardingCard.classList.add("hidden");
 
   const runModeValue = override?.mode || activeMode;
@@ -909,7 +929,7 @@ form.addEventListener("submit", async (event) => {
     }
   } finally {
     if (activeRunId === runId) {
-      setExecutionState("idle");
+      setExecutionState("idle", takeoverNoticeActive ? "Paused — you took control" : "");
     }
     const next = pendingUtterance;
     pendingUtterance = null;
@@ -1135,16 +1155,6 @@ async function flushUtterance(chunks, sampleRate, speechStartedAtMs = Date.now()
   if (isProbableTtsEcho(transcribedText)) return;
   const norm = transcribedText.toLowerCase().replace(/[.,!?]+$/g, "");
 
-  if (executionState === "running") {
-    if (["stop", "cancel", "abort", "never mind", "stop it"].includes(norm)) {
-      pendingUtterance = null;
-      await invoke("stop_run");
-    } else {
-      pendingUtterance = transcribedText;
-      updateSubtitle("Queued next request…");
-    }
-    return;
-  }
 
   if (executionState === "awaiting_ask_user") {
     if (["stop", "cancel", "abort", "never mind"].includes(norm)) {

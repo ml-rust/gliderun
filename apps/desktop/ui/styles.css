@@ -54,7 +54,9 @@ button:hover { color: var(--ink); }
 .compact #orb-btn { display: grid; width: 44px; height: 44px; border-radius: 50%; }
 .compact :is(.brand, .entry, #collapse-btn, #settings-btn, #mic-btn, #stop-btn, #run-btn, #reply-bar, #confirm-bar, #ask-user-bar, #onboarding-card, #activity-panel) { display: none; }
 .compact.listening main { box-shadow: 0 0 0 2px var(--accent), 0 4px 12px #00000045; }
-.compact.listening main:has(form.speech) { animation: orb-pulse 1.3s ease-out infinite; }
+@media (prefers-reduced-motion: no-preference) {
+  .compact.listening main:has(form.speech) { animation: orb-pulse 1.3s ease-out infinite; }
+}
 @keyframes orb-pulse {
   0% { box-shadow: 0 0 0 2px var(--accent), 0 0 0 0 #38caff88, 0 4px 12px #00000045; }
   70% { box-shadow: 0 0 0 2px var(--accent), 0 0 0 8px #38caff00, 0 4px 12px #00000045; }

@@ -10,8 +10,10 @@ let installingOcr = false;
 let installingWhisper = false;
 let installingVad = false;
 let lastProviders = [];
+let logsClearAllTimer = null;
 
 function show(page, focusNav = false) {
+  resetClearAllConfirm();
   const current = document.querySelector("[aria-current]");
   if (current) current.removeAttribute("aria-current");
   const navBtn = document.querySelector('nav [data-page="' + page + '"]');
@@ -1434,6 +1436,18 @@ function setLogsFormat(nextFormat) {
 let logsLoadSeq = 0;
 let logsCopyTimer = null;
 
+function resetClearAllConfirm() {
+  if (logsClearAllTimer) {
+    clearTimeout(logsClearAllTimer);
+    logsClearAllTimer = null;
+  }
+  const clearBtn = byId("logs-clear-all-btn");
+  if (clearBtn) {
+    clearBtn.classList.remove("confirming");
+    clearBtn.textContent = "Clear All";
+  }
+}
+
 async function loadSelectedLog() {
   if (!invoke || !selectedLogId || !logsViewer || !logsViewerWrap) return;
   const seq = ++logsLoadSeq;
@@ -1454,6 +1468,8 @@ async function loadSelectedLog() {
 
 function renderLogsList() {
   if (!logsList) return;
+  if (logsExportAllBtn) logsExportAllBtn.disabled = !cachedLogs.length;
+  if (logsClearAllBtn) logsClearAllBtn.disabled = !cachedLogs.length;
   logsList.replaceChildren();
   if (!cachedLogs.length) {
     const empty = document.createElement("div");
@@ -1533,7 +1549,10 @@ async function refreshLogsList() {
   }
 }
 
-logsRefreshBtn?.addEventListener("click", () => void refreshLogsList());
+logsRefreshBtn?.addEventListener("click", () => {
+  resetClearAllConfirm();
+  void refreshLogsList();
+});
 logsFormatReadableBtn?.addEventListener("click", () => setLogsFormat("readable"));
 logsFormatJsonlBtn?.addEventListener("click", () => setLogsFormat("jsonl"));
 
@@ -1561,7 +1580,10 @@ logsSaveBtn?.addEventListener("click", async () => {
   }
   const ext = logsFormat === "jsonl" ? "jsonl" : "txt";
   const lastDir = localStorage.getItem(LOGS_LAST_DIR_KEY) || "";
-  const baseLogId = selectedLogId.replace(/\.jsonl$/i, "");
+  const baseLogId =
+    selectedLogId === "__live__"
+      ? "gliderun-live-session"
+      : selectedLogId.replace(/\.jsonl$/i, "");
   const defaultPath = joinDirFile(lastDir, `${baseLogId}.${ext}`);
   try {
     const destPath = await saveDialog({ defaultPath });
@@ -1616,8 +1638,15 @@ logsExportAllBtn?.addEventListener("click", async () => {
 });
 
 logsClearAllBtn?.addEventListener("click", async () => {
-  if (!invoke) return;
-  if (!window.confirm("Clear all recorded session logs?")) return;
+  if (!invoke || !logsClearAllBtn) return;
+  if (!logsClearAllBtn.classList.contains("confirming")) {
+    logsClearAllBtn.classList.add("confirming");
+    logsClearAllBtn.textContent = "Confirm Clear?";
+    clearTimeout(logsClearAllTimer);
+    logsClearAllTimer = setTimeout(resetClearAllConfirm, 4000);
+    return;
+  }
+  resetClearAllConfirm();
   try {
     await invoke("clear_all_session_logs");
     selectedLogId = null;

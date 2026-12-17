@@ -106,12 +106,12 @@ input[type=checkbox], input[type=radio] { width: 17px; height: 17px; flex: none;
   border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
 }
 .danger-btn {
-  color: var(--warn);
-  border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--line));
 }
-.danger-btn:hover {
-  background: color-mix(in srgb, var(--warn) 12%, var(--surface));
-  border-color: var(--warn);
+.danger-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+  border-color: var(--danger);
 }
 
 .provider-row button, .open-settings-btn, #save-voice-provider {
@@ -378,6 +378,7 @@ a.secondary-btn {
   gap: 6px;
   max-height: 180px;
   overflow-y: auto;
+  padding-right: 4px;
   margin-bottom: 14px;
 }
 .logs-empty {
@@ -397,7 +398,7 @@ a.secondary-btn {
   padding: 9px 12px;
   border: 1px solid var(--line);
   border-radius: 10px;
-  background: var(--card, transparent);
+  background: var(--surface);
   color: var(--ink);
   text-align: left;
   cursor: pointer;
@@ -453,8 +454,8 @@ a.secondary-btn {
   color: var(--warn, #f59e0b);
 }
 .logs-pill.failed {
-  background: color-mix(in srgb, #ef4444 18%, transparent);
-  color: #ef4444;
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+  color: var(--danger);
 }
 .logs-viewer-wrap {
   display: flex;
@@ -485,7 +486,4 @@ a.secondary-btn {
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-.danger-btn {
-  color: #ef4444;
 }
