@@ -167,27 +167,39 @@ if (saveTrustPolicyBtn) {
 }
 
 const ttsEngine = byId("tts-engine");
+const ttsVoice = byId("tts-voice");
+const ttsStyle = byId("tts-style");
+function syncTtsVoiceFields() {
+  const isSystem = !ttsEngine || ttsEngine.value === "system";
+  if (ttsVoice) ttsVoice.disabled = isSystem;
+  if (ttsStyle) ttsStyle.disabled = isSystem;
+}
 if (ttsEngine) {
   ttsEngine.value = get("ttsEngine") || "system";
-  ttsEngine.onchange = () => save("ttsEngine", ttsEngine.value);
+  ttsEngine.onchange = () => {
+    save("ttsEngine", ttsEngine.value);
+    syncTtsVoiceFields();
+  };
 }
-
-const ttsVoice = byId("tts-voice");
 if (ttsVoice) {
   ttsVoice.value = get("ttsVoice") || "";
   ttsVoice.oninput = () => save("ttsVoice", ttsVoice.value);
 }
-
-const ttsStyle = byId("tts-style");
 if (ttsStyle) {
   ttsStyle.value = get("ttsStyle") || "";
   ttsStyle.oninput = () => save("ttsStyle", ttsStyle.value);
 }
+syncTtsVoiceFields();
 
 const ttsSpeed = byId("tts-speed");
 if (ttsSpeed) {
   ttsSpeed.value = get("ttsSpeed") || "1.0";
-  ttsSpeed.onchange = () => save("ttsSpeed", ttsSpeed.value);
+  ttsSpeed.onchange = () => {
+    const parsed = parseFloat(ttsSpeed.value);
+    const clamped = Number.isFinite(parsed) ? Math.min(2.0, Math.max(0.5, parsed)) : 1.0;
+    ttsSpeed.value = String(clamped);
+    save("ttsSpeed", ttsSpeed.value);
+  };
 }
 
 function loadProviderState() {
@@ -317,6 +329,12 @@ const providerDefaults = {
 provider.onchange = () => {
   save("model", provider.selectedOptions[0].dataset.model);
   save("provider", provider.value);
+  const suggestions = byId("model-suggestions");
+  if (suggestions) suggestions.replaceChildren();
+  const fetchStatus = byId("model-fetch-status");
+  if (fetchStatus) fetchStatus.textContent = "";
+  const testStatus = byId("test-status");
+  if (testStatus) testStatus.textContent = "";
   syncModelOverrideInput();
   showProvider();
 };
@@ -428,6 +446,7 @@ async function load() {
         ttsEngine.value = "system";
         save("ttsEngine", "system");
       }
+      syncTtsVoiceFields();
     }
     if (voiceMode && Array.isArray(liveList)) {
       voiceMode.replaceChildren(new Option("Turn-based STT (local Whisper / Gemini)", "stt"));
@@ -1076,7 +1095,6 @@ if (voiceProviderForm) {
       status.textContent = "Saved";
       await load();
     } catch (err) {
-      secretInput.value = "";
       status.textContent = String(err);
     }
   };
@@ -1314,6 +1332,12 @@ if (exportLogJsonlBtn) {
 }
 if (exportLogTxtBtn) {
   exportLogTxtBtn.onclick = () => handleExportSessionLog("txt");
+}
+
+const pendingTab = localStorage.getItem("gliderun_settings_tab");
+if (pendingTab) {
+  localStorage.removeItem("gliderun_settings_tab");
+  if (byId(pendingTab)) show(pendingTab);
 }
 
 refresh.onclick = load;

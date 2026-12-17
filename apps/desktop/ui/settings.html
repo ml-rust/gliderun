@@ -19,7 +19,7 @@
       <button class="icon" data-page="access">Permissions</button>
       <button class="icon" data-page="shortcuts">Shortcuts</button>
     </nav>
-    <footer role="status">Changes save automatically</footer>
+    <footer role="status">Most changes save automatically</footer>
   </aside>
   <main>
     <section id="setup" hidden>
@@ -51,7 +51,7 @@
         <label><b>Start Gliderun at login</b><input type="checkbox" id="autostart-toggle"></label>
         <label><b>Show live status &amp; reply HUD</b><input type="checkbox" id="hud-captions-toggle"></label>
         <label><b>Show conversation activity drawer in Pill</b><input type="checkbox" id="show-activity-pill"></label>
-        <label><b>Hide Gliderun from screen capture / recordings (off by default so Flameshot, OBS, and screenshots work)</b><input type="checkbox" id="hide-from-capture"></label>
+        <label><div><b>Hide Gliderun from screen capture</b><small>Off by default so Flameshot, OBS, and screenshots work</small></div><input type="checkbox" id="hide-from-capture"></label>
       </div>
       <h2>Updates</h2>
       <div class="group">
@@ -63,19 +63,6 @@
           <button type="button" id="check-update-btn" class="secondary-btn">Check for Updates</button>
         </div>
         <label><b>Check for updates on launch</b><input id="auto-check-updates" type="checkbox" checked></label>
-      </div>
-      <h2>Session Log</h2>
-      <div class="group">
-        <div>
-          <div>
-            <b>Export Session Log</b>
-            <small id="export-log-status">Auto-saved to sessions directory</small>
-          </div>
-          <div style="display:flex;gap:8px;">
-            <button type="button" id="export-log-jsonl-btn" class="secondary-btn">Export .jsonl</button>
-            <button type="button" id="export-log-txt-btn" class="secondary-btn">Export .txt</button>
-          </div>
-        </div>
       </div>
       <div id="update-banner" class="update-banner hidden" role="status">
         <div class="update-banner-head">
@@ -89,7 +76,19 @@
           <span id="update-progress" class="update-progress"></span>
         </div>
       </div>
-      <p>Try “label Hello” in Preview to see a planned action.</p>
+      <h2>Session Log</h2>
+      <div class="group">
+        <div>
+          <div>
+            <b>Export Session Log</b>
+            <small id="export-log-status">Auto-saved to sessions directory</small>
+          </div>
+          <div class="row-actions">
+            <button type="button" id="export-log-jsonl-btn" class="secondary-btn">Export .jsonl</button>
+            <button type="button" id="export-log-txt-btn" class="secondary-btn">Export .txt</button>
+          </div>
+        </div>
+      </div>
     </section>
     <section id="connection" hidden>
       <h1>Connection</h1>
@@ -184,6 +183,7 @@
         <option value="hi">Hindi</option>
       </datalist>
       <p>Pause briefly after speaking to submit. Voice commands pause while a task runs.</p>
+      <h2>Voice Engines</h2>
       <div class="group" id="engines"></div>
       <h2>Add / Edit Voice / TTS / Whisper Endpoint</h2>
       <form id="voice-provider-form" class="group provider-form">
@@ -208,7 +208,7 @@
         <label><input name="mode" type="radio" value="confirm"><span><b>Confirm</b>Run safe actions and stop when approval is required.</span></label>
         <label><input name="mode" type="radio" value="live"><span><b>Live</b>Run permitted actions immediately, including actions that usually require confirmation.</span></label>
       </div>
-      <p>Blocked actions stay blocked in every mode.</p>
+      <p>Blocked actions stay blocked in every mode. Try “label Hello” in Preview to see a planned action.</p>
       <h2>Web &amp; Safety Trust Policy</h2>
       <div class="group provider-form">
         <label><b>Safety preset</b>
@@ -240,6 +240,7 @@
       <p>Use the command bar from your keyboard.</p>
       <div class="group">
         <div>Show or hide Gliderun <kbd>Ctrl + Space</kbd></div>
+        <div>Stop active run immediately from anywhere <kbd>Esc ×2</kbd></div>
         <div>Submit command <kbd>Enter</kbd></div>
         <div>Stop task or turn off idle mic <kbd>Esc</kbd></div>
       </div>

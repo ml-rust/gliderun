@@ -60,7 +60,10 @@
     <section id="activity-panel" class="hidden">
       <div class="activity-head">
         <span>Conversation</span>
-        <button id="activity-export-btn" type="button" class="secondary-btn">Export Log</button>
+        <div class="activity-actions">
+          <button id="activity-new-chat-btn" type="button" class="secondary-btn" title="Start a new conversation">New chat</button>
+          <button id="activity-export-btn" type="button" class="secondary-btn">Export Log</button>
+        </div>
       </div>
       <div id="activity-list" role="log" aria-live="polite"></div>
     </section>

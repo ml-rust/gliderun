@@ -7,9 +7,9 @@ use base64::Engine;
 use gliderun_core::{
     A11yReader, Action, BackendKind, ConfirmDecision, ConversationSession, DesktopBackend,
     DoctorReport, ExecutionMode, PlannerRegistry, ProviderSpec, ProviderStatus, ProvidersConfig,
-    RunOutcome, ScreenCapture, SharedSession, SpeakOptions, TranscribeRequest,
-    VoiceRegistry, VoiceStatus, WhisperModelKind, WindowManager, install_whisper_model,
-    is_gliderun_window, load_providers_config, run_doctor_async_with_registry,
+    RunOutcome, ScreenCapture, SharedSession, SpeakOptions, TranscribeRequest, VoiceRegistry,
+    VoiceStatus, WhisperModelKind, WindowManager, install_whisper_model, is_gliderun_window,
+    load_providers_config, run_doctor_async_with_registry,
 };
 use serde::Serialize;
 use tauri::menu::MenuBuilder;
@@ -391,7 +391,21 @@ fn emit_overlay(app: &tauri::AppHandle, text: String, pos: Option<(i32, i32)>) {
         return;
     };
     if let Some((x, y)) = pos {
-        let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+        let (cx, cy) = match win.current_monitor().ok().flatten() {
+            Some(mon) => {
+                let mpos = mon.position();
+                let msize = mon.size();
+                let max_x = mpos
+                    .x
+                    .saturating_add(msize.width.saturating_sub(1).min(i32::MAX as u32) as i32);
+                let max_y = mpos
+                    .y
+                    .saturating_add(msize.height.saturating_sub(1).min(i32::MAX as u32) as i32);
+                (x.clamp(mpos.x, max_x), y.clamp(mpos.y, max_y))
+            }
+            None => (x, y),
+        };
+        let _ = win.set_position(Position::Physical(PhysicalPosition::new(cx, cy)));
     }
     // GTK needs a realized native window before changing its input shape.
     if win.show().is_ok() {
@@ -1560,7 +1574,7 @@ fn resize_pill(app: tauri::AppHandle, width: u32, height: u32) -> Result<(), Str
         .ok_or("Missing command bar")?;
     let size = Size::Logical(LogicalSize::new(
         width.clamp(76, 560) as f64,
-        height.clamp(76, 560) as f64,
+        height.clamp(76, 680) as f64,
     ));
     // GTK ignores resize requests on non-resizable windows. Pin the bounds
     // to the measured content instead, keeping the bar fixed for the user.
@@ -1863,9 +1877,7 @@ async fn transcribe_wav_bytes_inner(
         if let Some(res) = in_memory {
             res.map_err(|err| err.to_string())?
         } else {
-            return Err(
-                "local Whisper model is not installed or failed to transcribe".to_string(),
-            );
+            return Err("local Whisper model is not installed or failed to transcribe".to_string());
         }
     } else {
         let nanos = std::time::SystemTime::now()

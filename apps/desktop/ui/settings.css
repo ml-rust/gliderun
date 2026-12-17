@@ -82,7 +82,9 @@ input[type=checkbox], input[type=radio] { width: 17px; height: 17px; flex: none;
 .provider-row { display: flex; align-items: center; gap: 10px; }
 .provider-row select, .provider-row input[type=text] { flex: 1; margin-bottom: 0; }
 .hint-line { font-size: 12px; color: var(--muted); margin: 6px 0 14px; }
+.provider-item { cursor: pointer; }
 .provider-item:hover { background: var(--tint); }
+.row-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .provider-row-right { display: flex; align-items: center; gap: 10px; flex: none; }
 .provider-list-actions { display: flex; align-items: center; margin: 10px 0 14px; }
 .secondary-btn, .configure-btn, .danger-btn {
@@ -112,12 +114,16 @@ input[type=checkbox], input[type=radio] { width: 17px; height: 17px; flex: none;
 .provider-row button, .open-settings-btn, #save-voice-provider {
   background: var(--primary); color: white; font-weight: 600; border-radius: 9px; padding: 8px 14px; white-space: nowrap;
 }
+.primary-btn:not(:disabled):hover, #refresh:not(:disabled):hover, .provider-row button:not(:disabled):hover {
+  filter: brightness(1.08);
+}
 .provider-form input[type=text], .provider-form input[type=url], .provider-form input[type=password], .provider-form input[type=number], .provider-form select, .provider-form textarea {
   width: 56%; height: auto; cursor: text;
 }
-.provider-form select { cursor: pointer; }
+.provider-form select { cursor: pointer; margin-bottom: 0; }
 .form-actions { display: flex; align-items: center; gap: 12px; }
-#test-status, #vcfg-save-status { font-size: 12px; color: var(--muted); }
+#test-status, #vcfg-save-status, #trust-policy-status { font-size: 12px; color: var(--muted); }
+.hint { display: block; margin: -6px 0 14px; }
 
 dialog.modal {
   border: 1px solid var(--line);
@@ -276,6 +282,10 @@ dialog.modal form {
   color: var(--ink);
   font-weight: 550;
 }
+#setup-recheck:not(:disabled):hover {
+  background: var(--tint);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+}
 .setup-row-actions {
   display: flex;
   align-items: center;
@@ -288,7 +298,7 @@ dialog.modal form {
   min-width: 0;
   margin-bottom: 0;
 }
-#whisper-install-status { font-size: 12px; color: var(--muted); }
+#whisper-install-status, #vad-install-status { font-size: 12px; color: var(--muted); }
 a.secondary-btn {
   display: inline-flex;
   align-items: center;

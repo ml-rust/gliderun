@@ -18,6 +18,7 @@ const statusText = document.getElementById("status-text");
 const replyBar = document.getElementById("reply-bar");
 const replyText = document.getElementById("reply-text");
 const newChatBtn = document.getElementById("new-chat-btn");
+const activityNewChatBtn = document.getElementById("activity-new-chat-btn");
 const replyClose = document.getElementById("reply-close");
 const sessionTurnsLabel = document.getElementById("session-turns");
 const onboardingCard = document.getElementById("onboarding-card");
@@ -288,8 +289,9 @@ function isActivityEnabled() {
 function syncActivityPanelVisibility() {
   if (!activityPanel) return;
   const enabled = isActivityEnabled();
-  activityPanel.classList.toggle("hidden", !enabled);
-  if (enabled && activityList && activityList.children.length === 0 && invoke) {
+  const hasItems = Boolean(activityList && activityList.children.length > 0);
+  activityPanel.classList.toggle("hidden", !enabled || !hasItems);
+  if (enabled && !hasItems && invoke) {
     invoke("get_conversation_history")
       .then((turns) => {
         if (!Array.isArray(turns) || activityList.children.length > 0) return;
@@ -352,10 +354,9 @@ function setExecutionState(nextState, label = "") {
   runBtn.classList.toggle("hidden", isActive);
   stopBtn.classList.toggle("hidden", !isActive);
   if (newChatBtn) newChatBtn.disabled = isActive;
-  if (nextState === "idle") {
-    hideConfirmBar();
-    hideAskUserBar();
-  }
+  if (activityNewChatBtn) activityNewChatBtn.disabled = isActive;
+  if (nextState !== "awaiting_confirm") hideConfirmBar();
+  if (nextState !== "awaiting_ask_user") hideAskUserBar();
   updateSubtitle(label || (isActive ? "Working…" : ""));
   resizePill();
 }
@@ -403,10 +404,10 @@ function hideAskUserBar() {
   askUserBar.classList.add("hidden");
   if (input) {
     input.placeholder = defaultPromptPlaceholder;
-    if (savedPromptBeforeAskUser) {
+    if (savedPromptBeforeAskUser && savedPromptBeforeAskUser !== activeSubmittedPrompt) {
       input.value = savedPromptBeforeAskUser;
-      savedPromptBeforeAskUser = "";
     }
+    savedPromptBeforeAskUser = "";
   }
   resizePill();
 }
@@ -518,8 +519,13 @@ if (listen) {
       setExecutionState("idle");
       const summary = ev.outcome?.done_summary || ev.summary;
       if (summary) {
-        finishReply(summary);
-        appendActivityMsg("assistant", summary);
+        if (isActivityEnabled()) {
+          appendActivityMsg("assistant", summary);
+          speak(summary);
+        } else {
+          finishReply(summary);
+          appendActivityMsg("assistant", summary);
+        }
       }
       void refreshSessionTurns();
     } else if (type === "RunCancelled" || type === "run_cancelled") {
@@ -536,16 +542,31 @@ if (listen) {
     }
   });
   let liveReplyBuf = "";
+  let lastLiveTranscript = "";
+  let lastLiveReply = "";
   listen("gliderun://live-event", (event) => {
     const ev = event.payload;
     if (!ev) return;
     if (ev.type === "transcript" && typeof ev.text === "string") {
+      if (liveReplyBuf && liveReplyBuf !== lastLiveReply) {
+        appendActivityMsg("assistant", liveReplyBuf);
+        lastLiveReply = liveReplyBuf;
+      }
       liveReplyBuf = "";
       input.value = ev.text;
+      const trimmed = ev.text.trim();
+      if (trimmed && trimmed !== lastLiveTranscript) {
+        appendActivityMsg("user", trimmed);
+        lastLiveTranscript = trimmed;
+      }
     } else if (ev.type === "reply_text" && typeof ev.text === "string") {
       liveReplyBuf += ev.text;
       showReply(liveReplyBuf);
     } else if (ev.type === "closed") {
+      if (liveReplyBuf && liveReplyBuf !== lastLiveReply) {
+        appendActivityMsg("assistant", liveReplyBuf);
+        lastLiveReply = liveReplyBuf;
+      }
       liveReplyBuf = "";
       liveSessionActive = false;
       disableListening();
@@ -560,6 +581,7 @@ if (listen) {
     if (typeof st.prompt === "string") input.value = st.prompt;
     if (typeof st.mic_on === "boolean" || mode === "listening") {
       const active = typeof st.mic_on === "boolean" ? st.mic_on : true;
+      if (typeof st.mic_on === "boolean") listeningEnabled = active;
       document.body.classList.toggle("listening", active);
       micBtn.setAttribute("aria-pressed", active ? "true" : "false");
       micBtn.title = active ? "Listening — click to disable voice input" : "Microphone off";
@@ -575,6 +597,7 @@ if (listen) {
 }
 
 let pendingInputSource = "typed";
+let activeSubmittedPrompt = "";
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -582,6 +605,8 @@ form.addEventListener("submit", async (event) => {
   const inputSource = pendingInputSource;
   pendingInputSource = "typed";
   if (!prompt || !invoke) return;
+  activeSubmittedPrompt = prompt;
+  input.value = "";
   if (executionState === "awaiting_ask_user") {
     await sendAskUserReply("reply", prompt);
     return;
@@ -772,6 +797,7 @@ function encodePcm16B64(chunks, totalSamples) {
 
 async function disableListening() {
   listeningEnabled = false;
+  document.body.classList.toggle("listening", listeningEnabled);
   conversationState = "idle";
   resetVadState({ resetNoiseFloor: true });
   pendingUtterance = null;
@@ -871,6 +897,7 @@ async function flushUtterance(chunks, sampleRate, speechStartedAtMs = Date.now()
 async function enableListening() {
   if (!invoke || micPending || listeningEnabled) return;
   micPending = true;
+  document.body.classList.toggle("listening", true);
   updateSubtitle();
   try {
     const voiceMode = localStorage.getItem("gliderun.voiceMode") || "stt";
@@ -1036,8 +1063,10 @@ micBtn.addEventListener("click", async () => {
 let lastSize = "";
 function resizePill() {
   if (!invoke) return;
-  const height = Math.ceil(document.querySelector("main").getBoundingClientRect().height) + 26;
-  const width = collapsed ? 76 : 560;
+  const height = collapsed
+    ? 96
+    : Math.ceil(document.querySelector("main").getBoundingClientRect().height) + 26;
+  const width = collapsed ? 96 : 560;
   const key = width + "x" + height;
   if (key === lastSize) return;
   lastSize = key;
@@ -1107,27 +1136,28 @@ orbBtn.addEventListener("click", (event) => {
   if (event.detail === 0) setCollapsed(false);
 });
 
-if (newChatBtn) {
-  newChatBtn.addEventListener("click", async () => {
-    if (running) return;
-    stopSpeaking();
-    if (invoke) {
-      try {
-        await invoke("reset_session");
-      } catch {
-        // Ignore reset failure.
-      }
+async function startNewChat() {
+  if (running) return;
+  stopSpeaking();
+  if (invoke) {
+    try {
+      await invoke("reset_session");
+    } catch {
+      // Ignore reset failure.
     }
-    sessionTurns = 0;
-    replyBar.classList.add("hidden");
-    if (activityList) activityList.replaceChildren();
-    syncActivityPanelVisibility();
-    input.value = "";
-    updateSubtitle("");
-    resizePill();
-    input.focus();
-  });
+  }
+  sessionTurns = 0;
+  replyBar.classList.add("hidden");
+  if (activityList) activityList.replaceChildren();
+  syncActivityPanelVisibility();
+  input.value = "";
+  updateSubtitle("");
+  resizePill();
+  input.focus();
 }
+
+if (newChatBtn) newChatBtn.addEventListener("click", startNewChat);
+if (activityNewChatBtn) activityNewChatBtn.addEventListener("click", startNewChat);
 
 replyClose.addEventListener("click", () => {
   replyBar.classList.add("hidden");
@@ -1168,15 +1198,6 @@ updateSubtitle();
 initProvider();
 refreshSessionTurns();
 syncActivityPanelVisibility();
-if (invoke && isActivityEnabled()) {
-  invoke("get_conversation_history").then((turns) => {
-    if (!Array.isArray(turns)) return;
-    for (const t of turns) {
-      if (t.user_prompt) appendActivityMsg("user", t.user_prompt);
-      if (t.assistant_reply) appendActivityMsg("assistant", t.assistant_reply);
-    }
-  }).catch(() => {});
-}
 if (localStorage.getItem("gliderun.default_mic") !== "0") enableListening();
 function markOnboarded() {
   localStorage.setItem("gliderun.onboarded", "1");
@@ -1187,6 +1208,7 @@ function markOnboarded() {
 if (onboardSettings) {
   onboardSettings.addEventListener("click", () => {
     markOnboarded();
+    localStorage.setItem("gliderun_settings_tab", "connection");
     if (invoke) invoke("open_settings").catch(() => {});
   });
 }
