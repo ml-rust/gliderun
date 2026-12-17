@@ -33,7 +33,7 @@ small, .modes span { color: var(--muted); overflow-wrap: anywhere; }
 small { font-size: 12px; }
 em { font: 600 12px system-ui; color: var(--good); white-space: nowrap; }
 em.warn { color: var(--warn); }
-select, input[type=text], input[type=url], input[type=password], input[type=number] {
+select, textarea, input[type=text], input[type=url], input[type=password], input[type=number] {
   border: 1px solid var(--line);
   border-radius: 9px;
   background: var(--base);
@@ -44,16 +44,16 @@ select, input[type=text], input[type=url], input[type=password], input[type=numb
 }
 select { width: 100%; padding: 8px 11px; background: var(--surface); cursor: pointer; }
 #voice-language { width: 100%; display: block; background: var(--surface); }
-select:hover, input[type=text]:hover, input[type=url]:hover, input[type=password]:hover, input[type=number]:hover {
+select:hover, textarea:hover, input[type=text]:hover, input[type=url]:hover, input[type=password]:hover, input[type=number]:hover {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
 }
-select:focus, input[type=text]:focus, input[type=url]:focus, input[type=password]:focus, input[type=number]:focus {
+select:focus, textarea:focus, input[type=text]:focus, input[type=url]:focus, input[type=password]:focus, input[type=number]:focus {
   outline: none;
   border-color: var(--accent);
   background: var(--surface);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
-input::placeholder { color: var(--muted); opacity: .72; }
+input::placeholder, textarea::placeholder { color: var(--muted); opacity: .72; }
 kbd { padding: 3px 8px; background: var(--base); border-radius: 6px; white-space: nowrap; }
 label { cursor: pointer; }
 input[type=checkbox], input[type=radio] { width: 17px; height: 17px; flex: none; cursor: pointer; }
@@ -112,7 +112,7 @@ input[type=checkbox], input[type=radio] { width: 17px; height: 17px; flex: none;
 .provider-row button, .open-settings-btn, #save-voice-provider {
   background: var(--primary); color: white; font-weight: 600; border-radius: 9px; padding: 8px 14px; white-space: nowrap;
 }
-.provider-form input[type=text], .provider-form input[type=url], .provider-form input[type=password], .provider-form input[type=number], .provider-form select {
+.provider-form input[type=text], .provider-form input[type=url], .provider-form input[type=password], .provider-form input[type=number], .provider-form select, .provider-form textarea {
   width: 56%; height: auto; cursor: text;
 }
 .provider-form select { cursor: pointer; }

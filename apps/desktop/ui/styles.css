@@ -89,12 +89,12 @@ ol { padding-left: 22px; margin: 6px 0; }
 .onboarding-header { font-size: 13px; font-weight: 600; color: var(--ink); }
 .onboarding-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .onboarding-actions button { width: auto; height: auto; display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line); border-radius: 8px; padding: 5px 12px; font-size: 12px; cursor: pointer; background: transparent; color: inherit; }
-#onboard-try { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+#onboard-try { background: var(--primary); color: #fff; border-color: transparent; font-weight: 600; }
 #confirm-bar { display: flex; flex-direction: column; gap: 8px; padding-bottom: 12px; }
 #confirm-text { font-size: 13px; color: var(--ink); line-height: 1.4; }
 .confirm-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 .confirm-actions button { width: auto; height: auto; border: 1px solid var(--line); border-radius: 8px; padding: 5px 12px; font-size: 12px; cursor: pointer; background: transparent; color: inherit; }
-#confirm-allow { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+#confirm-allow { background: var(--primary); color: #fff; border-color: transparent; font-weight: 600; }
 #confirm-deny { color: #ff6b81; border-color: #ff6b8155; }
 
 #ask-user-bar { display: flex; flex-direction: column; gap: 8px; padding-bottom: 12px; }
@@ -102,7 +102,7 @@ ol { padding-left: 22px; margin: 6px 0; }
 #ask-user-diagnosis { font-size: 12px; color: var(--muted); line-height: 1.35; }
 .ask-user-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 .ask-user-actions button { width: auto; height: auto; border: 1px solid var(--line); border-radius: 8px; padding: 5px 12px; font-size: 12px; cursor: pointer; background: transparent; color: inherit; }
-#ask-user-resume { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+#ask-user-resume { background: var(--primary); color: #fff; border-color: transparent; font-weight: 600; }
 #ask-user-cancel { color: #ff6b81; border-color: #ff6b8155; }
 
 #activity-panel { max-height: 210px; display: flex; flex-direction: column; gap: 6px; padding-bottom: 12px; overflow: hidden; }

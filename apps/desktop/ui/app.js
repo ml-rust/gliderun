@@ -199,8 +199,17 @@ function speakWithBrowser(text, speed) {
   const utterance = new SpeechSynthesisUtterance(text);
   utterance.rate = speed;
   voiceOutputState = "speaking";
-  utterance.onend = () => startVoiceCooldown();
-  utterance.onerror = () => startVoiceCooldown();
+  const watchdog = setTimeout(() => {
+    if (voiceOutputState === "speaking") startVoiceCooldown();
+  }, Math.max(4000, text.length * 120));
+  utterance.onend = () => {
+    clearTimeout(watchdog);
+    startVoiceCooldown();
+  };
+  utterance.onerror = () => {
+    clearTimeout(watchdog);
+    startVoiceCooldown();
+  };
   window.speechSynthesis.speak(utterance);
 }
 
@@ -278,12 +287,27 @@ function isActivityEnabled() {
 
 function syncActivityPanelVisibility() {
   if (!activityPanel) return;
-  activityPanel.classList.toggle("hidden", !isActivityEnabled());
+  const enabled = isActivityEnabled();
+  activityPanel.classList.toggle("hidden", !enabled);
+  if (enabled && activityList && activityList.children.length === 0 && invoke) {
+    invoke("get_conversation_history")
+      .then((turns) => {
+        if (!Array.isArray(turns) || activityList.children.length > 0) return;
+        for (const t of turns) {
+          if (t?.user_prompt) appendActivityMsg("user", t.user_prompt);
+          if (t?.assistant_reply) appendActivityMsg("assistant", t.assistant_reply);
+        }
+      })
+      .catch(() => {});
+  }
   resizePill();
 }
 
 function appendActivityMsg(role, text) {
   if (!activityList || !text) return;
+  while (activityList.children.length >= 200) {
+    activityList.removeChild(activityList.firstChild);
+  }
   const div = document.createElement("div");
   div.className = `chat-msg ${role}`;
   div.textContent = text;
@@ -313,9 +337,10 @@ if (activityExportBtn) {
 }
 
 function setExecutionState(nextState, label = "") {
+  const wasActive = running;
+  const isActive = nextState !== "idle";
   executionState = nextState;
-  const isBusy = nextState === "running";
-  if (isBusy && !running) {
+  if (isActive && !wasActive) {
     activeRunId += 1;
     stopSpeaking();
     runMode = activeMode;
@@ -323,16 +348,15 @@ function setExecutionState(nextState, label = "") {
     if (!speechActive) resetVadState();
     replyBar.classList.add("hidden");
   }
-  running = isBusy;
-  const showStop = nextState === "running";
-  runBtn.classList.toggle("hidden", showStop);
-  stopBtn.classList.toggle("hidden", !showStop);
-  if (newChatBtn) newChatBtn.disabled = isBusy;
+  running = isActive;
+  runBtn.classList.toggle("hidden", isActive);
+  stopBtn.classList.toggle("hidden", !isActive);
+  if (newChatBtn) newChatBtn.disabled = isActive;
   if (nextState === "idle") {
     hideConfirmBar();
     hideAskUserBar();
   }
-  updateSubtitle(label || (isBusy ? "Working…" : ""));
+  updateSubtitle(label || (isActive ? "Working…" : ""));
   resizePill();
 }
 
@@ -356,6 +380,9 @@ function hideConfirmBar() {
 async function sendConfirmDecision(decision) {
   const id = pendingConfirmId;
   hideConfirmBar();
+  if (decision !== "deny") {
+    setExecutionState("running", "Working…");
+  }
   if (!id) return;
   await invoke("respond_confirm", { id, decision });
 }
@@ -440,7 +467,15 @@ if (listen) {
       return;
     }
     if (type === "StatusChanged" || type === "status_changed") {
-      updateSubtitle(ev.label || "Working…");
+      if ((executionState === "awaiting_confirm" || executionState === "awaiting_ask_user") && ev.phase === "working") {
+        setExecutionState("running", ev.label || "Working…");
+      } else {
+        updateSubtitle(ev.label || "Working…");
+      }
+    } else if (type === "StepSummary" || type === "step_summary") {
+      if (executionState === "awaiting_confirm" || executionState === "awaiting_ask_user") {
+        setExecutionState("running", "Working…");
+      }
     } else if (type === "ConfirmRequested" || type === "confirm_requested") {
       const req = ev.req || ev;
       if (document.body.classList.contains("compact")) setCollapsed(false);
@@ -491,6 +526,7 @@ if (listen) {
       setExecutionState("idle");
       void refreshSessionTurns();
     } else if (type === "RunFailed" || type === "run_failed") {
+      runFailedRenderedForId = activeRunId;
       setExecutionState("idle");
       if (ev.message && !/run cancelled|cancelled by user/i.test(ev.message)) {
         showReply(ev.message);
@@ -538,9 +574,13 @@ if (listen) {
   });
 }
 
+let pendingInputSource = "typed";
+
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const prompt = input.value.trim();
+  const inputSource = pendingInputSource;
+  pendingInputSource = "typed";
   if (!prompt || !invoke) return;
   if (executionState === "awaiting_ask_user") {
     await sendAskUserReply("reply", prompt);
@@ -559,10 +599,12 @@ form.addEventListener("submit", async (event) => {
       mode: activeMode,
       provider: effectiveProviderSpec(),
       useDemoBackend: activeProvider === "demo" && activeMode === "dry_run",
+      inputSource,
     });
     if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
   } catch (err) {
     if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
+    if (runFailedRenderedForId === runId) return;
     const msg = String(err || "");
     if (!/run cancelled|cancelled by user/i.test(msg)) {
       showReply(`Stopped: ${msg}`);
@@ -574,6 +616,7 @@ form.addEventListener("submit", async (event) => {
     const next = pendingUtterance;
     pendingUtterance = null;
     if (typeof next === "string" && next.trim()) {
+      pendingInputSource = "voice";
       if (input) input.value = next;
       form.dispatchEvent(new Event("submit", { cancelable: true }));
     } else if (activeRunId === runId) {
@@ -617,6 +660,7 @@ let speechActive = false;
 let silenceMs = 0;
 let speechMs = 0;
 let activeRunId = 0;
+let runFailedRenderedForId = 0;
 let bargeInRunId = 0;
 let pendingUtterance = null;
 let sttInFlight = false;
@@ -627,8 +671,8 @@ const VAD_NOISE_FLOOR_INIT = 0.008;
 const VAD_NOISE_ALPHA = 0.08;
 const VAD_MIN_SPEECH_RMS = 0.014;
 const VAD_NOISE_MULTIPLIER = 2.4;
-const VAD_ONSET_MS = 180;
-const VAD_MIN_VOICED_MS = 180;
+const VAD_ONSET_MS = 120;
+const VAD_MIN_VOICED_MS = 220;
 const VAD_PRE_ROLL_MS = 300;
 const VAD_SHORT_SPEECH_MAX_MS = 1200;
 const VAD_SILENCE_SHORT_MS = 750;
@@ -751,132 +795,76 @@ async function flushUtterance(chunks, sampleRate, speechStartedAtMs = Date.now()
   sttInFlight = true;
   conversationState = "transcribing";
 
-  if (executionState === "running") {
-    try {
-      const text = await invoke("transcribe_audio_bytes", {
-        wavBase64,
-        voiceEngine: localStorage.getItem("gliderun.engine") || null,
-        modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
-        language: localStorage.getItem("gliderun.language") || null,
-      });
-      const trimmed = (text || "").trim();
-      if (!trimmed) return;
-      const norm = trimmed.toLowerCase().replace(/[.,!?]+$/g, "");
-      if (["stop", "cancel", "abort", "never mind", "stop it"].includes(norm)) {
-        pendingUtterance = null;
-        await invoke("stop_run");
-      } else {
-        pendingUtterance = trimmed;
-        updateSubtitle("Queued next request…");
+  let transcribedText = null;
+  const stateAtStart = executionState;
+
+  try {
+    if ((stateAtStart === "awaiting_ask_user" || stateAtStart === "awaiting_confirm") && speechStartedAtMs < modalShownAtMs) {
+      return;
+    }
+    const text = await invoke("transcribe_audio_bytes", {
+      wavBase64,
+      voiceEngine: localStorage.getItem("gliderun.engine") || null,
+      modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
+      language: localStorage.getItem("gliderun.language") || null,
+      addressingMode: localStorage.getItem("gliderun.addressingMode") || null,
+    });
+    const trimmed = (text || "").trim();
+    if (trimmed) transcribedText = trimmed;
+  } catch (err) {
+    if (stateAtStart === "idle") {
+      const msg = String(err || "");
+      if (!/run cancelled|cancelled by user/i.test(msg)) {
+        showReply(`Voice error: ${msg}`);
       }
-    } catch {
-      // Ignore silent transcription errors while running.
-    } finally {
-      sttInFlight = false;
-      conversationState = listeningEnabled ? "listening" : "idle";
+    }
+  } finally {
+    sttInFlight = false;
+    conversationState = listeningEnabled ? "listening" : "idle";
+  }
+
+  if (!transcribedText) return;
+  const norm = transcribedText.toLowerCase().replace(/[.,!?]+$/g, "");
+
+  if (executionState === "running") {
+    if (["stop", "cancel", "abort", "never mind", "stop it"].includes(norm)) {
+      pendingUtterance = null;
+      await invoke("stop_run");
+    } else {
+      pendingUtterance = transcribedText;
+      updateSubtitle("Queued next request…");
     }
     return;
   }
 
   if (executionState === "awaiting_ask_user") {
-    if (speechStartedAtMs < modalShownAtMs) {
-      conversationState = listeningEnabled ? "listening" : "idle";
-      return;
-    }
-    try {
-      const text = await invoke("transcribe_audio_bytes", {
-        wavBase64,
-        voiceEngine: localStorage.getItem("gliderun.engine") || null,
-        modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
-        language: localStorage.getItem("gliderun.language") || null,
-      });
-      if (!text || !text.trim()) return;
-      const trimmed = text.trim();
-      const norm = trimmed.toLowerCase().replace(/[.,!?]+$/g, "");
-      if (["stop", "cancel", "abort", "never mind"].includes(norm)) {
-        pendingUtterance = null;
-        await sendAskUserReply("cancel", null);
-      } else if (["resume", "i fixed it", "continue"].includes(norm)) {
-        await sendAskUserReply("resume", null);
-      } else {
-        if (input) input.value = trimmed;
-        await sendAskUserReply("reply", trimmed);
-      }
-    } catch {
-      // Ignore silent transcription errors during modal.
-    } finally {
-      sttInFlight = false;
-      conversationState = listeningEnabled ? "listening" : "idle";
+    if (["stop", "cancel", "abort", "never mind"].includes(norm)) {
+      pendingUtterance = null;
+      await sendAskUserReply("cancel", null);
+    } else if (["resume", "i fixed it", "continue"].includes(norm)) {
+      await sendAskUserReply("resume", null);
+    } else {
+      if (input) input.value = transcribedText;
+      await sendAskUserReply("reply", transcribedText);
     }
     return;
   }
 
   if (executionState === "awaiting_confirm") {
-    if (speechStartedAtMs < modalShownAtMs) {
-      sttInFlight = false;
-      conversationState = listeningEnabled ? "listening" : "idle";
-      return;
-    }
-    try {
-      const text = await invoke("transcribe_audio_bytes", {
-        wavBase64,
-        voiceEngine: localStorage.getItem("gliderun.engine") || null,
-        modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
-        language: localStorage.getItem("gliderun.language") || null,
-      });
-      if (!text || !text.trim()) return;
-      const norm = text.trim().toLowerCase().replace(/[.,!?]+$/g, "");
-      if (["yes", "allow", "approve", "go ahead", "ok"].includes(norm)) {
-        await sendConfirmDecision("approve");
-      } else if (["allow all", "always allow"].includes(norm) && confirmAllowAll && !confirmAllowAll.hidden) {
-        await sendConfirmDecision("approve_all");
-      } else if (["no", "cancel", "stop", "deny"].includes(norm)) {
-        await sendConfirmDecision("deny");
-      }
-    } catch {
-      // Ignore silent transcription errors during modal.
-    } finally {
-      sttInFlight = false;
-      conversationState = listeningEnabled ? "listening" : "idle";
+    if (["yes", "allow", "approve", "go ahead", "ok"].includes(norm)) {
+      await sendConfirmDecision("approve");
+    } else if (["allow all", "always allow"].includes(norm) && confirmAllowAll && !confirmAllowAll.hidden) {
+      await sendConfirmDecision("approve_all");
+    } else if (["no", "cancel", "stop", "deny"].includes(norm)) {
+      await sendConfirmDecision("deny");
     }
     return;
   }
 
-  const reqSeq = ++uiRequestSeq;
-  try {
-    const outcome = await invoke("run_audio_bytes", {
-      wavBase64,
-      requestId: reqSeq,
-      voiceEngine: localStorage.getItem("gliderun.engine") || null,
-      modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
-      language: localStorage.getItem("gliderun.language") || null,
-      mode: activeMode,
-      provider: effectiveProviderSpec(),
-      useDemoBackend: activeProvider === "demo" && activeMode === "dry_run",
-    });
-    if (!outcome) return;
-    if (uiRequestSeq !== reqSeq || pendingUtterance) return;
-    if (outcome.prompt) input.value = outcome.prompt;
-  } catch (err) {
-    if (uiRequestSeq !== reqSeq || pendingUtterance) return;
-    const msg = String(err || "");
-    if (!/run cancelled|cancelled by user/i.test(msg)) {
-      showReply(`Voice error: ${msg}`);
-    }
-  } finally {
-    sttInFlight = false;
-    conversationState = listeningEnabled ? "listening" : "idle";
-    if (executionState === "running" && uiRequestSeq === reqSeq) {
-      setExecutionState("idle");
-    }
-    const next = pendingUtterance;
-    pendingUtterance = null;
-    if (typeof next === "string" && next.trim()) {
-      if (input) input.value = next;
-      form.dispatchEvent(new Event("submit", { cancelable: true }));
-    } else if (uiRequestSeq === reqSeq) {
-      await refreshSessionTurns();
-    }
+  if (executionState === "idle") {
+    pendingInputSource = "voice";
+    if (input) input.value = transcribedText;
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
   }
 }
 
@@ -1004,7 +992,7 @@ async function enableListening() {
           speechMs >= VAD_SHORT_SPEECH_MAX_MS ? VAD_SILENCE_LONG_MS : VAD_SILENCE_SHORT_MS;
         if (silenceMs >= endSilenceMs) {
           const toSend = pcmChunks;
-          const isImpulse = maxPeakRmsRatio > 6.0 && voicedMs < VAD_MIN_VOICED_MS;
+          const isImpulse = maxPeakRmsRatio > 6.0 && voicedMs < 350;
           const hasEnoughSpeech = voicedMs >= VAD_MIN_VOICED_MS;
           pcmChunks = [];
           speechActive = false;

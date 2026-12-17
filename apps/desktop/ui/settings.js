@@ -150,8 +150,14 @@ if (saveTrustPolicyBtn) {
     saveTrustPolicyBtn.disabled = true;
     if (trustPolicyStatusEl) trustPolicyStatusEl.textContent = "Saving…";
     try {
-      await invoke("save_trust_policy", { preset, trustedHosts: trusted_hosts });
-      if (trustPolicyStatusEl) trustPolicyStatusEl.textContent = "Saved";
+      const saved = await invoke("save_trust_policy", { preset, trustedHosts: trusted_hosts });
+      const normalized = saved?.trusted_hosts || [];
+      if (trustHostsEl) trustHostsEl.value = normalized.join(", ");
+      if (trustPolicyStatusEl) {
+        trustPolicyStatusEl.textContent = normalized.length < trusted_hosts.length
+          ? "Saved (invalid hosts skipped)"
+          : "Saved";
+      }
     } catch (err) {
       if (trustPolicyStatusEl) trustPolicyStatusEl.textContent = String(err);
     } finally {
