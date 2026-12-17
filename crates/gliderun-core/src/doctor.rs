@@ -328,6 +328,32 @@ fn build_doctor_report(
             });
         }
     }
+    if cfg!(feature = "plugin-voice-whisper") {
+        let (status, detail) = if cfg!(feature = "plugin-voice-wgpu") {
+            let gpu_api = if cfg!(target_os = "macos") {
+                "Metal"
+            } else if cfg!(target_os = "windows") {
+                "DX12 / Vulkan"
+            } else {
+                "Vulkan"
+            };
+            (
+                CheckStatus::Ok,
+                format!("wgpu GPU acceleration enabled ({gpu_api}, with CPU fallback)"),
+            )
+        } else {
+            (
+                CheckStatus::Ok,
+                "CPU backend (build with `plugin-voice-wgpu` for GPU acceleration)".into(),
+            )
+        };
+        checks.push(DoctorCheck {
+            name: "Whisper compute".into(),
+            status,
+            detail,
+            settings_uri: None,
+        });
+    }
 
     if cfg!(feature = "plugin-voice-vad") {
         if let Some(path) = crate::vad_gate::default_vad_model_path() {

@@ -135,6 +135,7 @@
         <option value="smart">Smart (ignore side-talk)</option>
         <option value="wake_word">Wake word only (Hey Gliderun / Computer)</option>
       </select>
+      <small class="hint">Smart / Wake word addressing keeps side-comments out of the active conversation thread.</small>
       <h2><label for="voice-mode">Voice mode</label></h2>
       <select id="voice-mode">
         <option value="stt">Turn-based STT (local Whisper / Gemini)</option>
@@ -145,7 +146,7 @@
       <h2><label for="engine">Transcription engine</label></h2>
       <select id="engine"><option value="">Automatic</option></select>
       <div class="group provider-form">
-        <label><b>Local Whisper model directory</b><input id="voice-model-dir" type="text" placeholder="Optional — path to local Whisper GGML/ONNX dir"></label>
+        <label><b>Local Whisper model directory</b><input id="voice-model-dir" type="text" placeholder="Optional — path to local Whisper GGUF / SafeTensors dir"></label>
       </div>
       <div class="setup-row-actions">
         <select id="whisper-model-select" aria-label="Local Whisper model">

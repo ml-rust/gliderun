@@ -1380,7 +1380,13 @@ impl Planner for CodexPlanner {
         let binary = self.binary.clone();
         let codex_home = self.codex_home.clone();
         let model = model.to_string();
-        let combined_prompt = format!("{PLANNER_SYSTEM_PROMPT}\n\n{}", ctx.render_user_text());
+        let combined_prompt = format!(
+            "{PLANNER_SYSTEM_PROMPT}\n\n\
+             CLI batching hint: when safe within the same widget/screen, batch multiple intra-widget \
+             actions (e.g. click + type_text + hotkey) as consecutive NDJSON lines in one turn to \
+             reduce round-trips, stopping before navigation or state-changing transitions.\n\n{}",
+            ctx.render_user_text()
+        );
         let screen_b64 = ctx.observation.screen_base64.clone();
         let screen_mime = ctx.observation.screen_mime.clone();
 

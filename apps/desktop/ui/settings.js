@@ -9,6 +9,7 @@ const refresh = byId("refresh");
 let installingOcr = false;
 let installingWhisper = false;
 let installingVad = false;
+let lastProviders = [];
 
 function show(page, focusNav = false) {
   const current = document.querySelector("[aria-current]");
@@ -294,6 +295,7 @@ async function load() {
       invoke("get_providers_config").catch(() => null),
     ]);
     const { providers, checks } = report;
+    lastProviders = Array.isArray(providers) ? providers : [];
     const engines = Array.isArray(voiceList) ? voiceList : report.voice_engines;
     const { providerId: savedProviderId } = loadProviderState();
     provider.replaceChildren();
@@ -586,16 +588,19 @@ async function load() {
         voiceVadBtn.textContent = "Downloading…";
       } else if (vadOk) {
         voiceVadBtn.disabled = false;
-        voiceVadBtn.textContent = "Install Silero VAD (1.2 MB)";
+        voiceVadBtn.className = "secondary-btn";
+        voiceVadBtn.textContent = "Reinstall Silero VAD";
         if (voiceVadStatus && !voiceVadStatus.textContent) {
-          voiceVadStatus.textContent = "Silero VAD is ready.";
+          voiceVadStatus.textContent = "Installed ✓";
         }
       } else {
         voiceVadBtn.disabled = false;
+        voiceVadBtn.className = "primary-btn";
         voiceVadBtn.textContent = "Install Silero VAD (1.2 MB)";
       }
     }
 
+    const whisperComputeCheck = checks.find(c => c.name.toLowerCase().includes("whisper compute"));
     const voiceWhisperBtn = byId("install-whisper-btn");
     const voiceWhisperStatus = byId("whisper-install-status");
     if (voiceWhisperBtn) {
@@ -604,12 +609,16 @@ async function load() {
         voiceWhisperBtn.textContent = "Downloading…";
       } else if (whisperOk) {
         voiceWhisperBtn.disabled = false;
-        voiceWhisperBtn.textContent = "Install Local Whisper";
+        voiceWhisperBtn.className = "secondary-btn";
+        voiceWhisperBtn.textContent = "Reinstall / Switch Model";
         if (voiceWhisperStatus && !voiceWhisperStatus.textContent) {
-          voiceWhisperStatus.textContent = "Local Whisper is ready.";
+          voiceWhisperStatus.textContent = whisperComputeCheck
+            ? `Installed ✓ (${whisperComputeCheck.detail})`
+            : "Installed ✓";
         }
       } else {
         voiceWhisperBtn.disabled = false;
+        voiceWhisperBtn.className = "primary-btn";
         voiceWhisperBtn.textContent = "Install Local Whisper";
       }
     }
@@ -651,6 +660,7 @@ if (fetchModelsBtn) {
     const status = byId("model-fetch-status");
     const list = byId("model-suggestions");
     if (!invoke || !provider.value) return;
+    const isCli = lastProviders.find(p => p.id === provider.value)?.kind === "cli";
     fetchModelsBtn.disabled = true;
     if (status) status.textContent = "Fetching models…";
     try {
@@ -665,10 +675,14 @@ if (fetchModelsBtn) {
       if (status) {
         status.textContent = models.length
           ? `Loaded ${models.length} model${models.length === 1 ? "" : "s"}`
-          : "No models returned by endpoint";
+          : (isCli ? "CLI provider uses its own configured model" : "No models returned by endpoint");
       }
     } catch (err) {
-      if (status) status.textContent = String(err);
+      if (status) {
+        status.textContent = isCli
+          ? "CLI provider uses its own configured model"
+          : String(err);
+      }
     } finally {
       fetchModelsBtn.disabled = false;
     }
