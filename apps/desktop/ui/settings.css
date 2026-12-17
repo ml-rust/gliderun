@@ -32,7 +32,7 @@ p { color: var(--muted); margin: 6px 0 20px; font-size: 13px; }
 b { display: block; font-weight: 600; color: var(--ink); }
 small, .modes span { color: var(--muted); overflow-wrap: break-word; }
 small { font-size: 12px; }
-em { font: 600 12px system-ui; color: var(--good); white-space: nowrap; }
+em { font: 600 12px var(--font-sans); color: var(--good); white-space: nowrap; }
 em.warn { color: var(--warn); }
 select, textarea, input[type=text], input[type=url], input[type=password], input[type=number] {
   border: 1px solid var(--line);
