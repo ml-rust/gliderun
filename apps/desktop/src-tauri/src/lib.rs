@@ -28,6 +28,8 @@ struct OverlayReady(AtomicBool);
 
 struct HudReady(AtomicBool);
 
+struct HudCaptionsEnabled(AtomicBool);
+
 struct HideFromCapture(AtomicBool);
 
 struct PendingOverlayPayload(std::sync::Mutex<Option<serde_json::Value>>);
@@ -245,7 +247,7 @@ fn ensure_hud_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
         .is_some_and(|s| s.0.load(Ordering::Relaxed));
     let win = WebviewWindowBuilder::new(app, "hud", WebviewUrl::App("overlay.html".into()))
         .title("Gliderun HUD")
-        .inner_size(420.0, 140.0)
+        .inner_size(420.0, 168.0)
         .decorations(false)
         .transparent(true)
         .shadow(false)
@@ -313,7 +315,23 @@ fn destroy_hud_window(app: &tauri::AppHandle) {
     }
 }
 
+#[tauri::command]
+fn set_hud_captions_enabled(app: tauri::AppHandle, enabled: bool) {
+    if let Some(state) = app.try_state::<HudCaptionsEnabled>() {
+        state.0.store(enabled, Ordering::Relaxed);
+    }
+    if !enabled {
+        destroy_hud_window(&app);
+    }
+}
+
 fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: impl Into<String>) {
+    let captions_enabled = app
+        .try_state::<HudCaptionsEnabled>()
+        .is_none_or(|s| s.0.load(Ordering::Relaxed));
+    if !captions_enabled {
+        return;
+    }
     let is_collapsed = app
         .try_state::<PillCollapsed>()
         .is_some_and(|s| s.0.load(Ordering::Relaxed));
@@ -342,10 +360,10 @@ fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: 
             .map_or_else(|| (420.0 * scale).round() as i32, |s| s.width as i32);
         let ov_h = ov_size
             .filter(|s| s.height > 0)
-            .map_or_else(|| (140.0 * scale).round() as i32, |s| s.height as i32);
+            .map_or_else(|| (168.0 * scale).round() as i32, |s| s.height as i32);
         let gap = (8.0 * scale).round() as i32;
         let raw_x = orb_pos.x + (orb_size.width as i32 - ov_w) / 2;
-        let above_threshold = (150.0 * scale).round() as i32;
+        let above_threshold = (178.0 * scale).round() as i32;
         let (x, y) = if let Some(m) = monitor {
             let mon_x = m.position().x;
             let mon_y = m.position().y;
@@ -1015,6 +1033,19 @@ async fn start_live_session(
                             gliderun_core::RiskLevel::Safe => true,
                         };
                         if !allowed {
+                            let notice = format!(
+                                "Blocked ({:?}): {} — switch to Live mode or confirm in Pill",
+                                safety.risk, desc
+                            );
+                            emit_hud_overlay(&app, "Blocked", notice.clone());
+                            let _ = app.emit(
+                                "gliderun://live-event",
+                                serde_json::json!({
+                                    "type": "notice",
+                                    "kind": "notice",
+                                    "text": notice,
+                                }),
+                            );
                             continue;
                         }
                         emit_hud_overlay(&app, action_hud_verb(&action), desc.clone());
@@ -2289,6 +2320,7 @@ pub fn run() {
         .manage(PillCollapsed(AtomicBool::new(false)))
         .manage(OverlayReady(AtomicBool::new(false)))
         .manage(HudReady(AtomicBool::new(false)))
+        .manage(HudCaptionsEnabled(AtomicBool::new(true)))
         .manage(HideFromCapture(AtomicBool::new(false)))
         .manage(PendingOverlayPayload(std::sync::Mutex::new(None)))
         .manage(PendingHudPayload(std::sync::Mutex::new(None)))
@@ -2400,6 +2432,15 @@ pub fn run() {
                                         outcome.done_summary.clone().unwrap_or_default(),
                                     );
                                 }
+                                gliderun_core::WorkerEvent::ConfirmRequested { .. }
+                                | gliderun_core::WorkerEvent::AskUserRequested { .. } => {
+                                    if let Some(win) = app_events.get_webview_window("main")
+                                        && !win.is_visible().unwrap_or(true)
+                                    {
+                                        let _ = win.show();
+                                        let _ = win.set_focus();
+                                    }
+                                }
                                 gliderun_core::WorkerEvent::RunCancelled { .. }
                                 | gliderun_core::WorkerEvent::RunFailed { .. } => {
                                     clear_hud_overlay(&app_events);
@@ -2503,6 +2544,7 @@ pub fn run() {
             close_settings,
             resize_pill,
             set_pill_collapsed,
+            set_hud_captions_enabled,
             reset_session,
             session_turn_count,
             get_providers_config,

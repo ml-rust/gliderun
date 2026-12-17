@@ -209,13 +209,17 @@ fn build_planner_from_entry(
             )
             .with_thinking(thinking),
         )),
-        ProviderApi::Anthropic => Ok(Arc::new(AnthropicPlanner::custom(
-            id,
-            entry.endpoint_url.trim(),
-            entry.default_model.trim(),
-            entry.api_key_env.clone(),
-        ))),
+        ProviderApi::Anthropic => Ok(Arc::new(
+            AnthropicPlanner::custom(
+                id,
+                entry.endpoint_url.trim(),
+                entry.default_model.trim(),
+                entry.api_key_env.clone(),
+            )
+            .with_thinking(thinking),
+        )),
         ProviderApi::Codex => {
+            // `codex exec` CLI does not accept a thinking/reasoning-effort flag.
             let binary = entry
                 .binary_path
                 .as_deref()

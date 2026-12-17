@@ -433,10 +433,8 @@ pub async fn fetch_provider_models_with_api(
             _ => None,
         });
 
-    let is_gemini = trimmed_id.eq_ignore_ascii_case("gemini")
-        || entry.is_some_and(|e| e.api == ProviderApi::Gemini);
-    let is_anthropic = trimmed_id.eq_ignore_ascii_case("anthropic")
-        || entry.is_some_and(|e| e.api == ProviderApi::Anthropic);
+    let (is_gemini, is_anthropic) =
+        resolve_provider_api_flags(trimmed_id, entry.map(|e| e.api), api_override);
 
     let mut api_key = resolved_env.as_deref().and_then(resolve_secret);
     if is_gemini && api_key.is_none() {
@@ -444,12 +442,7 @@ pub async fn fetch_provider_models_with_api(
     }
 
     if is_gemini {
-        let base = resolved_endpoint.trim_end_matches('/');
-        let url = if base.ends_with("/v1beta") || base.ends_with("/v1") {
-            format!("{base}/models")
-        } else {
-            format!("{base}/v1beta/models")
-        };
+        let url = build_gemini_models_url(&resolved_endpoint);
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()
@@ -535,6 +528,40 @@ pub async fn fetch_provider_models_with_api(
     fetch_openai_models(&resolved_endpoint, api_key.as_deref()).await
 }
 
+fn resolve_provider_api_flags(
+    trimmed_id: &str,
+    entry_api: Option<ProviderApi>,
+    api_override: Option<&str>,
+) -> (bool, bool) {
+    match api_override.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(a) if a.eq_ignore_ascii_case("gemini") => (true, false),
+        Some(a) if a.eq_ignore_ascii_case("anthropic") => (false, true),
+        Some(a)
+            if a.eq_ignore_ascii_case("openai_compatible")
+                || a.eq_ignore_ascii_case("openai")
+                || a.eq_ignore_ascii_case("codex") =>
+        {
+            (false, false)
+        }
+        _ => (
+            trimmed_id.eq_ignore_ascii_case("gemini") || entry_api == Some(ProviderApi::Gemini),
+            trimmed_id.eq_ignore_ascii_case("anthropic")
+                || entry_api == Some(ProviderApi::Anthropic),
+        ),
+    }
+}
+
+fn build_gemini_models_url(endpoint: &str) -> String {
+    let base = endpoint.trim_end_matches('/');
+    if base.ends_with("/v1beta/models") || base.ends_with("/v1/models") {
+        base.to_string()
+    } else if base.ends_with("/v1beta") || base.ends_with("/v1") {
+        format!("{base}/models")
+    } else {
+        format!("{base}/v1beta/models")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,5 +621,53 @@ mod tests {
             Some(ThinkingLevel::Default)
         );
         assert!(parse_thinking_level("extreme").is_err());
+    }
+
+    #[test]
+    fn gemini_models_url_avoids_duplicate_v1beta_models() {
+        assert_eq!(
+            build_gemini_models_url("https://generativelanguage.googleapis.com/v1beta/models"),
+            "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+        assert_eq!(
+            build_gemini_models_url("https://generativelanguage.googleapis.com/v1beta/models/"),
+            "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+        assert_eq!(
+            build_gemini_models_url("https://generativelanguage.googleapis.com/v1beta"),
+            "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+        assert_eq!(
+            build_gemini_models_url("https://generativelanguage.googleapis.com"),
+            "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+    }
+
+    #[test]
+    fn api_override_routes_gemini_anthropic_and_openai_compatible() {
+        assert_eq!(
+            resolve_provider_api_flags("custom", None, Some("gemini")),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_provider_api_flags("custom", None, Some("anthropic")),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_provider_api_flags(
+                "gemini",
+                Some(ProviderApi::Gemini),
+                Some("openai_compatible")
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_provider_api_flags("anthropic", Some(ProviderApi::Anthropic), Some("openai")),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_provider_api_flags("gemini", None, None),
+            (true, false)
+        );
     }
 }
