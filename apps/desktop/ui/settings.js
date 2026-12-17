@@ -18,6 +18,7 @@ function show(page, focusNav = false) {
   if (navBtn) navBtn.setAttribute("aria-current", "page");
   for (const panel of document.querySelectorAll("section")) panel.hidden = panel.id !== page;
   document.querySelector("main").scrollTop = 0;
+  if (page === "logs") void refreshLogsList();
   if (focusNav && navBtn) {
     navBtn.focus();
   } else if (!focusNav) {
@@ -1377,27 +1378,254 @@ if (invoke && localStorage.getItem("gliderun.autoCheckUpdates") !== "0") {
   runUpdateCheck({ silent: true });
 }
 
-const exportLogJsonlBtn = document.getElementById("export-log-jsonl-btn");
-const exportLogTxtBtn = document.getElementById("export-log-txt-btn");
-const exportLogStatus = document.getElementById("export-log-status");
+const logsRefreshBtn = byId("logs-refresh-btn");
+const logsExportAllBtn = byId("logs-export-all-btn");
+const logsClearAllBtn = byId("logs-clear-all-btn");
+const logsStatus = byId("logs-status");
+const logsList = byId("logs-list");
+const logsViewerWrap = byId("logs-viewer-wrap");
+const logsViewer = byId("logs-viewer");
+const logsFormatReadableBtn = byId("logs-format-readable");
+const logsFormatJsonlBtn = byId("logs-format-jsonl");
+const logsCopyBtn = byId("logs-copy-btn");
+const logsSaveBtn = byId("logs-save-btn");
+const logsDeleteBtn = byId("logs-delete-btn");
 
-async function handleExportSessionLog(format) {
-  if (!invoke || !exportLogStatus) return;
-  exportLogStatus.textContent = "Exporting…";
+const LOGS_LAST_DIR_KEY = "gliderun.logs.lastSaveDir";
+let logsFormat = "readable";
+let selectedLogId = null;
+let cachedLogs = [];
+
+function parentDirOf(filePath) {
+  const idx = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
+  return idx > 0 ? filePath.slice(0, idx) : "";
+}
+
+function joinDirFile(dir, filename) {
+  if (!dir) return filename;
+  const sep = dir.includes("\\") ? "\\" : "/";
+  return dir.endsWith("/") || dir.endsWith("\\") ? `${dir}${filename}` : `${dir}${sep}${filename}`;
+}
+
+function formatLogTimestamp(ms) {
+  if (!ms) return "Unknown time";
   try {
-    const res = await invoke("export_session_log", { format });
-    exportLogStatus.textContent = `Saved ${res.event_count} events to ${res.path}`;
-  } catch (err) {
-    exportLogStatus.textContent = `Export failed: ${err}`;
+    return new Date(ms).toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return String(ms);
   }
 }
 
-if (exportLogJsonlBtn) {
-  exportLogJsonlBtn.onclick = () => handleExportSessionLog("jsonl");
+function setLogsFormat(nextFormat) {
+  logsFormat = nextFormat === "jsonl" ? "jsonl" : "readable";
+  const isReadable = logsFormat === "readable";
+  logsFormatReadableBtn?.classList.toggle("active", isReadable);
+  logsFormatReadableBtn?.setAttribute("aria-pressed", String(isReadable));
+  logsFormatJsonlBtn?.classList.toggle("active", !isReadable);
+  logsFormatJsonlBtn?.setAttribute("aria-pressed", String(!isReadable));
+  if (selectedLogId) void loadSelectedLog();
 }
-if (exportLogTxtBtn) {
-  exportLogTxtBtn.onclick = () => handleExportSessionLog("txt");
+
+let logsLoadSeq = 0;
+let logsCopyTimer = null;
+
+async function loadSelectedLog() {
+  if (!invoke || !selectedLogId || !logsViewer || !logsViewerWrap) return;
+  const seq = ++logsLoadSeq;
+  logsViewerWrap.classList.remove("hidden");
+  logsViewer.textContent = "Loading…";
+  try {
+    const content = await invoke("read_session_log", {
+      id: selectedLogId,
+      format: logsFormat,
+    });
+    if (seq !== logsLoadSeq) return;
+    logsViewer.textContent = content || "(empty log)";
+  } catch (err) {
+    if (seq !== logsLoadSeq) return;
+    logsViewer.textContent = `Failed to load log: ${err}`;
+  }
 }
+
+function renderLogsList() {
+  if (!logsList) return;
+  logsList.replaceChildren();
+  if (!cachedLogs.length) {
+    const empty = document.createElement("div");
+    empty.className = "logs-empty";
+    empty.textContent = "No recorded session logs yet.";
+    logsList.appendChild(empty);
+    logsViewerWrap?.classList.add("hidden");
+    return;
+  }
+
+  for (const item of cachedLogs) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "logs-row" + (item.id === selectedLogId ? " selected" : "");
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", String(item.id === selectedLogId));
+
+    const main = document.createElement("div");
+    main.className = "logs-row-main";
+
+    const title = document.createElement("div");
+    title.className = "logs-row-title";
+    title.textContent = item.first_prompt || (item.is_live ? "Live Session" : item.filename || item.id);
+
+    const meta = document.createElement("div");
+    meta.className = "logs-row-meta";
+    meta.textContent = `${formatLogTimestamp(item.started_at_ms)} · ${item.event_count ?? 0} events`;
+
+    main.append(title, meta);
+
+    const badges = document.createElement("div");
+    badges.className = "logs-row-badges";
+    if (item.is_live) {
+      const liveBadge = document.createElement("span");
+      liveBadge.className = "logs-pill live";
+      liveBadge.textContent = "Live";
+      badges.appendChild(liveBadge);
+    } else if (item.outcome) {
+      const outcomeBadge = document.createElement("span");
+      const normOutcome = String(item.outcome).toLowerCase();
+      outcomeBadge.className = `logs-pill ${normOutcome}`;
+      outcomeBadge.textContent = normOutcome;
+      badges.appendChild(outcomeBadge);
+    }
+
+    row.append(main, badges);
+    row.onclick = () => {
+      selectedLogId = item.id;
+      renderLogsList();
+      void loadSelectedLog();
+    };
+    logsList.appendChild(row);
+  }
+}
+
+async function refreshLogsList() {
+  if (!invoke) return;
+  if (logsStatus) logsStatus.textContent = "Loading…";
+  try {
+    const list = await invoke("list_session_logs");
+    cachedLogs = Array.isArray(list) ? list : [];
+    if (selectedLogId && !cachedLogs.some((item) => item.id === selectedLogId)) {
+      selectedLogId = null;
+    }
+    if (!selectedLogId && cachedLogs.length) {
+      selectedLogId = cachedLogs[0].id;
+    }
+    renderLogsList();
+    if (selectedLogId) {
+      await loadSelectedLog();
+    }
+    if (logsStatus) {
+      logsStatus.textContent = `${cachedLogs.length} session${cachedLogs.length === 1 ? "" : "s"}`;
+    }
+  } catch (err) {
+    if (logsStatus) logsStatus.textContent = `Failed to list logs: ${err}`;
+  }
+}
+
+logsRefreshBtn?.addEventListener("click", () => void refreshLogsList());
+logsFormatReadableBtn?.addEventListener("click", () => setLogsFormat("readable"));
+logsFormatJsonlBtn?.addEventListener("click", () => setLogsFormat("jsonl"));
+
+logsCopyBtn?.addEventListener("click", async () => {
+  if (!logsViewer || !logsCopyBtn) return;
+  try {
+    await navigator.clipboard.writeText(logsViewer.textContent || "");
+    clearTimeout(logsCopyTimer);
+    logsCopyBtn.textContent = "Copied ✓";
+    logsCopyTimer = setTimeout(() => {
+      logsCopyTimer = null;
+      logsCopyBtn.textContent = "Copy";
+    }, 1500);
+  } catch (err) {
+    if (logsStatus) logsStatus.textContent = `Copy failed: ${err}`;
+  }
+});
+
+logsSaveBtn?.addEventListener("click", async () => {
+  if (!invoke || !selectedLogId) return;
+  const saveDialog = window.__TAURI__?.dialog?.save;
+  if (!saveDialog) {
+    if (logsStatus) logsStatus.textContent = "Save dialog unavailable.";
+    return;
+  }
+  const ext = logsFormat === "jsonl" ? "jsonl" : "txt";
+  const lastDir = localStorage.getItem(LOGS_LAST_DIR_KEY) || "";
+  const baseLogId = selectedLogId.replace(/\.jsonl$/i, "");
+  const defaultPath = joinDirFile(lastDir, `${baseLogId}.${ext}`);
+  try {
+    const destPath = await saveDialog({ defaultPath });
+    if (!destPath) return;
+    const dir = parentDirOf(destPath);
+    if (dir) localStorage.setItem(LOGS_LAST_DIR_KEY, dir);
+    await invoke("save_session_log_to_path", {
+      id: selectedLogId,
+      format: logsFormat,
+      destPath,
+    });
+    if (logsStatus) logsStatus.textContent = `Saved to ${destPath}`;
+  } catch (err) {
+    if (logsStatus) logsStatus.textContent = `Save failed: ${err}`;
+  }
+});
+
+logsDeleteBtn?.addEventListener("click", async () => {
+  if (!invoke || !selectedLogId) return;
+  try {
+    await invoke("delete_session_log", { id: selectedLogId });
+    selectedLogId = null;
+    await refreshLogsList();
+  } catch (err) {
+    if (logsStatus) logsStatus.textContent = `Delete failed: ${err}`;
+  }
+});
+
+logsExportAllBtn?.addEventListener("click", async () => {
+  if (!invoke) return;
+  const saveDialog = window.__TAURI__?.dialog?.save;
+  if (!saveDialog) {
+    if (logsStatus) logsStatus.textContent = "Save dialog unavailable.";
+    return;
+  }
+  const ext = logsFormat === "jsonl" ? "jsonl" : "txt";
+  const lastDir = localStorage.getItem(LOGS_LAST_DIR_KEY) || "";
+  const defaultPath = joinDirFile(lastDir, `gliderun-all-sessions.${ext}`);
+  try {
+    const destPath = await saveDialog({ defaultPath });
+    if (!destPath) return;
+    const dir = parentDirOf(destPath);
+    if (dir) localStorage.setItem(LOGS_LAST_DIR_KEY, dir);
+    await invoke("export_all_session_logs_to_path", {
+      format: logsFormat,
+      destPath,
+    });
+    if (logsStatus) logsStatus.textContent = `Exported all sessions to ${destPath}`;
+  } catch (err) {
+    if (logsStatus) logsStatus.textContent = `Export failed: ${err}`;
+  }
+});
+
+logsClearAllBtn?.addEventListener("click", async () => {
+  if (!invoke) return;
+  if (!window.confirm("Clear all recorded session logs?")) return;
+  try {
+    await invoke("clear_all_session_logs");
+    selectedLogId = null;
+    await refreshLogsList();
+  } catch (err) {
+    if (logsStatus) logsStatus.textContent = `Clear failed: ${err}`;
+  }
+});
 
 window.addEventListener("storage", (e) => {
   if (e.key === "gliderun_settings_tab" && e.newValue) {

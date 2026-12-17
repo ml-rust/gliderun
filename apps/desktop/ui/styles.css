@@ -27,8 +27,8 @@ input:focus-visible { outline: none; }
 main:focus-within { border-color: color-mix(in srgb, var(--accent) 42%, var(--line)); }
 .meta { gap: 7px; margin-top: 2px; font-size: 12px; color: var(--muted); white-space: nowrap; }
 #status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--good); flex: none; }
-#status-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-#provider { flex: 0 1 auto; min-width: 48px; max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
+#status-text { flex: 0 1 auto; min-width: fit-content; max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
+#provider { flex: 0 2 auto; min-width: 0; max-width: 96px; overflow: hidden; text-overflow: ellipsis; }
 #mode { flex: 0 0 auto; font-weight: 600; color: var(--accent); }
 #mode::before { content: "·"; margin-right: 7px; color: var(--muted); }
 #provider::before { content: "·"; margin-right: 7px; }
@@ -53,7 +53,8 @@ button:hover { color: var(--ink); }
 .compact form { padding: 0; width: 100%; height: 100%; justify-content: center; }
 .compact #orb-btn { display: grid; width: 44px; height: 44px; border-radius: 50%; }
 .compact :is(.brand, .entry, #collapse-btn, #settings-btn, #mic-btn, #stop-btn, #run-btn, #reply-bar, #confirm-bar, #ask-user-bar, #onboarding-card, #activity-panel) { display: none; }
-.compact.listening main { box-shadow: 0 0 0 2px var(--accent), 0 4px 12px #00000045; animation: orb-pulse 1.3s ease-out infinite; }
+.compact.listening main { box-shadow: 0 0 0 2px var(--accent), 0 4px 12px #00000045; }
+.compact.listening main:has(form.speech) { animation: orb-pulse 1.3s ease-out infinite; }
 @keyframes orb-pulse {
   0% { box-shadow: 0 0 0 2px var(--accent), 0 0 0 0 #38caff88, 0 4px 12px #00000045; }
   70% { box-shadow: 0 0 0 2px var(--accent), 0 0 0 8px #38caff00, 0 4px 12px #00000045; }

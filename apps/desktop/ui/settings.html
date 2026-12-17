@@ -18,6 +18,7 @@
       <button class="icon" data-page="execution">Execution</button>
       <button class="icon" data-page="access">Permissions</button>
       <button class="icon" data-page="shortcuts">Shortcuts</button>
+      <button class="icon" data-page="logs">Logs</button>
     </nav>
     <footer role="status">Most changes save automatically</footer>
   </aside>
@@ -74,19 +75,6 @@
           <button type="button" id="install-update-btn" class="primary-btn hidden">Download &amp; Install</button>
           <button type="button" id="open-releases-link" class="secondary-btn hidden" data-url="https://github.com/ml-rust/gliderun/releases/latest">Open Releases Page</button>
           <span id="update-progress" class="update-progress"></span>
-        </div>
-      </div>
-      <h2>Session Log</h2>
-      <div class="group">
-        <div>
-          <div class="row-text">
-            <b>Export Session Log</b>
-            <small id="export-log-status">Auto-saved to sessions directory</small>
-          </div>
-          <div class="row-actions">
-            <button type="button" id="export-log-jsonl-btn" class="secondary-btn">Export .jsonl</button>
-            <button type="button" id="export-log-txt-btn" class="secondary-btn">Export .txt</button>
-          </div>
         </div>
       </div>
     </section>
@@ -213,7 +201,7 @@
       <div class="group provider-form">
         <label><b>Safety preset</b>
           <select id="trust-preset">
-            <option value="smooth">Smooth (Jarvis)</option>
+            <option value="smooth">Smooth</option>
             <option value="balanced" selected>Balanced (Default)</option>
             <option value="strict">Strict</option>
           </select>
@@ -245,6 +233,33 @@
         <div>Stop task or turn off idle mic <kbd>Esc</kbd></div>
       </div>
       <p>Enter and Esc work when the command bar has focus.</p>
+    </section>
+    <section id="logs" hidden>
+      <h1>Logs</h1>
+      <p>Browse, inspect, copy, or export recorded session traces.</p>
+      <div class="logs-toolbar">
+        <div class="logs-toolbar-actions">
+          <button type="button" id="logs-refresh-btn" class="secondary-btn">Refresh</button>
+          <button type="button" id="logs-export-all-btn" class="secondary-btn">Export All…</button>
+          <button type="button" id="logs-clear-all-btn" class="secondary-btn danger-btn">Clear All</button>
+        </div>
+        <span id="logs-status" class="logs-status"></span>
+      </div>
+      <div id="logs-list" class="logs-list" role="listbox" aria-label="Recorded sessions"></div>
+      <div id="logs-viewer-wrap" class="logs-viewer-wrap hidden">
+        <div class="logs-viewer-bar">
+          <div class="logs-format-toggle" role="group" aria-label="Log format">
+            <button type="button" id="logs-format-readable" class="secondary-btn active" aria-pressed="true">Readable</button>
+            <button type="button" id="logs-format-jsonl" class="secondary-btn" aria-pressed="false">JSONL</button>
+          </div>
+          <div class="logs-viewer-actions">
+            <button type="button" id="logs-copy-btn" class="secondary-btn">Copy</button>
+            <button type="button" id="logs-save-btn" class="secondary-btn">Save As…</button>
+            <button type="button" id="logs-delete-btn" class="secondary-btn danger-btn">Delete</button>
+          </div>
+        </div>
+        <pre id="logs-viewer" class="logs-viewer"></pre>
+      </div>
     </section>
   </main>
   <dialog id="provider-modal" class="modal" aria-labelledby="modal-title">

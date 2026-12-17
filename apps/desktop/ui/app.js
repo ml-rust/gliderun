@@ -120,7 +120,13 @@ function updateSubtitle(extra = activity) {
   providerLabel.textContent = running ? runProvider : activeProvider;
   providerLabel.title = (modelsByProvider[activeProvider] || "").trim() || activeModel;
   if (sessionTurnsLabel) {
-    if (executionState === "idle" && sessionTurns > 0) {
+    if (
+      executionState === "idle" &&
+      !speechActive &&
+      voiceOutputState === "silent" &&
+      !extra &&
+      sessionTurns > 0
+    ) {
       sessionTurnsLabel.textContent = sessionTurns === 1 ? "1 turn" : `${sessionTurns} turns`;
       sessionTurnsLabel.classList.remove("hidden");
     } else {
@@ -162,14 +168,71 @@ let activeReplyAudio = null;
 let activeReplyAudioUrl = null;
 
 let speakSeq = 0;
+let lastRunEndedAtMs = 0;
+let lastTtsEndedAtMs = 0;
+const recentSpokenReplies = [];
+
+function recordSpokenReply(text) {
+  const clean = String(text || "").trim();
+  if (!clean) return;
+  const now = Date.now();
+  recentSpokenReplies.push({ text: clean, endedAtMs: now });
+  while (recentSpokenReplies.length > 12 || (recentSpokenReplies.length && now - recentSpokenReplies[0].endedAtMs > 8000)) {
+    recentSpokenReplies.shift();
+  }
+}
+
+function normalizeEchoText(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isProbableTtsEcho(transcript) {
+  const now = Date.now();
+  while (recentSpokenReplies.length && now - recentSpokenReplies[0].endedAtMs > 8000) {
+    recentSpokenReplies.shift();
+  }
+  const norm = normalizeEchoText(transcript);
+  if (!norm) return false;
+  const tokens = norm.split(" ").filter(Boolean);
+  if (tokens.length < 2) return false;
+  const tokenSet = new Set(tokens);
+
+  for (const entry of recentSpokenReplies) {
+    if (now - entry.endedAtMs > 8000) continue;
+    const refNorm = normalizeEchoText(entry.text);
+    if (!refNorm) continue;
+    if (norm.length >= 12 && tokens.length >= 3 && (refNorm.includes(norm) || norm.includes(refNorm))) {
+      return true;
+    }
+    const refTokens = new Set(refNorm.split(" ").filter(Boolean));
+    if (!refTokens.size) continue;
+    let intersection = 0;
+    for (const t of tokenSet) {
+      if (refTokens.has(t)) intersection += 1;
+    }
+    const union = tokenSet.size + refTokens.size - intersection;
+    if (union > 0 && intersection / union >= 0.6) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function startVoiceCooldown() {
-  if (voiceCooldownTimer) clearTimeout(voiceCooldownTimer);
+  lastTtsEndedAtMs = Date.now();
+  clearTimeout(voiceCooldownTimer);
   voiceOutputState = "cooldown";
   voiceCooldownTimer = setTimeout(() => {
     voiceCooldownTimer = null;
-    if (voiceOutputState === "cooldown") voiceOutputState = "silent";
-  }, 250);
+    if (voiceOutputState === "cooldown") {
+      voiceOutputState = "silent";
+      updateSubtitle();
+    }
+  }, 750);
 }
 
 function stopSpeaking() {
@@ -207,6 +270,13 @@ async function playLiveAudio(ev) {
     localStorage.getItem("gliderun.speak_replies") === "1";
   if (!enabled || !ev?.bytes) return;
 
+  if (typeof ev.text === "string" && ev.text.trim()) {
+    recordSpokenReply(ev.text);
+  }
+  voiceOutputState = "priming";
+  resetVadState({ resetNoiseFloor: false });
+  let startedSpeaking = false;
+  try {
   let bytes;
   if (typeof ev.bytes === "string") {
     const bin = atob(ev.bytes);
@@ -246,6 +316,7 @@ async function playLiveAudio(ev) {
     const startAt = Math.max(ctx.currentTime, liveNextPlayTime);
     liveNextPlayTime = startAt + audioBuf.duration;
     voiceOutputState = "speaking";
+    startedSpeaking = true;
     if (liveAudioWatchdog) {
       clearTimeout(liveAudioWatchdog);
       liveAudioWatchdog = null;
@@ -271,6 +342,8 @@ async function playLiveAudio(ev) {
   }
 
   stopSpeaking();
+  voiceOutputState = "priming";
+  resetVadState({ resetNoiseFloor: false });
   const blob = new Blob([bytes], { type: ev.mime_type || "audio/wav" });
   const url = URL.createObjectURL(blob);
   const audio = new Audio(url);
@@ -284,6 +357,7 @@ async function playLiveAudio(ev) {
     URL.revokeObjectURL(url);
   };
   voiceOutputState = "speaking";
+  startedSpeaking = true;
   audio.onended = () => {
     cleanup();
     startVoiceCooldown();
@@ -292,10 +366,17 @@ async function playLiveAudio(ev) {
     cleanup();
     startVoiceCooldown();
   };
-  audio.play().catch(() => {
+  try {
+    await audio.play();
+  } catch {
     cleanup();
     startVoiceCooldown();
-  });
+  }
+  } finally {
+    if (!startedSpeaking && voiceOutputState === "priming") {
+      voiceOutputState = "silent";
+    }
+  }
 }
 
 function speakWithBrowser(text, speed) {
@@ -303,22 +384,31 @@ function speakWithBrowser(text, speed) {
     voiceOutputState = "silent";
     return;
   }
-  window.speechSynthesis.cancel();
-  const utterance = new SpeechSynthesisUtterance(text);
-  utterance.rate = speed;
-  voiceOutputState = "speaking";
-  const watchdog = setTimeout(() => {
-    if (voiceOutputState === "speaking") startVoiceCooldown();
-  }, Math.max(4000, text.length * 120));
-  utterance.onend = () => {
-    clearTimeout(watchdog);
-    startVoiceCooldown();
-  };
-  utterance.onerror = () => {
-    clearTimeout(watchdog);
-    startVoiceCooldown();
-  };
-  window.speechSynthesis.speak(utterance);
+  recordSpokenReply(text);
+  let started = false;
+  try {
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.rate = speed;
+    voiceOutputState = "speaking";
+    started = true;
+    const watchdog = setTimeout(() => {
+      if (voiceOutputState === "speaking") startVoiceCooldown();
+    }, Math.max(4000, text.length * 120));
+    utterance.onend = () => {
+      clearTimeout(watchdog);
+      startVoiceCooldown();
+    };
+    utterance.onerror = () => {
+      clearTimeout(watchdog);
+      startVoiceCooldown();
+    };
+    window.speechSynthesis.speak(utterance);
+  } finally {
+    if (!started && voiceOutputState === "priming") {
+      voiceOutputState = "silent";
+    }
+  }
 }
 
 async function speak(text) {
@@ -328,7 +418,11 @@ async function speak(text) {
   if (!enabled || !text) return;
 
   stopSpeaking();
+  voiceOutputState = "priming";
+  resetVadState({ resetNoiseFloor: false });
+  recordSpokenReply(text);
   const seq = ++speakSeq;
+  let handedOff = false;
 
   const rawSpeed = parseFloat(localStorage.getItem("gliderun.ttsSpeed") || "1.0");
   const speed = Number.isFinite(rawSpeed) ? Math.min(2.0, Math.max(0.5, rawSpeed)) : 1.0;
@@ -372,15 +466,23 @@ async function speak(text) {
         cleanup();
         speakWithBrowser(text, speed);
       };
+      handedOff = true;
       await audio.play();
       return;
     } catch {
+      if (seq !== speakSeq) return;
       cleanup?.();
+      handedOff = true;
       speakWithBrowser(text, speed);
       return;
+    } finally {
+      if (!handedOff && seq === speakSeq && voiceOutputState === "priming") {
+        voiceOutputState = "silent";
+      }
     }
   }
 
+  handedOff = true;
   speakWithBrowser(text, speed);
 }
 
@@ -454,8 +556,10 @@ function setExecutionState(nextState, label = "", runOverride = null) {
     stopSpeaking();
     runMode = runOverride?.mode || activeMode;
     runProvider = runOverride?.provider || activeProvider;
-    if (!speechActive) resetVadState();
+    resetVadState({ resetNoiseFloor: false });
     replyBar.classList.add("hidden");
+  } else if (!isActive && wasActive) {
+    lastRunEndedAtMs = Date.now();
   }
   running = isActive;
   runBtn.classList.toggle("hidden", isActive);
@@ -659,7 +763,8 @@ if (listen) {
       }
       void refreshSessionTurns();
     } else if (type === "RunCancelled" || type === "run_cancelled") {
-      setExecutionState("idle");
+      const takeover = ev.reason && /takeover|user_takeover/i.test(String(ev.reason));
+      setExecutionState("idle", takeover ? "Paused — you took control" : "");
       void refreshSessionTurns();
     } else if (type === "RunFailed" || type === "run_failed") {
       runFailedRenderedForId = activeRunId;
@@ -678,6 +783,9 @@ if (listen) {
   let liveReplyBuf = "";
   let lastLiveTranscript = "";
   let lastLiveReply = "";
+  listen("gliderun://toggle-collapse", () => {
+    setCollapsed(!collapsed);
+  });
   listen("gliderun://live-event", (event) => {
     const ev = event.payload;
     if (!ev) return;
@@ -996,6 +1104,9 @@ async function flushUtterance(chunks, sampleRate, speechStartedAtMs = Date.now()
   const stateAtStart = executionState;
 
   try {
+    if (speechStartedAtMs < lastTtsEndedAtMs || speechStartedAtMs < lastRunEndedAtMs) {
+      return;
+    }
     if ((stateAtStart === "awaiting_ask_user" || stateAtStart === "awaiting_confirm") && speechStartedAtMs < modalShownAtMs) {
       return;
     }
@@ -1021,6 +1132,7 @@ async function flushUtterance(chunks, sampleRate, speechStartedAtMs = Date.now()
   }
 
   if (!transcribedText) return;
+  if (isProbableTtsEcho(transcribedText)) return;
   const norm = transcribedText.toLowerCase().replace(/[.,!?]+$/g, "");
 
   if (executionState === "running") {
@@ -1071,7 +1183,14 @@ async function enableListening() {
   document.body.classList.toggle("listening", true);
   updateSubtitle();
   try {
-    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+      },
+    });
 
     const voiceMode = localStorage.getItem("gliderun.voiceMode") || "stt";
     const isLive = voiceMode !== "stt";
@@ -1114,7 +1233,7 @@ async function enableListening() {
         voiceOutputState !== "silent" ||
         Boolean(window.speechSynthesis?.speaking) ||
         Boolean(activeReplyAudio && !activeReplyAudio.paused);
-      if (!listeningEnabled || ttsSpeaking) return;
+      if (!listeningEnabled || ttsSpeaking || executionState === "running") return;
       const samples = new Float32Array(ev.inputBuffer.getChannelData(0));
 
       if (liveSessionActive) {
