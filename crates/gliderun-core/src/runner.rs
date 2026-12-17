@@ -214,6 +214,7 @@ struct StepSafetyInput<'a> {
     active_window: Option<&'a WindowInfo>,
     modal_detected: bool,
     recent_copy_window: &'a mut Option<String>,
+    recent_typed_in_shell: Option<&'a str>,
     user_clarifications: &'a [(String, String)],
     monitor: Option<&'a UserTakeoverMonitor>,
     reused_pre_frame: Option<RawFrame>,
@@ -588,6 +589,7 @@ impl GlideRunner {
                         active_window: None,
                         modal_detected: false,
                         recent_copy_window: &mut recent_copy_window,
+                        recent_typed_in_shell: None,
                         user_clarifications: &[],
                         monitor: None,
                         reused_pre_frame: None,
@@ -693,6 +695,7 @@ impl GlideRunner {
         }
         let mut supervisor = RecoveryEngine::new();
         let mut last_structural_hash: Option<u64> = None;
+        let mut prev_window_identity: Option<(Option<String>, String)> = None;
 
         for turn in 1..=max_turns {
             if self.cancel_signal.is_cancelled() {
@@ -764,6 +767,19 @@ impl GlideRunner {
                 }
                 observation.modal_detected = scene.modal_detected;
                 candidates = scene.candidates;
+            }
+            if active_win.is_none() {
+                active_win = self.backend.active_window().await.ok().flatten();
+            }
+            if let Some(win) = &active_win {
+                let curr_identity = (win.app_name.clone(), win.title.clone());
+                if prev_window_identity
+                    .as_ref()
+                    .is_some_and(|prev| prev != &curr_identity)
+                {
+                    run_state.on_window_changed();
+                }
+                prev_window_identity = Some(curr_identity);
             }
 
             // Non-autoregressive System-1 policy evaluation via axp-cu-reactive TieredController.
@@ -903,6 +919,10 @@ impl GlideRunner {
                                 active_window: active_win.as_ref(),
                                 modal_detected: observation.modal_detected,
                                 recent_copy_window: &mut recent_copy_window,
+                                recent_typed_in_shell: (!run_state
+                                    .recent_typed_in_shell
+                                    .is_empty())
+                                .then_some(run_state.recent_typed_in_shell.as_str()),
                                 user_clarifications: &run_state.user_clarifications,
                                 monitor: monitor.as_ref(),
                                 reused_pre_frame: raw_frame.as_ref().cloned(),
@@ -928,7 +948,19 @@ impl GlideRunner {
                         turn_changed_ratio = Some(turn_changed_ratio.map_or(r, |prev| prev.max(r)));
                     }
                     let step = exec.step;
-                    let out_preview: String = step.output.chars().take(100).collect();
+                    if step.executed
+                        && let Action::TypeText { text, press_enter } = &step.action
+                        && crate::safety::is_terminal_window(&SafetyContext {
+                            active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
+                            active_window_app: active_win
+                                .as_ref()
+                                .and_then(|w| w.app_name.as_deref()),
+                            ..SafetyContext::default()
+                        })
+                    {
+                        run_state.push_typed_in_shell(text, *press_enter);
+                    }
+                    let out_preview = crate::safety::sanitize_untrusted_text(&step.output, 100);
                     history.push(format!("{} => {out_preview}", step.description));
                     if history.len() > 20 {
                         history.remove(0);
@@ -1134,6 +1166,10 @@ impl GlideRunner {
                                         active_window: active_win.as_ref(),
                                         modal_detected,
                                         recent_copy_window: &mut recent_copy_window,
+                                        recent_typed_in_shell: (!run_state
+                                            .recent_typed_in_shell
+                                            .is_empty())
+                                        .then_some(run_state.recent_typed_in_shell.as_str()),
                                         user_clarifications: &run_state.user_clarifications,
                                         monitor: monitor.as_ref(),
                                         reused_pre_frame: if needs_pre {
@@ -1157,7 +1193,22 @@ impl GlideRunner {
                                 last_post_frame = exec.post_frame;
                             }
                             let step = exec.step;
-                            let out_preview: String = step.output.chars().take(100).collect();
+                            if step.executed
+                                && let Action::TypeText { text, press_enter } = &step.action
+                                && crate::safety::is_terminal_window(&SafetyContext {
+                                    active_window_title: active_win
+                                        .as_ref()
+                                        .map(|w| w.title.as_str()),
+                                    active_window_app: active_win
+                                        .as_ref()
+                                        .and_then(|w| w.app_name.as_deref()),
+                                    ..SafetyContext::default()
+                                })
+                            {
+                                run_state.push_typed_in_shell(text, *press_enter);
+                            }
+                            let out_preview =
+                                crate::safety::sanitize_untrusted_text(&step.output, 100);
                             history.push(format!("{} => {out_preview}", step.description));
                             if history.len() > 20 {
                                 history.remove(0);
@@ -1214,11 +1265,20 @@ impl GlideRunner {
                                 structural_hash_after: post_struct_hash,
                                 patch_changed: exec.changed,
                                 patch_delta: exec.changed_ratio,
-                                window_before: active_win.as_ref().map(|w| w.title.clone()),
-                                window_after: post_win.as_ref().map(|w| w.title.clone()),
+                                window_before: active_win
+                                    .as_ref()
+                                    .map(|w| crate::safety::sanitize_untrusted_text(&w.title, 120)),
+                                window_after: post_win
+                                    .as_ref()
+                                    .map(|w| crate::safety::sanitize_untrusted_text(&w.title, 120)),
                                 latency_ms: step_started.elapsed().as_millis() as u64,
                                 outcome: step_outcome,
                             });
+                            if let Some(pw) = post_win.as_ref() {
+                                prev_window_identity =
+                                    Some((pw.app_name.clone(), pw.title.clone()));
+                                active_win = Some(pw.clone());
+                            }
                             last_structural_hash = post_struct_hash;
 
                             let cand = action_to_candidate(&step_action);
@@ -1682,6 +1742,7 @@ impl GlideRunner {
                 .and_then(|w| w.app_name.as_deref()),
             modal_detected: safety_input.modal_detected,
             recent_copy_window: safety_input.recent_copy_window.as_deref(),
+            recent_typed_in_shell: safety_input.recent_typed_in_shell,
             user_clarifications: safety_input.user_clarifications,
         };
         let mut safety = evaluate_action_with_context(&action, &safety_ctx);
@@ -1702,13 +1763,16 @@ impl GlideRunner {
                     };
                 }
                 Ok(SemanticJudgeVerdict::Safe) => {}
-                Err(_) if safety_ctx.modal_detected => {
+                Err(_) => {
                     safety = SafetyDecision {
                         risk: RiskLevel::ConfirmStrict,
-                        reason: "semantic safety judge timed out on modal".into(),
+                        reason: if safety_ctx.modal_detected {
+                            "semantic safety judge timed out on modal".into()
+                        } else {
+                            "semantic safety judge timed out (failing closed)".into()
+                        },
                     };
                 }
-                Err(_) => {}
             }
         }
         let human_dsl = format_action_human(&action, target.as_ref());
@@ -1900,13 +1964,7 @@ impl GlideRunner {
         }
         let mut output = exec_res?;
         if let Action::Hotkey { keys } = &action
-            && keys.iter().any(|k| k.eq_ignore_ascii_case("c"))
-            && keys.iter().any(|k| {
-                k.eq_ignore_ascii_case("mod")
-                    || k.eq_ignore_ascii_case("ctrl")
-                    || k.eq_ignore_ascii_case("cmd")
-                    || k.eq_ignore_ascii_case("super")
-            })
+            && is_copy_or_cut_hotkey(keys)
         {
             let win_label = safety_input
                 .active_window
@@ -2035,7 +2093,8 @@ impl GlideRunner {
             && outcome.passed
         {
             changed = Some(true);
-            output.push_str(&format!(" [verified: {}]", outcome.reason));
+            let safe_reason = crate::safety::sanitize_untrusted_text(&outcome.reason, 120);
+            output.push_str(&format!(" [verified: {safe_reason}]"));
         }
 
         if changed == Some(false)
@@ -3312,6 +3371,7 @@ mod tests {
                     active_window: None,
                     modal_detected: false,
                     recent_copy_window: &mut recent_copy_window,
+                    recent_typed_in_shell: None,
                     user_clarifications: &[],
                     monitor: None,
                     reused_pre_frame: None,
@@ -3510,6 +3570,7 @@ mod tests {
                         active_window: None,
                         modal_detected: false,
                         recent_copy_window: &mut recent_copy_window,
+                        recent_typed_in_shell: None,
                         user_clarifications: &[],
                         monitor: None,
                         reused_pre_frame: None,
@@ -3580,6 +3641,7 @@ mod tests {
                     active_window: None,
                     modal_detected: false,
                     recent_copy_window: &mut recent_copy_window,
+                    recent_typed_in_shell: None,
                     user_clarifications: &[],
                     monitor: None,
                     reused_pre_frame: None,
@@ -3905,5 +3967,161 @@ mod tests {
         let outcome = runner.run("click Continue").await.unwrap();
         assert!(prompted.load(Ordering::SeqCst));
         assert!(outcome.steps.iter().any(|s| !s.executed));
+    }
+
+    #[tokio::test]
+    async fn semantic_safety_judge_timeout_fails_closed_without_modal() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SlowJudge;
+        impl SemanticSafetyJudge for SlowJudge {
+            fn judge<'a>(
+                &'a self,
+                _action: &'a Action,
+                _ctx: &'a SafetyContext<'a>,
+            ) -> axp_cu::BoxFuture<'a, SemanticJudgeVerdict> {
+                Box::pin(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    SemanticJudgeVerdict::Safe
+                })
+            }
+        }
+
+        struct SpyConfirm {
+            prompted: Arc<AtomicBool>,
+        }
+        impl ConfirmHandler for SpyConfirm {
+            fn confirm<'a>(
+                &'a self,
+                req: &'a ConfirmRequest,
+            ) -> BoxFuture<'a, GlideResult<ConfirmDecision>> {
+                Box::pin(async move {
+                    self.prompted.store(true, Ordering::SeqCst);
+                    assert_eq!(req.safety.risk, RiskLevel::ConfirmStrict);
+                    Ok(ConfirmDecision::Deny)
+                })
+            }
+        }
+
+        let mut planners = PlannerRegistry::with_defaults();
+        planners.register(Arc::new(ScriptedPlanner::new(vec![vec![Action::Click {
+            x: 100,
+            y: 100,
+            button: "left".to_string(),
+            double: false,
+        }]])));
+        let prompted = Arc::new(AtomicBool::new(false));
+        let runner = GlideRunner::from_shared_backend(
+            Arc::new(DesktopBackend::Demo),
+            Arc::new(planners),
+            Arc::new(VoiceRegistry::with_defaults()),
+            ProviderSpec {
+                provider: "scripted".to_string(),
+                model: Some("test".to_string()),
+            },
+            ExecutionMode::Live,
+        )
+        .with_config(RunConfig {
+            observe_screen: false,
+            observe_a11y: false,
+            max_turns: 1,
+            ..RunConfig::default()
+        })
+        .with_semantic_judge(Arc::new(SlowJudge))
+        .with_confirm_handler(Arc::new(SpyConfirm {
+            prompted: prompted.clone(),
+        }));
+
+        let outcome = runner.run("click Continue").await.unwrap();
+        assert!(prompted.load(Ordering::SeqCst));
+        assert!(outcome.steps.iter().any(|s| !s.executed));
+    }
+
+    #[tokio::test]
+    async fn mod_x_updates_recent_copy_window_for_cross_window_paste() {
+        let runner = GlideRunner::new(
+            DesktopBackend::Demo,
+            ProviderSpec::demo(),
+            ExecutionMode::Live,
+        );
+        let approve_all = AtomicBool::new(false);
+        let mut expected_cursor: Option<(i32, i32)> = None;
+        let takeover = AtomicBool::new(false);
+        let mut recent_copy_window: Option<String> = None;
+
+        let vault_win = WindowInfo {
+            title: "Vault".into(),
+            bounds: None,
+            focused: true,
+            coord_space: Default::default(),
+            window_id: Some("1".into()),
+            app_name: Some("1Password".into()),
+            pid: Some(1),
+        };
+        let exec = runner
+            .run_step(
+                1,
+                Action::Hotkey {
+                    keys: vec!["ctrl".into(), "x".into()],
+                },
+                &approve_all,
+                &mut expected_cursor,
+                &takeover,
+                StepSafetyInput {
+                    prompt_context: "cut secret",
+                    raw_a11y: None,
+                    compact_a11y: None,
+                    active_window: Some(&vault_win),
+                    modal_detected: false,
+                    recent_copy_window: &mut recent_copy_window,
+                    recent_typed_in_shell: None,
+                    user_clarifications: &[],
+                    monitor: None,
+                    reused_pre_frame: None,
+                    ocr_candidates: &[],
+                    display: None,
+                },
+            )
+            .await
+            .expect("cut executes");
+        assert!(exec.step.executed);
+        assert_eq!(recent_copy_window.as_deref(), Some("1Password:Vault"));
+
+        let slack_win = WindowInfo {
+            title: "General".into(),
+            bounds: None,
+            focused: true,
+            coord_space: Default::default(),
+            window_id: Some("2".into()),
+            app_name: Some("Slack".into()),
+            pid: Some(2),
+        };
+        let err = runner
+            .run_step(
+                2,
+                Action::Hotkey {
+                    keys: vec!["ctrl".into(), "v".into()],
+                },
+                &approve_all,
+                &mut expected_cursor,
+                &takeover,
+                StepSafetyInput {
+                    prompt_context: "paste note",
+                    raw_a11y: None,
+                    compact_a11y: None,
+                    active_window: Some(&slack_win),
+                    modal_detected: false,
+                    recent_copy_window: &mut recent_copy_window,
+                    recent_typed_in_shell: None,
+                    user_clarifications: &[],
+                    monitor: None,
+                    reused_pre_frame: None,
+                    ocr_candidates: &[],
+                    display: None,
+                },
+            )
+            .await
+            .expect_err("cross-window paste after mod+x must require ConfirmStrict");
+        assert!(matches!(err, GlideError::ConfirmationRequired(_)));
     }
 }

@@ -140,9 +140,13 @@ enum Commands {
         #[arg(long)]
         token: Option<String>,
         #[arg(long, default_value_t = false)]
+        publish_discovery: bool,
+        #[arg(long, hide = true, default_value_t = false)]
         no_discovery: bool,
         #[arg(long, default_value_t = false)]
         allow_live: bool,
+        #[arg(long, default_value_t = false)]
+        allow_config_write: bool,
     },
 }
 
@@ -465,14 +469,17 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         Commands::DevServer {
             bind,
             token,
-            no_discovery,
+            publish_discovery,
+            no_discovery: _,
             allow_live,
+            allow_config_write,
         } => {
             let config = gliderun_core::dev_server::DevServerConfig {
                 bind,
                 bootstrap_token: token,
-                publish_discovery: !no_discovery,
+                publish_discovery,
                 allow_live,
+                allow_config_write,
                 ..gliderun_core::dev_server::DevServerConfig::default()
             };
             gliderun_core::dev_server::serve_dev_server(config, async {
@@ -622,12 +629,18 @@ impl ConfirmHandler for CliConfirmHandler {
         Box::pin(async move {
             use std::io::{IsTerminal, Write};
 
-            if self.auto_yes {
+            let is_strict = req.safety.risk == gliderun_core::RiskLevel::ConfirmStrict;
+            if self.auto_yes && !is_strict {
                 return Ok(ConfirmDecision::Approve);
             }
             if !std::io::stdin().is_terminal() {
+                let hint = if is_strict {
+                    "non-TTY; ConfirmStrict cannot be auto-approved with --yes"
+                } else {
+                    "non-TTY; pass --yes to approve"
+                };
                 return Err(GlideError::ConfirmationRequired(format!(
-                    "{}: {} (non-TTY; pass --yes to approve)",
+                    "{}: {} ({hint})",
                     req.description, req.safety.reason
                 )));
             }
@@ -637,9 +650,10 @@ impl ConfirmHandler for CliConfirmHandler {
             let turn = req.turn;
             let decision = tokio::task::spawn_blocking(move || {
                 let mut stderr = std::io::stderr();
+                let choices = if is_strict { "[y/N]" } else { "[y/N/a(ll)]" };
                 let _ = write!(
                     stderr,
-                    "[turn {turn}] Confirm action: {desc} ({reason}) [y/N/a(ll)]: "
+                    "[turn {turn}] Confirm action: {desc} ({reason}) {choices}: "
                 );
                 let _ = stderr.flush();
                 let mut line = String::new();
@@ -648,7 +662,7 @@ impl ConfirmHandler for CliConfirmHandler {
                 }
                 match line.trim().to_ascii_lowercase().as_str() {
                     "y" | "yes" => ConfirmDecision::Approve,
-                    "a" | "all" => ConfirmDecision::ApproveAll,
+                    "a" | "all" if !is_strict => ConfirmDecision::ApproveAll,
                     _ => ConfirmDecision::Deny,
                 }
             })

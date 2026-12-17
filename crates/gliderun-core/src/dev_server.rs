@@ -92,6 +92,8 @@ pub struct DevServerConfig {
     pub app_name: String,
     /// Whether `ExecutionMode::Live` is permitted (defaults to `false`).
     pub allow_live: bool,
+    /// Whether config-mutating and model-install tools are permitted (defaults to `false`).
+    pub allow_config_write: bool,
 }
 
 impl Default for DevServerConfig {
@@ -99,9 +101,10 @@ impl Default for DevServerConfig {
         Self {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             bootstrap_token: None,
-            publish_discovery: true,
+            publish_discovery: false,
             app_name: "gliderun".to_string(),
             allow_live: false,
+            allow_config_write: false,
         }
     }
 }
@@ -838,10 +841,78 @@ async fn execute_run(
     }
 }
 
-/// Build the `gliderun` [`InProcessProvider`] exposing all 9 control-plane tools.
+fn canonicalize_with_ancestor(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        suffix_parts.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    let mut resolved = std::fs::canonicalize(cur)?;
+    for part in suffix_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+fn resolve_safe_export_path(raw: &std::path::Path) -> Result<std::path::PathBuf, AxpError> {
+    use std::path::Component;
+
+    if raw.as_os_str().is_empty() {
+        return Err(axp_invalid_params("export path cannot be empty"));
+    }
+    for comp in raw.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(axp_invalid_params(
+                "export path must not contain parent directory traversal (`..`)",
+            ));
+        }
+    }
+
+    let sessions_dir = crate::trace::default_sessions_dir();
+    let candidate = if raw.is_relative() {
+        sessions_dir.join(raw)
+    } else {
+        raw.to_path_buf()
+    };
+
+    let resolved = canonicalize_with_ancestor(&candidate)
+        .map_err(|e| axp_invalid_params(format!("invalid export path ancestor: {e}")))?;
+    let canon_sessions = canonicalize_with_ancestor(&sessions_dir)
+        .map_err(|e| axp_exec_err(format!("failed to resolve sessions directory: {e}")))?;
+    let canon_temp = canonicalize_with_ancestor(&std::env::temp_dir())
+        .map_err(|e| axp_exec_err(format!("failed to resolve temp directory: {e}")))?;
+
+    let in_sessions = resolved.starts_with(&canon_sessions) && resolved != canon_sessions;
+    let in_temp = resolved.starts_with(&canon_temp) && resolved != canon_temp;
+    if !in_sessions && !in_temp {
+        return Err(axp_invalid_params(
+            "export path must reside inside the Gliderun sessions directory or system temp directory",
+        ));
+    }
+
+    Ok(resolved)
+}
+
+/// Build the `gliderun` [`InProcessProvider`] exposing all control-plane tools.
 pub fn build_gliderun_provider(
     state: Arc<DevServerState>,
     allow_live: bool,
+) -> Result<InProcessProvider, String> {
+    build_gliderun_provider_with_options(state, allow_live, false)
+}
+
+/// Build the `gliderun` [`InProcessProvider`] with explicit live and config-write permissions.
+pub fn build_gliderun_provider_with_options(
+    state: Arc<DevServerState>,
+    allow_live: bool,
+    allow_config_write: bool,
 ) -> Result<InProcessProvider, String> {
     let doctor_state = Arc::clone(&state);
     let run_state = Arc::clone(&state);
@@ -1212,6 +1283,7 @@ pub fn build_gliderun_provider(
                         active_window_app: parsed.active_window_app.as_deref(),
                         modal_detected: parsed.modal_detected,
                         recent_copy_window: None,
+                        recent_typed_in_shell: None,
                         user_clarifications: &[],
                     };
                     let decision = evaluate_action_with_context(&parsed.action, &ctx);
@@ -1368,6 +1440,11 @@ pub fn build_gliderun_provider(
                 move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                     let state = Arc::clone(&state);
                     Box::pin(async move {
+                        if !allow_config_write {
+                            return Err(axp_exec_err(
+                                "config write operations are disabled on this dev server; start with --allow-config-write",
+                            ));
+                        }
                         let req: SaveProviderRequest = serde_json::from_value(args.clone())
                             .map_err(|e| axp_invalid_params(format!("invalid save args: {e}")))?;
                         let id = config_ops::upsert_provider_config(req)
@@ -1393,6 +1470,11 @@ pub fn build_gliderun_provider(
                 move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                     let state = Arc::clone(&state);
                     Box::pin(async move {
+                        if !allow_config_write {
+                            return Err(axp_exec_err(
+                                "config write operations are disabled on this dev server; start with --allow-config-write",
+                            ));
+                        }
                         #[derive(Deserialize)]
                         struct Args {
                             id: String,
@@ -1425,6 +1507,11 @@ pub fn build_gliderun_provider(
                 move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                     let state = Arc::clone(&state);
                     Box::pin(async move {
+                        if !allow_config_write {
+                            return Err(axp_exec_err(
+                                "config write operations are disabled on this dev server; start with --allow-config-write",
+                            ));
+                        }
                         #[derive(Deserialize)]
                         struct Args {
                             id: String,
@@ -1529,6 +1616,11 @@ pub fn build_gliderun_provider(
                 move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                     let state = Arc::clone(&state);
                     Box::pin(async move {
+                        if !allow_config_write {
+                            return Err(axp_exec_err(
+                                "config write operations are disabled on this dev server; start with --allow-config-write",
+                            ));
+                        }
                         #[derive(Deserialize)]
                         struct Args {
                             id: String,
@@ -1572,6 +1664,11 @@ pub fn build_gliderun_provider(
             }),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
+                    if !allow_config_write {
+                        return Err(axp_exec_err(
+                            "config write operations are disabled on this dev server; start with --allow-config-write",
+                        ));
+                    }
                     #[derive(Deserialize)]
                     struct Args {
                         env_name: String,
@@ -2073,6 +2170,11 @@ pub fn build_gliderun_provider(
             }),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
+                    if !allow_config_write {
+                        return Err(axp_exec_err(
+                            "config write operations are disabled on this dev server; start with --allow-config-write",
+                        ));
+                    }
                     #[derive(Deserialize)]
                     struct Args {
                         kind: String,
@@ -2141,16 +2243,21 @@ pub fn build_gliderun_provider(
                         .filter(|s| !s.is_empty())
                         .unwrap_or("jsonl")
                         .to_ascii_lowercase();
-                    let dest_opt = parsed
+                    let safe_path = parsed
                         .path
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(std::path::Path::new);
+                        .map(|raw| resolve_safe_export_path(std::path::Path::new(raw)))
+                        .transpose()?;
                     let events = state.trace_events_snapshot();
                     let event_count = events.len();
-                    let path = crate::trace::export_session_log_to_file(&events, &fmt, dest_opt)
-                        .map_err(|e| axp_exec_err(e.to_string()))?;
+                    let path = crate::trace::export_session_log_to_file(
+                        &events,
+                        &fmt,
+                        safe_path.as_deref(),
+                    )
+                    .map_err(|e| axp_exec_err(e.to_string()))?;
                     json_out(&json!({
                         "path": path.display().to_string(),
                         "format": fmt,
@@ -2170,8 +2277,12 @@ pub async fn build_dev_app_state(
     config: &DevServerConfig,
 ) -> GlideResult<(AppState, Arc<DevServerState>, String)> {
     let state = Arc::new(DevServerState::new());
-    let provider = build_gliderun_provider(Arc::clone(&state), config.allow_live)
-        .map_err(|e| GlideError::InvalidInput(format!("failed to build AXP provider: {e}")))?;
+    let provider = build_gliderun_provider_with_options(
+        Arc::clone(&state),
+        config.allow_live,
+        config.allow_config_write,
+    )
+    .map_err(|e| GlideError::InvalidInput(format!("failed to build AXP provider: {e}")))?;
 
     let runtime = AxpRuntime::new();
     runtime
@@ -2257,6 +2368,7 @@ pub async fn serve_dev_server(
         "mcp_url": mcp_url,
         "token": token,
         "allow_live": config.allow_live,
+        "allow_config_write": config.allow_config_write,
     });
     println!("{startup_line}");
 
@@ -2809,5 +2921,189 @@ mod tests {
 
         let _ = tx.send(());
         let _ = server_task.await;
+    }
+
+    async fn open_test_session(app_state: &AppState, token: &str) -> (String, String) {
+        let open_req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: "session.open".to_string(),
+            params: json!({}),
+        };
+        // session.open requires bearer header over HTTP or we can spin up ephemeral listener
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let (tx, rx) = oneshot::channel::<()>();
+        let server_state = app_state.clone();
+        let server_task = tokio::spawn(async move {
+            let _ = serve_with_shutdown(listener, server_state, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+        let _ = open_req;
+        let open_val: Value = reqwest::Client::new()
+            .post(format!("http://{addr}"))
+            .bearer_auth(token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session.open",
+                "params": {}
+            }))
+            .send()
+            .await
+            .expect("session.open")
+            .json()
+            .await
+            .expect("json");
+        let _ = tx.send(());
+        let _ = server_task.await;
+        (
+            open_val["result"]["session_id"]
+                .as_str()
+                .expect("session_id")
+                .to_string(),
+            open_val["result"]["cap_token"]
+                .as_str()
+                .expect("cap_token")
+                .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn export_session_log_rejects_parent_dir_traversal_and_outside_paths() {
+        let config = DevServerConfig::default();
+        assert!(!config.publish_discovery);
+        assert!(!config.allow_config_write);
+
+        let (app_state, _state, token) = build_dev_app_state(&config)
+            .await
+            .expect("build_dev_app_state");
+        let (session_id, cap_token) = open_test_session(&app_state, &token).await;
+
+        for bad_path in [
+            "../escape.jsonl",
+            "/tmp/../etc/passwd",
+            "/etc/gliderun-forbidden.jsonl",
+        ] {
+            let resp = dispatch(
+                &app_state,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_string(),
+                    id: Some(json!(10)),
+                    method: "job.start".to_string(),
+                    params: json!({
+                        "session_id": session_id,
+                        "cap_token": cap_token,
+                        "kind": "capability",
+                        "name": "gliderun.export_session_log",
+                        "params": { "format": "jsonl", "path": bad_path },
+                        "wait_ms": 5000
+                    }),
+                },
+            )
+            .await;
+            let val = serde_json::to_value(&resp).expect("serialize");
+            let failed = val.get("error").is_some_and(|e| !e.is_null())
+                || val["result"]["status"]["status"].as_str() == Some("failed");
+            assert!(failed, "expected rejection for {bad_path}, got {val}");
+        }
+
+        let allowed_path = std::env::temp_dir().join(format!(
+            "gliderun-dev-export-ok-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&allowed_path);
+        let ok_resp = dispatch(
+            &app_state,
+            JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(11)),
+                method: "job.start".to_string(),
+                params: json!({
+                    "session_id": session_id,
+                    "cap_token": cap_token,
+                    "kind": "capability",
+                    "name": "gliderun.export_session_log",
+                    "params": { "format": "jsonl", "path": allowed_path.to_string_lossy() },
+                    "wait_ms": 5000
+                }),
+            },
+        )
+        .await;
+        let ok_val = serde_json::to_value(&ok_resp).expect("serialize");
+        assert!(ok_val["error"].is_null(), "unexpected error: {ok_val}");
+        assert_eq!(
+            ok_val["result"]["status"]["status"].as_str(),
+            Some("exited")
+        );
+        let _ = std::fs::remove_file(&allowed_path);
+    }
+
+    #[tokio::test]
+    async fn config_write_tools_denied_when_allow_config_write_is_false() {
+        let config = DevServerConfig::default();
+        assert!(!config.allow_config_write);
+        let (app_state, _state, token) = build_dev_app_state(&config)
+            .await
+            .expect("build_dev_app_state");
+        let (session_id, cap_token) = open_test_session(&app_state, &token).await;
+
+        let calls = [
+            (
+                "gliderun.provider_save",
+                json!({ "id": "x", "api": "openai", "endpoint": "http://127.0.0.1:9999" }),
+            ),
+            ("gliderun.provider_delete", json!({ "id": "x" })),
+            (
+                "gliderun.provider_set_disabled",
+                json!({ "id": "openai", "disabled": true }),
+            ),
+            (
+                "gliderun.voice_provider_save",
+                json!({
+                    "id": "v",
+                    "endpoint": "http://127.0.0.1:9999",
+                    "tts_model": "tts-1",
+                    "stt_model": "whisper-1",
+                    "default_voice": "alloy"
+                }),
+            ),
+            (
+                "gliderun.credential_set",
+                json!({ "env_name": "TEST_KEY", "secret": "val" }),
+            ),
+            ("gliderun.install_models", json!({ "kind": "vad" })),
+        ];
+
+        for (idx, (tool, params)) in calls.into_iter().enumerate() {
+            let resp = dispatch(
+                &app_state,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_string(),
+                    id: Some(json!(100 + idx)),
+                    method: "job.start".to_string(),
+                    params: json!({
+                        "session_id": session_id,
+                        "cap_token": cap_token,
+                        "kind": "capability",
+                        "name": tool,
+                        "params": params,
+                        "wait_ms": 5000
+                    }),
+                },
+            )
+            .await;
+            let val = serde_json::to_value(&resp).expect("serialize");
+            let failed = val.get("error").is_some_and(|e| !e.is_null())
+                || val["result"]["status"]["status"].as_str() == Some("failed");
+            assert!(
+                failed,
+                "expected {tool} to be denied when allow_config_write == false, got {val}"
+            );
+        }
     }
 }

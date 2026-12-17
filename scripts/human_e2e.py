@@ -18,6 +18,20 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+
+def _read_ui_bridge_token() -> str | None:
+    token_path = Path(tempfile.gettempdir()) / "gliderun-ui-bridge.token"
+    try:
+        token = token_path.read_text(encoding="utf-8").strip()
+        return token or None
+    except OSError:
+        return None
 
 
 def push_ui_state(
@@ -30,6 +44,9 @@ def push_ui_state(
     port: int = 47891,
 ) -> None:
     payload: dict[str, object] = {"state": state}
+    token = _read_ui_bridge_token()
+    if token is not None:
+        payload["token"] = token
     if prompt is not None:
         payload["prompt"] = prompt
     if subtitle is not None:
@@ -45,11 +62,6 @@ def push_ui_state(
             sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
     except OSError:
         pass
-import sys
-import tempfile
-import time
-import urllib.request
-from pathlib import Path
 
 INSTRUCTOR_SYSTEM = (
     "You are a STRICT QA human sitting at a 1920x1080 Linux desktop testing a voice desktop agent named Gliderun. "

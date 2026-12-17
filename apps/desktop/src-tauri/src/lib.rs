@@ -694,17 +694,34 @@ async fn execute_live_action(
     action: &Action,
     description: &str,
 ) -> Result<String, String> {
-    if matches!(
+    let injects_input = matches!(
         action,
-        Action::TypeText { .. } | Action::Hotkey { .. } | Action::OpenTarget { .. }
-    ) && let Ok(Some(active)) = gliderun_core::ScreenCapture::active_window(backend).await
+        Action::Click { .. }
+            | Action::Drag { .. }
+            | Action::Scroll { .. }
+            | Action::TypeText { .. }
+            | Action::Hotkey { .. }
+    );
+    if (injects_input || matches!(action, Action::OpenTarget { .. }))
+        && let Ok(Some(active)) = gliderun_core::ScreenCapture::active_window(backend).await
         && is_gliderun_window(&active)
-        && let Some(target) = app
+    {
+        if let Some(target) = app
             .try_state::<LastTargetWindow>()
             .and_then(|s| s.0.lock().ok().and_then(|g| g.clone()))
-    {
-        let _ = WindowManager::focus_window(backend, &target).await;
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        {
+            let _ = WindowManager::focus_window(backend, &target).await;
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        }
+        if injects_input
+            && let Ok(Some(still_active)) = gliderun_core::ScreenCapture::active_window(backend).await
+            && is_gliderun_window(&still_active)
+        {
+            return Err(
+                "refused to send live input to Gliderun's own window — focus a target app first"
+                    .into(),
+            );
+        }
     }
     match action {
         Action::Click {
@@ -966,6 +983,7 @@ async fn start_live_session(
                                     .and_then(|w| w.app_name.as_deref()),
                                 modal_detected: modal_present,
                                 recent_copy_window: recent_copy_window.as_deref(),
+                                recent_typed_in_shell: None,
                             },
                         );
                         if let Action::Hotkey { keys } = &action {
@@ -1045,7 +1063,8 @@ async fn start_live_session(
                             }
                         };
                         if executed {
-                            live_actions_buf.push(desc.clone());
+                            live_actions_buf
+                                .push(gliderun_core::session::describe_action_redacted(&action));
                         }
                         let _ = app.emit(
                             "gliderun://run-event",
@@ -1994,8 +2013,24 @@ async fn run_audio_bytes(
         }
     }
 
-    let tmp_path = std::env::temp_dir().join(format!("gliderun-mic-{}.wav", std::process::id()));
-    std::fs::write(&tmp_path, &bytes).map_err(|err| format!("failed to buffer audio: {err}"))?;
+    let nonce = generate_random_hex_token();
+    let tmp_path =
+        std::env::temp_dir().join(format!("gliderun-mic-{}-{nonce}.wav", std::process::id()));
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|err| format!("failed to buffer audio: {err}"))?;
+        file.write_all(&bytes)
+            .map_err(|err| format!("failed to buffer audio: {err}"))?;
+    }
     let res = run_audio(
         app,
         cancel,
@@ -2324,6 +2359,83 @@ fn enable_linux_media_permissions(app: &tauri::App) {
     }
 }
 
+fn generate_random_hex_token() -> String {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let mut buf = [0u8; 32];
+            if f.read_exact(&mut buf).is_ok() {
+                return buf.iter().map(|b| format!("{b:02x}")).collect();
+            }
+        }
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = String::with_capacity(64);
+    for i in 0..4u64 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(i);
+        h.write_u32(std::process::id());
+        let val = h.finish();
+        out.push_str(&format!("{val:016x}"));
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn write_ui_bridge_token(token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let token_path = std::env::temp_dir().join("gliderun-ui-bridge.token");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&token_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(token.as_bytes())?;
+    Ok(())
+}
+
+fn is_http_prefixed_line(trimmed: &str) -> bool {
+    let prefix: String = trimmed
+        .chars()
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    trimmed.starts_with("GET ")
+        || trimmed.starts_with("POST ")
+        || trimmed.starts_with("HEAD ")
+        || trimmed.starts_with("PUT ")
+        || trimmed.starts_with("OPTIONS ")
+        || trimmed.starts_with("Host:")
+        || trimmed.starts_with("Origin:")
+        || prefix.starts_with("get ")
+        || prefix.starts_with("post ")
+        || prefix.starts_with("head ")
+        || prefix.starts_with("put ")
+        || prefix.starts_with("options ")
+        || prefix.starts_with("host:")
+        || prefix.starts_with("origin:")
+}
+
 /// Loopback-only (`127.0.0.1`) newline-delimited JSON bridge so CLI/external runners
 /// can mirror live `listening` / `running` / `idle` states onto the floating pill.
 fn spawn_loopback_ui_bridge(app: tauri::AppHandle) {
@@ -2332,21 +2444,64 @@ fn spawn_loopback_ui_bridge(app: tauri::AppHandle) {
         .and_then(|v| v.parse().ok())
         .unwrap_or(47891);
     std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader};
+        use std::io::{BufRead, BufReader, Read};
+        const MAX_LINE_BYTES: usize = 16 * 1024;
         let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
             return;
         };
+        let bridge_token = Arc::new(generate_random_hex_token());
+        if write_ui_bridge_token(&bridge_token).is_err() {
+            return;
+        }
         for stream in listener.incoming().flatten() {
-            let reader = BufReader::new(stream);
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+            let app = app.clone();
+            let bridge_token = Arc::clone(&bridge_token);
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut buf = Vec::new();
+                    let mut limited = reader.by_ref().take((MAX_LINE_BYTES + 1) as u64);
+                    match limited.read_until(b'\n', &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if n > MAX_LINE_BYTES && !buf.ends_with(b"\n") {
+                                break;
+                            }
+                            let Ok(line) = std::str::from_utf8(&buf) else {
+                                break;
+                            };
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if is_http_prefixed_line(trimmed) {
+                                break;
+                            }
+                            let Ok(mut payload) =
+                                serde_json::from_str::<serde_json::Value>(trimmed)
+                            else {
+                                break;
+                            };
+                            let valid_token = payload
+                                .get("token")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|tok| {
+                                    constant_time_eq(tok.as_bytes(), bridge_token.as_bytes())
+                                });
+                            if !valid_token {
+                                break;
+                            }
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.remove("token");
+                            }
+                            let _ = app.emit_to("main", "gliderun://ui-state", payload);
+                        }
+                        Err(_) => break,
+                    }
                 }
-                if let Ok(payload) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    let _ = app.emit_to("main", "gliderun://ui-state", payload);
-                }
-            }
+            });
         }
     });
 }
