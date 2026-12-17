@@ -5,6 +5,20 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-17
+
+### Performance & Voice Speed
+- **GPU-accelerated Local Whisper (`wgpu`) + in-memory model caching:** Local Whisper now automatically uses your GPU on Windows (DX12/Vulkan), macOS (Metal), and Linux (Vulkan) with automatic CPU fallback, stays cached in memory across utterances instead of reloading from disk each time, and transcribes 16 kHz audio directly in memory without temp WAV files.
+- **Quantized GGUF Whisper support:** Point Gliderun's Local Whisper model path at any `.gguf` file or folder containing a single `.gguf` model alongside standard SafeTensors models.
+- **Silero VAD pre-stream speech gate:** When a local `silero_vad_16k.safetensors` model is present, non-speech audio and background clicks are filtered out locally before entering Whisper or Realtime Live voice streams.
+- **Smarter voice endpointing & barge-in:** Added adaptive noise-floor VAD with 300 ms pre-roll, pause-aware silence commit, and barge-in utterance coalescing, plus native `semantic_vad` (OpenAI Realtime) and `proactiveAudio` (Gemini Live) so mid-sentence pauses aren't cut off.
+- **Lower idle memory & faster desktop turns:** Settings and Overlay windows are now created lazily on demand and destroyed on close (dropping idle renderers from 3 to 1), Local OCR and the desktop backend are cached across runs, and screenshot capture + accessibility reads run in parallel.
+
+### Cross-Platform Desktop Engine (`axp-cu 0.12.1`)
+- **Focus-free semantic accessibility actions:** Gliderun can now invoke buttons and set field values directly through native accessibility trees across Windows, macOS, and Linux without needing OS keyboard focus.
+- **Event-driven window tracking & faster focus handoff:** Uses native OS window-activation push events (eliminating idle focus polling where supported) and immediate cache invalidation after window focus switches.
+- **Multi-monitor capture & Linux Wayland diagnostics:** Added monitor enumeration/targeting and Wayland XDG Desktop Portal readiness checks in `gliderun doctor`.
+
 ## [0.1.4] - 2026-12-16
 
 ### Added
