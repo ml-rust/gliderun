@@ -152,6 +152,19 @@ pub fn candidate_to_action(candidate: &ActionCandidate) -> Option<Action> {
             y: y.round() as i32,
             clicks: *dy,
         }),
+        CandidateAction::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        } => Some(Action::Drag {
+            from_x: from_x.round() as i32,
+            from_y: from_y.round() as i32,
+            to_x: to_x.round() as i32,
+            to_y: to_y.round() as i32,
+            button: "left".to_string(),
+            duration_ms: 250,
+        }),
         CandidateAction::Semantic { .. } => None,
     }
 }

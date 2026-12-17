@@ -375,9 +375,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu"
-version = "0.12.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d0e33ac7fe4d08b61e0acd750fc22341d9f91d91f2516bade1592fd490b0018"
+checksum = "6e9e8f9b294f1b292422e54ab51f7c9a1cf074b58ab0389c47f4550fa74e82d5"
 dependencies = [
  "axp-cu-core",
  "axp-cu-linux",
@@ -389,9 +389,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-core"
-version = "0.12.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15821970aba130f36d7c7bf14c24cfa6d030eda4a99ed25770c9c9662d73158c"
+checksum = "f7ef8dbe469241a0f9d0f07dbe0f54fc18961fc88ddccc1fbf672a3b0816c4a5"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -404,9 +404,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-linux"
-version = "0.12.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "800404a904633ff1b289967abecb6c4c831dcbe3b1ca40fbdaf609f8c50616bf"
+checksum = "f7451fe620aea808bdf1f174715eb1dc81425a3878cdfe4099ab19b59cce4aba"
 dependencies = [
  "ashpd",
  "axp-cu-core",
@@ -421,9 +421,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-macos"
-version = "0.12.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "770cb060ac7dbaef68bd0dcb10e8e6891ec5b6d7e4d63b3abaf151c99cfed739"
+checksum = "b8958be0b498bc6e549ff05d950d55003d5794a817944e11f2023c97700e59fb"
 dependencies = [
  "accessibility-ng",
  "axp-cu-core",
@@ -441,9 +441,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-plugin-voice"
-version = "0.12.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2d00c24a2b73f03d52a621fb44825bb21a20f15f5af1fd2a0c747d5bd8c03b6"
+checksum = "2cff2902f8acaa2c8f4ac9797d55e302480aad4ce9ac74feb7097a454ba702f8"
 dependencies = [
  "async-trait",
  "axp-cu-core",
@@ -457,9 +457,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-reactive"
-version = "0.12.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d79b935d722cb7fcee7f96ffc10a78902f913034d3035611892e286d0933e680"
+checksum = "471571e646952585d13753d7dccd7173091e16aa6f6a18712eb9de87e161dc1a"
 dependencies = [
  "axp-cu-core",
  "image",
@@ -472,9 +472,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-windows"
-version = "0.12.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62643c581a013d7eeff872255a7d7b93c060e79e82831af036cc21006a5799fb"
+checksum = "7e622beb907ab8fca3bd6c1d2dd68505620137c1105a1a061e86ddd422a92a19"
 dependencies = [
  "axp-cu-core",
  "base64 0.22.1",
