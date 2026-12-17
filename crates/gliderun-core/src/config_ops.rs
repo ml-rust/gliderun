@@ -1,0 +1,480 @@
+//! Shared provider/voice configuration CRUD and model-fetching operations.
+//!
+//! Used by both the Tauri desktop app and the AXP `dev-server` so configuration
+//! management and model discovery share a single implementation.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{
+    CustomProviderEntry, CustomVoiceConfig, ProviderApi, default_config_path,
+    load_providers_config, resolve_secret, save_credential, save_providers_config, secret_present,
+};
+use crate::error::{GlideError, GlideResult};
+use crate::provider::{PlannerRegistry, ProviderSpec, ThinkingLevel, fetch_openai_models};
+
+/// Returns the default environment variable name for a built-in provider ID.
+#[must_use]
+pub fn builtin_default_api_key_env(id: &str) -> Option<&'static str> {
+    match id.to_ascii_lowercase().as_str() {
+        "openai" | "codex" => Some("OPENAI_API_KEY"),
+        "openrouter" => Some("OPENROUTER_API_KEY"),
+        "gemini" => Some("GEMINI_API_KEY"),
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        _ => None,
+    }
+}
+
+/// Parses a provider API identifier string into [`ProviderApi`].
+pub fn parse_provider_api(api: &str) -> GlideResult<ProviderApi> {
+    match api.trim().to_ascii_lowercase().as_str() {
+        "codex" => Ok(ProviderApi::Codex),
+        "openai_compatible" => Ok(ProviderApi::OpenaiCompatible),
+        "gemini" => Ok(ProviderApi::Gemini),
+        "anthropic" => Ok(ProviderApi::Anthropic),
+        _ => Err(GlideError::InvalidInput(format!(
+            "unsupported provider api: {api}"
+        ))),
+    }
+}
+
+/// Parses a thinking level string into [`ThinkingLevel`].
+pub fn parse_thinking_level(level: &str) -> GlideResult<ThinkingLevel> {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(ThinkingLevel::Off),
+        "minimal" => Ok(ThinkingLevel::Minimal),
+        "low" => Ok(ThinkingLevel::Low),
+        "medium" => Ok(ThinkingLevel::Medium),
+        "high" => Ok(ThinkingLevel::High),
+        "default" => Ok(ThinkingLevel::Default),
+        _ => Err(GlideError::InvalidInput(format!(
+            "invalid thinking level: {level}"
+        ))),
+    }
+}
+
+fn parse_optional_thinking_level(
+    raw: Option<String>,
+    existing: Option<ThinkingLevel>,
+) -> GlideResult<Option<ThinkingLevel>> {
+    match raw {
+        None => Ok(existing),
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                parse_thinking_level(trimmed).map(Some)
+            }
+        }
+    }
+}
+
+/// Detailed view of a configured or built-in provider.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderConfigDetail {
+    pub entry: Option<CustomProviderEntry>,
+    pub disabled: bool,
+    pub has_saved_key: bool,
+}
+
+/// Loads the configuration detail for a provider ID.
+pub fn get_provider_config_detail(id: &str) -> GlideResult<ProviderConfigDetail> {
+    let trimmed_id = id.trim();
+    if trimmed_id.is_empty() {
+        return Err(GlideError::InvalidInput(
+            "provider id must not be empty".into(),
+        ));
+    }
+    let cfg = load_providers_config(None)?.unwrap_or_default();
+    let entry = cfg.providers.get(trimmed_id).cloned();
+    let disabled = cfg
+        .disabled_providers
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(trimmed_id));
+    let key_env = entry
+        .as_ref()
+        .and_then(|e| e.api_key_env.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| builtin_default_api_key_env(trimmed_id));
+    let has_saved_key = key_env.is_some_and(secret_present)
+        || (entry.is_none()
+            && trimmed_id.eq_ignore_ascii_case("gemini")
+            && secret_present("GOOGLE_API_KEY"));
+
+    Ok(ProviderConfigDetail {
+        entry,
+        disabled,
+        has_saved_key,
+    })
+}
+
+/// Request payload for creating or updating a provider configuration.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveProviderRequest {
+    pub id: String,
+    pub api: String,
+    pub endpoint_url: Option<String>,
+    pub default_model: Option<String>,
+    pub api_key_env: Option<String>,
+    pub api_key: Option<String>,
+    pub clear_key: Option<bool>,
+    pub binary_path: Option<String>,
+    pub codex_home: Option<String>,
+    pub thinking: Option<String>,
+}
+
+/// Inserts or updates a provider configuration and optionally updates its credential.
+pub fn upsert_provider_config(req: SaveProviderRequest) -> GlideResult<String> {
+    let trimmed_id = req.id.trim().to_string();
+    if trimmed_id.is_empty() {
+        return Err(GlideError::InvalidInput(
+            "provider id must not be empty".into(),
+        ));
+    }
+    let parsed_api = parse_provider_api(&req.api)?;
+    let mut cfg = load_providers_config(None)?.unwrap_or_default();
+    let existing = cfg.providers.get(&trimmed_id).cloned();
+
+    let clean_opt = |opt: Option<String>| {
+        opt.and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        })
+    };
+
+    let api_key_env = clean_opt(req.api_key_env);
+    let binary_path = clean_opt(req.binary_path);
+    let codex_home = clean_opt(req.codex_home);
+    let parsed_thinking =
+        parse_optional_thinking_level(req.thinking, existing.as_ref().and_then(|e| e.thinking))?;
+
+    let resolved_endpoint = req.endpoint_url.unwrap_or_default().trim().to_string();
+    let mut resolved_model = req.default_model.unwrap_or_default().trim().to_string();
+    if resolved_model.is_empty() && parsed_api == ProviderApi::Codex {
+        resolved_model = existing
+            .as_ref()
+            .map(|e| e.default_model.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_string());
+    }
+
+    let entry = CustomProviderEntry {
+        api: parsed_api,
+        endpoint_url: resolved_endpoint,
+        default_model: resolved_model,
+        api_key_env: api_key_env.clone(),
+        thinking: parsed_thinking,
+        binary_path,
+        codex_home,
+    };
+
+    cfg.disabled_providers
+        .retain(|d| !d.eq_ignore_ascii_case(&trimmed_id));
+    cfg.providers.insert(trimmed_id.clone(), entry);
+    cfg.validate()?;
+
+    if req.clear_key == Some(true) {
+        if let Some(env_name) = api_key_env.as_deref() {
+            save_credential(env_name, "", None)?;
+        }
+    } else if let Some(secret) = req
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let env_name = api_key_env.as_deref().ok_or_else(|| {
+            GlideError::InvalidInput("API Key Env Var is required to store a secret.".into())
+        })?;
+        save_credential(env_name, secret, None)?;
+    }
+
+    save_providers_config(&cfg, None)?;
+    Ok(trimmed_id)
+}
+
+/// Deletes a custom provider configuration by ID.
+pub fn delete_provider_config(id: &str) -> GlideResult<String> {
+    let trimmed_id = id.trim().to_string();
+    if trimmed_id.is_empty() {
+        return Err(GlideError::InvalidInput(
+            "provider id must not be empty".into(),
+        ));
+    }
+    let mut cfg = load_providers_config(None)?.unwrap_or_default();
+    cfg.providers.remove(&trimmed_id);
+    cfg.disabled_providers
+        .retain(|d| !d.eq_ignore_ascii_case(&trimmed_id));
+    save_providers_config(&cfg, None)?;
+    Ok(trimmed_id)
+}
+
+/// Enables or disables a provider by ID.
+pub fn set_provider_disabled(id: &str, disabled: bool) -> GlideResult<()> {
+    let trimmed_id = id.trim().to_string();
+    if trimmed_id.is_empty() {
+        return Err(GlideError::InvalidInput(
+            "provider id must not be empty".into(),
+        ));
+    }
+    let mut cfg = load_providers_config(None)?.unwrap_or_default();
+    cfg.disabled_providers
+        .retain(|d| !d.eq_ignore_ascii_case(&trimmed_id));
+    if disabled {
+        cfg.disabled_providers.push(trimmed_id);
+    }
+    save_providers_config(&cfg, None)?;
+    Ok(())
+}
+
+/// Inserts or updates a voice provider configuration and optionally stores its credential.
+pub fn upsert_voice_provider(
+    id: String,
+    endpoint: String,
+    tts_model: String,
+    stt_model: String,
+    default_voice: String,
+    api_key_env: Option<String>,
+    api_key: Option<String>,
+) -> GlideResult<String> {
+    let trimmed_id = id.trim().to_string();
+    if trimmed_id.is_empty() {
+        return Err(GlideError::InvalidInput(
+            "provider id must not be empty".into(),
+        ));
+    }
+    let trimmed_endpoint = endpoint.trim().to_string();
+    if trimmed_endpoint.is_empty() {
+        return Err(GlideError::InvalidInput(
+            "endpoint must not be empty".into(),
+        ));
+    }
+    let api_key_env = api_key_env.and_then(|s| {
+        let t = s.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    });
+    if api_key.as_deref().is_some_and(|s| !s.trim().is_empty()) && api_key_env.is_none() {
+        return Err(GlideError::InvalidInput(
+            "API Key Env Var is required to store a secret.".into(),
+        ));
+    }
+
+    let cfg_path = default_config_path();
+    let mut cfg = load_providers_config(cfg_path.as_deref())?.unwrap_or_default();
+    let entry = CustomVoiceConfig {
+        id: trimmed_id.clone(),
+        endpoint: trimmed_endpoint,
+        tts_model: tts_model.trim().to_string(),
+        stt_model: stt_model.trim().to_string(),
+        default_voice: default_voice.trim().to_string(),
+        api_key_env: api_key_env.clone(),
+        enabled: true,
+    };
+    if let Some(existing) = cfg.voice_providers.iter_mut().find(|v| v.id == trimmed_id) {
+        *existing = entry;
+    } else {
+        cfg.voice_providers.push(entry);
+    }
+    save_providers_config(&cfg, cfg_path.as_deref())?;
+    if let (Some(env_name), Some(secret)) = (api_key_env, api_key)
+        && !secret.trim().is_empty()
+    {
+        save_credential(&env_name, secret.trim(), None)?;
+    }
+    Ok(trimmed_id)
+}
+
+/// Stores or clears a credential in the local credentials store.
+pub fn set_or_clear_credential(env_name: &str, secret: &str) -> GlideResult<()> {
+    save_credential(env_name.trim(), secret, None).map(|_| ())
+}
+
+fn codex_models_from_cache() -> Option<Vec<String>> {
+    let home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(std::path::PathBuf::from)
+                .map(|h| h.join(".codex"))
+        })?;
+    let cache_path = home.join("models_cache.json");
+    let raw = std::fs::read_to_string(cache_path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let models = json.get("models")?.as_array()?;
+    let mut out = Vec::new();
+    for item in models {
+        if let Some(slug) = item
+            .get("slug")
+            .or_else(|| item.get("id"))
+            .and_then(|v| v.as_str())
+        {
+            let trimmed = slug.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        } else if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Fetches available model IDs for a provider, handling both HTTP endpoints and CLI providers.
+pub async fn fetch_provider_models(
+    provider_id: &str,
+    endpoint: Option<&str>,
+    api_key_env: Option<&str>,
+) -> GlideResult<Vec<String>> {
+    let trimmed_id = provider_id.trim();
+    if trimmed_id.is_empty() {
+        return Err(GlideError::InvalidInput(
+            "provider id must not be empty".into(),
+        ));
+    }
+
+    let cfg = load_providers_config(None)?.unwrap_or_default();
+    let entry = cfg.providers.get(trimmed_id);
+
+    let is_codex = trimmed_id.eq_ignore_ascii_case("codex")
+        || entry.is_some_and(|e| e.api == ProviderApi::Codex);
+    if is_codex && endpoint.is_none_or(|s| s.trim().is_empty()) {
+        return Ok(codex_models_from_cache().unwrap_or_else(|| {
+            vec![
+                "gpt-5.4".to_string(),
+                "gpt-5.3-codex".to_string(),
+                "o4-mini".to_string(),
+            ]
+        }));
+    }
+
+    let planner_models = PlannerRegistry::load_default().ok().and_then(|reg| {
+        ProviderSpec::parse(trimmed_id)
+            .ok()
+            .and_then(|spec| reg.resolve(&spec).ok())
+            .and_then(|(planner, _)| planner.models_endpoint())
+    });
+
+    let resolved_endpoint = endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            entry
+                .map(|e| e.endpoint_url.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            planner_models
+                .as_ref()
+                .map(|(ep, _)| ep.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| match trimmed_id {
+            "openai" => Some("https://api.openai.com/v1".to_string()),
+            "openrouter" => Some("https://openrouter.ai/api/v1".to_string()),
+            "ollama" => Some("http://127.0.0.1:11434/v1".to_string()),
+            "blazr" => Some("http://127.0.0.1:8080/v1".to_string()),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            GlideError::Provider(format!(
+                "no models endpoint known for provider '{trimmed_id}'"
+            ))
+        })?;
+
+    let resolved_env = api_key_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            entry
+                .and_then(|e| e.api_key_env.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            planner_models
+                .and_then(|(_, env)| env)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| match trimmed_id {
+            "openai" => Some("OPENAI_API_KEY".to_string()),
+            "openrouter" => Some("OPENROUTER_API_KEY".to_string()),
+            _ => None,
+        });
+
+    let api_key = resolved_env.as_deref().and_then(resolve_secret);
+
+    fetch_openai_models(&resolved_endpoint, api_key.as_deref()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_default_api_key_env_maps_known_providers() {
+        assert_eq!(
+            builtin_default_api_key_env("openai"),
+            Some("OPENAI_API_KEY")
+        );
+        assert_eq!(builtin_default_api_key_env("Codex"), Some("OPENAI_API_KEY"));
+        assert_eq!(
+            builtin_default_api_key_env("openrouter"),
+            Some("OPENROUTER_API_KEY")
+        );
+        assert_eq!(
+            builtin_default_api_key_env("gemini"),
+            Some("GEMINI_API_KEY")
+        );
+        assert_eq!(
+            builtin_default_api_key_env("anthropic"),
+            Some("ANTHROPIC_API_KEY")
+        );
+        assert_eq!(builtin_default_api_key_env("ollama"), None);
+    }
+
+    #[test]
+    fn parse_provider_api_accepts_known_and_rejects_unknown() {
+        assert_eq!(parse_provider_api("codex").ok(), Some(ProviderApi::Codex));
+        assert_eq!(
+            parse_provider_api(" OpenAI_Compatible ").ok(),
+            Some(ProviderApi::OpenaiCompatible)
+        );
+        assert_eq!(parse_provider_api("gemini").ok(), Some(ProviderApi::Gemini));
+        assert_eq!(
+            parse_provider_api("anthropic").ok(),
+            Some(ProviderApi::Anthropic)
+        );
+        assert!(parse_provider_api("unknown").is_err());
+    }
+
+    #[test]
+    fn parse_thinking_level_accepts_known_and_rejects_unknown() {
+        assert_eq!(parse_thinking_level("off").ok(), Some(ThinkingLevel::Off));
+        assert_eq!(
+            parse_thinking_level("MINIMAL").ok(),
+            Some(ThinkingLevel::Minimal)
+        );
+        assert_eq!(parse_thinking_level("low").ok(), Some(ThinkingLevel::Low));
+        assert_eq!(
+            parse_thinking_level("medium").ok(),
+            Some(ThinkingLevel::Medium)
+        );
+        assert_eq!(parse_thinking_level("high").ok(), Some(ThinkingLevel::High));
+        assert_eq!(
+            parse_thinking_level("default").ok(),
+            Some(ThinkingLevel::Default)
+        );
+        assert!(parse_thinking_level("extreme").is_err());
+    }
+}

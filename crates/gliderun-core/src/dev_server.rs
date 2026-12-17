@@ -9,8 +9,11 @@ use axp_core::{
     AxpRuntime, CapToken, CapabilitySet, Error as AxpError, InProcessFuture, InProcessOutput,
     InProcessProvider, InvocationContext, RuntimeCapability, StateProvider,
 };
+use axp_cu::ScreenCapture;
 use axp_proto::{EnforcementTier, StateEntry, StateSummary};
 use axp_transport::{AppState, BasePath, LocalEndpointGuard, ServerPolicy, serve_with_shutdown};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -19,20 +22,27 @@ use crate::ExecutionMode;
 use crate::action::Action;
 use crate::backend::{BackendKind, DesktopBackend};
 use crate::config::{ProvidersConfig, default_config_path, load_providers_config};
+use crate::config_ops::{self, SaveProviderRequest};
 use crate::doctor::{run_doctor, run_doctor_async_with_registry};
 use crate::error::{GlideError, GlideResult};
+use crate::live::{LiveRegistry, LiveSession, LiveSessionConfig};
+use crate::ocr_install::install_tiny_ocr_models;
 use crate::provider::{PlannerRegistry, ProviderSpec};
 use crate::runner::{
     AskUserHandler, AskUserReply, AskUserRequest, ConfirmDecision, ConfirmHandler, ConfirmRequest,
     GlideRunner, RunConfig, RunOutcome,
 };
 use crate::safety::{SafetyContext, TargetInfo, evaluate_action_with_context};
+use crate::session::{ConversationSession, SharedSession};
+use crate::state::{DeadEnd, RunState};
 use crate::trace::{TraceBus, TraceEvent};
-use crate::voice::VoiceRegistry;
+use crate::vad_gate::install_vad_model;
+use crate::voice::{SpeakOptions, TranscribeRequest, VoiceRegistry};
+use crate::whisper_install::{WhisperModelKind, install_whisper_model};
 
 const MAX_TRACE_EVENTS: usize = 512;
 
-const TOOL_NAMES: [&str; 9] = [
+const TOOL_NAMES: [&str; 32] = [
     "gliderun.doctor",
     "gliderun.run",
     "gliderun.stop",
@@ -42,6 +52,29 @@ const TOOL_NAMES: [&str; 9] = [
     "gliderun.trace",
     "gliderun.safety_eval",
     "gliderun.config",
+    "gliderun.providers",
+    "gliderun.voice_engines",
+    "gliderun.live_providers",
+    "gliderun.monitors",
+    "gliderun.version",
+    "gliderun.provider_get",
+    "gliderun.provider_save",
+    "gliderun.provider_delete",
+    "gliderun.provider_set_disabled",
+    "gliderun.provider_test",
+    "gliderun.provider_models",
+    "gliderun.voice_provider_save",
+    "gliderun.credential_set",
+    "gliderun.run_audio",
+    "gliderun.speak",
+    "gliderun.live_start",
+    "gliderun.live_audio",
+    "gliderun.live_stop",
+    "gliderun.session_info",
+    "gliderun.session_reset",
+    "gliderun.session_seed",
+    "gliderun.run_state_seed",
+    "gliderun.install_models",
 ];
 
 /// Configuration for the headless AXP / MCP dev server.
@@ -80,10 +113,31 @@ pub struct RunningDevServer {
     pub state: Arc<DevServerState>,
 }
 
+type SharedLiveSession = Arc<tokio::sync::Mutex<Box<dyn LiveSession>>>;
+
 /// Thread-safe shared state for the Gliderun dev server.
-#[derive(Debug, Default)]
 pub struct DevServerState {
     inner: Mutex<DevServerStateInner>,
+    session: SharedSession,
+    live_session: tokio::sync::Mutex<Option<SharedLiveSession>>,
+}
+
+impl std::fmt::Debug for DevServerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevServerState")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for DevServerState {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(DevServerStateInner::default()),
+            session: Arc::new(Mutex::new(ConversationSession::new_in_memory())),
+            live_session: tokio::sync::Mutex::new(None),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -97,6 +151,11 @@ struct DevServerStateInner {
     trace_events: VecDeque<TraceEvent>,
     trace_offset: usize,
     trace_rev: u64,
+    session_rev: u64,
+    run_state_rev: u64,
+    config_rev: u64,
+    seeded_run_state: Option<RunState>,
+    live_active: bool,
     last_outcome: Option<RunOutcome>,
     last_error: Option<String>,
 }
@@ -113,6 +172,11 @@ impl Default for DevServerStateInner {
             trace_events: VecDeque::with_capacity(MAX_TRACE_EVENTS),
             trace_offset: 0,
             trace_rev: 1,
+            session_rev: 1,
+            run_state_rev: 1,
+            config_rev: 1,
+            seeded_run_state: None,
+            live_active: false,
             last_outcome: None,
             last_error: None,
         }
@@ -123,6 +187,23 @@ impl DevServerState {
     /// Create a new idle [`DevServerState`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Return a handle to the shared conversation session.
+    pub fn session(&self) -> SharedSession {
+        Arc::clone(&self.session)
+    }
+
+    fn session_snapshot(&self) -> Value {
+        match self.session.lock() {
+            Ok(guard) => guard.snapshot(),
+            Err(poisoned) => poisoned.into_inner().snapshot(),
+        }
+    }
+
+    fn bump_config_rev(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.config_rev += 1;
     }
 
     fn push_trace(&self, event: TraceEvent) {
@@ -154,6 +235,8 @@ impl DevServerState {
         });
         json!({
             "state": inner.status,
+            "version": env!("CARGO_PKG_VERSION"),
+            "live_active": inner.live_active,
             "run_id": inner.run_id,
             "pending_confirm": pending_confirm,
             "pending_ask_user": pending_ask_user,
@@ -289,6 +372,9 @@ fn json_out<T: Serialize>(value: &T) -> axp_core::Result<InProcessOutput> {
 
 const STATE_URI_STATUS: &str = "gliderun://status";
 const STATE_URI_TRACE: &str = "gliderun://trace";
+const STATE_URI_SESSION: &str = "gliderun://session";
+const STATE_URI_RUN_STATE: &str = "gliderun://run_state";
+const STATE_URI_CONFIG: &str = "gliderun://config";
 
 struct DevServerStateProvider(Weak<DevServerState>);
 
@@ -297,11 +383,23 @@ impl StateProvider for DevServerStateProvider {
         let Some(state) = self.0.upgrade() else {
             return Vec::new();
         };
-        let (status_rev, trace_rev) = {
+        let (status_rev, trace_rev, session_rev, run_state_rev, config_rev) = {
             let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (inner.status_rev, inner.trace_rev)
+            (
+                inner.status_rev,
+                inner.trace_rev,
+                inner.session_rev,
+                inner.run_state_rev,
+                inner.config_rev,
+            )
         };
-        let uris = [(STATE_URI_STATUS, status_rev), (STATE_URI_TRACE, trace_rev)];
+        let uris = [
+            (STATE_URI_STATUS, status_rev),
+            (STATE_URI_TRACE, trace_rev),
+            (STATE_URI_SESSION, session_rev),
+            (STATE_URI_RUN_STATE, run_state_rev),
+            (STATE_URI_CONFIG, config_rev),
+        ];
         uris.into_iter()
             .filter(|(uri, _)| prefix.is_none_or(|p| uri.starts_with(p)))
             .map(|(uri, revision)| StateSummary {
@@ -338,6 +436,34 @@ impl StateProvider for DevServerStateProvider {
                     rev,
                 )
             }
+            STATE_URI_SESSION => {
+                let rev = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .session_rev;
+                (state.session_snapshot(), rev)
+            }
+            STATE_URI_RUN_STATE => {
+                let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let val = serde_json::to_value(&inner.seeded_run_state).unwrap_or(Value::Null);
+                (val, inner.run_state_rev)
+            }
+            STATE_URI_CONFIG => {
+                let rev = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .config_rev;
+                let cfg = load_providers_config(None).ok().flatten();
+                (
+                    json!({
+                        "config_path": default_config_path(),
+                        "config": cfg,
+                    }),
+                    rev,
+                )
+            }
             _ => return None,
         };
         Some(StateEntry {
@@ -361,11 +487,14 @@ struct RunArgs {
     mode: Option<String>,
     provider: Option<String>,
     backend: Option<String>,
+    monitor_id: Option<String>,
     max_turns: Option<usize>,
     #[serde(default)]
     yes: bool,
     #[serde(default = "default_true")]
     wait: bool,
+    #[serde(default = "default_true")]
+    use_session: bool,
 }
 
 fn default_true() -> bool {
@@ -436,8 +565,10 @@ struct RunExecParams {
     mode: ExecutionMode,
     provider: Option<String>,
     backend_kind: BackendKind,
+    monitor_id: Option<String>,
     max_turns: Option<usize>,
     auto_yes: bool,
+    use_session: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -495,11 +626,26 @@ async fn execute_run(
     let mut runner = GlideRunner::new(backend, provider_spec, params.mode)
         .with_trace_bus(trace_bus)
         .with_cancel_flag(params.cancel);
-    if let Some(turns) = params.max_turns {
+    if params.max_turns.is_some() || params.monitor_id.is_some() {
         runner = runner.with_config(RunConfig {
-            max_turns: turns,
+            max_turns: params.max_turns.unwrap_or(RunConfig::default().max_turns),
+            monitor_id: params.monitor_id,
             ..Default::default()
         });
+    }
+    if params.use_session {
+        runner = runner.with_session(state.session());
+    }
+    let seeded_state = {
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = inner.seeded_run_state.take();
+        if taken.is_some() {
+            inner.run_state_rev += 1;
+        }
+        taken
+    };
+    if let Some(seeded) = seeded_state {
+        runner = runner.with_initial_run_state(seeded);
     }
     if !params.auto_yes {
         let bridge = Arc::new(DevServerBridge {
@@ -585,7 +731,7 @@ pub fn build_gliderun_provider(
         .capability(
             "gliderun.run",
             "Execute a desktop automation prompt with optional mode and backend",
-            "run(prompt: string, mode?: string, provider?: string, backend?: string, max_turns?: integer, yes?: bool, wait?: bool)",
+            "run(prompt: string, mode?: string, provider?: string, backend?: string, monitor_id?: string, max_turns?: integer, yes?: bool, wait?: bool, use_session?: bool)",
             json!({
                 "type": "object",
                 "properties": {
@@ -593,9 +739,11 @@ pub fn build_gliderun_provider(
                     "mode": { "type": "string", "enum": ["dry_run", "confirm", "live"] },
                     "provider": { "type": "string" },
                     "backend": { "type": "string", "enum": ["demo", "auto", "linux", "macos", "windows"] },
+                    "monitor_id": { "type": "string" },
                     "max_turns": { "type": "integer", "minimum": 1 },
                     "yes": { "type": "boolean" },
-                    "wait": { "type": "boolean" }
+                    "wait": { "type": "boolean" },
+                    "use_session": { "type": "boolean" }
                 },
                 "required": ["prompt"],
                 "additionalProperties": false
@@ -644,8 +792,10 @@ pub fn build_gliderun_provider(
                                 mode,
                                 provider: parsed.provider,
                                 backend_kind,
+                                monitor_id: parsed.monitor_id,
                                 max_turns: parsed.max_turns,
                                 auto_yes: parsed.yes,
+                                use_session: parsed.use_session,
                                 cancel,
                             },
                         )
@@ -664,8 +814,10 @@ pub fn build_gliderun_provider(
                                     mode,
                                     provider: parsed.provider,
                                     backend_kind,
+                                    monitor_id: parsed.monitor_id,
                                     max_turns: parsed.max_turns,
                                     auto_yes: parsed.yes,
+                                    use_session: parsed.use_session,
                                     cancel,
                                 },
                             )
@@ -691,24 +843,39 @@ pub fn build_gliderun_provider(
             move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&stop_state);
                 Box::pin(async move {
-                    let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let run_id = inner.run_id.clone();
-                    let stopped = if let Some(flag) = inner.cancel.as_ref() {
-                        flag.store(true, Ordering::SeqCst);
-                        true
-                    } else {
-                        false
+                    let (stopped, run_id) = {
+                        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let run_id = inner.run_id.clone();
+                        let stopped = if let Some(flag) = inner.cancel.as_ref() {
+                            flag.store(true, Ordering::SeqCst);
+                            true
+                        } else {
+                            false
+                        };
+                        if let Some((_, _, tx)) = inner.pending_confirm.take() {
+                            let _ = tx.send(ConfirmDecision::Deny);
+                        }
+                        if let Some((_, _, tx)) = inner.pending_ask_user.take() {
+                            let _ = tx.send(AskUserReply::Cancel);
+                        }
+                        inner.live_active = false;
+                        inner.status_rev += 1;
+                        (stopped, run_id)
                     };
-                    if let Some((_, _, tx)) = inner.pending_confirm.take() {
-                        let _ = tx.send(ConfirmDecision::Deny);
+                    let live_handle = {
+                        let mut guard = state.live_session.lock().await;
+                        guard.take()
+                    };
+                    let mut live_closed = false;
+                    if let Some(handle) = live_handle {
+                        let sess = handle.lock().await;
+                        let _ = sess.close().await;
+                        live_closed = true;
                     }
-                    if let Some((_, _, tx)) = inner.pending_ask_user.take() {
-                        let _ = tx.send(AskUserReply::Cancel);
-                    }
-                    inner.status_rev += 1;
                     json_out(&json!({
-                        "stopped": stopped,
+                        "stopped": stopped || live_closed,
                         "run_id": run_id,
+                        "live_closed": live_closed,
                     }))
                 })
             },
@@ -913,6 +1080,863 @@ pub fn build_gliderun_provider(
                         "providers": providers,
                         "voice_engines": voice_engines,
                     }))
+                })
+            },
+        )
+        .capability(
+            "gliderun.providers",
+            "List all configured and builtin planner backends with availability",
+            "providers() -> [ProviderStatus]",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                Box::pin(async move {
+                    let reg = PlannerRegistry::load_default()
+                        .unwrap_or_else(|_| PlannerRegistry::with_defaults());
+                    let statuses = reg.probe_statuses().await;
+                    json_out(&statuses)
+                })
+            },
+        )
+        .capability(
+            "gliderun.voice_engines",
+            "List all speech-to-text and text-to-speech engines",
+            "voice_engines() -> [VoiceStatus]",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                Box::pin(async move {
+                    let cfg = load_providers_config(None).ok().flatten();
+                    let reg = VoiceRegistry::with_defaults_and_config(cfg.as_ref());
+                    json_out(&reg.statuses())
+                })
+            },
+        )
+        .capability(
+            "gliderun.live_providers",
+            "List all realtime audio and vision backends",
+            "live_providers() -> [ProviderStatus]",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                Box::pin(async move {
+                    let reg = LiveRegistry::with_defaults();
+                    json_out(&reg.statuses())
+                })
+            },
+        )
+        .capability(
+            "gliderun.monitors",
+            "Enumerate available display monitors for the selected backend",
+            "monitors(backend?: string) -> [MonitorInfo]",
+            json!({
+                "type": "object",
+                "properties": {
+                    "backend": { "type": "string", "enum": ["demo", "auto", "linux", "macos", "windows"] }
+                },
+                "additionalProperties": false
+            }),
+            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                Box::pin(async move {
+                    #[derive(Deserialize)]
+                    struct Args {
+                        backend: Option<String>,
+                    }
+                    let parsed: Args = serde_json::from_value(args.clone())
+                        .map_err(|e| axp_invalid_params(format!("invalid monitors args: {e}")))?;
+                    let kind = parse_backend(parsed.backend.as_deref())?;
+                    let backend =
+                        DesktopBackend::resolve(kind).map_err(|e| axp_exec_err(e.to_string()))?;
+                    let list = ScreenCapture::list_monitors(&backend)
+                        .await
+                        .map_err(|e| axp_exec_err(e.to_string()))?;
+                    json_out(&list)
+                })
+            },
+        )
+        .capability(
+            "gliderun.version",
+            "Return the current crate package version string",
+            "version() -> { version: string }",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                Box::pin(async move {
+                    json_out(&json!({ "version": env!("CARGO_PKG_VERSION") }))
+                })
+            },
+        )
+        .capability(
+            "gliderun.provider_get",
+            "Fetch detailed configuration for a single planner backend",
+            "provider_get(id: string) -> ProviderConfigDetail",
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                Box::pin(async move {
+                    #[derive(Deserialize)]
+                    struct Args {
+                        id: String,
+                    }
+                    let parsed: Args = serde_json::from_value(args.clone())
+                        .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                    let detail = config_ops::get_provider_config_detail(&parsed.id)
+                        .map_err(|e| axp_exec_err(e.to_string()))?;
+                    json_out(&detail)
+                })
+            },
+        )
+        .capability(
+            "gliderun.provider_save",
+            "Create or update a planner backend configuration entry",
+            "provider_save(req: SaveProviderRequest) -> { id: string }",
+            json!({ "type": "object", "additionalProperties": true }),
+            {
+                let state = Arc::clone(&state);
+                move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                    let state = Arc::clone(&state);
+                    Box::pin(async move {
+                        let req: SaveProviderRequest = serde_json::from_value(args.clone())
+                            .map_err(|e| axp_invalid_params(format!("invalid save args: {e}")))?;
+                        let id = config_ops::upsert_provider_config(req)
+                            .map_err(|e| axp_exec_err(e.to_string()))?;
+                        state.bump_config_rev();
+                        json_out(&json!({ "id": id }))
+                    })
+                }
+            },
+        )
+        .capability(
+            "gliderun.provider_delete",
+            "Remove a custom planner backend from configuration",
+            "provider_delete(id: string) -> { deleted: string }",
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+            {
+                let state = Arc::clone(&state);
+                move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                    let state = Arc::clone(&state);
+                    Box::pin(async move {
+                        #[derive(Deserialize)]
+                        struct Args {
+                            id: String,
+                        }
+                        let parsed: Args = serde_json::from_value(args.clone())
+                            .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                        let deleted = config_ops::delete_provider_config(&parsed.id)
+                            .map_err(|e| axp_exec_err(e.to_string()))?;
+                        state.bump_config_rev();
+                        json_out(&json!({ "deleted": deleted }))
+                    })
+                }
+            },
+        )
+        .capability(
+            "gliderun.provider_set_disabled",
+            "Enable or disable a configured planner backend",
+            "provider_set_disabled(id: string, disabled: bool) -> { ok: bool }",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "disabled": { "type": "boolean" }
+                },
+                "required": ["id", "disabled"],
+                "additionalProperties": false
+            }),
+            {
+                let state = Arc::clone(&state);
+                move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                    let state = Arc::clone(&state);
+                    Box::pin(async move {
+                        #[derive(Deserialize)]
+                        struct Args {
+                            id: String,
+                            disabled: bool,
+                        }
+                        let parsed: Args = serde_json::from_value(args.clone())
+                            .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                        config_ops::set_provider_disabled(&parsed.id, parsed.disabled)
+                            .map_err(|e| axp_exec_err(e.to_string()))?;
+                        state.bump_config_rev();
+                        json_out(&json!({ "ok": true }))
+                    })
+                }
+            },
+        )
+        .capability(
+            "gliderun.provider_test",
+            "Run a quick readiness and latency probe against a planner",
+            "provider_test(provider: string) -> { ok: bool, latency_ms: u64 }",
+            json!({
+                "type": "object",
+                "properties": { "provider": { "type": "string" } },
+                "required": ["provider"],
+                "additionalProperties": false
+            }),
+            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                Box::pin(async move {
+                    #[derive(Deserialize)]
+                    struct Args {
+                        provider: String,
+                    }
+                    let parsed: Args = serde_json::from_value(args.clone())
+                        .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                    let spec = ProviderSpec::parse(&parsed.provider)
+                        .map_err(|e| axp_invalid_params(e.to_string()))?;
+                    let reg = PlannerRegistry::load_default()
+                        .unwrap_or_else(|_| PlannerRegistry::with_defaults());
+                    let ms = reg
+                        .test_provider(&spec)
+                        .await
+                        .map_err(|e| axp_exec_err(e.to_string()))?;
+                    let latency_ms = u64::try_from(ms).unwrap_or(u64::MAX);
+                    json_out(&json!({ "ok": true, "latency_ms": latency_ms }))
+                })
+            },
+        )
+        .capability(
+            "gliderun.provider_models",
+            "Query available model identifiers from a planner endpoint",
+            "provider_models(provider_id: string, endpoint?: string, api_key_env?: string) -> [string]",
+            json!({
+                "type": "object",
+                "properties": {
+                    "provider_id": { "type": "string" },
+                    "endpoint": { "type": "string" },
+                    "api_key_env": { "type": "string" }
+                },
+                "required": ["provider_id"],
+                "additionalProperties": false
+            }),
+            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                Box::pin(async move {
+                    #[derive(Deserialize)]
+                    struct Args {
+                        provider_id: String,
+                        endpoint: Option<String>,
+                        api_key_env: Option<String>,
+                    }
+                    let parsed: Args = serde_json::from_value(args.clone())
+                        .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                    let models = config_ops::fetch_provider_models(
+                        &parsed.provider_id,
+                        parsed.endpoint.as_deref(),
+                        parsed.api_key_env.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| axp_exec_err(e.to_string()))?;
+                    json_out(&models)
+                })
+            },
+        )
+        .capability(
+            "gliderun.voice_provider_save",
+            "Create or update a speech backend configuration entry",
+            "voice_provider_save(id, endpoint, tts_model, stt_model, default_voice, api_key_env?, api_key?) -> { id: string }",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "endpoint": { "type": "string" },
+                    "tts_model": { "type": "string" },
+                    "stt_model": { "type": "string" },
+                    "default_voice": { "type": "string" },
+                    "api_key_env": { "type": "string" },
+                    "api_key": { "type": "string" }
+                },
+                "required": ["id", "endpoint", "tts_model", "stt_model", "default_voice"],
+                "additionalProperties": false
+            }),
+            {
+                let state = Arc::clone(&state);
+                move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                    let state = Arc::clone(&state);
+                    Box::pin(async move {
+                        #[derive(Deserialize)]
+                        struct Args {
+                            id: String,
+                            endpoint: String,
+                            tts_model: String,
+                            stt_model: String,
+                            default_voice: String,
+                            api_key_env: Option<String>,
+                            api_key: Option<String>,
+                        }
+                        let parsed: Args = serde_json::from_value(args.clone())
+                            .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                        let id = config_ops::upsert_voice_provider(
+                            parsed.id,
+                            parsed.endpoint,
+                            parsed.tts_model,
+                            parsed.stt_model,
+                            parsed.default_voice,
+                            parsed.api_key_env,
+                            parsed.api_key,
+                        )
+                        .map_err(|e| axp_exec_err(e.to_string()))?;
+                        state.bump_config_rev();
+                        json_out(&json!({ "id": id }))
+                    })
+                }
+            },
+        )
+        .capability(
+            "gliderun.credential_set",
+            "Store or clear a secret environment credential",
+            "credential_set(env_name: string, secret: string) -> { ok: bool }",
+            json!({
+                "type": "object",
+                "properties": {
+                    "env_name": { "type": "string" },
+                    "secret": { "type": "string" }
+                },
+                "required": ["env_name", "secret"],
+                "additionalProperties": false
+            }),
+            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                Box::pin(async move {
+                    #[derive(Deserialize)]
+                    struct Args {
+                        env_name: String,
+                        secret: String,
+                    }
+                    let parsed: Args = serde_json::from_value(args.clone())
+                        .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                    config_ops::set_or_clear_credential(&parsed.env_name, &parsed.secret)
+                        .map_err(|e| axp_exec_err(e.to_string()))?;
+                    json_out(&json!({ "ok": true }))
+                })
+            },
+        )
+        .capability(
+            "gliderun.run_audio",
+            "Transcribe an audio file or WAV payload and execute the prompt",
+            "run_audio(audio_path?, wav_base64?, voice_engine?, model_dir?, language?, mode?, provider?, backend?, monitor_id?) -> RunOutcome",
+            json!({
+                "type": "object",
+                "properties": {
+                    "audio_path": { "type": "string" },
+                    "wav_base64": { "type": "string" },
+                    "voice_engine": { "type": "string" },
+                    "model_dir": { "type": "string" },
+                    "language": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["dry_run", "confirm", "live"] },
+                    "provider": { "type": "string" },
+                    "backend": { "type": "string", "enum": ["demo", "auto", "linux", "macos", "windows"] },
+                    "monitor_id": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+            {
+                let state = Arc::clone(&state);
+                move |args, _ctx| {
+                    let state = Arc::clone(&state);
+                    Box::pin(async move {
+                    #[derive(Deserialize)]
+                    struct Args {
+                        audio_path: Option<String>,
+                        wav_base64: Option<String>,
+                        voice_engine: Option<String>,
+                        model_dir: Option<String>,
+                        language: Option<String>,
+                        mode: Option<String>,
+                        provider: Option<String>,
+                        backend: Option<String>,
+                        monitor_id: Option<String>,
+                    }
+                    let parsed: Args = serde_json::from_value(args.clone())
+                        .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                    let mode = parse_mode(parsed.mode.as_deref())?;
+                    if mode == ExecutionMode::Live && !allow_live {
+                        return Err(axp_exec_err(
+                            "ExecutionMode::Live is disabled on this dev server",
+                        ));
+                    }
+                    let backend_kind = parse_backend(parsed.backend.as_deref())?;
+                    let provider_spec = match parsed.provider.as_deref() {
+                        Some(name) => ProviderSpec::parse(name)
+                            .map_err(|e| axp_invalid_params(e.to_string()))?,
+                        None => ProviderSpec::demo(),
+                    };
+                    let backend = DesktopBackend::resolve(backend_kind)
+                        .map_err(|e| axp_exec_err(e.to_string()))?;
+
+                    let mut temp_path: Option<std::path::PathBuf> = None;
+                    let resolved_audio_path = if let Some(b64) = parsed.wav_base64.as_deref() {
+                        let bytes = BASE64
+                            .decode(b64.trim())
+                            .map_err(|e| axp_invalid_params(format!("invalid wav_base64: {e}")))?;
+                        let nanos = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let path = std::env::temp_dir()
+                            .join(format!("gliderun-audio-{}-{nanos}.wav", std::process::id()));
+                        tokio::fs::write(&path, &bytes)
+                            .await
+                            .map_err(|e| axp_exec_err(format!("failed to write temp WAV: {e}")))?;
+                        let s = path.to_string_lossy().into_owned();
+                        temp_path = Some(path);
+                        s
+                    } else if let Some(p) = parsed.audio_path {
+                        p
+                    } else {
+                        return Err(axp_invalid_params(
+                            "either audio_path or wav_base64 must be provided",
+                        ));
+                    };
+
+                    let mut runner = GlideRunner::new(backend, provider_spec, mode)
+                        .with_session(state.session());
+                    if parsed.monitor_id.is_some() {
+                        runner = runner.with_config(RunConfig {
+                            monitor_id: parsed.monitor_id,
+                            ..Default::default()
+                        });
+                    }
+                    struct TempFileGuard(std::path::PathBuf);
+                    impl Drop for TempFileGuard {
+                        fn drop(&mut self) {
+                            let _ = std::fs::remove_file(&self.0);
+                        }
+                    }
+                    let _temp_guard = temp_path.map(TempFileGuard);
+                    let req = TranscribeRequest {
+                        audio_path: resolved_audio_path,
+                        model_dir: parsed.model_dir,
+                        language: parsed.language,
+                    };
+                    let res = runner.run_audio(parsed.voice_engine.as_deref(), &req).await;
+                    let outcome = res.map_err(|e| axp_exec_err(e.to_string()))?;
+                    json_out(&outcome)
+                    })
+                }
+            },
+        )
+        .capability(
+            "gliderun.speak",
+            "Synthesize text into base64-encoded WAV audio",
+            "speak(text: string, engine_id?: string, voice?: string, style?: string, speed?: f32) -> { wav_base64: string }",
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "engine_id": { "type": "string" },
+                    "voice": { "type": "string" },
+                    "style": { "type": "string" },
+                    "speed": { "type": "number" }
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            }),
+            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                Box::pin(async move {
+                    #[derive(Deserialize)]
+                    struct Args {
+                        text: String,
+                        engine_id: Option<String>,
+                        voice: Option<String>,
+                        style: Option<String>,
+                        speed: Option<f32>,
+                    }
+                    let parsed: Args = serde_json::from_value(args.clone())
+                        .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                    let cfg = load_providers_config(None).ok().flatten();
+                    let reg = VoiceRegistry::with_defaults_and_config(cfg.as_ref());
+                    let engine = match parsed.engine_id.as_deref() {
+                        Some(id) => reg.get(id).map_err(|e| axp_exec_err(e.to_string()))?,
+                        None => reg.default_engine().map_err(|e| axp_exec_err(e.to_string()))?,
+                    };
+                    let opts = SpeakOptions {
+                        voice: parsed.voice,
+                        style: parsed.style,
+                        speed: parsed.speed,
+                    };
+                    let wav_bytes = engine
+                        .speak_with_options(&parsed.text, &opts)
+                        .await
+                        .map_err(|e| axp_exec_err(e.to_string()))?;
+                    json_out(&json!({ "wav_base64": BASE64.encode(&wav_bytes) }))
+                })
+            },
+        )
+        .capability(
+            "gliderun.live_start",
+            "Connect and store a bidirectional realtime audio session",
+            "live_start(provider?: string, model?: string, system_prompt?: string, sample_rate_hz?: u32) -> { started: bool }",
+            json!({
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" },
+                    "model": { "type": "string" },
+                    "system_prompt": { "type": "string" },
+                    "sample_rate_hz": { "type": "integer", "minimum": 8000 }
+                },
+                "additionalProperties": false
+            }),
+            {
+                let state = Arc::clone(&state);
+                move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                    let state = Arc::clone(&state);
+                    Box::pin(async move {
+                        if !allow_live {
+                            return Err(axp_invalid_params(
+                                "live sessions are disabled; start dev-server with --allow-live",
+                            ));
+                        }
+                        #[derive(Deserialize)]
+                        struct Args {
+                            provider: Option<String>,
+                            model: Option<String>,
+                            system_prompt: Option<String>,
+                            sample_rate_hz: Option<u32>,
+                        }
+                        let parsed: Args = serde_json::from_value(args.clone())
+                            .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                        let reg = LiveRegistry::with_defaults();
+                        let provider_id = parsed.provider.as_deref().unwrap_or("gemini-live");
+                        let provider = reg
+                            .resolve(provider_id)
+                            .map_err(|e| axp_exec_err(e.to_string()))?;
+                        let cfg = LiveSessionConfig {
+                            model: parsed
+                                .model
+                                .unwrap_or_else(|| provider.default_model().to_string()),
+                            system_prompt: parsed.system_prompt,
+                            speak_replies: false,
+                            sample_rate_hz: parsed.sample_rate_hz.unwrap_or(16000),
+                        };
+                        let sess = provider
+                            .connect(&cfg)
+                            .await
+                            .map_err(|e| axp_exec_err(e.to_string()))?;
+                        {
+                            let mut guard = state.live_session.lock().await;
+                            *guard = Some(Arc::new(tokio::sync::Mutex::new(sess)));
+                        }
+                        {
+                            let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            inner.live_active = true;
+                            inner.status_rev += 1;
+                        }
+                        json_out(&json!({ "started": true, "provider": provider_id }))
+                    })
+                }
+            },
+        )
+        .capability(
+            "gliderun.live_audio",
+            "Stream a base64-encoded PCM16 audio chunk into the active session",
+            "live_audio(pcm16_b64: string) -> { sent_bytes: usize }",
+            json!({
+                "type": "object",
+                "properties": { "pcm16_b64": { "type": "string" } },
+                "required": ["pcm16_b64"],
+                "additionalProperties": false
+            }),
+            {
+                let state = Arc::clone(&state);
+                move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                    let state = Arc::clone(&state);
+                    Box::pin(async move {
+                        #[derive(Deserialize)]
+                        struct Args {
+                            pcm16_b64: String,
+                        }
+                        let parsed: Args = serde_json::from_value(args.clone())
+                            .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                        let bytes = BASE64
+                            .decode(parsed.pcm16_b64.trim())
+                            .map_err(|e| axp_invalid_params(format!("invalid pcm16_b64: {e}")))?;
+                        let handle = {
+                            let guard = state.live_session.lock().await;
+                            guard.clone()
+                        };
+                        let Some(handle) = handle else {
+                            return Err(axp_exec_err("no active live session"));
+                        };
+                        let sess = handle.lock().await;
+                        sess.send_audio(&bytes)
+                            .await
+                            .map_err(|e| axp_exec_err(e.to_string()))?;
+                        json_out(&json!({ "sent_bytes": bytes.len() }))
+                    })
+                }
+            },
+        )
+        .capability(
+            "gliderun.live_stop",
+            "Close the active realtime audio and vision session",
+            "live_stop() -> { closed: bool }",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            {
+                let state = Arc::clone(&state);
+                move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                    let state = Arc::clone(&state);
+                    Box::pin(async move {
+                        let handle = {
+                            let mut guard = state.live_session.lock().await;
+                            guard.take()
+                        };
+                        let closed = if let Some(handle) = handle {
+                            let sess = handle.lock().await;
+                            let _ = sess.close().await;
+                            true
+                        } else {
+                            false
+                        };
+                        {
+                            let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            inner.live_active = false;
+                            inner.status_rev += 1;
+                        }
+                        json_out(&json!({ "closed": closed }))
+                    })
+                }
+            },
+        )
+        .capability(
+            "gliderun.session_info",
+            "Return the current conversation turn history snapshot",
+            "session_info() -> Value",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            {
+                let state = Arc::clone(&state);
+                move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                    let state = Arc::clone(&state);
+                    Box::pin(async move { json_out(&state.session_snapshot()) })
+                }
+            },
+        )
+        .capability(
+            "gliderun.session_reset",
+            "Clear all conversation turns and start a fresh ID",
+            "session_reset() -> { session_id: string }",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            {
+                let state = Arc::clone(&state);
+                move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                    let state = Arc::clone(&state);
+                    Box::pin(async move {
+                        let session_id = match state.session.lock() {
+                            Ok(mut guard) => guard.reset(),
+                            Err(poisoned) => poisoned.into_inner().reset(),
+                        };
+                        {
+                            let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            inner.session_rev += 1;
+                        }
+                        json_out(&json!({ "session_id": session_id }))
+                    })
+                }
+            },
+        )
+        .capability(
+            "gliderun.session_seed",
+            "Populate prior conversation turns for multi-turn testing",
+            "session_seed(turns: [{ user: string, assistant: string }]) -> Value",
+            json!({
+                "type": "object",
+                "properties": {
+                    "turns": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "user": { "type": "string" },
+                                "assistant": { "type": "string" }
+                            },
+                            "required": ["user", "assistant"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["turns"],
+                "additionalProperties": false
+            }),
+            {
+                let state = Arc::clone(&state);
+                move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                    let state = Arc::clone(&state);
+                    Box::pin(async move {
+                        #[derive(Deserialize)]
+                        struct TurnInput {
+                            user: String,
+                            assistant: String,
+                        }
+                        #[derive(Deserialize)]
+                        struct Args {
+                            turns: Vec<TurnInput>,
+                        }
+                        let parsed: Args = serde_json::from_value(args.clone())
+                            .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                        let pairs: Vec<(String, String)> = parsed
+                            .turns
+                            .into_iter()
+                            .map(|t| (t.user, t.assistant))
+                            .collect();
+                        let snap = match state.session.lock() {
+                            Ok(mut guard) => {
+                                guard.seed_turns(pairs);
+                                guard.snapshot()
+                            }
+                            Err(poisoned) => {
+                                let mut guard = poisoned.into_inner();
+                                guard.seed_turns(pairs);
+                                guard.snapshot()
+                            }
+                        };
+                        {
+                            let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            inner.session_rev += 1;
+                        }
+                        json_out(&snap)
+                    })
+                }
+            },
+        )
+        .capability(
+            "gliderun.run_state_seed",
+            "Inject an initial execution checkpoint for mid-run testing",
+            "run_state_seed(goal: string, user_clarifications?: [string], dead_ends?: [{ action_key, structural_hash, reason }], phase?: string) -> { seeded: bool, run_state: RunState }",
+            json!({
+                "type": "object",
+                "properties": {
+                    "goal": { "type": "string" },
+                    "user_clarifications": { "type": "array", "items": { "type": "string" } },
+                    "dead_ends": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action_key": { "type": "string" },
+                                "structural_hash": { "type": "integer" },
+                                "reason": { "type": "string" }
+                            },
+                            "required": ["action_key", "structural_hash", "reason"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "phase": { "type": "string" }
+                },
+                "required": ["goal"],
+                "additionalProperties": false
+            }),
+            {
+                let state = Arc::clone(&state);
+                move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                    let state = Arc::clone(&state);
+                    Box::pin(async move {
+                        #[derive(Deserialize)]
+                        struct DeadEndInput {
+                            action_key: String,
+                            structural_hash: u64,
+                            reason: String,
+                        }
+                        #[derive(Deserialize)]
+                        struct Args {
+                            goal: String,
+                            #[serde(default)]
+                            user_clarifications: Vec<String>,
+                            #[serde(default)]
+                            dead_ends: Vec<DeadEndInput>,
+                            phase: Option<String>,
+                        }
+                        let parsed: Args = serde_json::from_value(args.clone())
+                            .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                        let mut rs = RunState::new(parsed.goal);
+                        if let Some(phase_str) = parsed.phase.as_deref() {
+                            rs.phase = serde_json::from_value(Value::String(phase_str.to_string()))
+                                .map_err(|e| {
+                                    axp_invalid_params(format!("invalid phase `{phase_str}`: {e}"))
+                                })?;
+                        }
+                        rs.user_clarifications = parsed
+                            .user_clarifications
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, c)| (format!("q{}", i + 1), c))
+                            .collect();
+                        rs.dead_ends = parsed
+                            .dead_ends
+                            .into_iter()
+                            .map(|d| DeadEnd {
+                                action_key: d.action_key,
+                                structural_hash: Some(d.structural_hash),
+                                reason: d.reason,
+                                recorded_turn: 0,
+                                ttl_turns: 4,
+                            })
+                            .collect();
+                        let val = serde_json::to_value(&rs)
+                            .map_err(|e| axp_exec_err(e.to_string()))?;
+                        {
+                            let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            inner.seeded_run_state = Some(rs);
+                            inner.run_state_rev += 1;
+                        }
+                        json_out(&json!({ "seeded": true, "run_state": val }))
+                    })
+                }
+            },
+        )
+        .capability(
+            "gliderun.install_models",
+            "Download and install local OCR, VAD, or Whisper weights",
+            "install_models(kind: \"ocr\" | \"vad\" | \"whisper\", model?: string, dir?: string) -> { path: string }",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["ocr", "vad", "whisper"] },
+                    "model": { "type": "string" },
+                    "dir": { "type": "string" }
+                },
+                "required": ["kind"],
+                "additionalProperties": false
+            }),
+            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                Box::pin(async move {
+                    #[derive(Deserialize)]
+                    struct Args {
+                        kind: String,
+                        model: Option<String>,
+                        dir: Option<String>,
+                    }
+                    let parsed: Args = serde_json::from_value(args.clone())
+                        .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                    let dir_opt = parsed
+                        .dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::Path::new);
+                    let path = match parsed.kind.as_str() {
+                        "ocr" => install_tiny_ocr_models(dir_opt)
+                            .await
+                            .map_err(|e| axp_exec_err(e.to_string()))?,
+                        "vad" => install_vad_model(dir_opt)
+                            .await
+                            .map_err(|e| axp_exec_err(e.to_string()))?,
+                        "whisper" => {
+                            let kind = WhisperModelKind::from_str_loose(
+                                parsed.model.as_deref().unwrap_or("base.en-q6"),
+                            );
+                            install_whisper_model(kind, dir_opt)
+                                .await
+                                .map_err(|e| axp_exec_err(e.to_string()))?
+                        }
+                        other => {
+                            return Err(axp_invalid_params(format!(
+                                "invalid model kind `{other}`"
+                            )));
+                        }
+                    };
+                    json_out(&json!({ "path": path.display().to_string() }))
                 })
             },
         )
@@ -1319,6 +2343,250 @@ mod tests {
             .await
             .expect("json");
         assert!(trace_resp["error"].is_null(), "trace error: {trace_resp}");
+
+        // 5. state.list returns all 5 gliderun://* URIs
+        let list_resp: Value = client
+            .post(&base_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "state.list",
+                "params": {
+                    "session_id": session_id,
+                    "cap_token": cap_token,
+                    "prefix": "gliderun://"
+                }
+            }))
+            .send()
+            .await
+            .expect("state.list")
+            .json()
+            .await
+            .expect("json");
+        assert!(
+            list_resp["error"].is_null(),
+            "state.list error: {list_resp}"
+        );
+        let entries = list_resp["result"]["entries"]
+            .as_array()
+            .expect("state.list entries");
+        for uri in [
+            "gliderun://status",
+            "gliderun://trace",
+            "gliderun://session",
+            "gliderun://run_state",
+            "gliderun://config",
+        ] {
+            assert!(
+                entries.iter().any(|e| e["uri"].as_str() == Some(uri)),
+                "missing state uri {uri}"
+            );
+        }
+
+        // 6. Mid-session seeding: session_seed -> state.read -> run_state_seed -> state.read -> session_reset
+        let seed_sess_resp: Value = client
+            .post(&base_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "job.start",
+                "params": {
+                    "session_id": session_id,
+                    "cap_token": cap_token,
+                    "kind": "capability",
+                    "name": "gliderun.session_seed",
+                    "params": {
+                        "turns": [
+                            { "user": "open browser", "assistant": "Opened browser." },
+                            { "user": "go to example.com", "assistant": "Navigated to example.com." }
+                        ]
+                    },
+                    "wait_ms": 5000
+                }
+            }))
+            .send()
+            .await
+            .expect("session_seed")
+            .json()
+            .await
+            .expect("json");
+        assert!(
+            seed_sess_resp["error"].is_null(),
+            "session_seed error: {seed_sess_resp}"
+        );
+
+        let read_sess_resp: Value = client
+            .post(&base_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "state.read",
+                "params": {
+                    "session_id": session_id,
+                    "cap_token": cap_token,
+                    "uri": "gliderun://session"
+                }
+            }))
+            .send()
+            .await
+            .expect("state.read session")
+            .json()
+            .await
+            .expect("json");
+        // 1 from run + 2 seeded
+        assert_eq!(
+            read_sess_resp["result"]["value"]["turn_count"].as_u64(),
+            Some(3)
+        );
+
+        let seed_rs_resp: Value = client
+            .post(&base_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "job.start",
+                "params": {
+                    "session_id": session_id,
+                    "cap_token": cap_token,
+                    "kind": "capability",
+                    "name": "gliderun.run_state_seed",
+                    "params": {
+                        "goal": "submit expense report",
+                        "user_clarifications": ["use corporate card"],
+                        "dead_ends": [{
+                            "action_key": "click(999, 999)",
+                            "structural_hash": 42,
+                            "reason": "disabled button"
+                        }],
+                        "phase": "planning"
+                    },
+                    "wait_ms": 5000
+                }
+            }))
+            .send()
+            .await
+            .expect("run_state_seed")
+            .json()
+            .await
+            .expect("json");
+        assert!(
+            seed_rs_resp["error"].is_null(),
+            "run_state_seed error: {seed_rs_resp}"
+        );
+
+        let read_rs_resp: Value = client
+            .post(&base_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "state.read",
+                "params": {
+                    "session_id": session_id,
+                    "cap_token": cap_token,
+                    "uri": "gliderun://run_state"
+                }
+            }))
+            .send()
+            .await
+            .expect("state.read run_state")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(
+            read_rs_resp["result"]["value"]["goal"].as_str(),
+            Some("submit expense report")
+        );
+        assert_eq!(
+            read_rs_resp["result"]["value"]["dead_ends"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(1)
+        );
+
+        let reset_sess_resp: Value = client
+            .post(&base_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "job.start",
+                "params": {
+                    "session_id": session_id,
+                    "cap_token": cap_token,
+                    "kind": "capability",
+                    "name": "gliderun.session_reset",
+                    "params": {},
+                    "wait_ms": 5000
+                }
+            }))
+            .send()
+            .await
+            .expect("session_reset")
+            .json()
+            .await
+            .expect("json");
+        assert!(
+            reset_sess_resp["error"].is_null(),
+            "session_reset error: {reset_sess_resp}"
+        );
+
+        let read_sess_after: Value = client
+            .post(&base_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "state.read",
+                "params": {
+                    "session_id": session_id,
+                    "cap_token": cap_token,
+                    "uri": "gliderun://session"
+                }
+            }))
+            .send()
+            .await
+            .expect("state.read session after reset")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(
+            read_sess_after["result"]["value"]["turn_count"].as_u64(),
+            Some(0)
+        );
+
+        // 7. Discovery & config tools
+        for (idx, (tool, params)) in [
+            ("gliderun.version", json!({})),
+            ("gliderun.providers", json!({})),
+            ("gliderun.voice_engines", json!({})),
+            ("gliderun.live_providers", json!({})),
+            ("gliderun.monitors", json!({ "backend": "demo" })),
+            ("gliderun.provider_get", json!({ "id": "openai" })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp: Value = client
+                .post(&base_url)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 20 + idx,
+                    "method": "job.start",
+                    "params": {
+                        "session_id": session_id,
+                        "cap_token": cap_token,
+                        "kind": "capability",
+                        "name": tool,
+                        "params": params,
+                        "wait_ms": 5000
+                    }
+                }))
+                .send()
+                .await
+                .expect(tool)
+                .json()
+                .await
+                .expect("json");
+            assert!(resp["error"].is_null(), "{tool} error: {resp}");
+        }
 
         let _ = tx.send(());
         let _ = server_task.await;

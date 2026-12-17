@@ -98,6 +98,40 @@ impl ConversationSession {
         }
     }
 
+    /// Seeds `(user_prompt, assistant_reply)` turns into the session.
+    pub fn seed_turns(&mut self, turns: Vec<(String, String)>) {
+        let now = now_unix_secs();
+        for (user_prompt, assistant_reply) in turns {
+            self.turns.push(ConversationTurn {
+                timestamp_secs: now,
+                user_prompt,
+                assistant_reply: if assistant_reply.trim().is_empty() {
+                    None
+                } else {
+                    Some(assistant_reply)
+                },
+                actions: Vec::new(),
+                active_app: None,
+            });
+        }
+        if self.turns.len() > self.max_turns {
+            let excess = self.turns.len() - self.max_turns;
+            self.turns.drain(0..excess);
+        }
+        self.last_activity_secs = now;
+    }
+
+    /// Returns a JSON snapshot of the current session state.
+    #[must_use]
+    pub fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "session_id": self.session_id,
+            "turn_count": self.turns.len(),
+            "last_activity_secs": self.last_activity_secs,
+            "turns": self.turns,
+        })
+    }
+
     /// Records a completed turn, rotating the session if idle longer than `idle_timeout_secs`,
     /// redacting sensitive action lines, trimming to `max_turns`, and appending 1 JSONL line.
     pub fn record_turn(

@@ -13,6 +13,7 @@
 pub mod action;
 pub mod backend;
 pub mod config;
+pub mod config_ops;
 #[cfg(feature = "dev-server")]
 pub mod dev_server;
 pub mod doctor;

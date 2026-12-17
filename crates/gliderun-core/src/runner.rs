@@ -243,6 +243,7 @@ pub struct GlideRunner {
     session: Option<crate::session::SharedSession>,
     preferred_target_window: Option<String>,
     trace_bus: Option<TraceBus>,
+    initial_run_state: Option<RunState>,
 }
 
 impl GlideRunner {
@@ -292,7 +293,15 @@ impl GlideRunner {
             session: None,
             preferred_target_window: None,
             trace_bus: None,
+            initial_run_state: None,
         }
+    }
+
+    /// Seeds an initial [`RunState`] for mid-session or resumed runs.
+    #[must_use]
+    pub fn with_initial_run_state(mut self, state: RunState) -> Self {
+        self.initial_run_state = Some(state);
+        self
     }
 
     /// Creates a runner with caller-supplied planner and voice registries.
@@ -590,7 +599,13 @@ impl GlideRunner {
         };
         let mut repeat_obs_hash: u64 = 1;
         let mut recent_copy_window: Option<String> = None;
-        let mut run_state = RunState::new(trimmed);
+        let mut run_state = self
+            .initial_run_state
+            .clone()
+            .unwrap_or_else(|| RunState::new(trimmed));
+        if run_state.goal.trim().is_empty() {
+            run_state.goal = trimmed.to_string();
+        }
         let mut supervisor = RecoveryEngine::new();
         let mut last_structural_hash: Option<u64> = None;
 
