@@ -94,8 +94,7 @@ ol { padding-left: 22px; margin: 6px 0; }
 .onboarding-header { font-size: 13px; font-weight: 600; color: var(--ink); }
 .onboarding-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .onboarding-actions button { width: auto; height: auto; display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line); border-radius: 8px; padding: 5px 12px; font-size: 12px; cursor: pointer; background-color: transparent; color: inherit; }
-#onboard-try { background: var(--primary); color: #fff; border-color: transparent; font-weight: 600; padding: 6px 12px; gap: 6px; }
-#onboard-try code { background: rgba(255, 255, 255, 0.22); color: #fff; padding: 1px 6px; border-radius: 5px; margin-left: 2px; font-weight: 500; }
+#onboard-try { background: var(--primary); color: #fff; border-color: transparent; font-weight: 600; padding: 6px 14px; }
 #confirm-bar { display: flex; flex-direction: column; gap: 8px; padding-bottom: 12px; }
 #confirm-text { font-size: 13px; color: var(--ink); line-height: 1.4; }
 .confirm-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
