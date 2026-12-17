@@ -1047,6 +1047,28 @@ if (autostartToggle && invoke) {
     }
   };
 }
+
+const hideFromCaptureToggle = byId("hide-from-capture");
+if (hideFromCaptureToggle) {
+  hideFromCaptureToggle.checked = localStorage.getItem("gliderun_hide_from_capture") === "true";
+  if (invoke) {
+    invoke("get_hide_from_capture")
+      .then(hidden => { hideFromCaptureToggle.checked = Boolean(hidden); })
+      .catch(() => {});
+  }
+  hideFromCaptureToggle.onchange = async () => {
+    const hidden = hideFromCaptureToggle.checked;
+    localStorage.setItem("gliderun_hide_from_capture", hidden ? "true" : "false");
+    if (invoke) {
+      try {
+        hideFromCaptureToggle.checked = await invoke("set_hide_from_capture", { hidden });
+      } catch {
+        hideFromCaptureToggle.checked = !hidden;
+        localStorage.setItem("gliderun_hide_from_capture", hideFromCaptureToggle.checked ? "true" : "false");
+      }
+    }
+  };
+}
 const setupRecheck = byId("setup-recheck");
 if (setupRecheck) setupRecheck.onclick = load;
 

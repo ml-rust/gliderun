@@ -2,6 +2,10 @@ const invoke = window.__TAURI__?.core?.invoke;
 const listen = window.__TAURI__?.event?.listen;
 const getCurrentWindow = window.__TAURI__?.window?.getCurrentWindow;
 
+if (invoke && localStorage.getItem("gliderun_hide_from_capture") === "true") {
+  invoke("set_hide_from_capture", { hidden: true }).catch(() => {});
+}
+
 const form = document.getElementById("prompt-form");
 const input = document.getElementById("prompt-input");
 const runBtn = document.getElementById("run-btn");

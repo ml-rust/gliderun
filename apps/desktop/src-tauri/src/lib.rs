@@ -27,6 +27,8 @@ struct PillCollapsed(AtomicBool);
 
 struct OverlayReady(AtomicBool);
 
+struct HideFromCapture(AtomicBool);
+
 struct PendingOverlayPayload(std::sync::Mutex<Option<serde_json::Value>>);
 
 struct LastTargetWindow(std::sync::Mutex<Option<String>>);
@@ -287,6 +289,9 @@ fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String
     if let Some(ready) = app.try_state::<OverlayReady>() {
         ready.0.store(false, Ordering::Relaxed);
     }
+    let hide = app
+        .try_state::<HideFromCapture>()
+        .is_some_and(|s| s.0.load(Ordering::Relaxed));
     let win = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
         .title("Gliderun Overlay")
         .inner_size(420.0, 140.0)
@@ -298,7 +303,7 @@ fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String
         .focusable(false)
         .resizable(false)
         .visible(false)
-        .content_protected(true)
+        .content_protected(hide)
         .on_page_load(|window, payload| {
             if !matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
                 return;
@@ -350,7 +355,7 @@ fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String
         })
         .build()
         .map_err(|err| err.to_string())?;
-    let _ = win.set_content_protected(true);
+    let _ = win.set_content_protected(hide);
     let _ = win.set_ignore_cursor_events(true);
     Ok(win)
 }
@@ -714,7 +719,8 @@ async fn execute_live_action(
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         }
         if injects_input
-            && let Ok(Some(still_active)) = gliderun_core::ScreenCapture::active_window(backend).await
+            && let Ok(Some(still_active)) =
+                gliderun_core::ScreenCapture::active_window(backend).await
             && is_gliderun_window(&still_active)
         {
             return Err(
@@ -1035,7 +1041,9 @@ async fn start_live_session(
                                 dsl: desc.clone(),
                                 risk: safety.risk,
                                 reason: safety.reason.clone(),
-                                target_summary: target.as_ref().and_then(|t| t.name.clone().or_else(|| t.role.clone())),
+                                target_summary: target
+                                    .as_ref()
+                                    .and_then(|t| t.name.clone().or_else(|| t.role.clone())),
                                 timestamp_ms: now_ms,
                             },
                         );
@@ -1918,12 +1926,12 @@ async fn run_audio(
         runner
     };
     let runner = runner
-    .with_session(Arc::clone(session.inner()))
-    .with_target_window(target_window)
-    .with_config(gliderun_core::RunConfig {
-        monitor_id,
-        ..Default::default()
-    });
+        .with_session(Arc::clone(session.inner()))
+        .with_target_window(target_window)
+        .with_config(gliderun_core::RunConfig {
+            monitor_id,
+            ..Default::default()
+        });
     let model_dir = model_dir.and_then(|s| {
         let t = s.trim().to_string();
         if t.is_empty() { None } else { Some(t) }
@@ -2167,6 +2175,27 @@ fn export_session_log(
     }))
 }
 
+#[tauri::command]
+fn get_hide_from_capture(state: State<'_, HideFromCapture>) -> bool {
+    state.0.load(Ordering::Relaxed)
+}
+
+#[tauri::command]
+fn set_hide_from_capture(
+    app: tauri::AppHandle,
+    state: State<'_, HideFromCapture>,
+    hidden: bool,
+) -> Result<bool, String> {
+    state.0.store(hidden, Ordering::Relaxed);
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.set_content_protected(hidden);
+    }
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = overlay.set_content_protected(hidden);
+    }
+    Ok(hidden)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let shortcut = Shortcut::new(Some(Modifiers::CONTROL), Code::Space);
@@ -2204,9 +2233,12 @@ pub fn run() {
             events: Arc::new(std::sync::Mutex::new(Vec::new())),
             jsonl_path: session_jsonl_path,
         })
-        .manage(CancelState(std::sync::Mutex::new(gliderun_core::CancelSignal::new())))
+        .manage(CancelState(std::sync::Mutex::new(
+            gliderun_core::CancelSignal::new(),
+        )))
         .manage(PillCollapsed(AtomicBool::new(false)))
         .manage(OverlayReady(AtomicBool::new(false)))
+        .manage(HideFromCapture(AtomicBool::new(false)))
         .manage(PendingOverlayPayload(std::sync::Mutex::new(None)))
         .manage(LastTargetWindow(std::sync::Mutex::new(None)))
         .manage(shared_backend)
@@ -2293,7 +2325,7 @@ pub fn run() {
         })
         .setup(move |app| {
             if let Some(main) = app.get_webview_window("main") {
-                let _ = main.set_content_protected(true);
+                let _ = main.set_content_protected(false);
             }
             let _ = app.global_shortcut().register(shortcut);
             #[cfg(target_os = "linux")]
@@ -2404,6 +2436,8 @@ pub fn run() {
             install_whisper_models,
             get_autostart,
             set_autostart,
+            get_hide_from_capture,
+            set_hide_from_capture,
             app_version,
             check_update,
             install_update,
