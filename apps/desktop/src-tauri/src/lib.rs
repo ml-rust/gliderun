@@ -5,12 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
 use gliderun_core::{
-    A11yReader, Action, BackendKind, ConfirmDecision, ConfirmHandler, ConfirmRequest,
-    ConversationSession, DesktopBackend, DoctorReport, ExecutionMode, GlideResult, GlideRunner,
-    PlannerRegistry, ProviderSpec, ProviderStatus, ProvidersConfig, RunEvent, RunOutcome,
-    ScreenCapture, SharedSession, SpeakOptions, TranscribeRequest, VoiceRegistry, VoiceStatus,
-    WhisperModelKind, WindowManager, install_whisper_model, is_gliderun_window,
-    load_providers_config, run_doctor_async_with_registry,
+    A11yReader, Action, BackendKind, ConfirmDecision, ConversationSession, DesktopBackend,
+    DoctorReport, ExecutionMode, PlannerRegistry, ProviderSpec, ProviderStatus, ProvidersConfig,
+    RunEvent, RunOutcome, ScreenCapture, SharedSession, SpeakOptions, TranscribeRequest,
+    VoiceRegistry, VoiceStatus, WhisperModelKind, WindowManager, install_whisper_model,
+    is_gliderun_window, load_providers_config, run_doctor_async_with_registry,
 };
 use serde::Serialize;
 use tauri::menu::MenuBuilder;
@@ -21,7 +20,7 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
-struct CancelState(std::sync::Mutex<gliderun_core::CancelSignal>);
+struct SharedTaskSupervisor(Arc<gliderun_core::TaskSupervisor>);
 
 struct PillCollapsed(AtomicBool);
 
@@ -32,129 +31,6 @@ struct HideFromCapture(AtomicBool);
 struct PendingOverlayPayload(std::sync::Mutex<Option<serde_json::Value>>);
 
 struct LastTargetWindow(std::sync::Mutex<Option<String>>);
-
-type PendingConfirmMap =
-    std::collections::HashMap<String, tokio::sync::oneshot::Sender<ConfirmDecision>>;
-
-struct ConfirmState(Arc<std::sync::Mutex<PendingConfirmMap>>);
-
-struct TauriConfirmHandler {
-    app: tauri::AppHandle,
-    pending: Arc<std::sync::Mutex<PendingConfirmMap>>,
-}
-
-struct ConfirmDropGuard {
-    id: String,
-    pending: Arc<std::sync::Mutex<PendingConfirmMap>>,
-}
-
-impl Drop for ConfirmDropGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.pending.lock() {
-            guard.remove(&self.id);
-        }
-    }
-}
-
-impl ConfirmHandler for TauriConfirmHandler {
-    fn confirm<'a>(
-        &'a self,
-        req: &'a ConfirmRequest,
-    ) -> gliderun_core::BoxFuture<'a, GlideResult<ConfirmDecision>> {
-        Box::pin(async move {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            if let Ok(mut guard) = self.pending.lock() {
-                guard.insert(req.id.clone(), tx);
-            }
-            let _guard = ConfirmDropGuard {
-                id: req.id.clone(),
-                pending: Arc::clone(&self.pending),
-            };
-            if let Some(win) = self.app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
-            if self.app.emit("gliderun://confirm-request", req).is_err() {
-                return Err(gliderun_core::GlideError::Cancelled);
-            }
-            let decision = rx.await.unwrap_or(ConfirmDecision::Deny);
-            if matches!(
-                decision,
-                ConfirmDecision::Approve | ConfirmDecision::ApproveAll
-            ) {
-                let target = self
-                    .app
-                    .try_state::<LastTargetWindow>()
-                    .and_then(|s| s.0.lock().ok().and_then(|g| g.clone()));
-                if let Some(target) = target
-                    && let Some(shared) = self.app.try_state::<SharedBackend>()
-                    && let Some(backend) = &shared.0
-                {
-                    let _ = WindowManager::focus_window(backend.as_ref(), &target).await;
-                    for _ in 0..6 {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                        if let Ok(Some(win)) =
-                            gliderun_core::ScreenCapture::active_window(backend.as_ref()).await
-                            && !is_gliderun_window(&win)
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-            Ok(decision)
-        })
-    }
-}
-
-type PendingAskUserMap =
-    std::collections::HashMap<String, tokio::sync::oneshot::Sender<gliderun_core::AskUserReply>>;
-
-struct AskUserState(Arc<std::sync::Mutex<PendingAskUserMap>>);
-
-struct TauriAskUserHandler {
-    app: tauri::AppHandle,
-    pending: Arc<std::sync::Mutex<PendingAskUserMap>>,
-}
-
-struct AskUserDropGuard {
-    id: String,
-    pending: Arc<std::sync::Mutex<PendingAskUserMap>>,
-}
-
-impl Drop for AskUserDropGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.pending.lock() {
-            guard.remove(&self.id);
-        }
-    }
-}
-
-impl gliderun_core::AskUserHandler for TauriAskUserHandler {
-    fn ask_user<'a>(
-        &'a self,
-        req: &'a gliderun_core::AskUserRequest,
-    ) -> gliderun_core::BoxFuture<'a, GlideResult<gliderun_core::AskUserReply>> {
-        Box::pin(async move {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            if let Ok(mut guard) = self.pending.lock() {
-                guard.insert(req.id.clone(), tx);
-            }
-            let _guard = AskUserDropGuard {
-                id: req.id.clone(),
-                pending: Arc::clone(&self.pending),
-            };
-            if let Some(win) = self.app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
-            if self.app.emit("gliderun://ask-user", req).is_err() {
-                return Err(gliderun_core::GlideError::Cancelled);
-            }
-            Ok(rx.await.unwrap_or(gliderun_core::AskUserReply::Cancel))
-        })
-    }
-}
 
 struct ActiveLiveHandle {
     session: Arc<dyn gliderun_core::LiveSession>,
@@ -566,23 +442,20 @@ fn live_providers(warm: State<'_, WarmRegistries>) -> Vec<ProviderStatus> {
 }
 
 #[tauri::command]
-fn respond_confirm(confirm: State<'_, ConfirmState>, id: String, decision: ConfirmDecision) {
-    let tx = confirm
-        .0
-        .lock()
-        .ok()
-        .and_then(|mut guard| guard.remove(&id));
-    if let Some(tx) = tx {
-        let _ = tx.send(decision);
-    }
+fn respond_confirm(
+    supervisor: State<'_, SharedTaskSupervisor>,
+    id: String,
+    decision: ConfirmDecision,
+) {
+    supervisor.0.respond_confirm(&id, decision);
 }
 
 #[tauri::command]
 fn respond_ask_user(
+    supervisor: State<'_, SharedTaskSupervisor>,
     id: String,
     kind: String,
     text: Option<String>,
-    state: State<'_, AskUserState>,
 ) -> Result<(), String> {
     let reply = match kind.as_str() {
         "reply" => gliderun_core::AskUserReply::Reply {
@@ -591,27 +464,12 @@ fn respond_ask_user(
         "resume" => gliderun_core::AskUserReply::ResumedAfterManualAction,
         _ => gliderun_core::AskUserReply::Cancel,
     };
-    let tx = state.0.lock().ok().and_then(|mut guard| guard.remove(&id));
-    if let Some(tx) = tx {
-        let _ = tx.send(reply);
-    }
+    supervisor.0.respond_ask_user(&id, reply);
     Ok(())
 }
 
-fn stop_run_inner(app: &tauri::AppHandle, cancel: &CancelState, confirm: &ConfirmState) {
-    cancel.0.lock().unwrap_or_else(|e| e.into_inner()).cancel();
-    if let Ok(mut guard) = confirm.0.lock() {
-        for (_, tx) in guard.drain() {
-            let _ = tx.send(ConfirmDecision::Deny);
-        }
-    }
-    if let Some(ask_user) = app.try_state::<AskUserState>()
-        && let Ok(mut guard) = ask_user.0.lock()
-    {
-        for (_, tx) in guard.drain() {
-            let _ = tx.send(gliderun_core::AskUserReply::Cancel);
-        }
-    }
+fn stop_run_inner(app: &tauri::AppHandle, supervisor: &SharedTaskSupervisor) {
+    supervisor.0.cancel(None);
     if let Some(live_state) = app.try_state::<LiveSessionState>() {
         let state = Arc::clone(&live_state.0);
         tauri::async_runtime::spawn(async move {
@@ -654,10 +512,9 @@ async fn close_settings(app: tauri::AppHandle) {
 #[tauri::command]
 async fn stop_run(
     app: tauri::AppHandle,
-    cancel: State<'_, CancelState>,
-    confirm: State<'_, ConfirmState>,
+    supervisor: State<'_, SharedTaskSupervisor>,
 ) -> Result<(), String> {
-    stop_run_inner(&app, &cancel, &confirm);
+    stop_run_inner(&app, &supervisor);
     Ok(())
 }
 
@@ -936,8 +793,7 @@ async fn start_live_session(
     let reader = tokio::spawn(async move {
         let _frame_abort_guard = AbortOnDrop(frame_abort);
         let _esc_guard = EscKillSwitchGuard::new(app.clone());
-        let mut approve_all = false;
-        let mut confirm_seq: u64 = 0;
+        let approve_all = false;
         let mut last_transcript = String::from("live");
         let mut live_reply_buf = String::new();
         let mut live_actions_buf: Vec<String> = Vec::new();
@@ -945,10 +801,6 @@ async fn start_live_session(
         loop {
             match session_clone.next_event().await {
                 Ok(Some(gliderun_core::LiveEvent::Actions { actions })) => {
-                    let confirm_handler = TauriConfirmHandler {
-                        app: app.clone(),
-                        pending: Arc::clone(&app.state::<ConfirmState>().0),
-                    };
                     let (active_window, raw_a11y, compact_a11y) = if actions.is_empty() {
                         (None, None, None)
                     } else {
@@ -1044,7 +896,7 @@ async fn start_live_session(
                                 reason: safety.reason.clone(),
                                 target_summary: target
                                     .as_ref()
-                                    .and_then(|t| t.name.clone().or_else(|| t.role.clone())),
+                                    .map(gliderun_core::TargetInfo::summary),
                                 timestamp_ms: now_ms,
                             },
                         );
@@ -1056,32 +908,9 @@ async fn start_live_session(
                                     safety.risk == gliderun_core::RiskLevel::ConfirmStrict;
                                 if approve_all && !is_strict {
                                     true
-                                } else if mode == ExecutionMode::DryRun {
-                                    false
                                 } else {
-                                    confirm_seq += 1;
-                                    let req = gliderun_core::ConfirmRequest {
-                                        id: format!("live-{confirm_seq}"),
-                                        turn: 1,
-                                        action: action.clone(),
-                                        description: desc.clone(),
-                                        safety: safety.clone(),
-                                    };
-                                    match gliderun_core::ConfirmHandler::confirm(
-                                        &confirm_handler,
-                                        &req,
-                                    )
-                                    .await
-                                    {
-                                        Ok(ConfirmDecision::Approve) => true,
-                                        Ok(ConfirmDecision::ApproveAll) => {
-                                            if !is_strict {
-                                                approve_all = true;
-                                            }
-                                            true
-                                        }
-                                        _ => false,
-                                    }
+                                    // Live mode permits non-strict confirm actions; strict/confirm mode fails closed.
+                                    mode == ExecutionMode::Live && !is_strict
                                 }
                             }
                             gliderun_core::RiskLevel::Safe => true,
@@ -1396,7 +1225,7 @@ async fn check_update(app: tauri::AppHandle) -> Result<UpdateCheckInfo, String> 
 #[tauri::command]
 async fn install_update(
     app: tauri::AppHandle,
-    cancel: State<'_, CancelState>,
+    supervisor: State<'_, SharedTaskSupervisor>,
     live_state: State<'_, LiveSessionState>,
 ) -> Result<(), String> {
     if !can_self_update() {
@@ -1406,7 +1235,7 @@ async fn install_update(
         );
     }
 
-    cancel.0.lock().unwrap_or_else(|e| e.into_inner()).cancel();
+    supervisor.0.cancel(None);
     clear_hud_overlay(&app);
     let handle = live_state.0.lock().await.take();
     if let Some(handle) = handle {
@@ -1697,7 +1526,7 @@ fn resize_pill(app: tauri::AppHandle, width: u32, height: u32) -> Result<(), Str
         .ok_or("Missing command bar")?;
     let size = Size::Logical(LogicalSize::new(
         width.clamp(76, 560) as f64,
-        height.clamp(76, 440) as f64,
+        height.clamp(76, 560) as f64,
     ));
     // GTK ignores resize requests on non-resizable windows. Pin the bounds
     // to the measured content instead, keeping the bar fixed for the user.
@@ -1767,15 +1596,63 @@ fn record_live_trace_event(app: &tauri::AppHandle, ev: gliderun_core::TraceEvent
     let _ = app.emit("gliderun://trace-event", &ev);
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_prompt_inner(
+    app: &tauri::AppHandle,
+    supervisor: &SharedTaskSupervisor,
+    warm: &WarmRegistries,
+    last_target: &LastTargetWindow,
+    session_trace: &SessionTraceState,
+    prompt: String,
+    source: gliderun_core::InputSource,
+    mode: ExecutionMode,
+    provider: String,
+    use_demo_backend: bool,
+    monitor_id: Option<String>,
+) -> Result<RunOutcome, String> {
+    let _esc_guard = EscKillSwitchGuard::new(app.clone());
+    let spec = ProviderSpec::parse(&provider).map_err(|err| err.to_string())?;
+    let backend_kind = if use_demo_backend {
+        BackendKind::Demo
+    } else {
+        BackendKind::Auto
+    };
+    let target_window = last_target.0.lock().ok().and_then(|g| g.clone());
+    let (trace_bus, _trace_task) = spawn_session_trace_capture(app.clone(), session_trace.clone());
+    let run_spec = gliderun_core::RunSpec {
+        prompt,
+        source,
+        kind: gliderun_core::TaskKind::ComputerUse,
+        mode,
+        provider: spec,
+        backend_kind,
+        config: gliderun_core::RunConfig {
+            monitor_id,
+            ..Default::default()
+        },
+        trust_policy: Some(gliderun_core::TrustPolicy::load_default()),
+        target_window,
+        use_session: true,
+        initial_run_state: None,
+        semantic_judge: None,
+        custom_planners: Some(warm.planners_snapshot()),
+        voice: Some(warm.voice_snapshot()),
+        cached_ocr: Some(warm.ocr_snapshot().await),
+        trace_bus: Some(trace_bus),
+    };
+    let handle = supervisor
+        .0
+        .submit_computer_use(run_spec)
+        .map_err(|err| err.to_string())?;
+    handle.wait().await.map_err(|err| err.to_string())
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn run_prompt(
     app: tauri::AppHandle,
-    cancel: State<'_, CancelState>,
-    confirm: State<'_, ConfirmState>,
-    ask_user: State<'_, AskUserState>,
+    supervisor: State<'_, SharedTaskSupervisor>,
     warm: State<'_, WarmRegistries>,
-    session: State<'_, SharedSession>,
     last_target: State<'_, LastTargetWindow>,
     session_trace: State<'_, SessionTraceState>,
     prompt: String,
@@ -1783,96 +1660,30 @@ async fn run_prompt(
     provider: String,
     use_demo_backend: bool,
     monitor_id: Option<String>,
+    input_source: Option<gliderun_core::InputSource>,
 ) -> Result<RunOutcome, String> {
-    let _esc_guard = EscKillSwitchGuard::new(app.clone());
-    let run_cancel = gliderun_core::CancelSignal::new();
-    {
-        let mut guard = cancel.0.lock().unwrap_or_else(|e| e.into_inner());
-        guard.cancel();
-        *guard = run_cancel.clone();
-    }
-    if let Ok(mut guard) = confirm.0.lock() {
-        guard.clear();
-    }
-    if let Ok(mut guard) = ask_user.0.lock() {
-        guard.clear();
-    }
-    let spec = ProviderSpec::parse(&provider).map_err(|err| err.to_string())?;
-    let backend_kind = if use_demo_backend {
-        BackendKind::Demo
-    } else {
-        BackendKind::Auto
-    };
-    let backend = DesktopBackend::resolve(backend_kind).map_err(|err| err.to_string())?;
-    let target_window = last_target.0.lock().ok().and_then(|g| g.clone());
-    let (trace_bus, _trace_task) =
-        spawn_session_trace_capture(app.clone(), session_trace.inner().clone());
-    let runner = GlideRunner::with_registries(
-        backend,
-        spec,
+    run_prompt_inner(
+        &app,
+        &supervisor,
+        &warm,
+        &last_target,
+        &session_trace,
+        prompt,
+        input_source.unwrap_or(gliderun_core::InputSource::Typed),
         mode,
-        warm.planners_snapshot(),
-        warm.voice_snapshot(),
-    )
-    .with_cancel_signal(run_cancel)
-    .with_confirm_handler(Arc::new(TauriConfirmHandler {
-        app: app.clone(),
-        pending: Arc::clone(&confirm.0),
-    }))
-    .with_ask_user_handler(Arc::new(TauriAskUserHandler {
-        app: app.clone(),
-        pending: Arc::clone(&ask_user.0),
-    }))
-    .with_trace_bus(trace_bus)
-    .with_cached_ocr(warm.ocr_snapshot().await)
-    .with_session(Arc::clone(session.inner()))
-    .with_target_window(target_window)
-    .with_config(gliderun_core::RunConfig {
+        provider,
+        use_demo_backend,
         monitor_id,
-        ..Default::default()
-    });
-    runner
-        .run_with_events(&prompt, |ev| {
-            let _ = app.emit("gliderun://run-event", ev);
-            match ev {
-                RunEvent::TurnStarted { .. } => {
-                    emit_hud_overlay(&app, "Thinking…", "");
-                }
-                RunEvent::StepCompleted(step) => {
-                    emit_hud_overlay(
-                        &app,
-                        action_hud_verb(&step.action),
-                        step.description.clone(),
-                    );
-                    match &step.action {
-                        Action::Label { text } => emit_overlay(&app, text.clone(), None),
-                        Action::Click { x, y, .. } => {
-                            emit_overlay(&app, step.description.clone(), Some((*x, *y)));
-                        }
-                        _ => {}
-                    }
-                }
-                RunEvent::Finished { summary, .. } => {
-                    emit_hud_overlay(&app, "Done", summary.clone().unwrap_or_default());
-                }
-                RunEvent::Interrupted { .. } => {
-                    clear_hud_overlay(&app);
-                }
-                _ => {}
-            }
-        })
-        .await
-        .map_err(|err| err.to_string())
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn run_audio(
     app: tauri::AppHandle,
-    cancel: State<'_, CancelState>,
-    confirm: State<'_, ConfirmState>,
+    supervisor: State<'_, SharedTaskSupervisor>,
     warm: State<'_, WarmRegistries>,
-    session: State<'_, SharedSession>,
     last_target: State<'_, LastTargetWindow>,
     session_trace: State<'_, SessionTraceState>,
     audio_path: String,
@@ -1884,89 +1695,52 @@ async fn run_audio(
     use_demo_backend: bool,
     monitor_id: Option<String>,
 ) -> Result<RunOutcome, String> {
-    let _esc_guard = EscKillSwitchGuard::new(app.clone());
-    let run_cancel = gliderun_core::CancelSignal::new();
-    {
-        let mut guard = cancel.0.lock().unwrap_or_else(|e| e.into_inner());
-        guard.cancel();
-        *guard = run_cancel.clone();
-    }
-    if let Ok(mut guard) = confirm.0.lock() {
-        guard.clear();
-    }
-    let spec = ProviderSpec::parse(&provider).map_err(|err| err.to_string())?;
-    let backend_kind = if use_demo_backend {
-        BackendKind::Demo
-    } else {
-        BackendKind::Auto
-    };
-    let backend = DesktopBackend::resolve(backend_kind).map_err(|err| err.to_string())?;
-    let target_window = last_target.0.lock().ok().and_then(|g| g.clone());
-    let (trace_bus, _trace_task) =
-        spawn_session_trace_capture(app.clone(), session_trace.inner().clone());
-    let runner = GlideRunner::with_registries(
-        backend,
-        spec,
-        mode,
-        warm.planners_snapshot(),
-        warm.voice_snapshot(),
-    )
-    .with_cancel_signal(run_cancel)
-    .with_confirm_handler(Arc::new(TauriConfirmHandler {
-        app: app.clone(),
-        pending: Arc::clone(&confirm.0),
-    }))
-    .with_trace_bus(trace_bus)
-    .with_cached_ocr(warm.ocr_snapshot().await);
-    let runner = if let Some(ask_user) = app.try_state::<AskUserState>() {
-        runner.with_ask_user_handler(Arc::new(TauriAskUserHandler {
-            app: app.clone(),
-            pending: Arc::clone(&ask_user.0),
-        }))
-    } else {
-        runner
-    };
-    let runner = runner
-        .with_session(Arc::clone(session.inner()))
-        .with_target_window(target_window)
-        .with_config(gliderun_core::RunConfig {
-            monitor_id,
-            ..Default::default()
-        });
     let model_dir = model_dir.and_then(|s| {
         let t = s.trim().to_string();
         if t.is_empty() { None } else { Some(t) }
     });
     emit_hud_overlay(&app, "Listening…", "");
-    let outcome_res = runner
-        .run_audio(
-            voice_engine.as_deref(),
-            &TranscribeRequest {
-                audio_path,
-                model_dir,
-                language,
-            },
-        )
-        .await;
-    let outcome = match outcome_res {
-        Ok(outcome) => outcome,
+    let voice_reg = warm.voice_snapshot();
+    let engine = match voice_engine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => voice_reg.get(id).map_err(|e| e.to_string())?,
+        None => voice_reg.default_engine().map_err(|e| e.to_string())?,
+    };
+    let raw = match engine
+        .transcribe(&TranscribeRequest {
+            audio_path,
+            model_dir,
+            language,
+        })
+        .await
+    {
+        Ok(text) => text,
         Err(err) => {
             clear_hud_overlay(&app);
             return Err(err.to_string());
         }
     };
-    if let Some(summary) = &outcome.done_summary {
-        emit_hud_overlay(&app, "Done", summary.clone());
-    } else if let Some(last) = outcome.steps.last() {
-        emit_hud_overlay(
-            &app,
-            action_hud_verb(&last.action),
-            last.description.clone(),
-        );
-    } else {
-        emit_hud_overlay(&app, "Done", outcome.prompt.clone());
-    }
-    Ok(outcome)
+    let Some(clean) = gliderun_core::voice::sanitize_transcript(&raw.text) else {
+        clear_hud_overlay(&app);
+        return Err("empty transcript".to_string());
+    };
+    run_prompt_inner(
+        &app,
+        &supervisor,
+        &warm,
+        &last_target,
+        &session_trace,
+        clean,
+        gliderun_core::InputSource::Voice,
+        mode,
+        provider,
+        use_demo_backend,
+        monitor_id,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -2000,71 +1774,41 @@ async fn speak_reply(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[tauri::command]
-async fn run_audio_bytes(
-    app: tauri::AppHandle,
-    cancel: State<'_, CancelState>,
-    confirm: State<'_, ConfirmState>,
-    warm: State<'_, WarmRegistries>,
-    session: State<'_, SharedSession>,
-    last_target: State<'_, LastTargetWindow>,
-    session_trace: State<'_, SessionTraceState>,
-    vad_gate: State<'_, SharedVadGate>,
-    wav_base64: String,
-    voice_engine: Option<String>,
-    model_dir: Option<String>,
-    language: Option<String>,
-    mode: ExecutionMode,
-    provider: String,
-    use_demo_backend: bool,
-) -> Result<RunOutcome, String> {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(wav_base64.trim())
-        .map_err(|err| format!("invalid base64 WAV: {err}"))?;
-
+async fn transcribe_wav_bytes_inner(
+    vad_gate: &SharedVadGate,
+    voice_reg: Arc<VoiceRegistry>,
+    voice_engine: Option<&str>,
+    model_dir: Option<&str>,
+    language: Option<&str>,
+    wav_bytes: Vec<u8>,
+) -> Result<Option<String>, String> {
     let vad_arc = Arc::clone(&vad_gate.0);
-    let bytes_for_vad = bytes.clone();
-    let has_speech = tokio::task::spawn_blocking(move || {
+    let trimmed_wav = tokio::task::spawn_blocking(move || {
         let mut gate = vad_arc.blocking_lock();
-        gate.wav_contains_speech(&bytes_for_vad)
+        gate.extract_speech_wav(&wav_bytes)
     })
     .await
     .map_err(|err| format!("VAD task failed: {err}"))?;
 
-    if !has_speech {
-        return Ok(RunOutcome {
-            prompt: String::new(),
-            source: "voice".to_string(),
-            mode,
-            backend: if use_demo_backend { "demo" } else { "auto" }.to_string(),
-            turns: 0,
-            done_summary: None,
-            steps: vec![],
-        });
-    }
+    let Some(speech_wav) = trimmed_wav else {
+        return Ok(None);
+    };
 
-    let use_local_axp_voice = match voice_engine
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let use_local_axp_voice = match voice_engine.map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => id == "axp-voice",
-        None => warm
-            .voice_snapshot()
+        None => voice_reg
             .default_engine()
             .ok()
             .is_some_and(|engine| engine.id() == "axp-voice"),
     };
 
-    if use_local_axp_voice {
-        let bytes_for_stt = bytes.clone();
+    let raw = if use_local_axp_voice {
+        let bytes_for_stt = speech_wav.clone();
         let model_dir_path = model_dir
-            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from);
         let lang_opt = language
-            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
@@ -2079,69 +1823,176 @@ async fn run_audio_bytes(
         .map_err(|err| format!("local transcription task failed: {err}"))?;
 
         if let Some(res) = in_memory {
-            let text = res.map_err(|err| err.to_string())?;
-            if text.trim().is_empty() {
-                return Err("voice engine `axp-voice` returned an empty transcript".to_string());
-            }
-            let ask_user = app.state::<AskUserState>();
-            return run_prompt(
-                app.clone(),
-                cancel,
-                confirm,
-                ask_user,
-                warm,
-                session,
-                last_target,
-                session_trace,
-                text,
-                mode,
-                provider,
-                use_demo_backend,
-                None,
-            )
-            .await;
+            res.map_err(|err| err.to_string())?
+        } else {
+            String::new()
         }
-    }
-
-    let nonce = generate_random_hex_token();
-    let tmp_path =
-        std::env::temp_dir().join(format!("gliderun-mic-{}-{nonce}.wav", std::process::id()));
-    {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_path = std::env::temp_dir().join(format!("gliderun-voice-{nanos}.wav"));
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            use std::io::Write as _;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(&tmp_path)
+                .map_err(|err| format!("failed to buffer audio: {err}"))?;
+            file.write_all(&speech_wav)
+                .map_err(|err| format!("failed to buffer audio: {err}"))?;
         }
-        let mut file = opts
-            .open(&tmp_path)
-            .map_err(|err| format!("failed to buffer audio: {err}"))?;
-        file.write_all(&bytes)
-            .map_err(|err| format!("failed to buffer audio: {err}"))?;
-    }
-    let res = run_audio(
-        app,
-        cancel,
-        confirm,
-        warm,
-        session,
-        last_target,
-        session_trace,
-        tmp_path.to_string_lossy().into_owned(),
-        voice_engine,
-        model_dir,
-        language,
+        let engine = match voice_engine.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => voice_reg.get(id).map_err(|e| e.to_string())?,
+            None => voice_reg.default_engine().map_err(|e| e.to_string())?,
+        };
+        let res = engine
+            .transcribe(&TranscribeRequest {
+                audio_path: tmp_path.to_string_lossy().into_owned(),
+                model_dir: model_dir
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                language: language
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            })
+            .await
+            .map_err(|e| e.to_string());
+        let _ = std::fs::remove_file(&tmp_path);
+        res?.text
+    };
+
+    Ok(gliderun_core::voice::sanitize_transcript(&raw))
+}
+
+#[tauri::command]
+async fn transcribe_audio_bytes(
+    warm: State<'_, WarmRegistries>,
+    vad_gate: State<'_, SharedVadGate>,
+    wav_base64: String,
+    voice_engine: Option<String>,
+    model_dir: Option<String>,
+    language: Option<String>,
+) -> Result<Option<String>, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(wav_base64.trim())
+        .map_err(|err| format!("invalid base64 WAV: {err}"))?;
+    transcribe_wav_bytes_inner(
+        &vad_gate,
+        warm.voice_snapshot(),
+        voice_engine.as_deref(),
+        model_dir.as_deref(),
+        language.as_deref(),
+        bytes,
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn run_audio_bytes(
+    app: tauri::AppHandle,
+    supervisor: State<'_, SharedTaskSupervisor>,
+    warm: State<'_, WarmRegistries>,
+    last_target: State<'_, LastTargetWindow>,
+    session_trace: State<'_, SessionTraceState>,
+    vad_gate: State<'_, SharedVadGate>,
+    wav_base64: String,
+    voice_engine: Option<String>,
+    model_dir: Option<String>,
+    language: Option<String>,
+    mode: ExecutionMode,
+    provider: String,
+    use_demo_backend: bool,
+    request_id: Option<u64>,
+) -> Result<Option<RunOutcome>, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(wav_base64.trim())
+        .map_err(|err| format!("invalid base64 WAV: {err}"))?;
+
+    let Some(clean) = transcribe_wav_bytes_inner(
+        &vad_gate,
+        warm.voice_snapshot(),
+        voice_engine.as_deref(),
+        model_dir.as_deref(),
+        language.as_deref(),
+        bytes,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let _ = app.emit(
+        "gliderun://voice-accepted",
+        serde_json::json!({
+            "request_id": request_id,
+            "text": clean,
+        }),
+    );
+
+    let outcome = run_prompt_inner(
+        &app,
+        &supervisor,
+        &warm,
+        &last_target,
+        &session_trace,
+        clean,
+        gliderun_core::InputSource::Voice,
         mode,
         provider,
         use_demo_backend,
         None,
     )
-    .await;
+    .await?;
+    Ok(Some(outcome))
+}
 
-    let _ = std::fs::remove_file(&tmp_path);
-    res
+#[tauri::command]
+fn get_trust_policy() -> Result<gliderun_core::TrustPolicy, String> {
+    Ok(gliderun_core::TrustPolicy::load_default())
+}
+
+#[tauri::command]
+fn save_trust_policy(
+    preset: String,
+    trusted_hosts: Vec<String>,
+) -> Result<gliderun_core::TrustPolicy, String> {
+    let preset_val = match preset.trim().to_ascii_lowercase().as_str() {
+        "smooth" => gliderun_core::SafetyPreset::Smooth,
+        "strict" => gliderun_core::SafetyPreset::Strict,
+        "balanced" => gliderun_core::SafetyPreset::Balanced,
+        other => return Err(format!("unknown safety preset: {other}")),
+    };
+    let policy = gliderun_core::TrustPolicy {
+        preset: preset_val,
+        trusted_hosts: trusted_hosts
+            .into_iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .collect(),
+    };
+    gliderun_core::save_trust_policy(&gliderun_core::default_safety_config_path(), &policy)
+        .map_err(|e| e.to_string())?;
+    Ok(gliderun_core::TrustPolicy::load_default())
+}
+
+#[tauri::command]
+fn get_conversation_history(
+    session: State<'_, SharedSession>,
+) -> Result<Vec<gliderun_core::ConversationTurn>, String> {
+    Ok(session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .turns_snapshot())
 }
 
 #[derive(Clone)]
@@ -2234,8 +2085,11 @@ pub fn run() {
             events: Arc::new(std::sync::Mutex::new(Vec::new())),
             jsonl_path: session_jsonl_path,
         })
-        .manage(CancelState(std::sync::Mutex::new(
-            gliderun_core::CancelSignal::new(),
+        .manage(SharedTaskSupervisor(Arc::new(
+            gliderun_core::TaskSupervisor::new(
+                Arc::clone(&shared_session),
+                shared_backend.0.clone(),
+            ),
         )))
         .manage(PillCollapsed(AtomicBool::new(false)))
         .manage(OverlayReady(AtomicBool::new(false)))
@@ -2244,12 +2098,6 @@ pub fn run() {
         .manage(LastTargetWindow(std::sync::Mutex::new(None)))
         .manage(shared_backend)
         .manage(shared_session)
-        .manage(ConfirmState(Arc::new(std::sync::Mutex::new(
-            std::collections::HashMap::new(),
-        ))))
-        .manage(AskUserState(Arc::new(std::sync::Mutex::new(
-            std::collections::HashMap::new(),
-        ))))
         .manage(LiveSessionState(Arc::new(tokio::sync::Mutex::new(None))))
         .manage(SharedVadGate(Arc::new(tokio::sync::Mutex::new(
             gliderun_core::VoicePreGate::try_new(None),
@@ -2288,8 +2136,7 @@ pub fn run() {
                             tauri::async_runtime::spawn(async move {
                                 stop_run_inner(
                                     &app_handle,
-                                    &app_handle.state::<CancelState>(),
-                                    &app_handle.state::<ConfirmState>(),
+                                    &app_handle.state::<SharedTaskSupervisor>(),
                                 );
                                 let _ = app_handle.emit(
                                     "gliderun://run-event",
@@ -2333,6 +2180,47 @@ pub fn run() {
             enable_linux_media_permissions(app);
             setup_tray(app);
             spawn_loopback_ui_bridge(app.handle().clone());
+            let app_events = app.handle().clone();
+            let mut worker_rx = app_events.state::<SharedTaskSupervisor>().0.subscribe();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match worker_rx.recv().await {
+                        Ok(ev) => {
+                            let _ = app_events.emit("gliderun://worker-event", &ev);
+                            match &ev {
+                                gliderun_core::WorkerEvent::StatusChanged { label, .. } => {
+                                    emit_hud_overlay(&app_events, label, "");
+                                }
+                                gliderun_core::WorkerEvent::StepSummary {
+                                    verb,
+                                    summary,
+                                    target_xy,
+                                    ..
+                                } => {
+                                    emit_hud_overlay(&app_events, verb, summary.clone());
+                                    if let Some(xy) = target_xy {
+                                        emit_overlay(&app_events, summary.clone(), Some(*xy));
+                                    }
+                                }
+                                gliderun_core::WorkerEvent::RunFinished { outcome, .. } => {
+                                    emit_hud_overlay(
+                                        &app_events,
+                                        "Done",
+                                        outcome.done_summary.clone().unwrap_or_default(),
+                                    );
+                                }
+                                gliderun_core::WorkerEvent::RunCancelled { .. }
+                                | gliderun_core::WorkerEvent::RunFailed { .. } => {
+                                    clear_hud_overlay(&app_events);
+                                }
+                                _ => {}
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
             let app_focus = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let Some(backend) = app_focus
@@ -2408,6 +2296,10 @@ pub fn run() {
             run_prompt,
             run_audio,
             run_audio_bytes,
+            transcribe_audio_bytes,
+            get_trust_policy,
+            save_trust_policy,
+            get_conversation_history,
             speak_reply,
             start_live_session,
             send_live_audio,
@@ -2683,9 +2575,8 @@ fn setup_tray(app: &tauri::App) {
             "tray-stop" => {
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let cancel = app_handle.state::<CancelState>();
-                    let confirm = app_handle.state::<ConfirmState>();
-                    stop_run_inner(&app_handle, &cancel, &confirm);
+                    let supervisor = app_handle.state::<SharedTaskSupervisor>();
+                    stop_run_inner(&app_handle, &supervisor);
                 });
             }
             "tray-quit" => {
