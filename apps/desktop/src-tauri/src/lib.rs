@@ -1011,7 +1011,34 @@ async fn start_live_session(
                                     .or_else(|| Some("unknown".to_string()));
                             }
                         }
-                        let desc = action.describe();
+                        let desc =
+                            gliderun_core::state::format_action_human(&action, target.as_ref());
+                        let step_idx = live_actions_buf.len() + 1;
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                            .unwrap_or(0);
+                        record_live_trace_event(
+                            &app,
+                            gliderun_core::TraceEvent::ActionPlanned {
+                                turn: 1,
+                                step: step_idx,
+                                dsl: desc.clone(),
+                                timestamp_ms: now_ms,
+                            },
+                        );
+                        record_live_trace_event(
+                            &app,
+                            gliderun_core::TraceEvent::GuardianChecked {
+                                turn: 1,
+                                step: step_idx,
+                                dsl: desc.clone(),
+                                risk: safety.risk,
+                                reason: safety.reason.clone(),
+                                target_summary: target.as_ref().and_then(|t| t.name.clone().or_else(|| t.role.clone())),
+                                timestamp_ms: now_ms,
+                            },
+                        );
                         let allowed = match safety.risk {
                             gliderun_core::RiskLevel::Blocked => false,
                             gliderun_core::RiskLevel::Confirm
@@ -1054,6 +1081,7 @@ async fn start_live_session(
                             continue;
                         }
                         emit_hud_overlay(&app, action_hud_verb(&action), desc.clone());
+                        let exec_t0 = std::time::Instant::now();
                         let (executed, output) = if mode == ExecutionMode::DryRun {
                             (false, "preview only".to_string())
                         } else {
@@ -1062,6 +1090,29 @@ async fn start_live_session(
                                 Err(err) => (false, format!("error: {err}")),
                             }
                         };
+                        let exec_latency_ms =
+                            u64::try_from(exec_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let exec_now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                            .unwrap_or(0);
+                        record_live_trace_event(
+                            &app,
+                            gliderun_core::TraceEvent::ActionExecuted {
+                                turn: 1,
+                                step: step_idx,
+                                dsl: desc.clone(),
+                                outcome: if executed {
+                                    gliderun_core::state::StepOutcomeKind::Succeeded
+                                } else {
+                                    gliderun_core::state::StepOutcomeKind::Blocked
+                                },
+                                patch_changed: None,
+                                patch_delta: None,
+                                latency_ms: exec_latency_ms,
+                                timestamp_ms: exec_now_ms,
+                            },
+                        );
                         if executed {
                             live_actions_buf
                                 .push(gliderun_core::session::describe_action_redacted(&action));
@@ -1686,6 +1737,27 @@ fn spawn_session_trace_capture(
     (trace_bus, handle)
 }
 
+fn record_live_trace_event(app: &tauri::AppHandle, ev: gliderun_core::TraceEvent) {
+    if let Some(session_trace) = app.try_state::<SessionTraceState>() {
+        if let Ok(mut guard) = session_trace.events.lock() {
+            if guard.len() >= 2000 {
+                guard.remove(0);
+            }
+            guard.push(ev.clone());
+        }
+        if let Ok(line) = serde_json::to_string(&ev)
+            && let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&session_trace.jsonl_path)
+        {
+            use std::io::Write as _;
+            let _ = writeln!(file, "{line}");
+        }
+    }
+    let _ = app.emit("gliderun://trace-event", &ev);
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn run_prompt(
@@ -1836,7 +1908,16 @@ async fn run_audio(
         pending: Arc::clone(&confirm.0),
     }))
     .with_trace_bus(trace_bus)
-    .with_cached_ocr(warm.ocr_snapshot().await)
+    .with_cached_ocr(warm.ocr_snapshot().await);
+    let runner = if let Some(ask_user) = app.try_state::<AskUserState>() {
+        runner.with_ask_user_handler(Arc::new(TauriAskUserHandler {
+            app: app.clone(),
+            pending: Arc::clone(&ask_user.0),
+        }))
+    } else {
+        runner
+    };
+    let runner = runner
     .with_session(Arc::clone(session.inner()))
     .with_target_window(target_window)
     .with_config(gliderun_core::RunConfig {

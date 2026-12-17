@@ -1127,10 +1127,22 @@ impl GlideRunner {
                                     }
                                     match reply? {
                                         AskUserReply::Reply { text } => {
+                                            self.emit_trace(TraceEvent::UserDecision {
+                                                ts_ms: now_timestamp_ms(),
+                                                turn,
+                                                kind: "ask_user".to_string(),
+                                                decision: "reply".to_string(),
+                                            });
                                             run_state.on_user_clarification(question.clone(), text);
                                             break;
                                         }
                                         AskUserReply::ResumedAfterManualAction => {
+                                            self.emit_trace(TraceEvent::UserDecision {
+                                                ts_ms: now_timestamp_ms(),
+                                                turn,
+                                                kind: "ask_user".to_string(),
+                                                decision: "resumed_after_manual_action".to_string(),
+                                            });
                                             run_state.on_user_clarification(
                                                 question.clone(),
                                                 "User adjusted the screen manually",
@@ -1138,6 +1150,12 @@ impl GlideRunner {
                                             break;
                                         }
                                         AskUserReply::Cancel => {
+                                            self.emit_trace(TraceEvent::UserDecision {
+                                                ts_ms: now_timestamp_ms(),
+                                                turn,
+                                                kind: "ask_user".to_string(),
+                                                decision: "cancel".to_string(),
+                                            });
                                             done_summary = Some("Cancelled by user".into());
                                             finished = true;
                                             break;
@@ -1368,10 +1386,23 @@ impl GlideRunner {
                                         }
                                         match reply? {
                                             AskUserReply::Reply { text } => {
+                                                self.emit_trace(TraceEvent::UserDecision {
+                                                    ts_ms: now_timestamp_ms(),
+                                                    turn,
+                                                    kind: "ask_user".to_string(),
+                                                    decision: "reply".to_string(),
+                                                });
                                                 run_state.on_user_clarification(question, text);
                                                 break;
                                             }
                                             AskUserReply::ResumedAfterManualAction => {
+                                                self.emit_trace(TraceEvent::UserDecision {
+                                                    ts_ms: now_timestamp_ms(),
+                                                    turn,
+                                                    kind: "ask_user".to_string(),
+                                                    decision: "resumed_after_manual_action"
+                                                        .to_string(),
+                                                });
                                                 run_state.on_user_clarification(
                                                     question,
                                                     "User adjusted the screen manually",
@@ -1379,6 +1410,12 @@ impl GlideRunner {
                                                 break;
                                             }
                                             AskUserReply::Cancel => {
+                                                self.emit_trace(TraceEvent::UserDecision {
+                                                    ts_ms: now_timestamp_ms(),
+                                                    turn,
+                                                    kind: "ask_user".to_string(),
+                                                    decision: "cancel".to_string(),
+                                                });
                                                 run_state.phase = RunPhase::Aborted;
                                                 done_summary = Some("Cancelled by user".into());
                                                 finished = true;
@@ -1848,6 +1885,17 @@ impl GlideRunner {
             if self.cancel_signal.is_cancelled() {
                 return Err(GlideError::Cancelled);
             }
+            let decision_label = match decision {
+                ConfirmDecision::Approve => "approve",
+                ConfirmDecision::ApproveAll => "approve_all",
+                ConfirmDecision::Deny => "deny",
+            };
+            self.emit_trace(TraceEvent::UserDecision {
+                ts_ms: now_timestamp_ms(),
+                turn,
+                kind: "confirm".to_string(),
+                decision: decision_label.to_string(),
+            });
             match decision {
                 ConfirmDecision::Approve => {}
                 ConfirmDecision::ApproveAll => {

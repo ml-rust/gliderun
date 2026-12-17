@@ -60,6 +60,12 @@ pub enum TraceEvent {
         recovery_level: RecoveryLevel,
         timestamp_ms: u64,
     },
+    UserDecision {
+        ts_ms: u64,
+        turn: usize,
+        kind: String,
+        decision: String,
+    },
 }
 
 /// Non-blocking broadcast bus for [`TraceEvent`] observers.
@@ -229,6 +235,17 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
                     "[{timestamp_ms}ms] turn={turn} phase={phase:?} recovery={recovery_level:?}"
                 );
             }
+            TraceEvent::UserDecision {
+                ts_ms,
+                turn,
+                kind,
+                decision,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "[{ts_ms}ms] turn={turn} user_decision kind={kind}: {decision}"
+                );
+            }
         }
     }
     out
@@ -362,7 +379,8 @@ mod tests {
                 | TraceEvent::GuardianChecked { .. }
                 | TraceEvent::ActionExecuted { .. }
                 | TraceEvent::SupervisorDecision { .. }
-                | TraceEvent::PhaseChanged { .. } => {}
+                | TraceEvent::PhaseChanged { .. }
+                | TraceEvent::UserDecision { .. } => {}
             }
         }
 

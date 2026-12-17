@@ -340,6 +340,9 @@ if (listen) {
     }
     pendingConfirmId = req.id;
     confirmText.textContent = `${req.description} — ${req.safety?.reason || "Confirm action"}`;
+    if (confirmAllowAll) {
+      confirmAllowAll.hidden = req.safety?.risk === "confirm_strict";
+    }
     confirmBar.classList.remove("hidden");
     resizePill();
   });
@@ -364,6 +367,48 @@ if (listen) {
     resizePill();
   });
 
+
+  listen("gliderun://trace-event", (event) => {
+    const ev = event.payload;
+    if (!ev || !historyPanel || !steps) return;
+    if (historyPanel.hidden) {
+      historyPanel.hidden = false;
+      resizePill();
+    }
+    if (ev.event === "action_planned") {
+      const li = document.createElement("li");
+      li.dataset.pending = "1";
+      li.textContent = `T${ev.turn} · ${ev.dsl}`;
+      steps.appendChild(li);
+    } else if (ev.event === "guardian_checked") {
+      const target = Array.from(steps.children)
+        .reverse()
+        .find((li) => li.dataset.pending === "1");
+      if (target) {
+        delete target.dataset.pending;
+        const badge = ` [${ev.risk}]`;
+        const summary = ev.target_summary ? ` (${ev.target_summary})` : "";
+        target.textContent += `${badge}${summary}`;
+      }
+    } else if (ev.event === "action_executed") {
+      const target = Array.from(steps.children)
+        .reverse()
+        .find((li) => !li.dataset.done);
+      if (target) {
+        target.dataset.done = "1";
+        target.textContent += ` · ${ev.latency_ms}ms`;
+      }
+    } else if (ev.event === "supervisor_decision") {
+      const li = document.createElement("li");
+      li.textContent = `[${ev.level}] ${ev.kind}: ${ev.reason}`;
+      steps.appendChild(li);
+    } else if (ev.event === "user_decision") {
+      const li = document.createElement("li");
+      li.textContent = `[user:${ev.kind}] ${ev.decision}`;
+      steps.appendChild(li);
+    }
+    if (historyPanel.open) resizePill();
+  });
 
   listen("gliderun://run-event", (event) => {
     const ev = event.payload;
@@ -919,12 +964,15 @@ replyClose.addEventListener("click", () => {
 window.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
   if (running && invoke) {
+    activeRunId += 1;
     pendingUtterance = null;
+    setRunning(false);
+    showReply("Stopped.");
     if (liveSessionActive) {
       liveSessionActive = false;
       invoke("stop_live_session").catch(() => {});
     }
-    invoke("stop_run");
+    invoke("stop_run").catch(() => {});
   } else if (listeningEnabled) {
     disableListening();
   }

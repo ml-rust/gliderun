@@ -12,7 +12,9 @@ use crate::config::{
     load_providers_config, resolve_secret, save_credential, save_providers_config, secret_present,
 };
 use crate::error::{GlideError, GlideResult};
-use crate::provider::{PlannerRegistry, ProviderSpec, ThinkingLevel, fetch_openai_models};
+use crate::provider::{
+    PlannerRegistry, ProviderSpec, ThinkingLevel, fetch_openai_models, normalize_models_base_url,
+};
 
 /// Returns the default environment variable name for a built-in provider ID.
 #[must_use]
@@ -379,6 +381,8 @@ pub async fn fetch_provider_models(
         .or_else(|| match trimmed_id {
             "openai" => Some("https://api.openai.com/v1".to_string()),
             "openrouter" => Some("https://openrouter.ai/api/v1".to_string()),
+            "gemini" => Some("https://generativelanguage.googleapis.com".to_string()),
+            "anthropic" => Some("https://api.anthropic.com".to_string()),
             "ollama" => Some("http://127.0.0.1:11434/v1".to_string()),
             "blazr" => Some("http://127.0.0.1:8080/v1".to_string()),
             _ => None,
@@ -409,10 +413,109 @@ pub async fn fetch_provider_models(
         .or_else(|| match trimmed_id {
             "openai" => Some("OPENAI_API_KEY".to_string()),
             "openrouter" => Some("OPENROUTER_API_KEY".to_string()),
+            "gemini" => Some("GEMINI_API_KEY".to_string()),
+            "anthropic" => Some("ANTHROPIC_API_KEY".to_string()),
             _ => None,
         });
 
-    let api_key = resolved_env.as_deref().and_then(resolve_secret);
+    let is_gemini = trimmed_id.eq_ignore_ascii_case("gemini")
+        || entry.is_some_and(|e| e.api == ProviderApi::Gemini);
+    let is_anthropic = trimmed_id.eq_ignore_ascii_case("anthropic")
+        || entry.is_some_and(|e| e.api == ProviderApi::Anthropic);
+
+    let mut api_key = resolved_env.as_deref().and_then(resolve_secret);
+    if is_gemini && api_key.is_none() {
+        api_key = resolve_secret("GOOGLE_API_KEY");
+    }
+
+    if is_gemini {
+        let base = resolved_endpoint.trim_end_matches('/');
+        let url = if base.ends_with("/v1beta") || base.ends_with("/v1") {
+            format!("{base}/models")
+        } else {
+            format!("{base}/v1beta/models")
+        };
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|e| GlideError::Provider(format!("http client init failed: {e}")))?;
+        let mut req = client.get(&url);
+        if let Some(key) = api_key.as_deref() {
+            req = req.header("x-goog-api-key", key);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| GlideError::Provider(format!("gemini models request failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(GlideError::Provider(format!(
+                "gemini models returned {status}: {body}"
+            )));
+        }
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| GlideError::Provider(format!("invalid gemini models json: {e}")))?;
+        let mut ids: Vec<String> = json
+            .get("models")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
+            .map(|n| n.strip_prefix("models/").unwrap_or(n).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        return Ok(ids);
+    }
+
+    if is_anthropic {
+        let base = normalize_models_base_url(&resolved_endpoint);
+        let base = base.trim_end_matches('/');
+        let url = if base.ends_with("/v1") {
+            format!("{base}/models")
+        } else {
+            format!("{base}/v1/models")
+        };
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|e| GlideError::Provider(format!("http client init failed: {e}")))?;
+        let mut req = client.get(&url).header("anthropic-version", "2023-06-01");
+        if let Some(key) = api_key.as_deref() {
+            req = req.header("x-api-key", key);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| GlideError::Provider(format!("anthropic models request failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(GlideError::Provider(format!(
+                "anthropic models returned {status}: {body}"
+            )));
+        }
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| GlideError::Provider(format!("invalid anthropic models json: {e}")))?;
+        let mut ids: Vec<String> = json
+            .get("data")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.get("id").and_then(|n| n.as_str()))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        return Ok(ids);
+    }
 
     fetch_openai_models(&resolved_endpoint, api_key.as_deref()).await
 }

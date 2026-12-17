@@ -741,7 +741,7 @@ function updateModalFieldVisibility(kind, isNew) {
   mCliFields.classList.toggle("hidden", !isCli);
   mHttpFields.classList.toggle("hidden", isCli);
   mAuthFields.classList.toggle("hidden", isCli);
-  mFetchModels.classList.toggle("hidden", isCli);
+  mFetchModels.classList.toggle("hidden", isCli && api !== "codex");
 }
 
 async function openProviderModal(p) {

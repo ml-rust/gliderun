@@ -327,6 +327,45 @@ try {
       `expected denied step in outcome, got ${JSON.stringify(outcome)}`
     );
   });
+
+  // 9. Security & Schema Hardening
+  await runScenario("9. Security & Schema Hardening", async () => {
+    let configWriteRejected = false;
+    try {
+      await callTool("gliderun.provider_save", {
+        id: "e2e-blocked",
+        api: "openai_compatible",
+        endpoint_url: "http://127.0.0.1:9999/v1",
+        default_model: "gpt-4o-mini",
+      });
+    } catch {
+      configWriteRejected = true;
+    }
+    assert(configWriteRejected, "expected gliderun.provider_save to be rejected without --allow-config-write");
+
+    let traversalRejected = false;
+    try {
+      await callTool("gliderun.export_session_log", {
+        path: "../escape.jsonl",
+        format: "jsonl",
+      });
+    } catch {
+      traversalRejected = true;
+    }
+    assert(traversalRejected, "expected gliderun.export_session_log to reject ../escape.jsonl");
+
+    const outcome = await callTool("gliderun.run", {
+      prompt: "say done",
+      mode: "dry_run",
+      provider: "dev-scripted",
+      max_turns: 1,
+      l2_thinking_override: "minimal",
+      scripted: {
+        turns: [[{ kind: "done", summary: "ok" }]],
+      },
+    });
+    assert(outcome?.done_summary === "ok", `expected done_summary="ok" with l2_thinking_override="minimal", got ${JSON.stringify(outcome)}`);
+  });
 } finally {
   if (proc) {
     try {

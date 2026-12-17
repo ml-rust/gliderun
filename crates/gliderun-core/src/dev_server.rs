@@ -966,7 +966,7 @@ pub fn build_gliderun_provider_with_options(
                     "backend": { "type": "string", "enum": ["demo", "auto", "linux", "macos", "windows"] },
                     "monitor_id": { "type": "string" },
                     "max_turns": { "type": "integer", "minimum": 1 },
-                    "l2_thinking_override": { "type": "string", "enum": ["off", "low", "medium", "high"] },
+                    "l2_thinking_override": { "type": "string", "enum": ["off", "minimal", "low", "medium", "high", "default"] },
                     "fallback_provider": { "type": "string" },
                     "yes": { "type": "boolean" },
                     "wait": { "type": "boolean" },
@@ -1760,7 +1760,54 @@ pub fn build_gliderun_provider_with_options(
                         ));
                     };
 
+                    let run_id = format!(
+                        "audio-{}",
+                        CapToken::generate()
+                            .map(|t| t.expose().to_owned())
+                            .unwrap_or_else(|_| "0".into())
+                    );
+                    let cancel = crate::CancelSignal::new();
+                    {
+                        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if inner.status == "running" {
+                            return Err(axp_exec_err("a run is already in progress"));
+                        }
+                        inner.status = "running";
+                        inner.run_id = Some(run_id.clone());
+                        inner.cancel = Some(cancel.clone());
+                        inner.last_error = None;
+                        inner.last_outcome = None;
+                        inner.trace_events.clear();
+                        inner.trace_rev += 1;
+                        inner.status_rev += 1;
+                    }
+                    let active_guard = RunActiveGuard {
+                        state: Arc::clone(&state),
+                        run_id,
+                        armed: true,
+                    };
+                    let trace_bus = TraceBus::new(256);
+                    let mut rx = trace_bus.subscribe();
+                    let state_for_trace = Arc::clone(&state);
+                    let trace_task = tokio::spawn(async move {
+                        loop {
+                            match rx.recv().await {
+                                Ok(ev) => state_for_trace.push_trace(ev),
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    continue;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    });
+                    let bridge = Arc::new(DevServerBridge {
+                        state: Arc::clone(&state),
+                    });
                     let mut runner = GlideRunner::new(backend, provider_spec, mode)
+                        .with_cancel_signal(cancel)
+                        .with_trace_bus(trace_bus)
+                        .with_confirm_handler(Arc::clone(&bridge) as Arc<dyn ConfirmHandler>)
+                        .with_ask_user_handler(bridge as Arc<dyn AskUserHandler>)
                         .with_session(state.session());
                     if parsed.monitor_id.is_some() {
                         runner = runner.with_config(RunConfig {
@@ -1781,7 +1828,22 @@ pub fn build_gliderun_provider_with_options(
                         language: parsed.language,
                     };
                     let res = runner.run_audio(parsed.voice_engine.as_deref(), &req).await;
-                    let outcome = res.map_err(|e| axp_exec_err(e.to_string()))?;
+                    drop(runner);
+                    let _ = trace_task.await;
+                    drop(active_guard);
+                    let outcome = match res {
+                        Ok(o) => {
+                            let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            inner.last_outcome = Some(o.clone());
+                            o
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            inner.last_error = Some(msg.clone());
+                            return Err(axp_exec_err(msg));
+                        }
+                    };
                     json_out(&outcome)
                     })
                 }
