@@ -176,7 +176,7 @@ fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String
     let hide = app
         .try_state::<HideFromCapture>()
         .is_some_and(|s| s.0.load(Ordering::Relaxed));
-    let win = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
+    let builder = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
         .title("Gliderun Overlay")
         .inner_size(420.0, 140.0)
         .decorations(false)
@@ -187,7 +187,10 @@ fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String
         .focusable(false)
         .resizable(false)
         .visible(false)
-        .content_protected(hide)
+        .content_protected(hide);
+    #[cfg(target_os = "windows")]
+    let builder = builder.additional_browser_args("--disable-gpu-compositing");
+    let win = builder
         .on_page_load(|window, payload| {
             if !matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
                 return;
@@ -245,7 +248,7 @@ fn ensure_hud_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
     let hide = app
         .try_state::<HideFromCapture>()
         .is_some_and(|s| s.0.load(Ordering::Relaxed));
-    let win = WebviewWindowBuilder::new(app, "hud", WebviewUrl::App("overlay.html".into()))
+    let builder = WebviewWindowBuilder::new(app, "hud", WebviewUrl::App("overlay.html".into()))
         .title("Gliderun HUD")
         .inner_size(420.0, 168.0)
         .decorations(false)
@@ -256,7 +259,10 @@ fn ensure_hud_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
         .focusable(false)
         .resizable(false)
         .visible(false)
-        .content_protected(hide)
+        .content_protected(hide);
+    #[cfg(target_os = "windows")]
+    let builder = builder.additional_browser_args("--disable-gpu-compositing");
+    let win = builder
         .on_page_load(|window, payload| {
             if !matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
                 return;
@@ -1792,6 +1798,15 @@ async fn run_prompt_inner(
     } else {
         BackendKind::Auto
     };
+    let main_unfocused = app
+        .get_webview_window("main")
+        .is_some_and(|w| matches!(w.is_focused(), Ok(false)));
+    if main_unfocused
+        && let Some(shared) = app.try_state::<SharedBackend>()
+        && let Some(backend) = &shared.0
+    {
+        capture_last_target_window(app, backend.as_ref()).await;
+    }
     let target_window = last_target.0.lock().ok().and_then(|g| g.clone());
     let (trace_bus, _trace_task) = spawn_session_trace_capture(app.clone(), session_trace.clone());
     let run_spec = gliderun_core::RunSpec {
@@ -2458,49 +2473,6 @@ pub fn run() {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            });
-            let app_focus = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let Some(backend) = app_focus
-                    .try_state::<SharedBackend>()
-                    .and_then(|s| s.0.clone())
-                else {
-                    return;
-                };
-                let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-                match gliderun_core::A11yReader::subscribe_a11y_events(backend.as_ref(), tx) {
-                    Ok(Some(_subscription)) => {
-                        while let Some(ev) = rx.recv().await {
-                            if matches!(
-                                ev.kind,
-                                gliderun_core::A11yEventKind::WindowActivated
-                                    | gliderun_core::A11yEventKind::FocusChanged
-                            ) {
-                                let unfocused = app_focus
-                                    .get_webview_window("main")
-                                    .is_some_and(|w| matches!(w.is_focused(), Ok(false)));
-                                if unfocused {
-                                    capture_last_target_window(&app_focus, backend.as_ref()).await;
-                                }
-                            }
-                        }
-                    }
-                    Ok(None) | Err(_) => {
-                        let mut ticker =
-                            tokio::time::interval(std::time::Duration::from_millis(600));
-                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        loop {
-                            ticker.tick().await;
-                            let unfocused = app_focus
-                                .get_webview_window("main")
-                                .is_some_and(|w| matches!(w.is_focused(), Ok(false)));
-                            if !unfocused {
-                                continue;
-                            }
-                            capture_last_target_window(&app_focus, backend.as_ref()).await;
-                        }
                     }
                 }
             });
