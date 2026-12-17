@@ -5,6 +5,11 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] - 2026-12-17
+
+### Fixed
+- **Windows startup & Settings freeze (WebView2 main-thread deadlock):** Made `open_settings`, `close_settings`, `clear_overlay`, `stop_run`, and `set_pill_collapsed` asynchronous and moved tray/shortcut window creation & destruction off the Win32 main thread so opening Settings or collapsing the pill never freezes the app or tray menu on Windows.
+
 ## [0.1.6] - 2026-12-17
 
 ### One-Click Quantized Voice & Speech Gating

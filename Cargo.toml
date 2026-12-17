@@ -9,7 +9,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -31,7 +31,7 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "net"] }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 toml = "0.8"
-gliderun-core = { version = "0.1.6", path = "crates/gliderun-core" }
+gliderun-core = { version = "0.1.7", path = "crates/gliderun-core" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
