@@ -10,7 +10,7 @@ use gliderun_core::{
     GlideResult, GlideRunner, PlannerRegistry, ProviderApi, ProviderSpec, ProviderStatus,
     ProvidersConfig, RunEvent, RunOutcome, SharedSession, SpeakOptions, ThinkingLevel,
     TranscribeRequest, VoiceRegistry, VoiceStatus, WhisperModelKind, WindowManager,
-    default_config_path, detect_voice_engines, fetch_openai_models, install_whisper_model,
+    default_config_path, fetch_openai_models, install_whisper_model,
     is_gliderun_window, load_providers_config, run_doctor_async_with_registry, save_credential,
     save_providers_config,
 };
@@ -83,9 +83,10 @@ impl ConfirmHandler for TauriConfirmHandler {
                     .try_state::<LastTargetWindow>()
                     .and_then(|s| s.0.lock().ok().and_then(|g| g.clone()));
                 if let Some(target) = target
-                    && let Ok(backend) = DesktopBackend::resolve(BackendKind::Auto)
+                    && let Some(shared) = self.app.try_state::<SharedBackend>()
+                    && let Some(backend) = &shared.0
                 {
-                    let _ = WindowManager::focus_window(&backend, &target).await;
+                    let _ = WindowManager::focus_window(backend.as_ref(), &target).await;
                     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 }
             }
@@ -102,10 +103,15 @@ struct ActiveLiveHandle {
 
 struct LiveSessionState(Arc<tokio::sync::Mutex<Option<ActiveLiveHandle>>>);
 
+struct SharedBackend(Option<Arc<DesktopBackend>>);
+
+type CachedOcrSlot = Arc<std::sync::RwLock<Option<Option<Arc<dyn gliderun_core::OcrEngine>>>>>;
+
 struct WarmRegistries {
     planners: Arc<std::sync::RwLock<Arc<PlannerRegistry>>>,
     voice: Arc<std::sync::RwLock<Arc<VoiceRegistry>>>,
     live: Arc<gliderun_core::LiveRegistry>,
+    ocr: CachedOcrSlot,
 }
 
 impl WarmRegistries {
@@ -121,6 +127,36 @@ impl WarmRegistries {
             .read()
             .map(|g| Arc::clone(&*g))
             .unwrap_or_else(|e| Arc::clone(&*e.into_inner()))
+    }
+
+    async fn ocr_snapshot(&self) -> Option<Arc<dyn gliderun_core::OcrEngine>> {
+        if let Some(cached) = self
+            .ocr
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+        {
+            return cached;
+        }
+        let loaded = tokio::task::spawn_blocking(gliderun_core::load_default_ocr_engine)
+            .await
+            .ok()
+            .flatten();
+        let mut guard = self.ocr.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return existing.clone();
+        }
+        *guard = Some(loaded.clone());
+        loaded
+    }
+
+    async fn reload_ocr(&self) {
+        let loaded = tokio::task::spawn_blocking(gliderun_core::load_default_ocr_engine)
+            .await
+            .ok()
+            .flatten();
+        let mut guard = self.ocr.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(loaded);
     }
 
     fn reload_planners(&self) -> Result<(), String> {
@@ -452,8 +488,8 @@ async fn providers(warm: State<'_, WarmRegistries>) -> Result<Vec<ProviderStatus
 }
 
 #[tauri::command]
-fn voice_engines() -> Vec<VoiceStatus> {
-    detect_voice_engines()
+fn voice_engines(warm: State<'_, WarmRegistries>) -> Vec<VoiceStatus> {
+    warm.voice_snapshot().statuses()
 }
 
 #[tauri::command]
@@ -1497,10 +1533,11 @@ async fn test_provider(
 }
 
 #[tauri::command]
-async fn install_ocr_models() -> Result<String, String> {
+async fn install_ocr_models(warm: State<'_, WarmRegistries>) -> Result<String, String> {
     let path = gliderun_core::install_tiny_ocr_models(None)
         .await
         .map_err(|err| err.to_string())?;
+    warm.reload_ocr().await;
     Ok(path.display().to_string())
 }
 
@@ -1618,6 +1655,7 @@ async fn run_prompt(
         app: app.clone(),
         pending: Arc::clone(&confirm.0),
     }))
+    .with_cached_ocr(warm.ocr_snapshot().await)
     .with_session(Arc::clone(session.inner()))
     .with_target_window(target_window);
     runner
@@ -1692,6 +1730,7 @@ async fn run_audio(
         app: app.clone(),
         pending: Arc::clone(&confirm.0),
     }))
+    .with_cached_ocr(warm.ocr_snapshot().await)
     .with_session(Arc::clone(session.inner()))
     .with_target_window(target_window);
     let model_dir = model_dir.and_then(|s| {
@@ -1808,7 +1847,9 @@ pub fn run() {
         planners: Arc::new(std::sync::RwLock::new(Arc::new(planners))),
         voice: Arc::new(std::sync::RwLock::new(Arc::new(VoiceRegistry::with_defaults()))),
         live: Arc::new(gliderun_core::LiveRegistry::with_defaults()),
+        ocr: Arc::new(std::sync::RwLock::new(None)),
     };
+    let shared_backend = SharedBackend(DesktopBackend::resolve(BackendKind::Auto).ok().map(Arc::new));
     let shared_session: SharedSession =
         Arc::new(std::sync::Mutex::new(ConversationSession::new_default()));
 
@@ -1818,6 +1859,7 @@ pub fn run() {
         .manage(OverlayReady(AtomicBool::new(false)))
         .manage(PendingOverlayPayload(std::sync::Mutex::new(None)))
         .manage(LastTargetWindow(std::sync::Mutex::new(None)))
+        .manage(shared_backend)
         .manage(shared_session)
         .manage(ConfirmState(Arc::new(std::sync::Mutex::new(
             std::collections::HashMap::new(),
@@ -1874,8 +1916,10 @@ pub fn run() {
                         } else {
                             let app_handle = app.clone();
                             tauri::async_runtime::spawn(async move {
-                                if let Ok(backend) = DesktopBackend::resolve(BackendKind::Auto) {
-                                    capture_last_target_window(&app_handle, &backend).await;
+                                if let Some(shared) = app_handle.try_state::<SharedBackend>()
+                                    && let Some(backend) = &shared.0
+                                {
+                                    capture_last_target_window(&app_handle, backend.as_ref()).await;
                                 }
                                 if let Some(win) = app_handle.get_webview_window("main") {
                                     let _ = win.show();
@@ -1898,7 +1942,10 @@ pub fn run() {
             spawn_loopback_ui_bridge(app.handle().clone());
             let app_focus = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let Ok(backend) = DesktopBackend::resolve(BackendKind::Auto) else {
+                let Some(backend) = app_focus
+                    .try_state::<SharedBackend>()
+                    .and_then(|s| s.0.clone())
+                else {
                     return;
                 };
                 let mut ticker = tokio::time::interval(std::time::Duration::from_millis(600));
@@ -1911,7 +1958,7 @@ pub fn run() {
                     if !unfocused {
                         continue;
                     }
-                    capture_last_target_window(&app_focus, &backend).await;
+                    capture_last_target_window(&app_focus, backend.as_ref()).await;
                 }
             });
             Ok(())
@@ -1923,8 +1970,10 @@ pub fn run() {
                 let app_handle = window.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    if let Ok(backend) = DesktopBackend::resolve(BackendKind::Auto) {
-                        capture_last_target_window(&app_handle, &backend).await;
+                    if let Some(shared) = app_handle.try_state::<SharedBackend>()
+                        && let Some(backend) = &shared.0
+                    {
+                        capture_last_target_window(&app_handle, backend.as_ref()).await;
                     }
                 });
             }

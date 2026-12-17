@@ -28,6 +28,7 @@ pub mod voice;
 pub mod whisper_install;
 
 pub use action::{Action, ActionKind};
+pub use axp_cu::reactive::OcrEngine;
 pub use axp_cu::{
     BoxFuture, InputInjector, ScreenCapture, WindowManager, capture_jpeg, open_target,
 };
@@ -60,7 +61,7 @@ pub use router::{
 };
 pub use runner::{
     ConfirmDecision, ConfirmHandler, ConfirmRequest, ExecutionMode, GlideRunner, RunConfig,
-    RunEvent, RunOutcome, StepReport, is_gliderun_window,
+    RunEvent, RunOutcome, StepReport, is_gliderun_window, load_default_ocr_engine,
 };
 pub use safety::{RiskLevel, SafetyDecision, evaluate_action};
 pub use session::{ConversationSession, ConversationTurn, SharedSession};

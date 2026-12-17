@@ -167,6 +167,11 @@ pub struct RunOutcome {
 
 /// Orchestrates Gliderun prompt execution against a [`DesktopBackend`] using
 /// pluggable [`PlannerRegistry`] and [`VoiceRegistry`] harnesses.
+enum OcrSlot {
+    Uninitialized,
+    Ready(Option<Arc<dyn OcrEngine>>),
+}
+
 pub struct GlideRunner {
     backend: DesktopBackend,
     provider: ProviderSpec,
@@ -176,7 +181,7 @@ pub struct GlideRunner {
     voice: Arc<VoiceRegistry>,
     cancel: Arc<AtomicBool>,
     tiered: Option<TieredController>,
-    ocr: Option<Arc<dyn OcrEngine>>,
+    ocr: OcrSlot,
     trajectory_logger: Option<TrajectoryLogger>,
     confirm_handler: Option<Arc<dyn ConfirmHandler>>,
     session: Option<crate::session::SharedSession>,
@@ -223,7 +228,7 @@ impl GlideRunner {
                 TieredController::new(TieredConfig::default())
                     .with_tier0(Arc::new(LabelMatchPolicy)),
             ),
-            ocr: default_ocr_engine_from_env(),
+            ocr: OcrSlot::Uninitialized,
             trajectory_logger,
             confirm_handler: None,
             session: None,
@@ -255,7 +260,15 @@ impl GlideRunner {
     /// for visual text extraction when accessibility trees are sparse.
     #[must_use]
     pub fn with_ocr_engine(mut self, engine: Arc<dyn OcrEngine>) -> Self {
-        self.ocr = Some(engine);
+        self.ocr = OcrSlot::Ready(Some(engine));
+        self
+    }
+
+    /// Attaches a pre-resolved/cached [`OcrEngine`] (including `None` if unavailable),
+    /// bypassing lazy default ONNX initialization.
+    #[must_use]
+    pub fn with_cached_ocr(mut self, engine: Option<Arc<dyn OcrEngine>>) -> Self {
+        self.ocr = OcrSlot::Ready(engine);
         self
     }
 
@@ -390,6 +403,14 @@ impl GlideRunner {
             });
         }
 
+        let ocr_engine: Option<Arc<dyn OcrEngine>> = match &self.ocr {
+            OcrSlot::Uninitialized => tokio::task::spawn_blocking(default_ocr_engine_from_env)
+                .await
+                .ok()
+                .flatten(),
+            OcrSlot::Ready(engine) => engine.clone(),
+        };
+
         // Tier-1 optional fast local System-1 model (e.g. blazr / ollama) for questions & triage.
         let system1_resolved = if route.tier == RouteTier::System1 {
             self.config
@@ -442,7 +463,7 @@ impl GlideRunner {
                 .as_ref()
                 .map(|snap| candidates_from_a11y(snap, None))
                 .unwrap_or_default();
-            if let (Some(ocr), Some(raw)) = (&self.ocr, raw_frame.as_ref())
+            if let (Some(ocr), Some(raw)) = (&ocr_engine, raw_frame.as_ref())
                 && let Ok(merged) =
                     extract_and_merge_ocr(ocr.as_ref(), raw, candidates.clone(), 0.5).await
             {
@@ -845,9 +866,22 @@ impl GlideRunner {
         let mut a11y_json = None;
         let mut a11y_count = 0;
         let mut compact_a11y = None;
-        if self.config.observe_a11y
-            && let Ok(raw_a11y) = self.backend.read_a11y().await
+        let (raw_a11y_res, prefetched_raw) = if self.config.observe_a11y
+            && self.config.observe_screen
+            && !(self.config.a11y_first && turn == 1)
         {
+            let (a11y_res, raw_res) =
+                tokio::join!(self.backend.read_a11y(), self.backend.capture_raw());
+            (Some(a11y_res), Some(raw_res))
+        } else {
+            let a11y_res = if self.config.observe_a11y {
+                Some(self.backend.read_a11y().await)
+            } else {
+                None
+            };
+            (a11y_res, None)
+        };
+        if let Some(Ok(raw_a11y)) = raw_a11y_res {
             let compact = compact_a11y_snapshot(
                 &raw_a11y,
                 A11yFilter {
@@ -875,22 +909,33 @@ impl GlideRunner {
         let mut screen_unchanged = false;
         let mut raw_frame: Option<RawFrame> = None;
         if self.config.observe_screen && !skip_vision {
-            if let Ok(Some(raw)) = self.backend.capture_raw().await {
-                if let Ok(encoded) = axp_cu::encode_resized_jpeg(&raw, 1280, 75)
-                    && !encoded.bytes.is_empty()
+            let raw_res = match prefetched_raw {
+                Some(res) => res,
+                None => self.backend.capture_raw().await,
+            };
+            if let Ok(Some(raw)) = raw_res {
+                if let Ok((raw, encode_res)) = tokio::task::spawn_blocking(move || {
+                    let jpeg = axp_cu::encode_resized_jpeg(&raw, 1280, 75);
+                    (raw, jpeg)
+                })
+                .await
                 {
-                    let h_val = fnv1a_hash(&encoded.bytes);
-                    frame_hash = Some(h_val);
-                    if prev_frame_hash == Some(h_val) && !history.is_empty() {
-                        screen_unchanged = true;
+                    if let Ok(encoded) = encode_res
+                        && !encoded.bytes.is_empty()
+                    {
+                        let h_val = fnv1a_hash(&encoded.bytes);
+                        frame_hash = Some(h_val);
+                        if prev_frame_hash == Some(h_val) && !history.is_empty() {
+                            screen_unchanged = true;
+                        }
+                        screen_width = Some(encoded.source_width);
+                        screen_height = Some(encoded.source_height);
+                        screen_mime = Some(encoded.mime_type);
+                        screen_base64 =
+                            Some(base64::engine::general_purpose::STANDARD.encode(&encoded.bytes));
                     }
-                    screen_width = Some(encoded.source_width);
-                    screen_height = Some(encoded.source_height);
-                    screen_mime = Some(encoded.mime_type);
-                    screen_base64 =
-                        Some(base64::engine::general_purpose::STANDARD.encode(&encoded.bytes));
+                    raw_frame = Some(raw);
                 }
-                raw_frame = Some(raw);
             } else if let Ok(encoded) = axp_cu::capture_jpeg(&self.backend, 1280, 75).await
                 && !encoded.bytes.is_empty()
             {
@@ -1324,6 +1369,11 @@ pub fn default_ocr_models_dir() -> Option<std::path::PathBuf> {
         }
     }
     candidates.into_iter().find(|p| has_ocr_det_model(p))
+}
+
+/// Loads the default local [`OcrEngine`] from environment/standard model directories.
+pub fn load_default_ocr_engine() -> Option<Arc<dyn OcrEngine>> {
+    default_ocr_engine_from_env()
 }
 
 fn default_ocr_engine_from_env() -> Option<Arc<dyn OcrEngine>> {
