@@ -26,9 +26,15 @@ struct PillCollapsed(AtomicBool);
 
 struct OverlayReady(AtomicBool);
 
+struct HudReady(AtomicBool);
+
 struct HideFromCapture(AtomicBool);
 
 struct PendingOverlayPayload(std::sync::Mutex<Option<serde_json::Value>>);
+
+struct PendingHudPayload(std::sync::Mutex<Option<serde_json::Value>>);
+
+struct PendingOpenUpdates(AtomicBool);
 
 struct LastTargetWindow(std::sync::Mutex<Option<String>>);
 
@@ -193,40 +199,21 @@ fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String
                 .and_then(|s| s.0.lock().ok().and_then(|mut g| g.take()));
             if let Some(val) = pending {
                 if val.get("clear").and_then(|v| v.as_bool()) != Some(true) {
-                    if val.get("kind").and_then(|v| v.as_str()) == Some("hud") {
-                        let status = val
-                            .get("status")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default();
-                        let caption = val
-                            .get("caption")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default();
-                        if let (Ok(s_js), Ok(c_js)) = (
-                            serde_json::to_string(status),
-                            serde_json::to_string(caption),
-                        ) {
-                            let _ = window.eval(format!(
-                                "if (typeof showHud === 'function') showHud({s_js}, {c_js});"
-                            ));
-                        }
-                    } else {
-                        let text = val
-                            .get("text")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default();
-                        let click = val
-                            .get("click")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        if let Ok(t_js) = serde_json::to_string(text) {
-                            let _ = window.eval(format!(
-                                "if (typeof showMessage === 'function') showMessage({t_js}, {click});"
-                            ));
-                        }
+                    let text = val
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let click = val
+                        .get("click")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if let Ok(t_js) = serde_json::to_string(text) {
+                        let _ = window.eval(format!(
+                            "if (typeof showMessage === 'function') showMessage({t_js}, {click});"
+                        ));
                     }
                 }
-                let _ = window.emit("gliderun://overlay", val);
+                let _ = window.app_handle().emit_to("overlay", "gliderun://overlay", val);
             }
         })
         .build()
@@ -250,6 +237,86 @@ fn destroy_overlay_window(app: &tauri::AppHandle) {
     }
 }
 
+fn ensure_hud_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(win) = app.get_webview_window("hud") {
+        return Ok(win);
+    }
+    if let Some(ready) = app.try_state::<HudReady>() {
+        ready.0.store(false, Ordering::Relaxed);
+    }
+    let hide = app
+        .try_state::<HideFromCapture>()
+        .is_some_and(|s| s.0.load(Ordering::Relaxed));
+    let win = WebviewWindowBuilder::new(app, "hud", WebviewUrl::App("overlay.html".into()))
+        .title("Gliderun HUD")
+        .inner_size(420.0, 140.0)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focusable(false)
+        .resizable(false)
+        .visible(false)
+        .content_protected(hide)
+        .on_page_load(|window, payload| {
+            if !matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                return;
+            }
+            if let Some(ready) = window.app_handle().try_state::<HudReady>() {
+                ready.0.store(true, Ordering::Relaxed);
+            }
+            let pending = window
+                .app_handle()
+                .try_state::<PendingHudPayload>()
+                .and_then(|s| s.0.lock().ok().and_then(|mut g| g.take()));
+            if let Some(val) = pending {
+                if val.get("clear").and_then(|v| v.as_bool()) != Some(true)
+                    && val.get("kind").and_then(|v| v.as_str()) == Some("hud")
+                {
+                    let status = val
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let caption = val
+                        .get("caption")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if let (Ok(s_js), Ok(c_js)) = (
+                        serde_json::to_string(status),
+                        serde_json::to_string(caption),
+                    ) {
+                        let _ = window.eval(format!(
+                            "if (typeof showHud === 'function') showHud({s_js}, {c_js});"
+                        ));
+                    }
+                }
+                let _ = window
+                    .app_handle()
+                    .emit_to("hud", "gliderun://overlay", val);
+            }
+        })
+        .build()
+        .map_err(|err| err.to_string())?;
+    let _ = win.set_content_protected(hide);
+    let _ = win.set_ignore_cursor_events(true);
+    Ok(win)
+}
+
+fn destroy_hud_window(app: &tauri::AppHandle) {
+    if let Some(ready) = app.try_state::<HudReady>() {
+        ready.0.store(false, Ordering::Relaxed);
+    }
+    if let Some(pending) = app.try_state::<PendingHudPayload>()
+        && let Ok(mut guard) = pending.0.lock()
+    {
+        *guard = None;
+    }
+    if let Some(win) = app.get_webview_window("hud") {
+        let _ = win.destroy();
+    }
+}
+
 fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: impl Into<String>) {
     let is_collapsed = app
         .try_state::<PillCollapsed>()
@@ -257,7 +324,7 @@ fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: 
     if !is_collapsed {
         return;
     }
-    let Ok(overlay) = ensure_overlay_window(app) else {
+    let Ok(hud) = ensure_hud_window(app) else {
         return;
     };
     if let Some(main) = app.get_webview_window("main")
@@ -273,7 +340,7 @@ fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: 
             .map(|m| m.scale_factor())
             .or_else(|| main.scale_factor().ok())
             .unwrap_or(1.0);
-        let ov_size = overlay.outer_size().ok();
+        let ov_size = hud.outer_size().ok();
         let ov_w = ov_size
             .filter(|s| s.width > 0)
             .map_or_else(|| (420.0 * scale).round() as i32, |s| s.width as i32);
@@ -304,10 +371,10 @@ fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: 
             };
             (raw_x.max(0), raw_y.max(0))
         };
-        let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+        let _ = hud.set_position(Position::Physical(PhysicalPosition::new(x, y)));
     }
-    if overlay.show().is_ok() {
-        let _ = overlay.set_ignore_cursor_events(true);
+    if hud.show().is_ok() {
+        let _ = hud.set_ignore_cursor_events(true);
     }
     let payload = HudOverlayPayload {
         kind: "hud",
@@ -316,15 +383,15 @@ fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: 
         clear: false,
     };
     let is_ready = app
-        .try_state::<OverlayReady>()
+        .try_state::<HudReady>()
         .is_some_and(|s| s.0.load(Ordering::Relaxed));
     if !is_ready
-        && let Some(pending) = app.try_state::<PendingOverlayPayload>()
+        && let Some(pending) = app.try_state::<PendingHudPayload>()
         && let Ok(mut guard) = pending.0.lock()
     {
         *guard = serde_json::to_value(&payload).ok();
     }
-    let _ = app.emit("gliderun://overlay", payload);
+    let _ = app.emit_to("hud", "gliderun://overlay", payload);
 }
 
 async fn capture_last_target_window(app: &tauri::AppHandle, backend: &DesktopBackend) {
@@ -383,7 +450,7 @@ fn record_live_turn(
 }
 
 fn clear_hud_overlay(app: &tauri::AppHandle) {
-    destroy_overlay_window(app);
+    destroy_hud_window(app);
 }
 
 fn emit_overlay(app: &tauri::AppHandle, text: String, pos: Option<(i32, i32)>) {
@@ -391,6 +458,8 @@ fn emit_overlay(app: &tauri::AppHandle, text: String, pos: Option<(i32, i32)>) {
         return;
     };
     if let Some((x, y)) = pos {
+        let target_x = x.saturating_sub(10);
+        let target_y = y.saturating_sub(10);
         let (cx, cy) = match win.current_monitor().ok().flatten() {
             Some(mon) => {
                 let mpos = mon.position();
@@ -401,9 +470,9 @@ fn emit_overlay(app: &tauri::AppHandle, text: String, pos: Option<(i32, i32)>) {
                 let max_y = mpos
                     .y
                     .saturating_add(msize.height.saturating_sub(1).min(i32::MAX as u32) as i32);
-                (x.clamp(mpos.x, max_x), y.clamp(mpos.y, max_y))
+                (target_x.clamp(mpos.x, max_x), target_y.clamp(mpos.y, max_y))
             }
-            None => (x, y),
+            None => (target_x.max(0), target_y.max(0)),
         };
         let _ = win.set_position(Position::Physical(PhysicalPosition::new(cx, cy)));
     }
@@ -425,7 +494,7 @@ fn emit_overlay(app: &tauri::AppHandle, text: String, pos: Option<(i32, i32)>) {
     {
         *guard = serde_json::to_value(&payload).ok();
     }
-    let _ = app.emit("gliderun://overlay", payload);
+    let _ = app.emit_to("overlay", "gliderun://overlay", payload);
 }
 
 fn hide_overlay(app: &tauri::AppHandle) {
@@ -1442,11 +1511,13 @@ async fn list_provider_models(
     provider_id: String,
     endpoint: Option<String>,
     api_key_env: Option<String>,
+    api: Option<String>,
 ) -> Result<Vec<String>, String> {
-    gliderun_core::config_ops::fetch_provider_models(
+    gliderun_core::config_ops::fetch_provider_models_with_api(
         &provider_id,
         endpoint.as_deref(),
         api_key_env.as_deref(),
+        api.as_deref(),
     )
     .await
     .map_err(|err| err.to_string())
@@ -1565,6 +1636,27 @@ fn open_permission_settings(uri: String) -> Result<(), String> {
         return Err("invalid characters in settings URI".into());
     }
     gliderun_core::open_target(&uri).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn open_releases_page(url: Option<String>) -> Result<(), String> {
+    let target = url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://github.com/ml-rust/gliderun/releases");
+    if !target.starts_with("https://github.com/ml-rust/gliderun/") {
+        return Err("unsupported releases URL".into());
+    }
+    if target.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("invalid characters in releases URL".into());
+    }
+    gliderun_core::open_target(target).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn take_pending_open_updates(state: State<'_, PendingOpenUpdates>) -> bool {
+    state.0.swap(false, Ordering::AcqRel)
 }
 
 #[tauri::command]
@@ -1936,7 +2028,18 @@ fn apply_addressing_mode(text: String, addressing_mode: Option<&str>) -> Option<
         "wake_word" | "wakeword" => gliderun_core::router::AddressingMode::WakeWord,
         _ => return Some(text),
     };
-    gliderun_core::router::filter_addressed_utterance(&text, mode, &["gliderun", "glide"])
+    gliderun_core::router::filter_addressed_utterance(
+        &text,
+        mode,
+        &[
+            "hey gliderun",
+            "gliderun",
+            "hey glide",
+            "glide",
+            "hey computer",
+            "computer",
+        ],
+    )
 }
 
 #[tauri::command]
@@ -2135,6 +2238,9 @@ fn set_hide_from_capture(
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.set_content_protected(hidden);
     }
+    if let Some(hud) = app.get_webview_window("hud") {
+        let _ = hud.set_content_protected(hidden);
+    }
     Ok(hidden)
 }
 
@@ -2186,8 +2292,11 @@ pub fn run() {
         )))
         .manage(PillCollapsed(AtomicBool::new(false)))
         .manage(OverlayReady(AtomicBool::new(false)))
+        .manage(HudReady(AtomicBool::new(false)))
         .manage(HideFromCapture(AtomicBool::new(false)))
         .manage(PendingOverlayPayload(std::sync::Mutex::new(None)))
+        .manage(PendingHudPayload(std::sync::Mutex::new(None)))
+        .manage(PendingOpenUpdates(AtomicBool::new(false)))
         .manage(LastTargetWindow(std::sync::Mutex::new(None)))
         .manage(shared_backend)
         .manage(shared_session)
@@ -2237,7 +2346,7 @@ pub fn run() {
                         && event.state() == ShortcutState::Pressed
                         && let Some(win) = app.get_webview_window("main")
                     {
-                        if win.is_visible().unwrap_or(false) {
+                        if win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false) {
                             let _ = win.hide();
                         } else {
                             let app_handle = app.clone();
@@ -2284,8 +2393,8 @@ pub fn run() {
                                     ..
                                 } => {
                                     emit_hud_overlay(&app_events, verb, summary.clone());
-                                    if let Some(xy) = target_xy {
-                                        emit_overlay(&app_events, summary.clone(), Some(*xy));
+                                    if target_xy.is_some() || verb.eq_ignore_ascii_case("label") {
+                                        emit_overlay(&app_events, summary.clone(), *target_xy);
                                     }
                                 }
                                 gliderun_core::WorkerEvent::RunFinished { outcome, .. } => {
@@ -2410,6 +2519,8 @@ pub fn run() {
             test_provider,
             list_provider_models,
             open_permission_settings,
+            open_releases_page,
+            take_pending_open_updates,
             install_ocr_models,
             install_vad_model,
             install_whisper_models,
@@ -2654,8 +2765,16 @@ fn setup_tray(app: &tauri::App) {
             "check-updates" => {
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
+                    let already_open = app_handle.get_webview_window("settings").is_some();
+                    if !already_open
+                        && let Some(pending) = app_handle.try_state::<PendingOpenUpdates>()
+                    {
+                        pending.0.store(true, Ordering::Release);
+                    }
                     open_settings_inner(&app_handle);
-                    let _ = app_handle.emit_to("settings", "gliderun://open-updates", ());
+                    if already_open {
+                        let _ = app_handle.emit_to("settings", "gliderun://open-updates", ());
+                    }
                 });
             }
             "tray-stop" => {

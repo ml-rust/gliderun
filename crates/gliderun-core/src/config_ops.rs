@@ -334,6 +334,16 @@ pub async fn fetch_provider_models(
     endpoint: Option<&str>,
     api_key_env: Option<&str>,
 ) -> GlideResult<Vec<String>> {
+    fetch_provider_models_with_api(provider_id, endpoint, api_key_env, None).await
+}
+
+/// Fetches available model IDs for a provider with an optional API dialect override.
+pub async fn fetch_provider_models_with_api(
+    provider_id: &str,
+    endpoint: Option<&str>,
+    api_key_env: Option<&str>,
+    api_override: Option<&str>,
+) -> GlideResult<Vec<String>> {
     let trimmed_id = provider_id.trim();
     if trimmed_id.is_empty() {
         return Err(GlideError::InvalidInput(
@@ -344,8 +354,13 @@ pub async fn fetch_provider_models(
     let cfg = load_providers_config(None)?.unwrap_or_default();
     let entry = cfg.providers.get(trimmed_id);
 
-    let is_codex = trimmed_id.eq_ignore_ascii_case("codex")
-        || entry.is_some_and(|e| e.api == ProviderApi::Codex);
+    let is_codex = match api_override.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(a) => a.eq_ignore_ascii_case("codex"),
+        None => {
+            trimmed_id.eq_ignore_ascii_case("codex")
+                || entry.is_some_and(|e| e.api == ProviderApi::Codex)
+        }
+    };
     if is_codex && endpoint.is_none_or(|s| s.trim().is_empty()) {
         return Ok(codex_models_from_cache().unwrap_or_else(|| {
             vec![

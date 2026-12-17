@@ -86,9 +86,9 @@ fn build_doctor_report(
         }),
         None => {
             #[cfg(windows)]
-            let detail = "PP-OCRv6 model weights not found; set AXP_CU_OCR_MODELS_DIR or place models in %LOCALAPPDATA%\\gliderun\\ocr";
+            let detail = "Local OCR model weights not found; place models in %LOCALAPPDATA%\\gliderun\\ocr or install them from Setup";
             #[cfg(not(windows))]
-            let detail = "PP-OCRv6 model weights not found; set AXP_CU_OCR_MODELS_DIR or place models in ~/.local/share/gliderun/ocr";
+            let detail = "Local OCR model weights not found; place models in ~/.local/share/gliderun/ocr or install them from Setup";
             checks.push(DoctorCheck {
                 name: "local OCR (qppocr)".into(),
                 status: CheckStatus::Warn,
@@ -176,9 +176,10 @@ fn build_doctor_report(
                 CheckStatus::Warn
             },
             detail: if has_dbus {
-                "DBUS_SESSION_BUS_ADDRESS present".into()
+                "Desktop accessibility bus available".into()
             } else {
-                "DBUS_SESSION_BUS_ADDRESS not set; AT-SPI tree inspection may be unavailable".into()
+                "Desktop accessibility bus not detected; UI tree inspection may be unavailable"
+                    .into()
             },
             settings_uri: None,
         });
