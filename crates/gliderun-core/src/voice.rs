@@ -29,6 +29,26 @@ pub struct TranscribeResult {
     pub raw: serde_json::Value,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Metadata describing an available TTS voice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceInfo {
+    pub id: String,
+    pub language: String,
+    pub display_name: String,
+}
+
+/// Detailed output returned by [`VoiceProvider::speak_detailed`].
+#[derive(Debug, Clone)]
+pub struct SpeakAudioOutput {
+    pub wav_bytes: Vec<u8>,
+    pub speed_applied: bool,
+    pub engine: String,
+}
+
 /// Availability status for a registered voice engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceStatus {
@@ -37,6 +57,8 @@ pub struct VoiceStatus {
     pub detail: String,
     #[serde(default)]
     pub supports_tts: bool,
+    #[serde(default = "default_true")]
+    pub supports_stt: bool,
 }
 
 /// Optional parameters for text-to-speech synthesis.
@@ -45,6 +67,8 @@ pub struct SpeakOptions {
     pub voice: Option<String>,
     pub style: Option<String>,
     pub speed: Option<f32>,
+    #[serde(default)]
+    pub engine: Option<String>,
 }
 
 /// Extensible voice/STT provider trait.
@@ -55,9 +79,19 @@ pub trait VoiceProvider: Send + Sync {
     /// Reports availability and configuration details.
     fn status(&self) -> VoiceStatus;
 
+    /// Whether this provider supports speech-to-text (`transcribe`).
+    fn supports_stt(&self) -> bool {
+        true
+    }
+
     /// Whether this provider supports text-to-speech (`speak` / `speak_with_options`).
     fn supports_tts(&self) -> bool {
         false
+    }
+
+    /// Lists voices supported by this provider.
+    fn list_voices<'a>(&'a self) -> BoxFuture<'a, GlideResult<Vec<VoiceInfo>>> {
+        Box::pin(async move { Ok(Vec::new()) })
     }
 
     /// Transcribes an audio file into text.
@@ -118,6 +152,23 @@ pub trait VoiceProvider: Send + Sync {
                 ))
             })?;
             Ok(bytes)
+        })
+    }
+
+    /// Optional text-to-speech synthesis returning WAV audio plus engine/speed metadata.
+    fn speak_detailed<'a>(
+        &'a self,
+        text: &'a str,
+        opts: &'a SpeakOptions,
+    ) -> BoxFuture<'a, GlideResult<SpeakAudioOutput>> {
+        let engine = self.id().to_string();
+        Box::pin(async move {
+            let wav_bytes = self.speak_with_options(text, opts).await?;
+            Ok(SpeakAudioOutput {
+                wav_bytes,
+                speed_applied: false,
+                engine,
+            })
         })
     }
 }
@@ -213,6 +264,22 @@ impl VoiceRegistry {
             .or_else(|| self.providers.first())
             .cloned()
             .ok_or_else(|| GlideError::InvalidInput("no voice engines registered".into()))
+    }
+
+    /// Returns the first available STT-capable voice engine.
+    pub fn default_stt_engine(&self) -> Option<Arc<dyn VoiceProvider>> {
+        self.providers
+            .iter()
+            .find(|p| p.supports_stt() && p.status().available)
+            .cloned()
+    }
+
+    /// Returns the first available TTS-capable voice engine.
+    pub fn default_tts_engine(&self) -> Option<Arc<dyn VoiceProvider>> {
+        self.providers
+            .iter()
+            .find(|p| p.supports_tts() && p.status().available)
+            .cloned()
     }
 
     /// Lists status for all registered voice engines.
@@ -348,7 +415,21 @@ impl VoiceProvider for GeminiVoiceProvider {
                 self.stt_model, self.tts_model
             ),
             supports_tts: true,
+            supports_stt: true,
         }
+    }
+
+    fn list_voices<'a>(&'a self) -> BoxFuture<'a, GlideResult<Vec<VoiceInfo>>> {
+        Box::pin(async move {
+            Ok(["Charon", "Fenrir", "Kore", "Puck", "Aoede"]
+                .into_iter()
+                .map(|v| VoiceInfo {
+                    id: v.to_string(),
+                    language: "en".to_string(),
+                    display_name: v.to_string(),
+                })
+                .collect())
+        })
     }
 
     fn transcribe<'a>(
@@ -680,13 +761,7 @@ pub(crate) fn wrap_pcm16_mono_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
 /// Converts mono `f32` PCM samples into a 16-bit little-endian WAV container.
 ///
 /// Finite samples are clamped to `[-1.0, 1.0]`; non-finite values (`NaN`, `±inf`) map to `0.0`.
-#[cfg(any(
-    test,
-    feature = "plugin-voice-tts",
-    feature = "plugin-voice-kokoro",
-    feature = "plugin-voice-voxcpm"
-))]
-pub(crate) fn f32_samples_to_pcm16_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+pub fn f32_samples_to_pcm16_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     let mut pcm = Vec::with_capacity(samples.len().saturating_mul(2));
     for &sample in samples {
         let clamped = if sample.is_finite() {
@@ -694,7 +769,11 @@ pub(crate) fn f32_samples_to_pcm16_wav(samples: &[f32], sample_rate: u32) -> Vec
         } else {
             0.0
         };
-        let quantized = (clamped * f32::from(i16::MAX)) as i16;
+        let quantized = if clamped < 0.0 {
+            (clamped * 32768.0).round() as i16
+        } else {
+            (clamped * 32767.0).round() as i16
+        };
         pcm.extend_from_slice(&quantized.to_le_bytes());
     }
     wrap_pcm16_mono_wav(&pcm, sample_rate)
@@ -821,6 +900,7 @@ impl VoiceProvider for WhisperHttpVoiceProvider {
                 format!("refused non-loopback endpoint ({})", self.endpoint_url)
             },
             supports_tts: false,
+            supports_stt: true,
         }
     }
 
@@ -929,6 +1009,7 @@ impl VoiceProvider for AxpVoicePluginProvider {
                     available: true,
                     detail: format!("local Rust Whisper (voxr) ready ({})", dir.display()),
                     supports_tts: false,
+                    supports_stt: true,
                 }
             } else {
                 VoiceStatus {
@@ -936,6 +1017,7 @@ impl VoiceProvider for AxpVoicePluginProvider {
                     available: false,
                     detail: "local Rust Whisper (voxr) — click Install Local Whisper in Settings -> Voice (or run `gliderun whisper install`)".into(),
                     supports_tts: false,
+                    supports_stt: true,
                 }
             }
         } else {
@@ -944,6 +1026,7 @@ impl VoiceProvider for AxpVoicePluginProvider {
                 available: true,
                 detail: format!("axp-cu-plugin-voice {} (in-process voxr)", meta.version),
                 supports_tts: false,
+                supports_stt: true,
             }
         }
     }
@@ -1124,21 +1207,26 @@ impl VoiceProvider for AxpTtsProvider {
         "axp-tts"
     }
 
+    fn supports_stt(&self) -> bool {
+        false
+    }
+
     fn supports_tts(&self) -> bool {
         true
     }
 
     fn status(&self) -> VoiceStatus {
         let engines = Self::compiled_engines();
-        if let Some(path) = resolve_tts_model_path() {
+        if let Some(path) = crate::tts_install::resolve_tts_model_path() {
             VoiceStatus {
                 id: self.id().into(),
                 available: true,
                 detail: format!("local neural TTS ({engines}) ready ({})", path.display()),
                 supports_tts: true,
+                supports_stt: false,
             }
         } else {
-            let dir = default_tts_models_dir();
+            let dir = crate::tts_install::default_tts_models_dir();
             VoiceStatus {
                 id: self.id().into(),
                 available: false,
@@ -1147,8 +1235,37 @@ impl VoiceProvider for AxpTtsProvider {
                     dir.display()
                 ),
                 supports_tts: true,
+                supports_stt: false,
             }
         }
+    }
+
+    fn list_voices<'a>(&'a self) -> BoxFuture<'a, GlideResult<Vec<VoiceInfo>>> {
+        Box::pin(async move {
+            let model_path = crate::tts_install::resolve_tts_model_path().ok_or_else(|| {
+                GlideError::Provider(format!(
+                    "Set GLIDERUN_TTS_MODEL_PATH or place a Kokoro/VITS/VoxCPM2 model in {}",
+                    crate::tts_install::default_tts_models_dir().display()
+                ))
+            })?;
+            let voices = tokio::task::spawn_blocking(move || {
+                axp_cu_plugin_voice::list_tts_voices(
+                    &model_path,
+                    axp_cu_plugin_voice::TtsEngineKind::Auto,
+                )
+            })
+            .await
+            .map_err(|e| GlideError::Provider(format!("axp-tts list_voices task failed: {e}")))?
+            .map_err(|e| GlideError::Provider(format!("axp-tts list_voices failed: {e}")))?;
+            Ok(voices
+                .into_iter()
+                .map(|v| VoiceInfo {
+                    id: v.id,
+                    language: v.language,
+                    display_name: v.display_name,
+                })
+                .collect())
+        })
     }
 
     fn transcribe<'a>(
@@ -1162,55 +1279,63 @@ impl VoiceProvider for AxpTtsProvider {
         })
     }
 
+    fn speak_detailed<'a>(
+        &'a self,
+        text: &'a str,
+        opts: &'a SpeakOptions,
+    ) -> BoxFuture<'a, GlideResult<SpeakAudioOutput>> {
+        Box::pin(async move {
+            use axp_cu_plugin_voice::{TtsEngineKind, TtsSynthesizeOptions};
+
+            let model_path = crate::tts_install::resolve_tts_model_path().ok_or_else(|| {
+                GlideError::Provider(format!(
+                    "Set GLIDERUN_TTS_MODEL_PATH or place a Kokoro/VITS/VoxCPM2 model in {}",
+                    crate::tts_install::default_tts_models_dir().display()
+                ))
+            })?;
+
+            let requested_engine = parse_tts_engine_kind(opts.engine.as_deref());
+            let synth =
+                axp_cu_plugin_voice::TtsSynthesizer::load_async(model_path, requested_engine)
+                    .await
+                    .map_err(|e| GlideError::Provider(format!("axp-tts load failed: {e}")))?;
+            let actual_engine = synth.engine();
+            let native_speed_supported = actual_engine != TtsEngineKind::VoxCpm2;
+            let effective_speed = if native_speed_supported {
+                opts.speed
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.05, 4.0)
+            } else {
+                1.0
+            };
+
+            let out = synth
+                .synthesize_async(
+                    text.to_string(),
+                    TtsSynthesizeOptions {
+                        voice: opts.voice.clone(),
+                        speed: effective_speed,
+                        engine: actual_engine,
+                    },
+                )
+                .await
+                .map_err(|e| GlideError::Provider(format!("axp-tts synthesis failed: {e}")))?;
+
+            Ok(SpeakAudioOutput {
+                wav_bytes: f32_samples_to_pcm16_wav(&out.samples, out.sample_rate),
+                speed_applied: native_speed_supported,
+                engine: actual_engine.as_str().to_string(),
+            })
+        })
+    }
+
     fn speak_with_options<'a>(
         &'a self,
         text: &'a str,
         opts: &'a SpeakOptions,
     ) -> BoxFuture<'a, GlideResult<Vec<u8>>> {
-        Box::pin(async move {
-            use axp_cu_plugin_voice::{TtsEngineKind, TtsSynthesizeOptions};
-
-            let model_path = resolve_tts_model_path().ok_or_else(|| {
-                GlideError::Provider(format!(
-                    "Set GLIDERUN_TTS_MODEL_PATH or place a Kokoro/VITS/VoxCPM2 model in {}",
-                    default_tts_models_dir().display()
-                ))
-            })?;
-
-            let engine = match opts.style.as_deref().map(str::trim) {
-                Some(s) if s.eq_ignore_ascii_case("kokoro") => TtsEngineKind::Kokoro,
-                Some(s) if s.eq_ignore_ascii_case("vits") => TtsEngineKind::Vits,
-                Some(s)
-                    if s.eq_ignore_ascii_case("voxcpm") || s.eq_ignore_ascii_case("voxcpm2") =>
-                {
-                    TtsEngineKind::VoxCpm2
-                }
-                _ => TtsEngineKind::Auto,
-            };
-
-            let speed = if engine == TtsEngineKind::VoxCpm2 {
-                1.0
-            } else {
-                opts.speed
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(1.0)
-                    .clamp(0.05, 4.0)
-            };
-
-            let out = axp_cu_plugin_voice::synthesize_pcm_f32_async(
-                model_path,
-                text.to_string(),
-                TtsSynthesizeOptions {
-                    voice: opts.voice.clone(),
-                    speed,
-                    engine,
-                },
-            )
-            .await
-            .map_err(|e| GlideError::Provider(format!("axp-tts synthesis failed: {e}")))?;
-
-            Ok(f32_samples_to_pcm16_wav(&out.samples, out.sample_rate))
-        })
+        Box::pin(async move { Ok(self.speak_detailed(text, opts).await?.wav_bytes) })
     }
 
     fn speak<'a>(
@@ -1224,6 +1349,7 @@ impl VoiceProvider for AxpTtsProvider {
                 voice: voice_name.map(str::to_string),
                 style: None,
                 speed: None,
+                engine: None,
             };
             let wav = self.speak_with_options(text, &opts).await?;
             tokio::fs::write(output_path, wav)
@@ -1232,6 +1358,97 @@ impl VoiceProvider for AxpTtsProvider {
             Ok(output_path.to_string())
         })
     }
+}
+
+#[cfg(any(
+    feature = "plugin-voice-tts",
+    feature = "plugin-voice-kokoro",
+    feature = "plugin-voice-voxcpm"
+))]
+fn parse_tts_engine_kind(raw: Option<&str>) -> axp_cu_plugin_voice::TtsEngineKind {
+    use axp_cu_plugin_voice::TtsEngineKind;
+    match raw.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("kokoro") => TtsEngineKind::Kokoro,
+        Some(s) if s.eq_ignore_ascii_case("vits") => TtsEngineKind::Vits,
+        Some(s) if s.eq_ignore_ascii_case("voxcpm") || s.eq_ignore_ascii_case("voxcpm2") => {
+            TtsEngineKind::VoxCpm2
+        }
+        _ => TtsEngineKind::Auto,
+    }
+}
+
+/// Prewarms the local neural TTS synthesizer cache if a model is installed.
+#[cfg(any(
+    feature = "plugin-voice-tts",
+    feature = "plugin-voice-kokoro",
+    feature = "plugin-voice-voxcpm"
+))]
+pub async fn prewarm_local_tts() -> GlideResult<bool> {
+    let Some(path) = crate::tts_install::resolve_tts_model_path() else {
+        return Ok(false);
+    };
+    let _synth = axp_cu_plugin_voice::TtsSynthesizer::load_async(
+        path,
+        axp_cu_plugin_voice::TtsEngineKind::Auto,
+    )
+    .await
+    .map_err(|e| GlideError::Provider(format!("axp-tts prewarm failed: {e}")))?;
+    Ok(true)
+}
+
+/// Synthesizes local neural TTS audio in streaming PCM `f32` chunks.
+/// Returns `(sample_rate, speed_applied, actual_engine_name)`.
+#[cfg(any(
+    feature = "plugin-voice-tts",
+    feature = "plugin-voice-kokoro",
+    feature = "plugin-voice-voxcpm"
+))]
+pub fn synthesize_local_tts_stream<F>(
+    text: String,
+    opts: SpeakOptions,
+    sink: F,
+) -> GlideResult<(u32, bool, String)>
+where
+    F: FnMut(&[f32]) -> Result<(), String>,
+{
+    use axp_cu_plugin_voice::{TtsEngineKind, TtsSynthesizeOptions};
+
+    let model_path = crate::tts_install::resolve_tts_model_path().ok_or_else(|| {
+        GlideError::Provider(format!(
+            "Set GLIDERUN_TTS_MODEL_PATH or place a Kokoro/VITS/VoxCPM2 model in {}",
+            crate::tts_install::default_tts_models_dir().display()
+        ))
+    })?;
+    let requested_engine = parse_tts_engine_kind(opts.engine.as_deref());
+    let synth = axp_cu_plugin_voice::TtsSynthesizer::load(&model_path, requested_engine)
+        .map_err(|e| GlideError::Provider(format!("axp-tts load failed: {e}")))?;
+    let actual_engine = synth.engine();
+    let native_speed_supported = actual_engine != TtsEngineKind::VoxCpm2;
+    let effective_speed = if native_speed_supported {
+        opts.speed
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.05, 4.0)
+    } else {
+        1.0
+    };
+    let mut sink = sink;
+    let summary = synth
+        .synthesize_stream(
+            &text,
+            &TtsSynthesizeOptions {
+                voice: opts.voice,
+                speed: effective_speed,
+                engine: actual_engine,
+            },
+            |chunk| sink(chunk).map_err(axp_cu::CuError::Backend),
+        )
+        .map_err(|e| GlideError::Provider(format!("axp-tts stream synthesis failed: {e}")))?;
+    Ok((
+        summary.sample_rate,
+        native_speed_supported,
+        actual_engine.as_str().to_string(),
+    ))
 }
 
 /// Pluggable OpenAI-compatible TTS + STT voice provider (`/audio/speech` & `/audio/transcriptions`).
@@ -1297,6 +1514,7 @@ impl VoiceProvider for OpenAiCompatibleVoiceProvider {
             available,
             detail,
             supports_tts: true,
+            supports_stt: true,
         }
     }
 
@@ -1459,6 +1677,7 @@ mod tests {
                 available: true,
                 detail: "test mock".into(),
                 supports_tts: false,
+                supports_stt: true,
             }
         }
 
@@ -1614,7 +1833,7 @@ mod tests {
         let s0 = i16::from_le_bytes([wav[44], wav[45]]);
         let s1 = i16::from_le_bytes([wav[46], wav[47]]);
         let s2 = i16::from_le_bytes([wav[48], wav[49]]);
-        assert_eq!(s0, -i16::MAX);
+        assert_eq!(s0, i16::MIN);
         assert_eq!(s1, i16::MAX);
         assert_eq!(s2, 0);
     }

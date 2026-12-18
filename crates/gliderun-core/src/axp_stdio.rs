@@ -503,7 +503,7 @@ mod tests {
         );
         let list = read_json_line(&mut out_rx, &mut buf).await;
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 39 - CONFIG_WRITE_TOOLS.len());
+        assert_eq!(tools.len(), 40 - CONFIG_WRITE_TOOLS.len());
 
         send_line(
             &in_tx,
@@ -549,7 +549,7 @@ mod tests {
             &json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" }),
         );
         let list = read_json_line(&mut out_rx, &mut buf).await;
-        assert_eq!(list["result"]["tools"].as_array().expect("tools").len(), 39);
+        assert_eq!(list["result"]["tools"].as_array().expect("tools").len(), 40);
 
         // Start a blocked run awaiting confirmation.
         send_line(

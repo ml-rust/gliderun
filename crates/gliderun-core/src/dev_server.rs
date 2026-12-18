@@ -38,7 +38,7 @@ use crate::voice::{SpeakOptions, TranscribeRequest, VoiceRegistry};
 
 const MAX_TRACE_EVENTS: usize = 512;
 
-pub(crate) const TOOL_NAMES: [&str; 39] = [
+pub(crate) const TOOL_NAMES: [&str; 40] = [
     "gliderun.doctor",
     "gliderun.run",
     "gliderun.observe",
@@ -54,6 +54,7 @@ pub(crate) const TOOL_NAMES: [&str; 39] = [
     "gliderun.providers",
     "gliderun.voice_engines",
     "gliderun.voice_status",
+    "gliderun.tts_voices",
     "gliderun.live_providers",
     "gliderun.monitors",
     "gliderun.version",
@@ -2240,8 +2241,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     let engine = match parsed.voice_engine.as_deref() {
                         Some(id) => voice_reg.get(id).map_err(|e| axp_exec_err(e.to_string()))?,
                         None => voice_reg
-                            .default_engine()
-                            .map_err(|e| axp_exec_err(e.to_string()))?,
+                            .default_stt_engine()
+                            .ok_or_else(|| axp_exec_err("no available STT voice engine"))?,
                     };
                     let transcript = engine
                         .transcribe(&req)
@@ -2346,14 +2347,53 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
             },
         )
         .capability(
+            "gliderun.tts_voices",
+            "List available voices for a TTS engine",
+            "tts_voices(engine_id?: string) -> { engine: string, voices: VoiceInfo[] }",
+            json!({
+                "type": "object",
+                "properties": {
+                    "engine_id": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                Box::pin(async move {
+                    #[derive(Deserialize)]
+                    struct Args {
+                        engine_id: Option<String>,
+                    }
+                    let parsed: Args = serde_json::from_value(args.clone())
+                        .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
+                    let cfg = load_providers_config(None).ok().flatten();
+                    let reg = VoiceRegistry::with_defaults_and_config(cfg.as_ref());
+                    let engine = match parsed.engine_id.as_deref() {
+                        Some(id) => reg.get(id).map_err(|e| axp_exec_err(e.to_string()))?,
+                        None => reg
+                            .default_tts_engine()
+                            .ok_or_else(|| axp_exec_err("no available TTS voice engine"))?,
+                    };
+                    let voices = engine
+                        .list_voices()
+                        .await
+                        .map_err(|e| axp_exec_err(e.to_string()))?;
+                    json_out(&json!({
+                        "engine": engine.id(),
+                        "voices": voices,
+                    }))
+                })
+            },
+        )
+        .capability(
             "gliderun.speak",
             "Synthesize text into base64-encoded WAV audio",
-            "speak(text: string, engine_id?: string, voice?: string, style?: string, speed?: f32) -> { wav_base64: string }",
+            "speak(text: string, engine_id?: string, engine?: string, voice?: string, style?: string, speed?: f32) -> { wav_base64: string, engine: string, speed_applied: bool }",
             json!({
                 "type": "object",
                 "properties": {
                     "text": { "type": "string" },
                     "engine_id": { "type": "string" },
+                    "engine": { "type": "string" },
                     "voice": { "type": "string" },
                     "style": { "type": "string" },
                     "speed": { "type": "number" }
@@ -2367,6 +2407,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     struct Args {
                         text: String,
                         engine_id: Option<String>,
+                        engine: Option<String>,
                         voice: Option<String>,
                         style: Option<String>,
                         speed: Option<f32>,
@@ -2377,18 +2418,25 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     let reg = VoiceRegistry::with_defaults_and_config(cfg.as_ref());
                     let engine = match parsed.engine_id.as_deref() {
                         Some(id) => reg.get(id).map_err(|e| axp_exec_err(e.to_string()))?,
-                        None => reg.default_engine().map_err(|e| axp_exec_err(e.to_string()))?,
+                        None => reg
+                            .default_tts_engine()
+                            .ok_or_else(|| axp_exec_err("no available TTS voice engine"))?,
                     };
                     let opts = SpeakOptions {
                         voice: parsed.voice,
                         style: parsed.style,
                         speed: parsed.speed,
+                        engine: parsed.engine,
                     };
-                    let wav_bytes = engine
-                        .speak_with_options(&parsed.text, &opts)
+                    let out = engine
+                        .speak_detailed(&parsed.text, &opts)
                         .await
                         .map_err(|e| axp_exec_err(e.to_string()))?;
-                    json_out(&json!({ "wav_base64": BASE64.encode(&wav_bytes) }))
+                    json_out(&json!({
+                        "wav_base64": BASE64.encode(&out.wav_bytes),
+                        "engine": out.engine,
+                        "speed_applied": out.speed_applied,
+                    }))
                 })
             },
         )
@@ -2714,12 +2762,12 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
         )
         .capability(
             "gliderun.install_models",
-            "Download and install local OCR, VAD, Whisper, or Smart Turn v3 weights",
-            "install_models(kind: \"ocr\" | \"vad\" | \"whisper\" | \"smart_turn\", model?: string, dir?: string) -> { path: string }",
+            "Download and install local OCR, VAD, Whisper, Smart Turn v3, or TTS weights",
+            "install_models(kind: \"ocr\" | \"vad\" | \"whisper\" | \"smart_turn\" | \"tts\", model?: string, dir?: string) -> { path: string }",
             json!({
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["ocr", "vad", "whisper", "smart_turn"] },
+                    "kind": { "type": "string", "enum": ["ocr", "vad", "whisper", "smart_turn", "tts"] },
                     "model": { "type": "string" },
                     "dir": { "type": "string" }
                 },
@@ -3777,11 +3825,12 @@ mod tests {
     }
 
     #[test]
-    fn tool_names_has_39_tools() {
-        assert_eq!(TOOL_NAMES.len(), 39);
+    fn tool_names_has_40_tools() {
+        assert_eq!(TOOL_NAMES.len(), 40);
         assert!(TOOL_NAMES.contains(&"gliderun.observe"));
         assert!(TOOL_NAMES.contains(&"gliderun.act"));
         assert!(TOOL_NAMES.contains(&"gliderun.annotate"));
+        assert!(TOOL_NAMES.contains(&"gliderun.tts_voices"));
     }
 
     #[tokio::test]

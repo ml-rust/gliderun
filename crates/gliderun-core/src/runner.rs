@@ -1382,7 +1382,7 @@ impl GlideRunner {
                 timestamp_ms: now_timestamp_ms(),
             });
 
-            // Build ActionCandidates from a11y + optional pure-Rust local OCR (axp-cu 0.15) on masked frame.
+            // Build ActionCandidates from a11y + optional pure-Rust local OCR (axp-cu 0.16) on masked frame.
             if !held_frame
                 && let (Some(ocr), Some(raw)) = (&ocr_engine, raw_frame.as_ref())
                 && let Ok(merged) =
@@ -2981,9 +2981,18 @@ impl GlideRunner {
                 (a11y_res, None)
             };
         let (focused_node, active_win) = if self.config.privacy.mask_secure_fields {
-            let (f_res, w_res) =
-                tokio::join!(self.backend.focused_node(), self.backend.active_window());
-            (f_res.ok().flatten(), w_res.ok().flatten())
+            let raw_ok = raw_a11y_res.as_ref().and_then(|r| r.as_ref().ok());
+            let from_a11y = raw_ok.and_then(|s| s.focused_node().cloned());
+            let need_focused_rpc =
+                from_a11y.is_none() && (!cfg!(target_os = "linux") || raw_ok.is_none());
+            if need_focused_rpc {
+                let (f_res, w_res) =
+                    tokio::join!(self.backend.focused_node(), self.backend.active_window());
+                (f_res.ok().flatten(), w_res.ok().flatten())
+            } else {
+                let w_res = self.backend.active_window().await;
+                (from_a11y, w_res.ok().flatten())
+            }
         } else {
             (None, None)
         };
@@ -4195,6 +4204,7 @@ mod tests {
                 available: true,
                 detail: "test".into(),
                 supports_tts: false,
+                supports_stt: true,
             }
         }
 

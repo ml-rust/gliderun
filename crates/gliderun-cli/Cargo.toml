@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Command-line runner for Gliderun desktop agent (powered by axp-cu 0.15)"
+description = "Command-line runner for Gliderun desktop agent (powered by axp-cu 0.16)"
 
 [[bin]]
 name = "gliderun"
@@ -15,8 +15,14 @@ path = "src/main.rs"
 [features]
 default = ["dev-server"]
 plugin-voice = ["gliderun-core/plugin-voice"]
+plugin-voice-vad = ["gliderun-core/plugin-voice-vad"]
 plugin-voice-whisper = ["gliderun-core/plugin-voice-whisper"]
 plugin-voice-smart-turn = ["gliderun-core/plugin-voice-smart-turn"]
+plugin-voice-tts = ["gliderun-core/plugin-voice-tts"]
+plugin-voice-kokoro = ["gliderun-core/plugin-voice-kokoro"]
+plugin-voice-voxcpm = ["gliderun-core/plugin-voice-voxcpm"]
+plugin-voice-tts-all = ["gliderun-core/plugin-voice-tts-all"]
+plugin-voice-wgpu = ["gliderun-core/plugin-voice-wgpu"]
 dev-server = ["gliderun-core/dev-server"]
 
 

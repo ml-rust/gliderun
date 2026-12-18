@@ -396,34 +396,16 @@ fn build_doctor_report(
     });
 
     {
-        let mut compiled = Vec::new();
-        if cfg!(feature = "plugin-voice-kokoro") {
-            compiled.push("Kokoro");
-        }
-        if cfg!(feature = "plugin-voice-tts") {
-            compiled.push("VITS");
-        }
-        if cfg!(feature = "plugin-voice-voxcpm") {
-            compiled.push("VoxCPM2");
-        }
-        let detail = if compiled.is_empty() {
-            "not compiled (enable plugin-voice-tts / plugin-voice-kokoro / plugin-voice-voxcpm / plugin-voice-tts-all)".to_string()
+        let tts = crate::tts_install::tts_status();
+        let status = if tts.compiled && tts.installed {
+            CheckStatus::Ok
         } else {
-            let engines = compiled.join("/");
-            if let Some(path) = crate::voice::resolve_tts_model_path() {
-                format!("{engines} ready ({})", path.display())
-            } else {
-                let dir = crate::voice::default_tts_models_dir();
-                format!(
-                    "optional — {engines} compiled; set GLIDERUN_TTS_MODEL_PATH or place a model in {}",
-                    dir.display()
-                )
-            }
+            CheckStatus::Warn
         };
         checks.push(DoctorCheck {
             name: "Local Neural TTS".into(),
-            status: CheckStatus::Ok,
-            detail,
+            status,
+            detail: tts.detail,
             settings_uri: None,
         });
     }

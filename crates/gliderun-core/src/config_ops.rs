@@ -317,28 +317,35 @@ pub struct VoiceSetupStatus {
     pub whisper_installed: bool,
     pub whisper_dir: Option<String>,
     pub smart_turn: crate::smart_turn_install::SmartTurnStatus,
+    pub tts_installed: bool,
+    pub tts_compiled: bool,
+    pub tts_model_path: Option<String>,
     pub engines: Vec<crate::voice::VoiceStatus>,
 }
 
-/// Returns local VAD, Whisper, Smart Turn v3, and voice engine status.
+/// Returns local VAD, Whisper, Smart Turn v3, TTS, and voice engine status.
 pub fn get_voice_setup_status() -> VoiceSetupStatus {
     let cfg = load_providers_config(None).ok().flatten();
     let reg = crate::voice::VoiceRegistry::with_defaults_and_config(cfg.as_ref());
     let vad_path = crate::vad_gate::default_vad_model_path().map(|p| p.display().to_string());
     let whisper_dir =
         crate::whisper_install::default_whisper_models_dir().map(|p| p.display().to_string());
+    let tts = crate::tts_install::tts_status();
     VoiceSetupStatus {
         vad_installed: vad_path.is_some(),
         vad_path,
         whisper_installed: whisper_dir.is_some(),
         whisper_dir,
         smart_turn: crate::smart_turn_install::smart_turn_status(),
+        tts_installed: tts.installed,
+        tts_compiled: tts.compiled,
+        tts_model_path: tts.model_path,
         engines: reg.statuses(),
     }
 }
 
 /// Downloads and installs a local model bundle by canonical kind
-/// (`"ocr"`, `"vad"`, `"whisper"`, or `"smart_turn"`).
+/// (`"ocr"`, `"vad"`, `"whisper"`, `"smart_turn"`, or `"tts"`).
 pub async fn install_model_by_kind(
     kind: &str,
     model: Option<&str>,
@@ -354,8 +361,14 @@ pub async fn install_model_by_kind(
             crate::whisper_install::install_whisper_model(variant, dir).await
         }
         "smart_turn" => crate::smart_turn_install::install_smart_turn(dir).await,
+        "tts" => {
+            let variant = model
+                .and_then(crate::tts_install::TtsModelKind::from_str_loose)
+                .unwrap_or(crate::tts_install::TtsModelKind::Kokoro82m);
+            crate::tts_install::install_tts_models(variant, dir, |_, _, _| {}).await
+        }
         other => Err(GlideError::InvalidInput(format!(
-            "invalid model kind `{other}` (expected ocr, vad, whisper, or smart_turn)"
+            "invalid model kind `{other}` (expected ocr, vad, whisper, smart_turn, or tts)"
         ))),
     }
 }

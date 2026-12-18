@@ -1,7 +1,7 @@
-//! Core runtime for Gliderun, built on `axp-cu` 0.15.
+//! Core runtime for Gliderun, built on `axp-cu` 0.16.
 //!
 //! Gliderun provides an extensible desktop-automation harness:
-//! - [`backend`]: Native `axp-cu` 0.15 backends (`linux`, `macos`, `windows`) + offline `Demo`.
+//! - [`backend`]: Native `axp-cu` 0.16 backends (`linux`, `macos`, `windows`) + offline `Demo`.
 //! - [`instant`]: Zero-API-key local command grammar.
 //! - [`safety`]: Default-safe action gate (`Safe`, `Confirm`, `Blocked`).
 //! - [`provider`]: Pluggable [`Planner`] trait and [`PlannerRegistry`] (official API keys,
@@ -40,6 +40,7 @@ pub mod supervisor;
 pub mod system1;
 pub mod task_runtime;
 pub mod trace;
+pub mod tts_install;
 pub mod vad_gate;
 pub mod voice;
 pub mod voice_pipeline;
@@ -130,6 +131,10 @@ pub use trace::{
     TraceBus, TraceEvent, default_sessions_dir, default_traces_dir, export_session_log_to_file,
     format_trace_events_txt, spawn_jsonl_trace_writer,
 };
+pub use tts_install::{
+    TtsModelKind, TtsStatus, default_tts_models_dir, has_tts_model, install_tts_models,
+    resolve_tts_model_path, tts_status,
+};
 pub use vad_gate::{
     BargeInResult, VoicePreGate, default_vad_model_dir, default_vad_model_path, has_vad_model,
     install_vad_model,
@@ -139,14 +144,14 @@ pub use vad_gate::{
     feature = "plugin-voice-kokoro",
     feature = "plugin-voice-voxcpm"
 ))]
-pub use voice::AxpTtsProvider;
+pub use voice::{AxpTtsProvider, prewarm_local_tts, synthesize_local_tts_stream};
 #[cfg(feature = "plugin-voice")]
 pub use voice::{AxpVoicePluginProvider, register_axp_voice_plugin};
 pub use voice::{
-    GeminiVoiceProvider, OpenAiCompatibleVoiceProvider, SpeakOptions, TranscribeRequest,
-    TranscribeResult, VoiceProvider, VoiceRegistry, VoiceStatus, WhisperHttpVoiceProvider,
-    clear_voice_caches, clear_voice_caches_async, default_tts_models_dir, detect_voice_engines,
-    resolve_tts_model_path, transcribe_local_wav_bytes,
+    GeminiVoiceProvider, OpenAiCompatibleVoiceProvider, SpeakAudioOutput, SpeakOptions,
+    TranscribeRequest, TranscribeResult, VoiceInfo, VoiceProvider, VoiceRegistry, VoiceStatus,
+    WhisperHttpVoiceProvider, clear_voice_caches, clear_voice_caches_async, detect_voice_engines,
+    f32_samples_to_pcm16_wav, transcribe_local_wav_bytes,
 };
 pub use voice_pipeline::{
     PipelineCaptureState, PipelineVadEvent, RAW_TURN_RING_MAX_SAMPLES, RawTurnRing,

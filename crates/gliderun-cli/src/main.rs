@@ -14,7 +14,7 @@ use gliderun_core::{
 #[command(
     name = "gliderun",
     version,
-    about = "Native desktop agent harness powered by axp-cu 0.15"
+    about = "Native desktop agent harness powered by axp-cu 0.16"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -71,6 +71,11 @@ enum Commands {
     SmartTurn {
         #[command(subcommand)]
         action: SmartTurnAction,
+    },
+    /// Manage local neural TTS models and list voices
+    Tts {
+        #[command(subcommand)]
+        action: TtsAction,
     },
     /// Inspect local System-1 policy configuration and status
     System1 {
@@ -235,6 +240,34 @@ enum SmartTurnAction {
         /// Optional target directory (defaults to ~/.local/share/gliderun/voice/smart-turn)
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum TtsAction {
+    /// Print local neural TTS compilation and model status
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Download and install a local neural TTS model
+    Install {
+        /// Model variant: kokoro-82m, vits-en, or voxcpm2
+        #[arg(long, default_value = "kokoro-82m")]
+        model: String,
+        /// Optional target directory (defaults to local TTS models dir)
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+    },
+    /// List available voices for a TTS engine
+    Voices {
+        /// Optional engine ID (defaults to first available TTS engine)
+        #[arg(long)]
+        engine: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -448,7 +481,9 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 let reg = VoiceRegistry::with_defaults();
                 let provider = match engine {
                     Some(id) => reg.get(&id)?,
-                    None => reg.default_engine()?,
+                    None => reg.default_stt_engine().ok_or_else(|| {
+                        GlideError::InvalidInput("no available STT voice engine".into())
+                    })?,
                 };
                 let res = provider
                     .transcribe(&TranscribeRequest {
@@ -555,6 +590,56 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             SmartTurnAction::Install { dir } => {
                 let installed = gliderun_core::install_smart_turn(dir.as_deref()).await?;
                 println!("Installed Smart Turn v3 model to {}", installed.display());
+            }
+        },
+        Commands::Tts { action } => match action {
+            TtsAction::Status { json } => {
+                let status = gliderun_core::tts_status();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    println!("{}", status.detail);
+                }
+            }
+            TtsAction::Install { model, dir } => {
+                let kind =
+                    gliderun_core::TtsModelKind::from_str_loose(&model).ok_or_else(|| {
+                        GlideError::InvalidInput(format!(
+                            "unknown TTS model `{model}` (expected kokoro-82m, vits-en, or voxcpm2)"
+                        ))
+                    })?;
+                let installed =
+                    gliderun_core::install_tts_models(kind, dir.as_deref(), |_, _, _| {}).await?;
+                println!(
+                    "Installed {} ({}) to {}",
+                    kind.display_name(),
+                    kind.id(),
+                    installed.display()
+                );
+            }
+            TtsAction::Voices { engine, json } => {
+                let reg = VoiceRegistry::with_defaults();
+                let provider = match engine {
+                    Some(id) => reg.get(&id)?,
+                    None => reg.default_tts_engine().ok_or_else(|| {
+                        GlideError::InvalidInput("no available TTS voice engine".into())
+                    })?,
+                };
+                let voices = provider.list_voices().await?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "engine": provider.id(),
+                            "voices": voices,
+                        }))?
+                    );
+                } else {
+                    println!("Voices for {} ({}):", provider.id(), voices.len());
+                    for v in voices {
+                        println!("  {} [{}] — {}", v.id, v.language, v.display_name);
+                    }
+                }
             }
         },
         Commands::System1 { action } => match action {

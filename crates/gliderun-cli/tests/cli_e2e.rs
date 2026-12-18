@@ -248,6 +248,22 @@ fn whisper_status_isolated() {
 }
 
 #[test]
+fn tts_status_isolated() {
+    let env = TempEnv::new("tts-status");
+    let out = env
+        .cmd()
+        .args(["tts", "status"])
+        .output()
+        .expect("run tts status");
+    assert_ok(&out, "tts status");
+    let text = stdout_str(&out);
+    assert!(
+        text.contains("local neural TTS"),
+        "unexpected tts status output: {text}"
+    );
+}
+
+#[test]
 fn vad_status_isolated() {
     let env = TempEnv::new("vad-status");
     let out = env
@@ -445,7 +461,7 @@ fn axp_and_mcp_stdio_roundtrip_and_clean_eof() {
         );
         let list = recv(&rx);
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 39, "expected 39 tools for {subcmd}");
+        assert_eq!(tools.len(), 40, "expected 40 tools for {subcmd}");
 
         send(
             &mut stdin,
