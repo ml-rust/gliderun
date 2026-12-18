@@ -395,6 +395,34 @@ fn build_doctor_report(
         settings_uri: None,
     });
 
+    match crate::config::load_runtime_config(None) {
+        Ok(loaded) => {
+            let sys1 = loaded.unwrap_or_default().system1;
+            let detail = if sys1.enabled {
+                format!(
+                    "enabled (composite calibrated policy, act_threshold={:.2}, margin_threshold={:.2})",
+                    sys1.act_threshold, sys1.margin_threshold
+                )
+            } else {
+                "disabled via config.toml".to_string()
+            };
+            checks.push(DoctorCheck {
+                name: "System-1 policy".into(),
+                status: CheckStatus::Ok,
+                detail,
+                settings_uri: None,
+            });
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: "System-1 policy".into(),
+                status: CheckStatus::Warn,
+                detail: format!("config.toml error: {err}"),
+                settings_uri: None,
+            });
+        }
+    }
+
     DoctorReport {
         host_os,
         backend: backend_label,
@@ -431,6 +459,8 @@ mod tests {
         assert!(report.checks.iter().any(|c| c.name == "providers"));
         assert!(report.checks.iter().any(|c| c.name == "voice engines"));
         assert!(report.checks.iter().any(|c| c.name == "Local Smart Turn v3"
+            && matches!(c.status, CheckStatus::Ok | CheckStatus::Warn)));
+        assert!(report.checks.iter().any(|c| c.name == "System-1 policy"
             && matches!(c.status, CheckStatus::Ok | CheckStatus::Warn)));
     }
 }

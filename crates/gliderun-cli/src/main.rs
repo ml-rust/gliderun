@@ -72,6 +72,11 @@ enum Commands {
         #[command(subcommand)]
         action: SmartTurnAction,
     },
+    /// Inspect local System-1 policy configuration and status
+    System1 {
+        #[command(subcommand)]
+        action: System1Action,
+    },
     /// Check for or install a self-update from GitHub Releases
     Update {
         /// Only check if a newer release is available without installing
@@ -136,6 +141,14 @@ enum Commands {
         /// Write JSONL trace events to this file path
         #[arg(long)]
         trace_file: Option<std::path::PathBuf>,
+
+        /// Disable local Tier-1 System-1 policy for this run
+        #[arg(long, default_value_t = false)]
+        no_system1: bool,
+
+        /// Action pacing speed override
+        #[arg(long, value_enum)]
+        speed: Option<SpeedArg>,
     },
     /// Run a headless AXP / MCP dev server for Gliderun.
     #[cfg(feature = "dev-server")]
@@ -204,6 +217,33 @@ enum SmartTurnAction {
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum System1Action {
+    /// Show System-1 policy status and thresholds
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum SpeedArg {
+    Deliberate,
+    Balanced,
+    Fast,
+}
+
+impl From<SpeedArg> for gliderun_core::ActionSpeed {
+    fn from(value: SpeedArg) -> Self {
+        match value {
+            SpeedArg::Deliberate => Self::Deliberate,
+            SpeedArg::Balanced => Self::Balanced,
+            SpeedArg::Fast => Self::Fast,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -496,6 +536,40 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Installed Smart Turn v3 model to {}", installed.display());
             }
         },
+        Commands::System1 { action } => match action {
+            System1Action::Status { json } => {
+                let cfg_path = gliderun_core::default_runtime_config_path();
+                let runtime_cfg = gliderun_core::load_runtime_config(None)?.unwrap_or_default();
+                let sys1 = runtime_cfg.system1;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "enabled": sys1.enabled,
+                            "policy": "composite_calibrated",
+                            "act_threshold": sys1.act_threshold,
+                            "margin_threshold": sys1.margin_threshold,
+                            "model_dir": sys1.model_dir,
+                            "action_speed": runtime_cfg.execution.speed,
+                            "config_path": cfg_path,
+                        }))?
+                    );
+                } else {
+                    let state = if sys1.enabled { "enabled" } else { "disabled" };
+                    println!("System-1 policy: {state} (composite calibrated)");
+                    println!(
+                        "  act_threshold:    {:.2}\n  margin_threshold: {:.2}\n  action_speed:     {:?}",
+                        sys1.act_threshold, sys1.margin_threshold, runtime_cfg.execution.speed
+                    );
+                    if let Some(dir) = &sys1.model_dir {
+                        println!("  model_dir:        {}", dir.display());
+                    }
+                    if let Some(path) = &cfg_path {
+                        println!("  config_path:      {}", path.display());
+                    }
+                }
+            }
+        },
         Commands::Update { check, version } => {
             update::run_update(check, version.as_deref()).await?;
         }
@@ -543,12 +617,23 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             json,
             yes,
             trace_file,
+            no_system1,
+            speed,
         } => {
+            let runtime_cfg = gliderun_core::load_runtime_config(None)?.unwrap_or_default();
+            let mut system1 = runtime_cfg.system1;
+            if no_system1 {
+                system1.enabled = false;
+            }
+            let action_speed = speed.map(Into::into).unwrap_or(runtime_cfg.execution.speed);
             let spec = ProviderSpec::parse(&provider)?;
             let resolved_backend = DesktopBackend::resolve(backend.into())?;
             let mut runner = GlideRunner::new(resolved_backend, spec, mode.into())
                 .with_config(RunConfig {
                     max_turns,
+                    system1,
+                    action_speed,
+                    cdp: runtime_cfg.cdp,
                     ..RunConfig::default()
                 })
                 .with_confirm_handler(std::sync::Arc::new(CliConfirmHandler { auto_yes: yes }))

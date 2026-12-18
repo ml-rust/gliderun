@@ -132,6 +132,108 @@ impl TrajectoryLogger {
     }
 }
 
+fn to_input_coords(x: f32, y: f32, display: Option<&axp_cu::DisplayGeometry>) -> (i32, i32) {
+    match display {
+        Some(d) if d.input_space == axp_cu::InputCoordSpace::LogicalPoints => d.to_input_coords(
+            f64::from(x),
+            f64::from(y),
+            axp_cu::CoordSpace::Physical,
+            None,
+        ),
+        _ => (x.round() as i32, y.round() as i32),
+    }
+}
+
+/// Converts an `axp-cu-reactive` [`ActionCandidate`] into zero or more Gliderun
+/// [`Action`]s, never emitting an empty `Action::TypeText`.
+///
+/// For [`CandidateAction::Type`]:
+/// - Resolves non-empty trimmed text from `text` or `prompt_type_payload`.
+/// - Returns `vec![]` when no non-empty text is available.
+/// - Emits `[Action::A11ySetValue { node_id, text }]` when `candidate.id` starts
+///   with `"a11y:"` and has a non-empty node ID; otherwise focuses `(x, y)` with a
+///   left click (scaled for Retina `LogicalPoints`) and types the text.
+#[must_use]
+pub fn candidate_to_actions_for_display(
+    candidate: &ActionCandidate,
+    display: Option<&axp_cu::DisplayGeometry>,
+    prompt_type_payload: Option<&str>,
+) -> Vec<Action> {
+    match &candidate.action {
+        CandidateAction::Click { x, y } => {
+            let (ix, iy) = to_input_coords(*x, *y, display);
+            vec![Action::Click {
+                x: ix,
+                y: iy,
+                button: "left".to_string(),
+                double: false,
+            }]
+        }
+        CandidateAction::Type { x, y, text } => {
+            let resolved = text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| prompt_type_payload.map(str::trim).filter(|s| !s.is_empty()));
+            let Some(resolved_text) = resolved else {
+                return Vec::new();
+            };
+            if let Some(node_id) = candidate
+                .id
+                .strip_prefix("a11y:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                vec![Action::A11ySetValue {
+                    node_id: node_id.to_string(),
+                    text: resolved_text.to_string(),
+                }]
+            } else {
+                let (ix, iy) = to_input_coords(*x, *y, display);
+                vec![
+                    Action::Click {
+                        x: ix,
+                        y: iy,
+                        button: "left".to_string(),
+                        double: false,
+                    },
+                    Action::TypeText {
+                        text: resolved_text.to_string(),
+                        press_enter: false,
+                    },
+                ]
+            }
+        }
+        CandidateAction::Hotkey { keys } => vec![Action::Hotkey { keys: keys.clone() }],
+        CandidateAction::Scroll { x, y, dy, .. } => {
+            let (ix, iy) = to_input_coords(*x, *y, display);
+            vec![Action::Scroll {
+                x: ix,
+                y: iy,
+                clicks: *dy,
+            }]
+        }
+        CandidateAction::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        } => {
+            let (fx, fy) = to_input_coords(*from_x, *from_y, display);
+            let (tx, ty) = to_input_coords(*to_x, *to_y, display);
+            vec![Action::Drag {
+                from_x: fx,
+                from_y: fy,
+                to_x: tx,
+                to_y: ty,
+                button: "left".to_string(),
+                duration_ms: 250,
+            }]
+        }
+        CandidateAction::Semantic { .. } => Vec::new(),
+    }
+}
+
 /// Converts an `axp-cu-reactive` [`ActionCandidate`] into a Gliderun [`Action`],
 /// converting physical candidate coordinates into input coordinates when `display`
 /// uses [`axp_cu::InputCoordSpace::LogicalPoints`] (e.g. macOS Retina).
@@ -140,21 +242,9 @@ pub fn candidate_to_action_for_display(
     candidate: &ActionCandidate,
     display: Option<&axp_cu::DisplayGeometry>,
 ) -> Option<Action> {
-    let to_input = |x: f32, y: f32| -> (i32, i32) {
-        match display {
-            Some(d) if d.input_space == axp_cu::InputCoordSpace::LogicalPoints => d
-                .to_input_coords(
-                    f64::from(x),
-                    f64::from(y),
-                    axp_cu::CoordSpace::Physical,
-                    None,
-                ),
-            _ => (x.round() as i32, y.round() as i32),
-        }
-    };
     match &candidate.action {
         CandidateAction::Click { x, y } => {
-            let (ix, iy) = to_input(*x, *y);
+            let (ix, iy) = to_input_coords(*x, *y, display);
             Some(Action::Click {
                 x: ix,
                 y: iy,
@@ -162,13 +252,16 @@ pub fn candidate_to_action_for_display(
                 double: false,
             })
         }
-        CandidateAction::Type { text, .. } => Some(Action::TypeText {
-            text: text.clone().unwrap_or_default(),
-            press_enter: false,
-        }),
+        CandidateAction::Type { text, .. } => {
+            let resolved = text.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+            Some(Action::TypeText {
+                text: resolved.to_string(),
+                press_enter: false,
+            })
+        }
         CandidateAction::Hotkey { keys } => Some(Action::Hotkey { keys: keys.clone() }),
         CandidateAction::Scroll { x, y, dy, .. } => {
-            let (ix, iy) = to_input(*x, *y);
+            let (ix, iy) = to_input_coords(*x, *y, display);
             Some(Action::Scroll {
                 x: ix,
                 y: iy,
@@ -181,8 +274,8 @@ pub fn candidate_to_action_for_display(
             to_x,
             to_y,
         } => {
-            let (fx, fy) = to_input(*from_x, *from_y);
-            let (tx, ty) = to_input(*to_x, *to_y);
+            let (fx, fy) = to_input_coords(*from_x, *from_y, display);
+            let (tx, ty) = to_input_coords(*to_x, *to_y, display);
             Some(Action::Drag {
                 from_x: fx,
                 from_y: fy,
@@ -199,38 +292,7 @@ pub fn candidate_to_action_for_display(
 /// Converts an `axp-cu-reactive` [`ActionCandidate`] into a Gliderun [`Action`].
 #[must_use]
 pub fn candidate_to_action(candidate: &ActionCandidate) -> Option<Action> {
-    match &candidate.action {
-        CandidateAction::Click { x, y } => Some(Action::Click {
-            x: x.round() as i32,
-            y: y.round() as i32,
-            button: "left".to_string(),
-            double: false,
-        }),
-        CandidateAction::Type { text, .. } => Some(Action::TypeText {
-            text: text.clone().unwrap_or_default(),
-            press_enter: false,
-        }),
-        CandidateAction::Hotkey { keys } => Some(Action::Hotkey { keys: keys.clone() }),
-        CandidateAction::Scroll { x, y, dy, .. } => Some(Action::Scroll {
-            x: x.round() as i32,
-            y: y.round() as i32,
-            clicks: *dy,
-        }),
-        CandidateAction::Drag {
-            from_x,
-            from_y,
-            to_x,
-            to_y,
-        } => Some(Action::Drag {
-            from_x: from_x.round() as i32,
-            from_y: from_y.round() as i32,
-            to_x: to_x.round() as i32,
-            to_y: to_y.round() as i32,
-            button: "left".to_string(),
-            duration_ms: 250,
-        }),
-        CandidateAction::Semantic { .. } => None,
-    }
+    candidate_to_action_for_display(candidate, None)
 }
 
 #[cfg(test)]
@@ -357,6 +419,104 @@ mod tests {
                 button: "left".into(),
                 double: false,
             })
+        );
+    }
+
+    #[test]
+    fn candidate_to_actions_for_display_never_emits_empty_type() {
+        let empty = ActionCandidate {
+            id: "vis:1".into(),
+            action: CandidateAction::Type {
+                x: 200.0,
+                y: 400.0,
+                text: None,
+            },
+            source: CandidateSource::Visual,
+            role: Some("textbox".into()),
+            label: Some("Search".into()),
+            bbox: None,
+            prior_confidence: 1.0,
+        };
+        assert!(candidate_to_actions_for_display(&empty, None, None).is_empty());
+        assert!(candidate_to_actions_for_display(&empty, None, Some("   ")).is_empty());
+        assert_eq!(candidate_to_action_for_display(&empty, None), None);
+        assert_eq!(candidate_to_action(&empty), None);
+
+        let blank = ActionCandidate {
+            action: CandidateAction::Type {
+                x: 200.0,
+                y: 400.0,
+                text: Some("   ".into()),
+            },
+            ..empty.clone()
+        };
+        assert!(candidate_to_actions_for_display(&blank, None, None).is_empty());
+        assert_eq!(candidate_to_action_for_display(&blank, None), None);
+        assert_eq!(candidate_to_action(&blank), None);
+    }
+
+    #[test]
+    fn candidate_to_actions_for_display_a11y_set_value_and_retina_focus_type() {
+        let a11y_cand = ActionCandidate {
+            id: "a11y:field-7".into(),
+            action: CandidateAction::Type {
+                x: 200.0,
+                y: 400.0,
+                text: None,
+            },
+            source: CandidateSource::A11y,
+            role: Some("textbox".into()),
+            label: Some("Query".into()),
+            bbox: None,
+            prior_confidence: 1.0,
+        };
+        assert_eq!(
+            candidate_to_actions_for_display(&a11y_cand, None, Some("  rust  ")),
+            vec![Action::A11ySetValue {
+                node_id: "field-7".into(),
+                text: "rust".into(),
+            }]
+        );
+
+        let retina = axp_cu::DisplayGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            width_pt: 1440,
+            height_pt: 900,
+            physical_origin_x: 0,
+            physical_origin_y: 0,
+            physical_width: 2880,
+            physical_height: 1800,
+            scale_factor: 2.0,
+            input_space: axp_cu::InputCoordSpace::LogicalPoints,
+        };
+        let visual_cand = ActionCandidate {
+            id: "ocr:3".into(),
+            action: CandidateAction::Type {
+                x: 200.0,
+                y: 400.0,
+                text: Some("  hello ".into()),
+            },
+            source: CandidateSource::Visual,
+            role: Some("textbox".into()),
+            label: Some("Search".into()),
+            bbox: None,
+            prior_confidence: 0.9,
+        };
+        assert_eq!(
+            candidate_to_actions_for_display(&visual_cand, Some(&retina), None),
+            vec![
+                Action::Click {
+                    x: 100,
+                    y: 200,
+                    button: "left".into(),
+                    double: false,
+                },
+                Action::TypeText {
+                    text: "hello".into(),
+                    press_enter: false,
+                },
+            ]
         );
     }
 }

@@ -33,6 +33,7 @@ pub mod session;
 pub mod smart_turn_install;
 pub mod state;
 pub mod supervisor;
+pub mod system1;
 pub mod task_runtime;
 pub mod trace;
 pub mod vad_gate;
@@ -63,7 +64,10 @@ pub use live::{
     GeminiLiveProvider, LiveEvent, LiveProvider, LiveRegistry, LiveSession, LiveSessionConfig,
     OpenAiRealtimeProvider,
 };
-pub use memory::{TrajectoryLogger, candidate_to_action, default_trajectory_path};
+pub use memory::{
+    TrajectoryLogger, candidate_to_action, candidate_to_actions_for_display,
+    default_trajectory_path,
+};
 pub use ocr_install::{install_ocr_dir, install_tiny_ocr_models};
 pub use perception::{CoordTransform, compute_structural_hash, resolve_target_info};
 pub use provider::{
@@ -102,6 +106,9 @@ pub use state::{
     format_action_dsl, format_action_human,
 };
 pub use supervisor::{RecoveryEngine, SupervisorOutcome};
+pub use system1::{
+    CompositeSystem1Policy, System1NeuralScorer, System1TurnContext, extract_prompt_type_payload,
+};
 pub use task_runtime::{
     DesktopControlLease, EventReducer, RunId, RunSpec, TaskHandle, TaskKind, TaskPhase,
     TaskSnapshot, TaskSupervisor, WorkerEvent,

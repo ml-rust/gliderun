@@ -66,6 +66,8 @@ struct SharedVoicePipeline(Arc<tokio::sync::Mutex<gliderun_core::VoiceCapturePip
 
 struct SharedBackend(Option<Arc<DesktopBackend>>);
 
+struct SharedScreenHub(Option<Arc<gliderun_core::WarmScreenHub>>);
+
 type CachedOcrSlot = Arc<std::sync::RwLock<Option<Option<Arc<dyn gliderun_core::OcrEngine>>>>>;
 
 struct WarmRegistries {
@@ -873,6 +875,7 @@ async fn start_live_session(
     supervisor: State<'_, SharedTaskSupervisor>,
     warm: State<'_, WarmRegistries>,
     shared_backend: State<'_, SharedBackend>,
+    shared_screen_hub: State<'_, SharedScreenHub>,
     live_state: State<'_, LiveSessionState>,
     vad_gate: State<'_, SharedVadGate>,
     provider: Option<String>,
@@ -952,13 +955,62 @@ async fn start_live_session(
         },
     );
 
+    let live_hub = if use_demo_backend {
+        None
+    } else {
+        shared_screen_hub.0.as_ref().map(Arc::clone)
+    };
+    struct HubCadenceGuard(Arc<gliderun_core::WarmScreenHub>);
+    impl Drop for HubCadenceGuard {
+        fn drop(&mut self) {
+            self.0.set_cadence(gliderun_core::HubCadence::Idle);
+        }
+    }
+    if let Some(hub) = &live_hub {
+        hub.set_cadence(gliderun_core::HubCadence::Active);
+    }
     let frame_task = tokio::spawn(async move {
+        let _cadence_guard = live_hub.as_ref().map(|h| HubCadenceGuard(Arc::clone(h)));
         let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1000));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_hash: Option<u64> = None;
+        let mut last_seq: Option<u64> = None;
         loop {
             ticker.tick().await;
-            if let Ok(Some(raw)) =
+            if let Some(hub) = &live_hub {
+                let st = hub.latest();
+                if let Some(stream_frame) = st.frame {
+                    if last_seq == Some(stream_frame.seq)
+                        || last_hash == Some(stream_frame.frame_hash)
+                    {
+                        continue;
+                    }
+                    let raw = stream_frame.frame.as_ref().clone();
+                    let Ok(Ok(shot)) = tokio::task::spawn_blocking(move || {
+                        gliderun_core::encode_resized_jpeg(&raw, 1280, 75)
+                    })
+                    .await
+                    else {
+                        continue;
+                    };
+                    if shot.bytes.is_empty() {
+                        continue;
+                    }
+                    last_seq = Some(stream_frame.seq);
+                    last_hash = Some(stream_frame.frame_hash);
+                    if session_frames
+                        .send_frame(&shot.mime_type, &shot.bytes)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                if st.raw_capture_supported {
+                    continue;
+                }
+            } else if let Ok(Some(raw)) =
                 gliderun_core::ScreenCapture::capture_raw(backend_frames.as_ref()).await
             {
                 let hash = gliderun_core::hash_frame(&raw.bytes);
@@ -2033,6 +2085,13 @@ async fn run_prompt_inner(
         capture_last_target_window(app, backend.as_ref()).await;
     }
     let target_window = last_target.0.lock().ok().and_then(|g| g.clone());
+    let runtime_cfg = gliderun_core::load_runtime_config(None)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let shared_hub = app
+        .try_state::<SharedScreenHub>()
+        .and_then(|s| s.0.as_ref().map(Arc::clone));
     let (trace_bus, _trace_task) = spawn_session_trace_capture(app.clone(), session_trace.clone());
     let run_spec = gliderun_core::RunSpec {
         prompt,
@@ -2043,6 +2102,9 @@ async fn run_prompt_inner(
         backend_kind,
         config: gliderun_core::RunConfig {
             monitor_id,
+            system1: runtime_cfg.system1,
+            action_speed: runtime_cfg.execution.speed,
+            cdp: runtime_cfg.cdp,
             ..Default::default()
         },
         trust_policy: Some(
@@ -2058,7 +2120,7 @@ async fn run_prompt_inner(
         voice: Some(warm.voice_snapshot()),
         cached_ocr: Some(warm.ocr_snapshot().await),
         trace_bus: Some(trace_bus),
-        screen_hub: None,
+        screen_hub: if use_demo_backend { None } else { shared_hub },
     };
     let handle = supervisor
         .0
@@ -3333,6 +3395,11 @@ pub fn run() {
             .ok()
             .map(Arc::new),
     );
+    let shared_screen_hub = SharedScreenHub(shared_backend.0.as_ref().map(|b| {
+        Arc::new(tauri::async_runtime::block_on(async {
+            gliderun_core::WarmScreenHub::start(Arc::clone(b))
+        }))
+    }));
     let shared_session: SharedSession =
         Arc::new(std::sync::Mutex::new(ConversationSession::new_default()));
 
@@ -3389,6 +3456,7 @@ pub fn run() {
         .manage(PendingOpenUpdates(AtomicBool::new(false)))
         .manage(LastTargetWindow(std::sync::Mutex::new(None)))
         .manage(shared_backend)
+        .manage(shared_screen_hub)
         .manage(shared_session)
         .manage(LiveSessionState(Arc::new(tokio::sync::Mutex::new(None))))
         .manage(SharedVadGate(Arc::new(tokio::sync::Mutex::new(

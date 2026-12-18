@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use axp_cu::reactive::{
-    ActionCandidate, ActionPolicy, CandidateAction, CandidateSource, ExecutionTier,
-    LabelMatchPolicy, OcrEngine, PolicyState, QppOcrConfig, QppOcrEngine, QppOcrTier, SceneConfig,
-    SceneInput, TieredConfig, TieredController, TieredOutcome, TrajectoryRecord, analyze_scene,
+    ActionCandidate, ActionPolicy, CandidateAction, CandidateSource, ExecutionTier, OcrEngine,
+    PolicyState, QppOcrConfig, QppOcrEngine, QppOcrTier, RegionKind, SceneConfig, SceneInput,
+    TieredConfig, TieredController, TieredOutcome, TrajectoryRecord, analyze_scene,
     candidates_from_a11y, extract_and_merge_ocr,
 };
 use axp_cu::{
@@ -24,7 +24,7 @@ use crate::action::Action;
 use crate::backend::DesktopBackend;
 use crate::config::{ActionSpeed, CdpConfig, System1Config};
 use crate::error::{GlideError, GlideResult};
-use crate::memory::{TrajectoryLogger, candidate_to_action_for_display};
+use crate::memory::{TrajectoryLogger, candidate_to_actions_for_display};
 use crate::perception::{
     CoordTransform, compute_structural_hash, resolve_target_info_with_ocr_and_focused,
 };
@@ -40,6 +40,7 @@ use crate::state::{
     format_action_human,
 };
 use crate::supervisor::{RecoveryEngine, SupervisorOutcome, SupervisorStepInput};
+use crate::system1::{CompositeSystem1Policy, System1TurnContext, extract_prompt_type_payload};
 use crate::trace::{TraceBus, TraceEvent, now_timestamp_ms};
 use crate::voice::{TranscribeRequest, VoiceRegistry};
 
@@ -349,6 +350,7 @@ pub struct GlideRunner {
     cancel_signal: CancelSignal,
     tiered: Option<TieredController>,
     custom_tiered: bool,
+    system1_ctx: Arc<std::sync::RwLock<System1TurnContext>>,
     screen_hub: Option<Arc<WarmScreenHub>>,
     ocr: OcrSlot,
     trajectory_logger: Option<TrajectoryLogger>,
@@ -390,6 +392,16 @@ impl GlideRunner {
         } else {
             None
         };
+        let system1_ctx = Arc::new(std::sync::RwLock::new(System1TurnContext::default()));
+        let min_action_prob = if config.system1.act_threshold.is_finite() {
+            config.system1.act_threshold.clamp(0.0, 1.0)
+        } else {
+            0.82
+        };
+        let default_policy = Arc::new(CompositeSystem1Policy::new(
+            Arc::clone(&system1_ctx),
+            &config.system1,
+        ));
         Self {
             backend,
             provider,
@@ -399,10 +411,14 @@ impl GlideRunner {
             voice,
             cancel_signal: CancelSignal::new(),
             tiered: Some(
-                TieredController::new(TieredConfig::default())
-                    .with_tier0(Arc::new(LabelMatchPolicy)),
+                TieredController::new(TieredConfig {
+                    min_action_prob,
+                    ..TieredConfig::default()
+                })
+                .with_tier0(default_policy),
             ),
             custom_tiered: false,
+            system1_ctx,
             screen_hub: None,
             ocr: OcrSlot::Uninitialized,
             trajectory_logger,
@@ -531,7 +547,10 @@ impl GlideRunner {
                     min_action_prob,
                     ..TieredConfig::default()
                 })
-                .with_tier0(Arc::new(LabelMatchPolicy)),
+                .with_tier0(Arc::new(CompositeSystem1Policy::new(
+                    Arc::clone(&self.system1_ctx),
+                    &config.system1,
+                ))),
             );
         }
         self.config = config;
@@ -549,10 +568,21 @@ impl GlideRunner {
     /// (e.g. a local JEPA / typed-decision model or [`axp_cu::reactive::LabelMatchPolicy`]).
     #[must_use]
     pub fn with_system1_policy(mut self, policy: Arc<dyn ActionPolicy>) -> Self {
+        let min_action_prob = if self.config.system1.act_threshold.is_finite() {
+            self.config.system1.act_threshold.clamp(0.0, 1.0)
+        } else {
+            0.82
+        };
         self.tiered = Some(
-            TieredController::new(TieredConfig::default())
-                .with_tier0(Arc::new(LabelMatchPolicy))
-                .with_tier1(policy),
+            TieredController::new(TieredConfig {
+                min_action_prob,
+                ..TieredConfig::default()
+            })
+            .with_tier0(Arc::new(CompositeSystem1Policy::new(
+                Arc::clone(&self.system1_ctx),
+                &self.config.system1,
+            )))
+            .with_tier1(policy),
         );
         self.custom_tiered = true;
         self
@@ -1004,6 +1034,7 @@ impl GlideRunner {
                 let _ = self.ensure_non_gliderun_focus(&prompt_lower).await;
                 last_mutation_at = Some(Instant::now());
             }
+            let observe_started_at = Instant::now();
             let (
                 mut observation,
                 a11y_count,
@@ -1064,6 +1095,8 @@ impl GlideRunner {
 
             // Universal <100us UI scene compartmentalization (ForegroundModal / Primary / Chrome / Peripheral).
             let mut active_win: Option<WindowInfo> = None;
+            let mut foreground_modal_bounds = None;
+            let mut modal_text_context = String::new();
             if raw_frame.is_some() || !candidates.is_empty() {
                 let (active_win_res, cursor_st) =
                     tokio::join!(self.backend.active_window(), self.backend.cursor_state());
@@ -1081,6 +1114,27 @@ impl GlideRunner {
                     observation.scene_lines = Some(compact_scene);
                 }
                 observation.modal_detected = scene.modal_detected;
+                if let Some(modal_region) = scene
+                    .regions
+                    .iter()
+                    .find(|r| r.kind == RegionKind::ForegroundModal)
+                {
+                    foreground_modal_bounds = Some(modal_region.bounds);
+                    let mut modal_labels = Vec::new();
+                    for cid in &modal_region.candidate_ids {
+                        if let Some(label) = scene
+                            .candidates
+                            .iter()
+                            .find(|c| &c.id == cid)
+                            .and_then(|c| c.label.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            modal_labels.push(label.to_string());
+                        }
+                    }
+                    modal_text_context = modal_labels.join(" ");
+                }
                 candidates = scene.candidates;
             }
             if active_win.is_none() {
@@ -1096,14 +1150,44 @@ impl GlideRunner {
                 prev_window_info = Some(win.clone());
             }
 
+            let turn_struct_hash =
+                compute_structural_hash(raw_frame.as_ref(), active_win.as_ref(), a11y_count)
+                    .or(last_structural_hash);
+            last_structural_hash = turn_struct_hash;
+
+            let prompt_type_payload = extract_prompt_type_payload(trimmed);
+            let dead_end_keys: std::collections::HashSet<String> = run_state
+                .dead_ends
+                .iter()
+                .filter(|d| d.structural_hash == turn_struct_hash)
+                .map(|d| d.action_key.clone())
+                .collect();
+            {
+                let mut ctx_guard = self.system1_ctx.write().unwrap_or_else(|e| e.into_inner());
+                *ctx_guard = System1TurnContext {
+                    structural_hash: turn_struct_hash,
+                    dead_end_keys,
+                    foreground_modal_bounds,
+                    modal_text_context,
+                    prompt_type_payload: prompt_type_payload.clone(),
+                    display: turn_display,
+                };
+            }
+
             // Non-autoregressive System-1 policy evaluation via axp-cu-reactive TieredController.
             let mut system1_actions = None;
             if let Some(controller) = &self.tiered
                 && !candidates.is_empty()
             {
                 let mut policy_state = PolicyState::new(trimmed);
+                if let Some(raw) = raw_frame.as_ref() {
+                    policy_state = policy_state.with_frame(raw);
+                }
                 if let Some(snap) = compact_a11y.as_ref() {
                     policy_state = policy_state.with_a11y(snap);
+                }
+                if let Some(win) = active_win.as_ref() {
+                    policy_state = policy_state.with_active_window(win);
                 }
                 if let Ok(outcome) = controller.step(&policy_state, &candidates).await {
                     match outcome {
@@ -1113,16 +1197,124 @@ impl GlideRunner {
                             decision,
                             ..
                         } => {
-                            if let Some(act) =
-                                candidate_to_action_for_display(&candidate, turn_display.as_ref())
-                            {
-                                system1_actions = Some((
-                                    vec![act],
-                                    format!("system1-policy ({tier:?})"),
-                                    tier,
-                                    Some(candidate.id),
-                                    decision.latency_ms,
-                                ));
+                            let mapped = candidate_to_actions_for_display(
+                                &candidate,
+                                turn_display.as_ref(),
+                                prompt_type_payload.as_deref(),
+                            );
+                            if !mapped.is_empty() {
+                                let mut drifted = false;
+                                if (self.backend.is_native_os() || self.screen_hub.is_some())
+                                    && self.mode != ExecutionMode::DryRun
+                                    && let Some(obs_frame) = raw_frame.as_ref()
+                                {
+                                    let check_frame = match self
+                                        .screen_hub
+                                        .as_ref()
+                                        .and_then(|hub| {
+                                            hub.latest_since(observe_started_at).filter(|st| {
+                                                st.last_verified_at > observe_started_at
+                                            })
+                                        })
+                                        .and_then(|st| st.frame)
+                                        .map(|f| f.frame.as_ref().clone())
+                                    {
+                                        Some(f) => Some(f),
+                                        None => match resolved_monitor_id.as_deref() {
+                                            Some(id) => self
+                                                .backend
+                                                .capture_monitor_raw(id)
+                                                .await
+                                                .ok()
+                                                .flatten(),
+                                            None => self.backend.capture_raw().await.ok().flatten(),
+                                        },
+                                    };
+                                    if let Some(check) = check_frame.as_ref() {
+                                        let tf = CoordTransform::new(
+                                            obs_frame.display,
+                                            (obs_frame.width, obs_frame.height),
+                                        );
+                                        let max_x = obs_frame.width.saturating_sub(1);
+                                        let max_y = obs_frame.height.saturating_sub(1);
+                                        let (px, py) = match mapped.first() {
+                                            Some(
+                                                Action::Click { x, y, .. }
+                                                | Action::Scroll { x, y, .. },
+                                            ) => tf.input_to_frame_px(*x, *y).unwrap_or((
+                                                obs_frame.width / 2,
+                                                obs_frame.height / 2,
+                                            )),
+                                            Some(Action::Drag { from_x, from_y, .. }) => {
+                                                tf.input_to_frame_px(*from_x, *from_y).unwrap_or((
+                                                    obs_frame.width / 2,
+                                                    obs_frame.height / 2,
+                                                ))
+                                            }
+                                            _ => candidate
+                                                .bbox
+                                                .map(|b| {
+                                                    let cx = (b.x + b.width * 0.5).round().max(0.0)
+                                                        as u32;
+                                                    let cy = (b.y + b.height * 0.5).round().max(0.0)
+                                                        as u32;
+                                                    (cx.min(max_x), cy.min(max_y))
+                                                })
+                                                .unwrap_or((
+                                                    obs_frame.width / 2,
+                                                    obs_frame.height / 2,
+                                                )),
+                                        };
+                                        if let Ok(res) = verify_patch(
+                                            obs_frame,
+                                            check,
+                                            px.min(max_x),
+                                            py.min(max_y),
+                                            PatchVerifyConfig::default(),
+                                        ) && !res.unchanged
+                                        {
+                                            drifted = true;
+                                            let target_label = candidate
+                                                .label
+                                                .clone()
+                                                .unwrap_or_else(|| candidate.id.clone());
+                                            let reason = format!(
+                                                "screen drifted before act (changed_ratio={:.3}, max_delta={})",
+                                                res.changed_ratio, res.max_delta
+                                            );
+                                            self.emit_trace(TraceEvent::DriftDetected {
+                                                turn,
+                                                target_label,
+                                                reason,
+                                                timestamp_ms: now_timestamp_ms(),
+                                            });
+                                            if let Some(logger) = &self.trajectory_logger {
+                                                let _ = logger.append(&TrajectoryRecord {
+                                                    step: turn as u64,
+                                                    goal: trimmed.to_string(),
+                                                    frame_hash,
+                                                    frame_dims,
+                                                    candidates: candidates.clone(),
+                                                    chosen_id: Some(candidate.id.clone()),
+                                                    tier,
+                                                    escalated: true,
+                                                    changed: Some(true),
+                                                    changed_ratio: Some(res.changed_ratio),
+                                                    latency_ms: decision.latency_ms,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                if !drifted {
+                                    system1_actions = Some((
+                                        mapped,
+                                        format!("system1-policy ({tier:?})"),
+                                        tier,
+                                        Some(candidate.id),
+                                        decision.latency_ms,
+                                    ));
+                                }
                             }
                         }
                         TieredOutcome::Done { tier, decision, .. } => {
@@ -1173,6 +1365,9 @@ impl GlideRunner {
 
                 let mut turn_changed: Option<bool> = None;
                 let mut turn_changed_ratio: Option<f32> = None;
+                let mut last_post_frame = raw_frame.clone();
+                let actions_len = actions.len();
+                let (fw, fh) = frame_dims.unwrap_or((1280, 720));
                 run_state.phase = RunPhase::Executing;
                 self.emit_trace(TraceEvent::PhaseChanged {
                     turn,
@@ -1181,7 +1376,7 @@ impl GlideRunner {
                     timestamp_ms: now_timestamp_ms(),
                 });
 
-                for action in actions {
+                for (idx, action) in actions.into_iter().enumerate() {
                     if self.cancel_signal.is_cancelled() {
                         let _ = self.backend.release_all_inputs().await;
                         return Err(GlideError::Cancelled);
@@ -1226,6 +1421,7 @@ impl GlideRunner {
                     }
 
                     let step_started = Instant::now();
+                    let needs_pre = action_needs_pre_frame(&action);
                     let exec = match self
                         .run_step(
                             turn,
@@ -1247,7 +1443,11 @@ impl GlideRunner {
                                 .then_some(run_state.recent_typed_in_shell.as_str()),
                                 user_clarifications: &run_state.user_clarifications,
                                 monitor: monitor.as_ref(),
-                                reused_pre_frame: raw_frame.as_ref().cloned(),
+                                reused_pre_frame: if needs_pre {
+                                    last_post_frame.clone()
+                                } else {
+                                    None
+                                },
                                 ocr_candidates: &candidates,
                                 display: turn_display.as_ref(),
                                 skip_settle: false,
@@ -1267,12 +1467,22 @@ impl GlideRunner {
                     };
                     if let Some(c) = exec.changed {
                         turn_changed = Some(turn_changed.unwrap_or(false) || c);
+                        if c {
+                            repeat_obs_hash = repeat_obs_hash.wrapping_add(1);
+                        }
                     }
                     if let Some(r) = exec.changed_ratio {
                         turn_changed_ratio = Some(turn_changed_ratio.map_or(r, |prev| prev.max(r)));
                     }
+                    if exec.post_frame.is_some() {
+                        last_post_frame = exec.post_frame.clone();
+                    }
                     let step = exec.step;
-                    if step.executed
+                    let step_action = step.action.clone();
+                    let step_risk = step.safety.risk;
+                    let step_executed = step.executed;
+                    let step_output = step.output.clone();
+                    if step_executed
                         && crate::safety::is_terminal_window(&SafetyContext {
                             active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
                             active_window_app: active_win
@@ -1281,7 +1491,7 @@ impl GlideRunner {
                             ..SafetyContext::default()
                         })
                     {
-                        match &step.action {
+                        match &step_action {
                             Action::TypeText { text, press_enter } => {
                                 run_state.push_typed_in_shell(text, *press_enter);
                             }
@@ -1291,30 +1501,154 @@ impl GlideRunner {
                             _ => {}
                         }
                     }
-                    let out_preview = crate::safety::sanitize_untrusted_text(&step.output, 100);
+                    let out_preview = crate::safety::sanitize_untrusted_text(&step_output, 100);
                     history.push(format!("{} => {out_preview}", step.description));
                     if history.len() > 20 {
                         history.remove(0);
                     }
                     on_event(&RunEvent::StepCompleted(step.clone()));
-                    let step_outcome = if !step.executed {
+                    let post_win = self.backend.active_window().await.ok().flatten();
+                    let post_struct_hash = compute_structural_hash(
+                        last_post_frame.as_ref(),
+                        post_win.as_ref(),
+                        a11y_count,
+                    );
+                    let obs_hash = post_struct_hash.unwrap_or(repeat_obs_hash);
+                    let window_changed = match (&active_win, &post_win) {
+                        (Some(a), Some(b)) => window_identity_changed(a, b),
+                        _ => false,
+                    };
+                    let step_outcome = if exec.failed {
+                        StepOutcomeKind::Failed
+                    } else if !step_executed {
                         StepOutcomeKind::Denied
                     } else if exec.changed == Some(false) {
                         StepOutcomeKind::NoOp
                     } else {
                         StepOutcomeKind::Succeeded
                     };
+                    let step_dsl = format_action_human(&step_action, exec.target.as_ref());
                     self.emit_trace(TraceEvent::ActionExecuted {
                         turn,
                         step: step_counter,
-                        dsl: format_action_human(&step.action, exec.target.as_ref()),
+                        dsl: step_dsl.clone(),
                         outcome: step_outcome,
                         patch_changed: exec.changed,
                         patch_delta: exec.changed_ratio,
                         latency_ms: step_started.elapsed().as_millis() as u64,
                         timestamp_ms: now_timestamp_ms(),
                     });
+                    let pre_step_struct_hash = last_structural_hash;
+                    run_state.record_step(JournalEntry {
+                        step: steps.len(),
+                        turn,
+                        action_dsl: step_dsl,
+                        target_summary: None,
+                        risk: step_risk,
+                        structural_hash_before: pre_step_struct_hash,
+                        structural_hash_after: post_struct_hash,
+                        patch_changed: exec.changed,
+                        patch_delta: exec.changed_ratio,
+                        window_before: active_win
+                            .as_ref()
+                            .map(|w| crate::safety::sanitize_untrusted_text(&w.title, 120)),
+                        window_after: post_win
+                            .as_ref()
+                            .map(|w| crate::safety::sanitize_untrusted_text(&w.title, 120)),
+                        latency_ms: step_started.elapsed().as_millis() as u64,
+                        outcome: step_outcome,
+                    });
+                    if let Some(pw) = post_win.as_ref() {
+                        prev_window_info = Some(pw.clone());
+                        active_win = Some(pw.clone());
+                    }
+                    last_structural_hash = post_struct_hash;
+                    last_mutation_at = Some(Instant::now());
                     steps.push(step);
+
+                    if matches!(
+                        step_outcome,
+                        StepOutcomeKind::Failed | StepOutcomeKind::Denied | StepOutcomeKind::NoOp
+                    ) {
+                        let action_key = crate::state::normalized_action_key(&step_action);
+                        run_state.record_dead_end(action_key, pre_step_struct_hash, &step_output);
+                        if matches!(
+                            step_outcome,
+                            StepOutcomeKind::Failed | StepOutcomeKind::Denied
+                        ) {
+                            break;
+                        }
+                    }
+
+                    let cand = action_to_candidate(&step_action);
+                    let remaining_in_batch = idx + 1 < actions_len;
+                    match supervisor.evaluate_step(
+                        &mut run_state,
+                        &SupervisorStepInput {
+                            action: &step_action,
+                            action_candidate: cand.as_ref(),
+                            frame_dims: (fw, fh),
+                            obs_hash,
+                            structural_hash: post_struct_hash,
+                            patch_changed: exec.changed,
+                            window_changed,
+                            target_editable: exec.target_editable,
+                            remaining_in_batch,
+                        },
+                    ) {
+                        SupervisorOutcome::Continue => {}
+                        SupervisorOutcome::FlushBatch { .. } => {
+                            run_state.phase = RunPhase::Recovering;
+                            self.emit_trace(TraceEvent::SupervisorDecision {
+                                turn,
+                                kind: "flush_batch".to_string(),
+                                level: run_state.recovery_level,
+                                reason: "flushing remaining batch".to_string(),
+                                timestamp_ms: now_timestamp_ms(),
+                            });
+                            break;
+                        }
+                        SupervisorOutcome::Replan(reason) => {
+                            run_state.phase = RunPhase::Recovering;
+                            self.emit_trace(TraceEvent::SupervisorDecision {
+                                turn,
+                                kind: "replan".to_string(),
+                                level: run_state.recovery_level,
+                                reason: reason.reason,
+                                timestamp_ms: now_timestamp_ms(),
+                            });
+                            break;
+                        }
+                        SupervisorOutcome::AskUser {
+                            question,
+                            diagnosis,
+                        } => {
+                            run_state.phase = RunPhase::AwaitingUser;
+                            self.emit_trace(TraceEvent::SupervisorDecision {
+                                turn,
+                                kind: "ask_user".to_string(),
+                                level: run_state.recovery_level,
+                                reason: diagnosis,
+                                timestamp_ms: now_timestamp_ms(),
+                            });
+                            done_summary = Some(question);
+                            finished = true;
+                            break;
+                        }
+                        SupervisorOutcome::Abort { reason } => {
+                            run_state.phase = RunPhase::Aborted;
+                            self.emit_trace(TraceEvent::SupervisorDecision {
+                                turn,
+                                kind: "abort".to_string(),
+                                level: run_state.recovery_level,
+                                reason: reason.clone(),
+                                timestamp_ms: now_timestamp_ms(),
+                            });
+                            done_summary = Some(reason);
+                            finished = true;
+                            break;
+                        }
+                    }
                 }
 
                 if let Some(logger) = &self.trajectory_logger {
@@ -5322,10 +5656,403 @@ mod tests {
             ProviderSpec::demo(),
             ExecutionMode::DryRun,
         )
-        .with_system1_policy(Arc::new(LabelMatchPolicy));
+        .with_system1_policy(Arc::new(axp_cu::reactive::LabelMatchPolicy));
         assert!(custom.custom_tiered);
         let kept = custom.with_config(RunConfig::default());
         assert!(kept.tiered.is_some());
         assert!(kept.custom_tiered);
+    }
+
+    struct System1MockBackend {
+        nodes: std::sync::Mutex<Vec<axp_cu::A11yNode>>,
+        frames: std::sync::Mutex<std::collections::VecDeque<axp_cu::RawFrame>>,
+        default_frame: axp_cu::RawFrame,
+        clicks: std::sync::Mutex<Vec<(i32, i32)>>,
+        typed: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl System1MockBackend {
+        fn new(
+            nodes: Vec<axp_cu::A11yNode>,
+            frames: Vec<axp_cu::RawFrame>,
+            default_frame: axp_cu::RawFrame,
+        ) -> Self {
+            Self {
+                nodes: std::sync::Mutex::new(nodes),
+                frames: std::sync::Mutex::new(frames.into()),
+                default_frame,
+                clicks: std::sync::Mutex::new(Vec::new()),
+                typed: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    fn sized_solid_frame(w: u32, h: u32, val: u8) -> axp_cu::RawFrame {
+        axp_cu::RawFrame {
+            width: w,
+            height: h,
+            format: axp_cu::PixelFormat::Rgba8,
+            bytes: vec![val; (w * h * 4) as usize],
+            display: None,
+        }
+    }
+
+    impl axp_cu::ScreenCapture for System1MockBackend {
+        fn capture_screen(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::Screenshot>> {
+            Box::pin(async {
+                Ok(axp_cu::Screenshot {
+                    bytes: Vec::new(),
+                    mime_type: "image/jpeg".to_string(),
+                    width: Some(self.default_frame.width),
+                    height: Some(self.default_frame.height),
+                })
+            })
+        }
+
+        fn capture_raw(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<axp_cu::RawFrame>>> {
+            let next = self
+                .frames
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or_else(|| self.default_frame.clone());
+            Box::pin(async move { Ok(Some(next)) })
+        }
+
+        fn active_window(
+            &self,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<axp_cu::WindowInfo>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    impl axp_cu::InputInjector for System1MockBackend {
+        fn click(
+            &self,
+            x: i32,
+            y: i32,
+            _button: axp_cu::ClickButton,
+            _double: bool,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            if let Ok(mut g) = self.clicks.lock() {
+                g.push((x, y));
+            }
+            Box::pin(async move {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: format!("mock: click ({x}, {y})"),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn type_text(
+            &self,
+            text: &str,
+            _press_enter: bool,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            let owned = text.to_string();
+            if let Ok(mut g) = self.typed.lock() {
+                g.push(owned);
+            }
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: "mock: type".to_string(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn hotkey(
+            &self,
+            _keys: &[String],
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: "mock: hotkey".to_string(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn scroll(
+            &self,
+            _x: i32,
+            _y: i32,
+            _clicks: i32,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: "mock: scroll".to_string(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::A11yReader for System1MockBackend {
+        fn read_a11y(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::A11ySnapshot>> {
+            let nodes = self.nodes.lock().map(|g| g.clone()).unwrap_or_default();
+            Box::pin(async move {
+                Ok(axp_cu::A11ySnapshot {
+                    nodes,
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::ShellExecutor for System1MockBackend {
+        fn exec_shell(
+            &self,
+            _command: &str,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::Clipboard for System1MockBackend {
+        fn read_clipboard(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<String>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn write_clipboard(&self, _text: &str) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl axp_cu::WindowManager for System1MockBackend {
+        fn list_windows(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Vec<axp_cu::WindowInfo>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn focus_window<'a>(
+            &'a self,
+            _id_or_title: &'a str,
+        ) -> axp_cu::BoxFuture<'a, axp_cu::CuResult<axp_cu::WindowInfo>> {
+            Box::pin(async { Err(axp_cu::CuError::Unsupported("mock".into())) })
+        }
+    }
+
+    fn save_button_node(_id: &str, x: i32, y: i32) -> axp_cu::A11yNode {
+        axp_cu::A11yNode {
+            role: "button".to_string(),
+            name: "Save".to_string(),
+            text: String::new(),
+            x,
+            y,
+            w: 60,
+            h: 30,
+            editable: false,
+            focused: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn tier1_records_dead_end_and_prefilters_on_next_turn() {
+        let backend_impl = Arc::new(System1MockBackend::new(
+            vec![save_button_node("btn-save", 10, 10)],
+            vec![],
+            sized_solid_frame(160, 120, 20),
+        ));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&backend_impl) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let mut planners = crate::provider::PlannerRegistry::new();
+        planners.register(Arc::new(ScriptedPlanner::new(vec![vec![Action::Done {
+            summary: "tier2 recovered after dead end".into(),
+        }]])));
+        let runner = GlideRunner::from_shared_backend(
+            backend,
+            Arc::new(planners),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+            ProviderSpec::parse("scripted:test").expect("spec"),
+            ExecutionMode::Live,
+        )
+        .with_cached_ocr(None)
+        .with_config(RunConfig {
+            max_turns: 3,
+            observe_screen: true,
+            observe_a11y: true,
+            record_trajectories: false,
+            ..RunConfig::default()
+        });
+
+        let outcome = runner.run("click Save").await.expect("run");
+        // Turn 1: Tier-1 clicks Save -> unchanged frame -> NoOp recorded as dead-end.
+        // Turn 2: Save is pre-filtered by CompositeSystem1Policy -> escalates to Tier-2 Done.
+        assert_eq!(outcome.turns, 2);
+        assert_eq!(
+            outcome.done_summary.as_deref(),
+            Some("tier2 recovered after dead end")
+        );
+        assert_eq!(backend_impl.clicks.lock().expect("clicks").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn act_time_drift_emits_trace_and_falls_through_to_tier2_same_turn() {
+        // Warmup hub poll and turn 1 observe() each receive the pre-drift frame (10);
+        // the act-time drift check receives default_frame (220), triggering DriftDetected
+        // deterministically without racing ensure_non_gliderun_focus's active_window() call.
+        let pre_drift = sized_solid_frame(160, 120, 10);
+        let backend_impl = Arc::new(System1MockBackend::new(
+            vec![save_button_node("btn-save", 10, 10)],
+            vec![pre_drift.clone(), pre_drift],
+            sized_solid_frame(160, 120, 220),
+        ));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&backend_impl) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let hub = Arc::new(WarmScreenHub::start_with_intervals(
+            Arc::clone(&backend),
+            60_000,
+            60_000,
+            60_000,
+        ));
+        // Ensure initial hub capture completes before observe_started_at.
+        for _ in 0..50 {
+            if hub.latest().frame.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let mut planners = crate::provider::PlannerRegistry::new();
+        planners.register(Arc::new(ScriptedPlanner::new(vec![vec![Action::Done {
+            summary: "tier2 handled drift".into(),
+        }]])));
+        let trace_bus = TraceBus::new(32);
+        let mut rx = trace_bus.subscribe();
+        let runner = GlideRunner::from_shared_backend(
+            backend,
+            Arc::new(planners),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+            ProviderSpec::parse("scripted:test").expect("spec"),
+            ExecutionMode::Live,
+        )
+        .with_cached_ocr(None)
+        .with_screen_hub(Arc::clone(&hub))
+        .with_trace_bus(trace_bus)
+        .with_config(RunConfig {
+            max_turns: 2,
+            observe_screen: true,
+            observe_a11y: true,
+            record_trajectories: false,
+            ..RunConfig::default()
+        });
+
+        let outcome = runner.run("click Save").await.expect("run");
+        hub.stop();
+        assert_eq!(outcome.turns, 1);
+        assert_eq!(outcome.done_summary.as_deref(), Some("tier2 handled drift"));
+        assert!(backend_impl.clicks.lock().expect("clicks").is_empty());
+
+        let mut saw_drift = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, TraceEvent::DriftDetected { turn: 1, .. }) {
+                saw_drift = true;
+            }
+        }
+        assert!(saw_drift, "expected TraceEvent::DriftDetected on turn 1");
+    }
+
+    #[tokio::test]
+    async fn tier1_multi_action_threads_last_post_frame() {
+        let f_initial = sized_solid_frame(160, 120, 10);
+        let f_after_click = sized_solid_frame(160, 120, 80);
+        // compact_a11y_snapshot always assigns a non-empty hex hash id to A11yNodes,
+        // so candidates_from_a11y yields "a11y:<hash>" which maps to a single A11ySetValue.
+        // Drive a multi-action [Click, Click] sequence via ScriptedPlanner to verify
+        // last_post_frame threading across consecutive actions in one turn (TypeText with
+        // press_enter: false skips settle when more actions remain in the queue).
+        let backend_impl = Arc::new(System1MockBackend::new(
+            vec![],
+            // observe gets f_initial (10); click #1 settle gets f_after_click (80);
+            // click #2 settle also gets f_after_click (80).
+            // Because click #2 reuses click #1's post_frame (80) as its pre_frame,
+            // click #2 sees patch_changed == Some(false) instead of Some(true).
+            vec![f_initial, f_after_click.clone(), f_after_click.clone()],
+            f_after_click,
+        ));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&backend_impl) as Arc<dyn crate::backend::MockBackend>
+        ));
+
+        let mut planners = crate::provider::PlannerRegistry::new();
+        planners.register(Arc::new(ScriptedPlanner::new(vec![vec![
+            Action::Click {
+                x: 50,
+                y: 24,
+                button: "left".to_string(),
+                double: false,
+            },
+            Action::Click {
+                x: 50,
+                y: 24,
+                button: "left".to_string(),
+                double: false,
+            },
+            Action::Done {
+                summary: "done".into(),
+            },
+        ]])));
+        let trace_bus = TraceBus::new(32);
+        let mut rx = trace_bus.subscribe();
+        let runner = GlideRunner::from_shared_backend(
+            backend,
+            Arc::new(planners),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+            ProviderSpec::parse("scripted:test").expect("spec"),
+            ExecutionMode::Live,
+        )
+        .with_cached_ocr(None)
+        .with_trace_bus(trace_bus)
+        .with_config(RunConfig {
+            max_turns: 2,
+            observe_screen: true,
+            observe_a11y: false,
+            record_trajectories: false,
+            ..RunConfig::default()
+        });
+
+        let _ = runner.run("click Save twice").await.expect("run");
+        assert_eq!(backend_impl.clicks.lock().expect("clicks").len(), 2);
+
+        let mut executed = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let TraceEvent::ActionExecuted {
+                turn: 1,
+                step,
+                patch_changed,
+                ..
+            } = ev
+            {
+                executed.push((step, patch_changed));
+            }
+        }
+        assert_eq!(executed.len(), 2, "expected two Click actions on turn 1");
+        assert_eq!(
+            executed[0].1,
+            Some(true),
+            "first Click should detect 10 -> 80 change"
+        );
+        assert_eq!(
+            executed[1].1,
+            Some(false),
+            "second Click should reuse first Click's post_frame (80 -> 80 unchanged)"
+        );
     }
 }

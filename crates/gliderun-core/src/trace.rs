@@ -103,6 +103,13 @@ pub enum TraceEvent {
         latency_ms: Option<u64>,
         timestamp_ms: u64,
     },
+    /// Act-time screen drift detected before executing a Tier-1 action.
+    DriftDetected {
+        turn: usize,
+        target_label: String,
+        reason: String,
+        timestamp_ms: u64,
+    },
 }
 
 /// Non-blocking broadcast bus for [`TraceEvent`] observers.
@@ -206,7 +213,8 @@ fn event_timestamp_ms(ev: &TraceEvent) -> u64 {
         | TraceEvent::PhaseChanged { timestamp_ms, .. }
         | TraceEvent::UserDecision { timestamp_ms, .. }
         | TraceEvent::SessionEvent { timestamp_ms, .. }
-        | TraceEvent::VoiceEvent { timestamp_ms, .. } => *timestamp_ms,
+        | TraceEvent::VoiceEvent { timestamp_ms, .. }
+        | TraceEvent::DriftDetected { timestamp_ms, .. } => *timestamp_ms,
     }
 }
 
@@ -371,6 +379,18 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
                     fmt_rel(*timestamp_ms)
                 );
             }
+            TraceEvent::DriftDetected {
+                turn,
+                target_label,
+                reason,
+                timestamp_ms,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "[{}] turn={turn} drift_detected target={target_label:?}: {reason}",
+                    fmt_rel(*timestamp_ms)
+                );
+            }
         }
     }
     out
@@ -433,6 +453,20 @@ pub fn export_session_log_to_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn drift_detected_formats_and_round_trips() {
+        let ev = TraceEvent::DriftDetected {
+            turn: 2,
+            target_label: "Save".to_string(),
+            reason: "patch changed (0.42)".to_string(),
+            timestamp_ms: 1500,
+        };
+        let json = serde_json::to_string(&ev).expect("serialize");
+        let parsed: TraceEvent = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(event_timestamp_ms(&parsed), 1500);
+        let txt = format_trace_events_txt(&[parsed]);
+        assert!(txt.contains("turn=2 drift_detected target=\"Save\": patch changed (0.42)"));
+    }
 
     #[tokio::test]
     async fn trace_bus_emits_and_writes_valid_jsonl_replay_file() {
@@ -511,7 +545,8 @@ mod tests {
                 | TraceEvent::ActionExecuted { .. }
                 | TraceEvent::SupervisorDecision { .. }
                 | TraceEvent::PhaseChanged { .. }
-                | TraceEvent::UserDecision { .. } => {}
+                | TraceEvent::UserDecision { .. }
+                | TraceEvent::DriftDetected { .. } => {}
             }
         }
 
