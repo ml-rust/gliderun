@@ -293,6 +293,8 @@ const cdpPortEl = byId("cdp-port");
 const cdpMaxNodesEl = byId("cdp-max-nodes");
 const privacyMaskSecureEl = byId("privacy-mask-secure");
 const privacyFailClosedEl = byId("privacy-fail-closed");
+const speculationPrefetchEl = byId("speculation-prefetch");
+const speculationMidUtteranceEl = byId("speculation-mid-utterance");
 const saveRuntimeConfigBtn = byId("save-runtime-config");
 const runtimeConfigStatusEl = byId("runtime-config-status");
 
@@ -320,6 +322,10 @@ function applyRuntimeConfigToUi(cfg) {
   if (cfg.privacy) {
     if (privacyMaskSecureEl) privacyMaskSecureEl.checked = Boolean(cfg.privacy.mask_secure_fields);
     if (privacyFailClosedEl) privacyFailClosedEl.checked = Boolean(cfg.privacy.fail_closed_remote_frames);
+  }
+  if (cfg.speculation) {
+    if (speculationPrefetchEl) speculationPrefetchEl.checked = Boolean(cfg.speculation.prefetch_on_speech_onset);
+    if (speculationMidUtteranceEl) speculationMidUtteranceEl.checked = Boolean(cfg.speculation.mid_utterance_enabled);
   }
 }
 
@@ -354,6 +360,11 @@ async function saveRuntimeConfig() {
       ...loadedRuntimeConfig.privacy,
       mask_secure_fields: privacyMaskSecureEl ? privacyMaskSecureEl.checked : loadedRuntimeConfig.privacy?.mask_secure_fields,
       fail_closed_remote_frames: privacyFailClosedEl ? privacyFailClosedEl.checked : loadedRuntimeConfig.privacy?.fail_closed_remote_frames,
+    },
+    speculation: {
+      ...loadedRuntimeConfig.speculation,
+      prefetch_on_speech_onset: speculationPrefetchEl ? speculationPrefetchEl.checked : loadedRuntimeConfig.speculation?.prefetch_on_speech_onset,
+      mid_utterance_enabled: speculationMidUtteranceEl ? speculationMidUtteranceEl.checked : loadedRuntimeConfig.speculation?.mid_utterance_enabled,
     },
   };
   if (saveRuntimeConfigBtn) saveRuntimeConfigBtn.disabled = true;

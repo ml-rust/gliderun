@@ -145,6 +145,91 @@ struct SharedSmartTurnState(gliderun_core::SharedSmartTurn);
 
 struct SharedVoicePipeline(Arc<tokio::sync::Mutex<gliderun_core::VoiceCapturePipeline>>);
 
+struct SpeculationControllerState {
+    speculator: gliderun_core::IncrementalSpeculator,
+    ledger: gliderun_core::ConsumedPrefixLedger,
+}
+
+#[derive(Clone)]
+struct SharedSpeculationController(Arc<std::sync::Mutex<SpeculationControllerState>>);
+
+impl SharedSpeculationController {
+    fn new(config: gliderun_core::SpeculationConfig) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(SpeculationControllerState {
+            speculator: gliderun_core::IncrementalSpeculator::new(config, Vec::new()),
+            ledger: gliderun_core::ConsumedPrefixLedger::default(),
+        })))
+    }
+
+    fn reset_and_clear_ledger(&self) {
+        if let Ok(mut g) = self.0.lock() {
+            g.speculator.reset();
+            g.ledger.clear();
+        }
+    }
+
+    fn clear_ledger(&self) {
+        if let Ok(mut g) = self.0.lock() {
+            g.ledger.clear();
+        }
+    }
+
+    fn reconcile_final(
+        &self,
+        final_text: &str,
+    ) -> Option<gliderun_core::TailReconciliation> {
+        let mut g = self.0.lock().ok()?;
+        g.ledger.reconcile(final_text, std::time::Instant::now())
+    }
+}
+
+struct WhisperBreakerState {
+    consecutive_slow: u8,
+    disabled_for_session: bool,
+}
+
+struct WhisperGateState {
+    sem: Arc<tokio::sync::Semaphore>,
+    breaker: std::sync::Mutex<WhisperBreakerState>,
+}
+
+#[derive(Clone)]
+struct SharedWhisperGate(Arc<WhisperGateState>);
+
+impl SharedWhisperGate {
+    fn new() -> Self {
+        Self(Arc::new(WhisperGateState {
+            sem: Arc::new(tokio::sync::Semaphore::new(1)),
+            breaker: std::sync::Mutex::new(WhisperBreakerState {
+                consecutive_slow: 0,
+                disabled_for_session: false,
+            }),
+        }))
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.0
+            .breaker
+            .lock()
+            .is_ok_and(|g| g.disabled_for_session)
+    }
+
+    fn record_partial_latency_ms(&self, elapsed_ms: u64) {
+        const SLOW_THRESHOLD_MS: u64 = 350;
+        const MAX_CONSECUTIVE_SLOW: u8 = 2;
+        if let Ok(mut g) = self.0.breaker.lock() {
+            if elapsed_ms > SLOW_THRESHOLD_MS {
+                g.consecutive_slow = g.consecutive_slow.saturating_add(1);
+                if g.consecutive_slow >= MAX_CONSECUTIVE_SLOW {
+                    g.disabled_for_session = true;
+                }
+            } else {
+                g.consecutive_slow = 0;
+            }
+        }
+    }
+}
+
 struct SharedBackend(Option<Arc<DesktopBackend>>);
 
 struct SharedScreenHub(Option<Arc<gliderun_core::WarmScreenHub>>);
@@ -1024,6 +1109,9 @@ fn respond_ask_user(
 
 fn stop_run_inner(app: &tauri::AppHandle, supervisor: &SharedTaskSupervisor) {
     supervisor.0.cancel(None);
+    if let Some(spec) = app.try_state::<SharedSpeculationController>() {
+        spec.clear_ledger();
+    }
     if let Some(live_state) = app.try_state::<LiveSessionState>() {
         let state = Arc::clone(&live_state.0);
         let app_handle = app.clone();
@@ -1895,15 +1983,21 @@ async fn start_live_session(
                 }
                 Ok(Some(ev)) => {
                     match &ev {
-                        gliderun_core::LiveEvent::Transcript { text, .. } => {
-                            record_live_turn(
-                                &app,
-                                &last_transcript,
-                                &live_reply_buf,
-                                &mut live_actions_buf,
-                            );
-                            last_transcript = text.clone();
-                            live_reply_buf.clear();
+                        gliderun_core::LiveEvent::Transcript { text, is_final } => {
+                            if *is_final {
+                                record_live_turn(
+                                    &app,
+                                    &last_transcript,
+                                    &live_reply_buf,
+                                    &mut live_actions_buf,
+                                );
+                                last_transcript = text.clone();
+                                live_reply_buf.clear();
+                            } else if let Some(hub_state) = app.try_state::<SharedScreenHub>()
+                                && let Some(hub) = hub_state.0.as_ref()
+                            {
+                                hub.trigger_a11y_prefetch();
+                            }
                             emit_hud_overlay(&app, "Listening", text.clone());
                         }
                         gliderun_core::LiveEvent::ReplyText { text } => {
@@ -2428,6 +2522,13 @@ async fn install_vad_model(
     .await
     .map_err(|err| format!("failed to join voice pipeline reload task: {err}"))?;
     new_pipe.set_smart_turn_enabled(smart_turn_enabled);
+    let runtime_cfg = gliderun_core::load_runtime_config(None)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    new_pipe.set_speculation_onset_enabled(runtime_cfg.speculation.prefetch_on_speech_onset);
+    new_pipe.set_speculation_partial_enabled(runtime_cfg.speculation.mid_utterance_enabled);
+    new_pipe.set_partial_interval_ms(runtime_cfg.speculation.partial_interval_ms);
     *pipeline.0.lock().await = new_pipe;
     Ok(path.display().to_string())
 }
@@ -2687,6 +2788,55 @@ async fn run_prompt_inner(
         .ok()
         .flatten()
         .unwrap_or_default();
+    let mut prompt = prompt;
+    if source == gliderun_core::InputSource::Voice
+        && let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>()
+        && let Some(reconciliation) = spec_ctrl.reconcile_final(&prompt)
+    {
+        match reconciliation {
+            gliderun_core::TailReconciliation::AlreadyCompleted => {
+                return Ok(RunOutcome {
+                    prompt,
+                    source: format!("{source:?}").to_lowercase(),
+                    mode,
+                    backend: format!("{backend_kind:?}").to_lowercase(),
+                    turns: 0,
+                    done_summary: Some("Already handled speculatively.".to_string()),
+                    steps: Vec::new(),
+                });
+            }
+            gliderun_core::TailReconciliation::RunTail { tail } => {
+                prompt = tail;
+            }
+            gliderun_core::TailReconciliation::Diverged { fallback_prompt } => {
+                let ts_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                session_trace
+                    .trace_bus
+                    .emit(gliderun_core::TraceEvent::SpeculationFalseFire {
+                        timestamp_ms: ts_ms,
+                        consumed_prefix: String::new(),
+                        final_text: prompt.clone(),
+                    });
+                match fallback_prompt {
+                    Some(corrected) => prompt = corrected,
+                    None => {
+                        return Ok(RunOutcome {
+                            prompt,
+                            source: format!("{source:?}").to_lowercase(),
+                            mode,
+                            backend: format!("{backend_kind:?}").to_lowercase(),
+                            turns: 0,
+                            done_summary: None,
+                            steps: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
     let shared_hub = app
         .try_state::<SharedScreenHub>()
         .and_then(|s| s.0.as_ref().map(Arc::clone));
@@ -3265,11 +3415,17 @@ async fn get_runtime_config() -> Result<gliderun_core::RuntimeConfig, String> {
 
 #[tauri::command]
 async fn save_runtime_config(
+    app: tauri::AppHandle,
     config: gliderun_core::RuntimeConfig,
 ) -> Result<gliderun_core::RuntimeConfig, String> {
-    gliderun_core::save_runtime_config(&config, None)
-        .map(|_| config)
-        .map_err(|e| e.to_string())
+    gliderun_core::save_runtime_config(&config, None).map_err(|e| e.to_string())?;
+    if let Some(pipeline) = app.try_state::<SharedVoicePipeline>() {
+        let mut guard = pipeline.0.lock().await;
+        guard.set_speculation_onset_enabled(config.speculation.prefetch_on_speech_onset);
+        guard.set_speculation_partial_enabled(config.speculation.mid_utterance_enabled);
+        guard.set_partial_interval_ms(config.speculation.partial_interval_ms);
+    }
+    Ok(config)
 }
 
 #[tauri::command]
@@ -3458,25 +3614,199 @@ async fn prewarm_voice(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn push_voice_pcm(
+    app: tauri::AppHandle,
     pcm16_base64: String,
     smart_turn_enabled: Option<bool>,
+    mode: Option<String>,
+    voice_engine: Option<String>,
+    model_dir: Option<String>,
+    language: Option<String>,
+    addressing_mode: Option<String>,
+    window_id: Option<String>,
     pipeline: State<'_, SharedVoicePipeline>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(pcm16_base64.trim())
         .map_err(|e| format!("invalid voice pcm base64: {e}"))?;
+    let runtime_cfg = gliderun_core::load_runtime_config(None)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let spec_cfg = runtime_cfg.speculation.clone();
     let pipe = Arc::clone(&pipeline.0);
     let actions = tokio::task::spawn_blocking(move || {
         let mut guard = pipe.blocking_lock();
         if let Some(enabled) = smart_turn_enabled {
             guard.set_smart_turn_enabled(enabled);
         }
+        guard.set_speculation_onset_enabled(spec_cfg.prefetch_on_speech_onset);
+        guard.set_speculation_partial_enabled(spec_cfg.mid_utterance_enabled);
+        guard.set_partial_interval_ms(spec_cfg.partial_interval_ms);
         guard.push_pcm_i16_le(&bytes)
     })
     .await
     .map_err(|e| format!("voice pipeline task failed: {e}"))?;
+
+    let parsed_mode = match mode.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("dry_run") | Some("preview") => ExecutionMode::DryRun,
+        Some("guide") => ExecutionMode::Guide,
+        Some("live") => ExecutionMode::Live,
+        _ => ExecutionMode::Confirm,
+    };
+    let is_local_whisper = voice_engine
+        .as_deref()
+        .is_none_or(|e| e.trim().is_empty() || e.trim().eq_ignore_ascii_case("axp-voice"));
+    let is_wake_word_only = addressing_mode
+        .as_deref()
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("wake_word"));
+    let lang = language.unwrap_or_else(|| "auto".to_string());
+
+    for action in &actions {
+        match action {
+            gliderun_core::VoiceTurnAction::SpeechOnset => {
+                if let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>() {
+                    spec_ctrl.reset_and_clear_ledger();
+                }
+                if let Some(hub_state) = app.try_state::<SharedScreenHub>()
+                    && let Some(hub) = hub_state.0.as_ref()
+                {
+                    hub.trigger_a11y_prefetch();
+                }
+            }
+            gliderun_core::VoiceTurnAction::PartialAudio {
+                pcm_16k,
+                elapsed_ms,
+                ..
+            } => {
+                if !runtime_cfg.speculation.mid_utterance_enabled
+                    || parsed_mode == ExecutionMode::DryRun
+                    || !is_local_whisper
+                    || is_wake_word_only
+                    || window_id.is_some()
+                {
+                    continue;
+                }
+                let Some(gate) = app.try_state::<SharedWhisperGate>() else {
+                    continue;
+                };
+                if gate.is_disabled() {
+                    continue;
+                }
+                let Ok(permit) = Arc::clone(&gate.0.sem).try_acquire_owned() else {
+                    continue;
+                };
+                let app_handle = app.clone();
+                let gate_clone = gate.inner().clone();
+                let pcm = Arc::clone(pcm_16k);
+                let elapsed_ms = *elapsed_ms;
+                let model_dir = model_dir.clone();
+                let lang = lang.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _permit = permit;
+                    let start = std::time::Instant::now();
+                    let wav = gliderun_core::f32_samples_to_pcm16_wav(&pcm, 16_000);
+                    let voice_reg = app_handle
+                        .try_state::<WarmRegistries>()
+                        .map(|w| w.voice_snapshot());
+                    let Some(voice_reg) = voice_reg else {
+                        return;
+                    };
+                    let Some(vad_gate) = app_handle.try_state::<SharedVadGate>() else {
+                        return;
+                    };
+                    let Ok(Some(text)) = transcribe_wav_bytes_inner(
+                        None,
+                        &vad_gate,
+                        Arc::clone(&voice_reg),
+                        Some("axp-voice"),
+                        model_dir.as_deref(),
+                        Some(lang.as_str()),
+                        wav,
+                        true,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let decode_ms = start.elapsed().as_millis() as u64;
+                    gate_clone.record_partial_latency_ms(decode_ms);
+                    if text.trim().is_empty() {
+                        return;
+                    }
+                    let Some(spec_ctrl) = app_handle.try_state::<SharedSpeculationController>()
+                    else {
+                        return;
+                    };
+                    let decision = {
+                        let Ok(mut g) = spec_ctrl.0.lock() else {
+                            return;
+                        };
+                        if let Some(hub_state) = app_handle.try_state::<SharedScreenHub>()
+                            && let Some(hub) = hub_state.0.as_ref()
+                        {
+                            let warm = hub.latest();
+                            if let Some(a11y) = hub.latest_a11y_fresh(
+                                2500,
+                                warm.frame_seq,
+                                warm.active_window_id.as_deref(),
+                            ) {
+                                let display = warm.frame.as_ref().and_then(|f| f.frame.display);
+                                g.speculator.prepare_candidates(
+                                    a11y.candidates,
+                                    a11y.active_window_title,
+                                    None,
+                                    display,
+                                );
+                            }
+                        }
+                        g.speculator
+                            .evaluate_partial(&text, elapsed_ms, parsed_mode, &lang)
+                    };
+                    if let gliderun_core::SpeculationDecision::ActNow {
+                        action,
+                        consumed_prefix,
+                        source,
+                        ..
+                    } = decision
+                    {
+                        if parsed_mode == ExecutionMode::Guide {
+                            let backend = app_handle
+                                .try_state::<SharedBackend>()
+                                .and_then(|b| b.0.clone());
+                                emit_annotation_for_action(&app_handle, backend.as_deref(), &action).await;
+                        } else if let Some(sup) = app_handle.try_state::<SharedTaskSupervisor>()
+                            && matches!(
+                                sup.0.try_execute_speculative_action(action.clone()).await,
+                                Ok(true)
+                            )
+                        {
+                            if let Ok(mut g) = spec_ctrl.0.lock() {
+                                g.ledger.record(
+                                    consumed_prefix.clone(),
+                                    action.clone(),
+                                    source,
+                                    std::time::Instant::now(),
+                                );
+                            }
+                            let _ = app_handle.emit(
+                                "gliderun://speculation-fired",
+                                serde_json::json!({
+                                    "consumed_prefix": consumed_prefix,
+                                    "source": source.label(),
+                                    "decode_ms": decode_ms,
+                                }),
+                            );
+                        }
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+
     Ok(actions
         .into_iter()
         .map(|a| voice_turn_action_to_json(Some(a)))
@@ -4150,11 +4480,20 @@ pub fn run() {
 
     let app_trace_bus = gliderun_core::TraceBus::default();
     let shared_smart_turn = gliderun_core::SharedSmartTurn::new();
-    let voice_pipeline = gliderun_core::VoiceCapturePipeline::new(
+    let startup_runtime_cfg = gliderun_core::load_runtime_config(None)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let mut voice_pipeline = gliderun_core::VoiceCapturePipeline::new(
         None,
         shared_smart_turn.clone(),
         Some(app_trace_bus.clone()),
     );
+    voice_pipeline
+        .set_speculation_onset_enabled(startup_runtime_cfg.speculation.prefetch_on_speech_onset);
+    voice_pipeline
+        .set_speculation_partial_enabled(startup_runtime_cfg.speculation.mid_utterance_enabled);
+    voice_pipeline.set_partial_interval_ms(startup_runtime_cfg.speculation.partial_interval_ms);
 
     let builder = tauri::Builder::default()
         .manage(SessionTraceState {
@@ -4168,6 +4507,10 @@ pub fn run() {
         .manage(SharedVoicePipeline(Arc::new(tokio::sync::Mutex::new(
             voice_pipeline,
         ))))
+        .manage(SharedSpeculationController::new(
+            startup_runtime_cfg.speculation.clone(),
+        ))
+        .manage(SharedWhisperGate::new())
         .manage(CachedTrustPolicy(std::sync::RwLock::new(
             gliderun_core::TrustPolicy::load_default(),
         )))

@@ -765,6 +765,17 @@ if (listen) {
     setExecutionState("running", "Working…");
   });
 
+  listen("gliderun://speculation-fired", (event) => {
+    const payload = event.payload || {};
+    const label =
+      typeof payload.label === "string" && payload.label.trim()
+        ? payload.label.trim()
+        : typeof payload.action === "string" && payload.action.trim()
+          ? payload.action.trim()
+          : "Working ahead…";
+    updateSubtitle(label);
+  });
+
   listen("gliderun://worker-event", (event) => {
     const ev = event.payload;
     if (!ev) return;
@@ -1426,6 +1437,11 @@ async function enableListening() {
         invoke("push_voice_pcm", {
           pcm16Base64,
           smartTurnEnabled: localStorage.getItem("gliderun.smartTurnEnabled") !== "false",
+          mode: localStorage.getItem("gliderun.mode") || activeMode || null,
+          voiceEngine: localStorage.getItem("gliderun.engine") || null,
+          modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
+          language: localStorage.getItem("gliderun.language") || null,
+          addressingMode: localStorage.getItem("gliderun.addressingMode") || null,
         })
           .then((actions) => {
             if (Array.isArray(actions)) {

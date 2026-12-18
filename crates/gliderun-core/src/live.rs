@@ -759,6 +759,13 @@ impl LiveSession for OpenAiRealtimeSession {
 fn parse_openai_event(val: &Value) -> Option<LiveEvent> {
     let kind = val.get("type").and_then(Value::as_str)?;
     match kind {
+        "conversation.item.input_audio_transcription.delta" => {
+            let text = val.get("delta").and_then(Value::as_str)?;
+            Some(LiveEvent::Transcript {
+                text: text.to_string(),
+                is_final: false,
+            })
+        }
         "conversation.item.input_audio_transcription.completed" => {
             let text = val.get("transcript").and_then(Value::as_str)?;
             Some(LiveEvent::Transcript {

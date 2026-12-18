@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
 
+use axp_cu::{A11yReader, InputInjector};
+
 use crate::action::Action;
 use crate::backend::{BackendKind, DesktopBackend};
 use crate::error::{GlideError, GlideResult};
@@ -1193,6 +1195,59 @@ impl TaskSupervisor {
     #[must_use]
     pub fn desktop_lease(&self) -> &DesktopControlLease {
         &self.desktop_lease
+    }
+
+    /// Attempts to execute a single safe, reversible speculative action without
+    /// blocking, emitting `WorkerEvent::RunStarted`/`RunFinished`, or mutating
+    /// `TaskSnapshot` into `Working`/`Completed`.
+    ///
+    /// Returns `Ok(false)` immediately if an active desktop task exists or the
+    /// `desktop_lease` is already held.
+    pub async fn try_execute_speculative_action(&self, action: Action) -> GlideResult<bool> {
+        let is_safe_variant = matches!(
+            action,
+            Action::OpenTarget { .. } | Action::A11yInvoke { .. } | Action::Scroll { .. }
+        );
+        if !is_safe_variant {
+            return Ok(false);
+        }
+        {
+            let active = self
+                .active_desktop
+                .lock()
+                .map_err(|_| GlideError::Provider("active_desktop mutex poisoned".into()))?;
+            if active.is_some() {
+                return Ok(false);
+            }
+        }
+        let Some(_permit) = self.desktop_lease.try_acquire_owned() else {
+            return Ok(false);
+        };
+        let Some(backend) = self.shared_backend.as_ref() else {
+            return Ok(false);
+        };
+        match action {
+            Action::OpenTarget { target } => {
+                backend
+                    .open_target(&target)
+                    .await
+                    .map_err(|e| GlideError::Provider(format!("speculative open_target: {e}")))?;
+            }
+            Action::A11yInvoke { node_id } => {
+                backend
+                    .a11y_invoke(&node_id)
+                    .await
+                    .map_err(|e| GlideError::Provider(format!("speculative a11y_invoke: {e}")))?;
+            }
+            Action::Scroll { x, y, clicks } => {
+                backend
+                    .scroll(x, y, clicks)
+                    .await
+                    .map_err(|e| GlideError::Provider(format!("speculative scroll: {e}")))?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 }
 
