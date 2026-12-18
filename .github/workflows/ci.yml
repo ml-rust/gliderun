@@ -82,6 +82,9 @@ jobs:
           for f in apps/desktop/ui/*.js; do
             node --check "$f"
           done
+      - name: Verify desktop UI contracts and SVG annotations
+        if: matrix.os == 'ubuntu-latest'
+        run: node apps/desktop/scripts/verify-ui.mjs
       - run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 
