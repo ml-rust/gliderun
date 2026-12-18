@@ -161,8 +161,27 @@ enum Commands {
         publish_discovery: bool,
         #[arg(long, hide = true, default_value_t = false)]
         no_discovery: bool,
+        #[arg(long, value_enum, default_value_t = ModeArg::Confirm)]
+        max_mode: ModeArg,
         #[arg(long, default_value_t = false)]
         allow_live: bool,
+        #[arg(long, default_value_t = false)]
+        allow_config_write: bool,
+    },
+    /// Run a thin AXP / MCP stdio JSON-RPC 2.0 adapter for Gliderun.
+    #[cfg(feature = "dev-server")]
+    #[command(alias = "mcp")]
+    Axp {
+        /// Serve MCP/AXP JSON-RPC 2.0 over stdin/stdout
+        #[arg(long, default_value_t = true)]
+        stdio: bool,
+        /// Maximum execution mode permitted on this adapter
+        #[arg(long, value_enum, default_value_t = ModeArg::Confirm)]
+        mode: ModeArg,
+        /// Allow ExecutionMode::Live
+        #[arg(long, default_value_t = false)]
+        allow_live: bool,
+        /// Allow config-mutating and model-install tools
         #[arg(long, default_value_t = false)]
         allow_config_write: bool,
     },
@@ -581,6 +600,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             token,
             publish_discovery,
             no_discovery: _,
+            max_mode,
             allow_live,
             allow_config_write,
         } => {
@@ -588,6 +608,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 bind,
                 bootstrap_token: token,
                 publish_discovery,
+                max_mode: max_mode.into(),
                 allow_live,
                 allow_config_write,
                 ..gliderun_core::dev_server::DevServerConfig::default()
@@ -596,6 +617,27 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = tokio::signal::ctrl_c().await;
             })
             .await?;
+        }
+        #[cfg(feature = "dev-server")]
+        Commands::Axp {
+            stdio,
+            mode,
+            allow_live,
+            allow_config_write,
+        } => {
+            if !stdio {
+                return Err(GlideError::InvalidInput(
+                    "only --stdio transport is supported by `gliderun axp`".to_string(),
+                )
+                .into());
+            }
+            let config = gliderun_core::dev_server::DevServerConfig {
+                max_mode: mode.into(),
+                allow_live,
+                allow_config_write,
+                ..gliderun_core::dev_server::DevServerConfig::default()
+            };
+            gliderun_core::axp_stdio::serve_stdio(config).await?;
         }
         Commands::Demo { prompt } => {
             let runner = GlideRunner::new(
@@ -760,10 +802,11 @@ impl ConfirmHandler for CliConfirmHandler {
                 } else {
                     "non-TTY; pass --yes to approve"
                 };
-                return Err(GlideError::ConfirmationRequired(format!(
-                    "{}: {} ({hint})",
-                    req.description, req.safety.reason
-                )));
+                return Err(GlideError::ConfirmationRequired {
+                    action_summary: req.description.clone(),
+                    risk: req.safety.risk,
+                    reason: format!("{} ({hint})", req.safety.reason),
+                });
             }
 
             let desc = req.description.clone();

@@ -4489,6 +4489,30 @@ fn spawn_loopback_ui_bridge(app: tauri::AppHandle) {
                             if let Some(obj) = payload.as_object_mut() {
                                 obj.remove("token");
                             }
+                            if payload.get("kind").and_then(|v| v.as_str()) == Some("annotation") {
+                                if payload.get("clear").and_then(|v| v.as_bool()) == Some(true) {
+                                    clear_annotations_inner(&app);
+                                    continue;
+                                }
+                                let action_val = payload
+                                    .get("action")
+                                    .cloned()
+                                    .unwrap_or_else(|| payload.clone());
+                                if let Ok(action) = serde_json::from_value::<Action>(action_val) {
+                                    match &action {
+                                        Action::ClearAnnotations => {
+                                            clear_annotations_inner(&app);
+                                        }
+                                        Action::Annotate { .. } => {
+                                            tauri::async_runtime::block_on(
+                                                emit_annotation_for_action(&app, None, &action),
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                continue;
+                            }
                             let _ = app.emit_to("main", "gliderun://ui-state", payload);
                         }
                         Err(_) => break,

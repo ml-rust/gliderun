@@ -13,7 +13,7 @@ name = "gliderun"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["dev-server"]
 plugin-voice = ["gliderun-core/plugin-voice"]
 plugin-voice-whisper = ["gliderun-core/plugin-voice-whisper"]
 plugin-voice-smart-turn = ["gliderun-core/plugin-voice-smart-turn"]

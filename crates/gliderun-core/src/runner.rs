@@ -692,6 +692,108 @@ impl GlideRunner {
             .await
     }
 
+    /// Executes a bounded batch (`1..=8`) of direct [`Action`]s through the safety gate
+    /// and backend without invoking a planner.
+    ///
+    /// - Validates `1..=8` actions (returns [`GlideError::InvalidInput`] otherwise).
+    /// - Checks `expected_frame_seq` **only before action #1**, and skips the check on
+    ///   [`DesktopBackend::Demo`]. A mismatch fails with [`GlideError::InvalidInput`]
+    ///   before any action runs.
+    /// - Forces `SafetyContext.prompt_context` to `""` on every action so callers cannot
+    ///   spoof user intent to bypass `Blocked` or `ConfirmStrict` gates.
+    /// - Threads `post_frame` via `reused_pre_frame` across actions `#2..#8`.
+    pub async fn run_actions<F>(
+        &self,
+        actions: Vec<Action>,
+        expected_frame_seq: Option<u64>,
+        mut on_event: F,
+    ) -> GlideResult<RunOutcome>
+    where
+        F: FnMut(&RunEvent),
+    {
+        if actions.is_empty() || actions.len() > 8 {
+            return Err(GlideError::InvalidInput(format!(
+                "action batch must contain 1..=8 actions, got {}",
+                actions.len()
+            )));
+        }
+
+        if let Some(expected_seq) = expected_frame_seq
+            && !matches!(*self.backend, DesktopBackend::Demo)
+        {
+            let actual_seq = self.screen_hub.as_ref().map(|hub| hub.latest().frame_seq);
+            if actual_seq != Some(expected_seq) {
+                return Err(GlideError::InvalidInput(format!(
+                    "stale frame_seq: expected {expected_seq}, got {}",
+                    actual_seq
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "none".to_string())
+                )));
+            }
+        }
+
+        let approve_all = AtomicBool::new(false);
+        let takeover = AtomicBool::new(false);
+        let mut expected_cursor: Option<(i32, i32)> = None;
+        let mut recent_copy_window: Option<String> = None;
+        let mut reused_pre_frame: Option<RawFrame> = None;
+        let mut steps: Vec<StepReport> = Vec::with_capacity(actions.len());
+        let batch_len = actions.len();
+
+        let active_window = if matches!(*self.backend, DesktopBackend::Demo) {
+            None
+        } else {
+            self.backend.active_window().await.ok().flatten()
+        };
+
+        for (idx, action) in actions.into_iter().enumerate() {
+            if self.cancel_signal.is_cancelled() {
+                let _ = self.backend.release_all_inputs().await;
+                return Err(GlideError::Cancelled);
+            }
+            let turn = idx + 1;
+            let exec = self
+                .run_step(
+                    turn,
+                    action,
+                    &approve_all,
+                    &mut expected_cursor,
+                    &takeover,
+                    StepSafetyInput {
+                        step: turn,
+                        skip_settle: idx + 1 == batch_len,
+                        prompt_context: "",
+                        raw_a11y: None,
+                        compact_a11y: None,
+                        active_window: active_window.as_ref(),
+                        modal_detected: false,
+                        recent_copy_window: &mut recent_copy_window,
+                        recent_typed_in_shell: None,
+                        user_clarifications: &[],
+                        monitor: None,
+                        reused_pre_frame: reused_pre_frame.take(),
+                        ocr_candidates: &[],
+                        display: None,
+                        monitor_id: self.config.monitor_id.as_deref(),
+                    },
+                )
+                .await?;
+            reused_pre_frame = exec.post_frame;
+            on_event(&RunEvent::StepCompleted(exec.step.clone()));
+            steps.push(exec.step);
+        }
+
+        Ok(RunOutcome {
+            prompt: String::new(),
+            source: "axp_act".to_string(),
+            mode: self.mode,
+            backend: self.backend.label().to_string(),
+            turns: steps.len(),
+            done_summary: Some(format!("Executed {} action(s)", steps.len())),
+            steps,
+        })
+    }
+
     /// Runs a prompt with an explicit [`crate::session::InputSource`], streaming [`RunEvent`]s.
     pub async fn run_with_events_and_source<F>(
         &self,
@@ -2951,10 +3053,11 @@ impl GlideRunner {
                 && !approve_all.load(Ordering::Relaxed));
         if needs_confirm {
             let Some(handler) = &self.confirm_handler else {
-                return Err(GlideError::ConfirmationRequired(format!(
-                    "{description}: {}",
-                    safety.reason
-                )));
+                return Err(GlideError::ConfirmationRequired {
+                    action_summary: description,
+                    risk: safety.risk,
+                    reason: safety.reason,
+                });
             };
             static CONFIRM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let req = ConfirmRequest {
@@ -4163,7 +4266,7 @@ mod tests {
             ExecutionMode::Confirm,
         );
         let err = runner.run("press cmd+q").await.expect_err("must pause");
-        assert!(matches!(err, GlideError::ConfirmationRequired(_)));
+        assert!(matches!(err, GlideError::ConfirmationRequired { .. }));
     }
 
     #[tokio::test]
@@ -5037,7 +5140,7 @@ mod tests {
             .await
             .expect_err("click on Share my contacts must require ConfirmStrict");
 
-        assert!(matches!(err, GlideError::ConfirmationRequired(_)));
+        assert!(matches!(err, GlideError::ConfirmationRequired { .. }));
     }
 
     struct FixedAskUserHandler(AskUserReply);
@@ -5513,7 +5616,7 @@ mod tests {
             )
             .await
             .expect_err("cross-window paste after mod+x must require ConfirmStrict");
-        assert!(matches!(err, GlideError::ConfirmationRequired(_)));
+        assert!(matches!(err, GlideError::ConfirmationRequired { .. }));
     }
 
     #[tokio::test]

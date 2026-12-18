@@ -374,3 +374,126 @@ speed = "fast"
     );
     assert_eq!(custom["action_speed"], serde_json::json!("fast"));
 }
+
+#[cfg(feature = "dev-server")]
+#[test]
+fn axp_and_mcp_stdio_roundtrip_and_clean_eof() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    struct KillOnDrop(Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    for subcmd in ["axp", "mcp"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gliderun"))
+            .args([
+                subcmd,
+                "--stdio",
+                "--mode",
+                "confirm",
+                "--allow-config-write",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn gliderun stdio");
+        let mut stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let mut guard = KillOnDrop(child);
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if !line.trim().is_empty() && tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let send = |stdin: &mut std::process::ChildStdin, v: serde_json::Value| {
+            let s = serde_json::to_string(&v).expect("serialize");
+            writeln!(stdin, "{s}").expect("write stdin");
+            stdin.flush().expect("flush stdin");
+        };
+        let recv = |rx: &mpsc::Receiver<String>| -> serde_json::Value {
+            let line = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("timed out waiting for stdio response");
+            serde_json::from_str(&line).expect("valid JSON-RPC stdout line")
+        };
+
+        send(
+            &mut stdin,
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+        );
+        let init = recv(&rx);
+        assert_eq!(init["id"], 1);
+        assert_eq!(init["result"]["serverInfo"]["name"], "gliderun");
+
+        send(
+            &mut stdin,
+            serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        );
+        let list = recv(&rx);
+        let tools = list["result"]["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 39, "expected 39 tools for {subcmd}");
+
+        send(
+            &mut stdin,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "gliderun.observe",
+                    "arguments": { "backend": "demo" }
+                }
+            }),
+        );
+        let obs = recv(&rx);
+        assert_eq!(obs["result"]["isError"], false);
+        assert!(obs["result"]["structuredContent"]["frame_seq"].is_null());
+
+        send(
+            &mut stdin,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "gliderun.act",
+                    "arguments": {
+                        "backend": "demo",
+                        "mode": "live",
+                        "actions": [{ "kind": "label", "text": "denied" }]
+                    }
+                }
+            }),
+        );
+        let denied = recv(&rx);
+        assert_eq!(denied["result"]["isError"], true);
+
+        drop(stdin);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(st) = guard.0.try_wait().expect("try_wait") {
+                break st;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{subcmd} --stdio did not exit cleanly on EOF"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(status.code(), Some(0), "{subcmd} --stdio exited non-zero");
+    }
+}

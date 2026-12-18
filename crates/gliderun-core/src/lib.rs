@@ -11,6 +11,8 @@
 //! - [`runner`]: End-to-end [`GlideRunner`] orchestrating voice/text -> instant/planner -> safety -> `axp-cu`.
 
 pub mod action;
+#[cfg(feature = "dev-server")]
+pub mod axp_stdio;
 pub mod backend;
 pub mod codex_app_server;
 pub mod config;

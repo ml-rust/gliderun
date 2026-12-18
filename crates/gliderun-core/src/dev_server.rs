@@ -9,7 +9,7 @@ use axp_core::{
     AxpRuntime, CapToken, CapabilitySet, Error as AxpError, InProcessFuture, InProcessOutput,
     InProcessProvider, InvocationContext, RuntimeCapability, StateProvider,
 };
-use axp_cu::{BoxFuture, ScreenCapture};
+use axp_cu::{A11yFilter, A11yReader, BoxFuture, ScreenCapture, compact_a11y_snapshot};
 use axp_proto::{EnforcementTier, StateEntry, StateSummary};
 use axp_transport::{AppState, BasePath, LocalEndpointGuard, ServerPolicy, serve_with_shutdown};
 use base64::Engine as _;
@@ -28,8 +28,7 @@ use crate::error::{GlideError, GlideResult};
 use crate::live::{LiveRegistry, LiveSession, LiveSessionConfig};
 use crate::provider::{PlanContext, Planner, PlannerRegistry, ProviderSpec, ProviderStatus};
 use crate::runner::{
-    AskUserHandler, AskUserReply, AskUserRequest, ConfirmDecision, ConfirmHandler, ConfirmRequest,
-    GlideRunner, RunConfig, RunOutcome,
+    AskUserReply, AskUserRequest, ConfirmDecision, ConfirmRequest, RunConfig, RunOutcome,
 };
 use crate::safety::{SafetyContext, TargetInfo, evaluate_action_with_context};
 use crate::session::{ConversationSession, SharedSession};
@@ -39,9 +38,12 @@ use crate::voice::{SpeakOptions, TranscribeRequest, VoiceRegistry};
 
 const MAX_TRACE_EVENTS: usize = 512;
 
-const TOOL_NAMES: [&str; 36] = [
+pub(crate) const TOOL_NAMES: [&str; 39] = [
     "gliderun.doctor",
     "gliderun.run",
+    "gliderun.observe",
+    "gliderun.act",
+    "gliderun.annotate",
     "gliderun.stop",
     "gliderun.status",
     "gliderun.confirm",
@@ -78,6 +80,41 @@ const TOOL_NAMES: [&str; 36] = [
     "gliderun.trust_policy_save",
 ];
 
+pub(crate) const CONFIG_WRITE_TOOLS: [&str; 7] = [
+    "gliderun.trust_policy_save",
+    "gliderun.provider_save",
+    "gliderun.provider_delete",
+    "gliderun.provider_set_disabled",
+    "gliderun.voice_provider_save",
+    "gliderun.credential_set",
+    "gliderun.install_models",
+];
+
+/// Resolve the effective maximum [`ExecutionMode`] given the configured cap
+/// and the `allow_live` override.
+#[must_use]
+pub fn effective_max_mode(max_mode: ExecutionMode, allow_live: bool) -> ExecutionMode {
+    match max_mode {
+        ExecutionMode::Live if !allow_live => ExecutionMode::Confirm,
+        ExecutionMode::Confirm if allow_live => ExecutionMode::Live,
+        other => other,
+    }
+}
+
+/// Return `true` when `requested` is permitted under `max_mode`.
+#[must_use]
+pub fn mode_allowed(max_mode: ExecutionMode, requested: ExecutionMode) -> bool {
+    match max_mode {
+        ExecutionMode::DryRun => requested == ExecutionMode::DryRun,
+        ExecutionMode::Guide => matches!(requested, ExecutionMode::DryRun | ExecutionMode::Guide),
+        ExecutionMode::Confirm => matches!(
+            requested,
+            ExecutionMode::DryRun | ExecutionMode::Guide | ExecutionMode::Confirm
+        ),
+        ExecutionMode::Live => true,
+    }
+}
+
 /// Configuration for the headless AXP / MCP dev server.
 #[derive(Debug, Clone)]
 pub struct DevServerConfig {
@@ -90,6 +127,8 @@ pub struct DevServerConfig {
     pub publish_discovery: bool,
     /// Application name used for local discovery.
     pub app_name: String,
+    /// Maximum execution mode permitted on this server (defaults to `ExecutionMode::Confirm`).
+    pub max_mode: ExecutionMode,
     /// Whether `ExecutionMode::Live` is permitted (defaults to `false`).
     pub allow_live: bool,
     /// Whether config-mutating and model-install tools are permitted (defaults to `false`).
@@ -103,6 +142,7 @@ impl Default for DevServerConfig {
             bootstrap_token: None,
             publish_discovery: false,
             app_name: "gliderun".to_string(),
+            max_mode: ExecutionMode::Confirm,
             allow_live: false,
             allow_config_write: false,
         }
@@ -124,7 +164,18 @@ pub struct DevServerState {
     inner: Mutex<DevServerStateInner>,
     session: SharedSession,
     live_session: tokio::sync::Mutex<Option<SharedLiveSession>>,
-    supervisor: Arc<crate::task_runtime::TaskSupervisor>,
+    pub(crate) supervisor: Arc<crate::task_runtime::TaskSupervisor>,
+    screen_hub: Mutex<Option<Arc<crate::screen_hub::WarmScreenHub>>>,
+}
+
+impl Drop for DevServerState {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.screen_hub.lock()
+            && let Some(hub) = guard.take()
+        {
+            hub.stop();
+        }
+    }
 }
 
 impl std::fmt::Debug for DevServerState {
@@ -147,6 +198,7 @@ impl Default for DevServerState {
             session,
             live_session: tokio::sync::Mutex::new(None),
             supervisor,
+            screen_hub: Mutex::new(None),
         }
     }
 }
@@ -156,7 +208,6 @@ struct DevServerStateInner {
     status: &'static str,
     status_rev: u64,
     run_id: Option<String>,
-    cancel: Option<crate::CancelSignal>,
     pending_confirm: Option<(String, ConfirmRequest, oneshot::Sender<ConfirmDecision>)>,
     pending_ask_user: Option<(String, AskUserRequest, oneshot::Sender<AskUserReply>)>,
     trace_events: VecDeque<TraceEvent>,
@@ -177,7 +228,6 @@ impl Default for DevServerStateInner {
             status: "idle",
             status_rev: 1,
             run_id: None,
-            cancel: None,
             pending_confirm: None,
             pending_ask_user: None,
             trace_events: VecDeque::with_capacity(MAX_TRACE_EVENTS),
@@ -203,6 +253,41 @@ impl DevServerState {
     /// Return a handle to the shared conversation session.
     pub fn session(&self) -> SharedSession {
         Arc::clone(&self.session)
+    }
+
+    /// Stop background resources owned by this state (e.g. [`WarmScreenHub`]).
+    pub fn shutdown(&self) {
+        let _ = self.supervisor.cancel(None);
+        if let Some(hub) = self
+            .screen_hub
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            hub.stop();
+        }
+    }
+
+    /// Lazily start and return a [`WarmScreenHub`] for native backends.
+    /// Always returns `None` for [`BackendKind::Demo`].
+    pub(crate) fn screen_hub_for_backend(
+        &self,
+        backend_kind: BackendKind,
+    ) -> Option<Arc<crate::screen_hub::WarmScreenHub>> {
+        if backend_kind == BackendKind::Demo {
+            return None;
+        }
+        let mut guard = self.screen_hub.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hub) = guard.as_ref() {
+            return Some(Arc::clone(hub));
+        }
+        let backend = DesktopBackend::resolve(backend_kind).ok()?;
+        if matches!(backend, DesktopBackend::Demo) {
+            return None;
+        }
+        let hub = Arc::new(crate::screen_hub::WarmScreenHub::start(Arc::new(backend)));
+        *guard = Some(Arc::clone(&hub));
+        Some(hub)
     }
 
     fn session_snapshot(&self) -> Value {
@@ -317,86 +402,6 @@ impl DevServerState {
     }
 }
 
-struct DevServerBridge {
-    state: Arc<DevServerState>,
-}
-
-struct PendingConfirmGuard {
-    state: Arc<DevServerState>,
-}
-
-impl Drop for PendingConfirmGuard {
-    fn drop(&mut self) {
-        let mut inner = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.status == "awaiting_confirm" {
-            inner.status = "running";
-            inner.status_rev += 1;
-        }
-        inner.pending_confirm = None;
-    }
-}
-
-struct PendingAskUserGuard {
-    state: Arc<DevServerState>,
-}
-
-impl Drop for PendingAskUserGuard {
-    fn drop(&mut self) {
-        let mut inner = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.status == "awaiting_user" {
-            inner.status = "running";
-            inner.status_rev += 1;
-        }
-        inner.pending_ask_user = None;
-    }
-}
-
-impl ConfirmHandler for DevServerBridge {
-    fn confirm<'a>(
-        &'a self,
-        req: &'a ConfirmRequest,
-    ) -> crate::BoxFuture<'a, GlideResult<ConfirmDecision>> {
-        Box::pin(async move {
-            let (tx, rx) = oneshot::channel();
-            let id = format!("confirm-{}", req.turn);
-            {
-                let mut inner = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner.status = "awaiting_confirm";
-                inner.status_rev += 1;
-                inner.pending_confirm = Some((id, req.clone(), tx));
-            }
-            let _guard = PendingConfirmGuard {
-                state: Arc::clone(&self.state),
-            };
-            let decision = rx.await.unwrap_or(ConfirmDecision::Deny);
-            Ok(decision)
-        })
-    }
-}
-
-impl AskUserHandler for DevServerBridge {
-    fn ask_user<'a>(
-        &'a self,
-        req: &'a AskUserRequest,
-    ) -> axp_cu::BoxFuture<'a, GlideResult<AskUserReply>> {
-        Box::pin(async move {
-            let (tx, rx) = oneshot::channel();
-            let id = format!("ask-{}", req.turn);
-            {
-                let mut inner = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner.status = "awaiting_user";
-                inner.status_rev += 1;
-                inner.pending_ask_user = Some((id, req.clone(), tx));
-            }
-            let _guard = PendingAskUserGuard {
-                state: Arc::clone(&self.state),
-            };
-            let reply = rx.await.unwrap_or(AskUserReply::Cancel);
-            Ok(reply)
-        })
-    }
-}
-
 fn axp_invalid_params(msg: impl Into<String>) -> AxpError {
     AxpError::InvalidParams { reason: msg.into() }
 }
@@ -415,7 +420,7 @@ const STATE_URI_SESSION: &str = "gliderun://session";
 const STATE_URI_RUN_STATE: &str = "gliderun://run_state";
 const STATE_URI_CONFIG: &str = "gliderun://config";
 
-struct DevServerStateProvider(Weak<DevServerState>);
+pub(crate) struct DevServerStateProvider(pub(crate) Weak<DevServerState>);
 
 impl StateProvider for DevServerStateProvider {
     fn list(&self, prefix: Option<&str>) -> Vec<StateSummary> {
@@ -717,7 +722,6 @@ struct RunExecParams {
     ask_user_timeout_ms: Option<u64>,
     auto_yes: bool,
     use_session: bool,
-    cancel: crate::CancelSignal,
     scripted: Option<ScriptedPlanConfig>,
     trust_policy: Option<crate::safety::TrustPolicy>,
 }
@@ -735,7 +739,6 @@ impl Drop for RunActiveGuard {
         }
         let mut inner = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.status = "idle";
-        inner.cancel = None;
         inner.pending_confirm = None;
         inner.pending_ask_user = None;
         if inner.run_id.as_deref() == Some(self.run_id.as_str()) {
@@ -754,7 +757,6 @@ async fn execute_run(
         run_id: params.run_id.clone(),
         armed: true,
     };
-    let backend = DesktopBackend::resolve(params.backend_kind).map_err(|e| e.to_string())?;
     let trace_bus = TraceBus::new(256);
     let mut rx = trace_bus.subscribe();
 
@@ -773,34 +775,28 @@ async fn execute_run(
         .scripted
         .as_ref()
         .and_then(|s| s.semantic_judge_mode.clone());
-    let mut runner =
+    let (provider_spec, custom_planners) =
         if params.scripted.is_some() || params.provider.as_deref() == Some("dev-scripted") {
             let scripted_cfg = params.scripted.unwrap_or_default();
             let mut planners = PlannerRegistry::with_defaults();
             planners.register(Arc::new(ScriptedDevPlanner::new(scripted_cfg)));
-            let provider_spec = ProviderSpec {
-                provider: "dev-scripted".into(),
-                model: Some("scripted".into()),
-            };
-            GlideRunner::with_registries(
-                backend,
-                provider_spec,
-                params.mode,
-                Arc::new(planners),
-                Arc::new(VoiceRegistry::with_defaults()),
+            (
+                ProviderSpec {
+                    provider: "dev-scripted".into(),
+                    model: Some("scripted".into()),
+                },
+                Some(Arc::new(planners)),
             )
         } else {
-            let provider_spec = match params.provider.as_deref() {
+            let spec = match params.provider.as_deref() {
                 Some(name) => ProviderSpec::parse(name).map_err(|e| e.to_string())?,
                 None => ProviderSpec::demo(),
             };
-            GlideRunner::new(backend, provider_spec, params.mode)
-        }
-        .with_trace_bus(trace_bus)
-        .with_cancel_signal(params.cancel);
-    if let Some(mode) = semantic_judge_mode {
-        runner = runner.with_semantic_judge(Arc::new(DevSemanticJudge { mode }));
-    }
+            (spec, None)
+        };
+    let semantic_judge = semantic_judge_mode.map(|mode| {
+        Arc::new(DevSemanticJudge { mode }) as Arc<dyn crate::safety::SemanticSafetyJudge>
+    });
     let l2_thinking_override = params
         .l2_thinking_override
         .as_deref()
@@ -813,29 +809,18 @@ async fn execute_run(
         .map(ProviderSpec::parse)
         .transpose()
         .map_err(|e| e.to_string())?;
-    if params.max_turns.is_some()
-        || params.monitor_id.is_some()
-        || l2_thinking_override.is_some()
-        || fallback_provider.is_some()
-        || params.ask_user_timeout_ms.is_some()
-    {
-        let defaults = RunConfig::default();
-        runner = runner.with_config(RunConfig {
-            max_turns: params.max_turns.unwrap_or(defaults.max_turns),
-            monitor_id: params.monitor_id,
-            fallback_provider,
-            l2_thinking_override,
-            ask_user_timeout_ms: params.ask_user_timeout_ms.or(defaults.ask_user_timeout_ms),
-            ..defaults
-        });
-    }
+    let defaults = RunConfig::default();
+    let config = RunConfig {
+        max_turns: params.max_turns.unwrap_or(defaults.max_turns),
+        monitor_id: params.monitor_id,
+        fallback_provider,
+        l2_thinking_override,
+        ask_user_timeout_ms: params.ask_user_timeout_ms.or(defaults.ask_user_timeout_ms),
+        ..defaults
+    };
     let effective_policy = params.trust_policy.unwrap_or_else(|| {
         crate::safety::load_trust_policy(&crate::safety::default_safety_config_path())
     });
-    runner = runner.with_trust_policy(effective_policy);
-    if params.use_session {
-        runner = runner.with_session(state.session());
-    }
     let seeded_state = {
         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         let taken = inner.seeded_run_state.take();
@@ -844,27 +829,40 @@ async fn execute_run(
         }
         taken
     };
-    if let Some(seeded) = seeded_state {
-        runner = runner.with_initial_run_state(seeded);
-    }
-    if !params.auto_yes {
-        let bridge = Arc::new(DevServerBridge {
-            state: Arc::clone(&state),
-        });
-        runner = runner
-            .with_confirm_handler(Arc::clone(&bridge) as Arc<dyn ConfirmHandler>)
-            .with_ask_user_handler(bridge as Arc<dyn AskUserHandler>);
-    }
+    let screen_hub = state.screen_hub_for_backend(params.backend_kind);
+    let _ = params.auto_yes;
+    let spec = crate::task_runtime::RunSpec {
+        prompt: params.prompt,
+        source: crate::session::InputSource::Typed,
+        kind: crate::task_runtime::TaskKind::ComputerUse,
+        mode: params.mode,
+        provider: provider_spec,
+        backend_kind: params.backend_kind,
+        config,
+        trust_policy: Some(effective_policy),
+        target_window: None,
+        use_session: params.use_session,
+        initial_run_state: seeded_state,
+        semantic_judge,
+        custom_planners,
+        voice: None,
+        cached_ocr: None,
+        trace_bus: Some(trace_bus),
+        screen_hub,
+        capture_guard: None,
+    };
 
-    let result = runner.run(&params.prompt).await;
-    drop(runner);
+    let handle = state
+        .supervisor
+        .submit_computer_use(spec)
+        .map_err(|e| e.to_string())?;
+    let result = handle.wait().await;
     let _ = trace_task.await;
 
     active_guard.armed = false;
     let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     inner.status = "idle";
     inner.status_rev += 1;
-    inner.cancel = None;
     inner.pending_confirm = None;
     inner.pending_ask_user = None;
     if inner.run_id.as_deref() == Some(params.run_id.as_str()) {
@@ -958,8 +956,26 @@ pub fn build_gliderun_provider_with_options(
     allow_live: bool,
     allow_config_write: bool,
 ) -> Result<InProcessProvider, String> {
+    build_gliderun_provider_with_max_mode(
+        state,
+        allow_live,
+        allow_config_write,
+        ExecutionMode::Confirm,
+    )
+}
+
+/// Build the `gliderun` [`InProcessProvider`] with explicit mode-cap, live, and config-write permissions.
+pub(crate) fn build_gliderun_provider_with_max_mode(
+    state: Arc<DevServerState>,
+    allow_live: bool,
+    allow_config_write: bool,
+    max_mode: ExecutionMode,
+) -> Result<InProcessProvider, String> {
+    let effective_max = effective_max_mode(max_mode, allow_live);
     let doctor_state = Arc::clone(&state);
     let run_state = Arc::clone(&state);
+    let observe_state = Arc::clone(&state);
+    let act_state = Arc::clone(&state);
     let stop_state = Arc::clone(&state);
     let status_state = Arc::clone(&state);
     let confirm_state = Arc::clone(&state);
@@ -1037,13 +1053,12 @@ pub fn build_gliderun_provider_with_options(
                     let parsed: RunArgs = serde_json::from_value(args.clone())
                         .map_err(|e| axp_invalid_params(format!("invalid run args: {e}")))?;
                     let mode = parse_mode(parsed.mode.as_deref())?;
-                    if mode == ExecutionMode::Live && !allow_live {
-                        return Err(axp_exec_err(
-                            "ExecutionMode::Live is disabled on this dev server",
-                        ));
+                    if !mode_allowed(effective_max, mode) {
+                        return Err(axp_exec_err(format!(
+                            "mode {mode:?} exceeds server max_mode {effective_max:?}"
+                        )));
                     }
                     let backend_kind = parse_backend(parsed.backend.as_deref())?;
-                    let cancel = crate::CancelSignal::new();
                     let run_id = format!(
                         "run-{}",
                         CapToken::generate()
@@ -1062,7 +1077,6 @@ pub fn build_gliderun_provider_with_options(
                         inner.status = "running";
                         inner.status_rev += 1;
                         inner.run_id = Some(run_id.clone());
-                        inner.cancel = Some(cancel.clone());
                         inner.last_error = None;
                     }
 
@@ -1082,7 +1096,6 @@ pub fn build_gliderun_provider_with_options(
                                 ask_user_timeout_ms: parsed.ask_user_timeout_ms,
                                 auto_yes: parsed.yes,
                                 use_session: parsed.use_session,
-                                cancel,
                                 scripted: parsed.scripted,
                                 trust_policy: parsed.trust_policy,
                             },
@@ -1109,7 +1122,6 @@ pub fn build_gliderun_provider_with_options(
                                     ask_user_timeout_ms: parsed.ask_user_timeout_ms,
                                     auto_yes: parsed.yes,
                                     use_session: parsed.use_session,
-                                    cancel,
                                     scripted: parsed.scripted,
                                     trust_policy: parsed.trust_policy,
                                 },
@@ -1121,6 +1133,295 @@ pub fn build_gliderun_provider_with_options(
                             "run_id": run_id,
                         }))
                     }
+                })
+            },
+        )
+        .capability(
+            "gliderun.observe",
+            "Observe the current desktop state without mutating input or invoking a planner",
+            "observe(backend?: string, include_ocr?: bool, include_screenshot?: bool) -> ObservationSnapshot",
+            json!({
+                "type": "object",
+                "properties": {
+                    "backend": { "type": "string", "enum": ["demo", "auto", "linux", "macos", "windows"] },
+                    "include_ocr": { "type": "boolean" },
+                    "include_screenshot": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                let state = Arc::clone(&observe_state);
+                Box::pin(async move {
+                    #[derive(Deserialize, Default)]
+                    struct ObserveArgs {
+                        backend: Option<String>,
+                        #[serde(default)]
+                        include_ocr: bool,
+                        #[serde(default)]
+                        include_screenshot: bool,
+                    }
+                    let parsed: ObserveArgs = serde_json::from_value(args.clone())
+                        .map_err(|e| axp_invalid_params(format!("invalid observe args: {e}")))?;
+                    let backend_kind = parse_backend(parsed.backend.as_deref())?;
+                    if backend_kind == BackendKind::Demo {
+                        let screenshot_base64 = if parsed.include_screenshot {
+                            let backend = DesktopBackend::Demo;
+                            backend
+                                .capture_screen()
+                                .await
+                                .ok()
+                                .map(|shot| BASE64.encode(&shot.bytes))
+                        } else {
+                            None
+                        };
+                        let ocr_candidates: Option<Vec<Value>> = if parsed.include_ocr {
+                            Some(Vec::new())
+                        } else {
+                            None
+                        };
+                        return json_out(&json!({
+                            "frame_seq": Value::Null,
+                            "active_window": Value::Null,
+                            "compact_a11y": Value::Null,
+                            "scene_lines": Value::Null,
+                            "modal_detected": false,
+                            "ocr_candidates": ocr_candidates,
+                            "screenshot_base64": screenshot_base64,
+                        }));
+                    }
+
+                    let backend = DesktopBackend::resolve(backend_kind)
+                        .map_err(|e| axp_exec_err(e.to_string()))?;
+                    let is_demo = matches!(backend, DesktopBackend::Demo);
+                    let hub = if is_demo {
+                        None
+                    } else {
+                        state.screen_hub_for_backend(backend_kind)
+                    };
+                    let frame_seq = hub.as_ref().map(|h| h.latest().frame_seq);
+                    let active_window = if is_demo {
+                        None
+                    } else {
+                        backend.active_window().await.ok().flatten()
+                    };
+                    let compact_a11y = if is_demo {
+                        None
+                    } else {
+                        backend.read_a11y().await.ok().map(|raw| {
+                            compact_a11y_snapshot(
+                                &raw,
+                                A11yFilter {
+                                    interactive_only: true,
+                                    drop_empty_labels: true,
+                                    max_text_len: 120,
+                                    max_nodes: Some(120),
+                                },
+                            )
+                        })
+                    };
+                    let raw_frame = hub
+                        .as_ref()
+                        .and_then(|h| h.latest().frame)
+                        .map(|f| f.frame.as_ref().clone());
+                    let scene_input = axp_cu::reactive::SceneInput {
+                        frame: raw_frame.as_ref(),
+                        active_window: active_window.as_ref(),
+                        cursor: None,
+                        dirty_rects: &[],
+                    };
+                    let scene = axp_cu::reactive::analyze_scene(
+                        &scene_input,
+                        Vec::new(),
+                        &axp_cu::reactive::SceneConfig::default(),
+                    );
+                    let compact_scene = scene.to_compact_lines(8);
+                    let scene_lines = if compact_scene.is_empty() {
+                        None
+                    } else {
+                        Some(compact_scene)
+                    };
+                    let modal_detected = scene.modal_detected;
+                    let screenshot_base64 = if parsed.include_screenshot {
+                        backend
+                            .capture_screen()
+                            .await
+                            .ok()
+                            .map(|shot| BASE64.encode(&shot.bytes))
+                    } else {
+                        None
+                    };
+                    let ocr_candidates: Option<Vec<Value>> = if parsed.include_ocr {
+                        Some(Vec::new())
+                    } else {
+                        None
+                    };
+                    json_out(&json!({
+                        "frame_seq": frame_seq,
+                        "active_window": active_window,
+                        "compact_a11y": compact_a11y,
+                        "scene_lines": scene_lines,
+                        "modal_detected": modal_detected,
+                        "ocr_candidates": ocr_candidates,
+                        "screenshot_base64": screenshot_base64,
+                    }))
+                })
+            },
+        )
+        .capability(
+            "gliderun.act",
+            "Execute a bounded batch (1..=8) of direct desktop actions through the safety gate",
+            "act(actions: Action[], mode?: string, backend?: string, expected_frame_seq?: u64, wait_for_confirm?: bool, wait?: bool) -> RunOutcome | ConfirmationRequired",
+            json!({
+                "type": "object",
+                "properties": {
+                    "actions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 8
+                    },
+                    "mode": { "type": "string", "enum": ["dry_run", "confirm", "guide", "live"] },
+                    "backend": { "type": "string", "enum": ["demo", "auto", "linux", "macos", "windows"] },
+                    "expected_frame_seq": { "type": "integer", "minimum": 0 },
+                    "wait_for_confirm": { "type": "boolean" },
+                    "wait": { "type": "boolean" }
+                },
+                "required": ["actions"],
+                "additionalProperties": false
+            }),
+            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                let state = Arc::clone(&act_state);
+                Box::pin(async move {
+                    #[derive(Deserialize)]
+                    struct ActArgs {
+                        actions: Vec<Action>,
+                        mode: Option<String>,
+                        backend: Option<String>,
+                        expected_frame_seq: Option<u64>,
+                        #[serde(default)]
+                        wait_for_confirm: bool,
+                        #[serde(default = "default_true")]
+                        wait: bool,
+                    }
+                    fn default_true() -> bool {
+                        true
+                    }
+                    let parsed: ActArgs = serde_json::from_value(args.clone())
+                        .map_err(|e| axp_invalid_params(format!("invalid act args: {e}")))?;
+                    if parsed.actions.is_empty() || parsed.actions.len() > 8 {
+                        return Err(axp_invalid_params(format!(
+                            "actions must contain 1..=8 items, got {}",
+                            parsed.actions.len()
+                        )));
+                    }
+                    let mode = parse_mode(parsed.mode.as_deref())?;
+                    if !mode_allowed(effective_max, mode) {
+                        return Err(axp_exec_err(format!(
+                            "mode {mode:?} exceeds server max_mode {effective_max:?}"
+                        )));
+                    }
+                    let backend_kind = parse_backend(parsed.backend.as_deref())?;
+                    let screen_hub = state.screen_hub_for_backend(backend_kind);
+                    let spec = crate::task_runtime::ActionBatchSpec {
+                        actions: parsed.actions,
+                        mode,
+                        backend: backend_kind,
+                        expected_frame_seq: parsed.expected_frame_seq,
+                        wait_for_confirm: parsed.wait_for_confirm,
+                        screen_hub,
+                        capture_guard: None,
+                        trace_bus: None,
+                        config: RunConfig::default(),
+                    };
+                    let handle = state
+                        .supervisor
+                        .submit_computer_use_actions(spec)
+                        .map_err(|e| axp_exec_err(e.to_string()))?;
+                    let run_id = handle.run_id;
+                    if !parsed.wait {
+                        return json_out(&json!({
+                            "started": true,
+                            "run_id": run_id,
+                        }));
+                    }
+                    let res = handle.wait().await;
+                    match res {
+                        Ok(outcome) => json_out(&outcome),
+                        Err(GlideError::ConfirmationRequired {
+                            action_summary,
+                            risk,
+                            reason,
+                        }) if !parsed.wait_for_confirm => json_out(&json!({
+                            "confirmation_required": true,
+                            "action_summary": action_summary,
+                            "risk": risk,
+                            "reason": reason,
+                        })),
+                        Err(err) => Err(axp_exec_err(err.to_string())),
+                    }
+                })
+            },
+        )
+        .capability(
+            "gliderun.annotate",
+            "Forward a screen annotation overlay payload to the running desktop UI bridge",
+            "annotate(payload: object) -> { rendered: bool, reason?: string }",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "object" },
+                    "clear": { "type": "boolean" }
+                },
+                "additionalProperties": true
+            }),
+            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                let args = args.clone();
+                Box::pin(async move {
+                    let port: u16 = std::env::var("GLIDERUN_UI_PORT")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(47891);
+                    let token_path = std::env::temp_dir().join("gliderun-ui-bridge.token");
+                    let Ok(token) = std::fs::read_to_string(&token_path) else {
+                        return json_out(&json!({
+                            "rendered": false,
+                            "reason": "desktop_overlay_not_running",
+                        }));
+                    };
+                    let token = token.trim().to_string();
+                    if token.is_empty() {
+                        return json_out(&json!({
+                            "rendered": false,
+                            "reason": "desktop_overlay_not_running",
+                        }));
+                    }
+                    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+                    let connect = std::net::TcpStream::connect_timeout(
+                        &addr,
+                        std::time::Duration::from_millis(200),
+                    );
+                    let Ok(mut stream) = connect else {
+                        return json_out(&json!({
+                            "rendered": false,
+                            "reason": "desktop_overlay_not_running",
+                        }));
+                    };
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+                    let mut obj = match args {
+                        Value::Object(map) => map,
+                        _ => serde_json::Map::new(),
+                    };
+                    obj.insert("kind".to_string(), Value::String("annotation".to_string()));
+                    obj.insert("token".to_string(), Value::String(token));
+                    let line = serde_json::to_string(&Value::Object(obj))
+                        .map_err(|e| axp_exec_err(format!("failed to serialize annotation: {e}")))?;
+                    use std::io::Write as _;
+                    if stream.write_all(format!("{line}\n").as_bytes()).is_err() {
+                        return json_out(&json!({
+                            "rendered": false,
+                            "reason": "desktop_overlay_not_running",
+                        }));
+                    }
+                    json_out(&json!({ "rendered": true }))
                 })
             },
         )
@@ -1140,12 +1441,7 @@ pub fn build_gliderun_provider_with_options(
                     let (stopped, run_id) = {
                         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
                         let run_id = inner.run_id.clone();
-                        let stopped = if let Some(signal) = inner.cancel.as_ref() {
-                            signal.cancel();
-                            true
-                        } else {
-                            sup_stopped
-                        };
+                        let stopped = sup_stopped;
                         if let Some((_, _, tx)) = inner.pending_confirm.take() {
                             let _ = tx.send(ConfirmDecision::Deny);
                         }
@@ -1850,10 +2146,10 @@ pub fn build_gliderun_provider_with_options(
                     let parsed: Args = serde_json::from_value(args.clone())
                         .map_err(|e| axp_invalid_params(format!("invalid args: {e}")))?;
                     let mode = parse_mode(parsed.mode.as_deref())?;
-                    if mode == ExecutionMode::Live && !allow_live {
-                        return Err(axp_exec_err(
-                            "ExecutionMode::Live is disabled on this dev server",
-                        ));
+                    if !mode_allowed(effective_max, mode) {
+                        return Err(axp_exec_err(format!(
+                            "mode {mode:?} exceeds server max_mode {effective_max:?}"
+                        )));
                     }
                     let backend_kind = parse_backend(parsed.backend.as_deref())?;
                     let provider_spec = match parsed.provider.as_deref() {
@@ -1861,8 +2157,6 @@ pub fn build_gliderun_provider_with_options(
                             .map_err(|e| axp_invalid_params(e.to_string()))?,
                         None => ProviderSpec::demo(),
                     };
-                    let backend = DesktopBackend::resolve(backend_kind)
-                        .map_err(|e| axp_exec_err(e.to_string()))?;
 
                     let mut temp_path: Option<std::path::PathBuf> = None;
                     let resolved_audio_path = if let Some(b64) = parsed.wav_base64.as_deref() {
@@ -1889,13 +2183,42 @@ pub fn build_gliderun_provider_with_options(
                         ));
                     };
 
+                    struct TempFileGuard(std::path::PathBuf);
+                    impl Drop for TempFileGuard {
+                        fn drop(&mut self) {
+                            let _ = std::fs::remove_file(&self.0);
+                        }
+                    }
+                    let _temp_guard = temp_path.map(TempFileGuard);
+                    let req = TranscribeRequest {
+                        audio_path: resolved_audio_path,
+                        model_dir: parsed.model_dir,
+                        language: parsed.language,
+                    };
+                    let voice_reg = VoiceRegistry::with_defaults();
+                    let engine = match parsed.voice_engine.as_deref() {
+                        Some(id) => voice_reg.get(id).map_err(|e| axp_exec_err(e.to_string()))?,
+                        None => voice_reg
+                            .default_engine()
+                            .map_err(|e| axp_exec_err(e.to_string()))?,
+                    };
+                    let transcript = engine
+                        .transcribe(&req)
+                        .await
+                        .map_err(|e| axp_exec_err(e.to_string()))?;
+                    if transcript.text.trim().is_empty() {
+                        return Err(axp_exec_err(format!(
+                            "voice engine `{}` returned an empty transcript",
+                            transcript.engine
+                        )));
+                    }
+
                     let run_id = format!(
                         "audio-{}",
                         CapToken::generate()
                             .map(|t| t.expose().to_owned())
                             .unwrap_or_else(|_| "0".into())
                     );
-                    let cancel = crate::CancelSignal::new();
                     {
                         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
                         if inner.status != "idle" {
@@ -1906,7 +2229,6 @@ pub fn build_gliderun_provider_with_options(
                         }
                         inner.status = "running";
                         inner.run_id = Some(run_id.clone());
-                        inner.cancel = Some(cancel.clone());
                         inner.last_error = None;
                         inner.last_outcome = None;
                         inner.trace_events.clear();
@@ -1932,35 +2254,36 @@ pub fn build_gliderun_provider_with_options(
                             }
                         }
                     });
-                    let bridge = Arc::new(DevServerBridge {
-                        state: Arc::clone(&state),
-                    });
-                    let mut runner = GlideRunner::new(backend, provider_spec, mode)
-                        .with_cancel_signal(cancel)
-                        .with_trace_bus(trace_bus)
-                        .with_confirm_handler(Arc::clone(&bridge) as Arc<dyn ConfirmHandler>)
-                        .with_ask_user_handler(bridge as Arc<dyn AskUserHandler>)
-                        .with_session(state.session());
-                    if parsed.monitor_id.is_some() {
-                        runner = runner.with_config(RunConfig {
-                            monitor_id: parsed.monitor_id,
-                            ..Default::default()
-                        });
-                    }
-                    struct TempFileGuard(std::path::PathBuf);
-                    impl Drop for TempFileGuard {
-                        fn drop(&mut self) {
-                            let _ = std::fs::remove_file(&self.0);
-                        }
-                    }
-                    let _temp_guard = temp_path.map(TempFileGuard);
-                    let req = TranscribeRequest {
-                        audio_path: resolved_audio_path,
-                        model_dir: parsed.model_dir,
-                        language: parsed.language,
+                    let config = RunConfig {
+                        monitor_id: parsed.monitor_id,
+                        ..Default::default()
                     };
-                    let res = runner.run_audio(parsed.voice_engine.as_deref(), &req).await;
-                    drop(runner);
+                    let screen_hub = state.screen_hub_for_backend(backend_kind);
+                    let spec = crate::task_runtime::RunSpec {
+                        prompt: transcript.text,
+                        source: crate::session::InputSource::Voice,
+                        kind: crate::task_runtime::TaskKind::ComputerUse,
+                        mode,
+                        provider: provider_spec,
+                        backend_kind,
+                        config,
+                        trust_policy: None,
+                        target_window: None,
+                        use_session: true,
+                        initial_run_state: None,
+                        semantic_judge: None,
+                        custom_planners: None,
+                        voice: None,
+                        cached_ocr: None,
+                        trace_bus: Some(trace_bus),
+                        screen_hub,
+                        capture_guard: None,
+                    };
+                    let handle = state
+                        .supervisor
+                        .submit_computer_use(spec)
+                        .map_err(|e| axp_exec_err(e.to_string()))?;
+                    let res = handle.wait().await;
                     let _ = trace_task.await;
                     drop(active_guard);
                     let outcome = match res {
@@ -2047,9 +2370,9 @@ pub fn build_gliderun_provider_with_options(
                 move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                     let state = Arc::clone(&state);
                     Box::pin(async move {
-                        if !allow_live {
+                        if !mode_allowed(effective_max, ExecutionMode::Live) {
                             return Err(axp_invalid_params(
-                                "live sessions are disabled; start dev-server with --allow-live",
+                                "live sessions are disabled; start dev-server with --allow-live and --max-mode live",
                             ));
                         }
                         #[derive(Deserialize)]
@@ -2460,10 +2783,11 @@ pub async fn build_dev_app_state(
     config: &DevServerConfig,
 ) -> GlideResult<(AppState, Arc<DevServerState>, String)> {
     let state = Arc::new(DevServerState::new());
-    let provider = build_gliderun_provider_with_options(
+    let provider = build_gliderun_provider_with_max_mode(
         Arc::clone(&state),
         config.allow_live,
         config.allow_config_write,
+        config.max_mode,
     )
     .map_err(|e| GlideError::InvalidInput(format!("failed to build AXP provider: {e}")))?;
 
@@ -3353,5 +3677,198 @@ mod tests {
                 "expected {tool} to be denied when allow_config_write == false, got {val}"
             );
         }
+    }
+
+    #[test]
+    fn mode_clamping_matrix_is_strict() {
+        assert_eq!(
+            effective_max_mode(ExecutionMode::DryRun, false),
+            ExecutionMode::DryRun
+        );
+        assert_eq!(
+            effective_max_mode(ExecutionMode::DryRun, true),
+            ExecutionMode::DryRun
+        );
+        assert_eq!(
+            effective_max_mode(ExecutionMode::Guide, false),
+            ExecutionMode::Guide
+        );
+        assert_eq!(
+            effective_max_mode(ExecutionMode::Guide, true),
+            ExecutionMode::Guide
+        );
+        assert_eq!(
+            effective_max_mode(ExecutionMode::Confirm, false),
+            ExecutionMode::Confirm
+        );
+        assert_eq!(
+            effective_max_mode(ExecutionMode::Confirm, true),
+            ExecutionMode::Live
+        );
+        assert_eq!(
+            effective_max_mode(ExecutionMode::Live, false),
+            ExecutionMode::Confirm
+        );
+        assert_eq!(
+            effective_max_mode(ExecutionMode::Live, true),
+            ExecutionMode::Live
+        );
+
+        assert!(mode_allowed(ExecutionMode::DryRun, ExecutionMode::DryRun));
+        assert!(!mode_allowed(ExecutionMode::DryRun, ExecutionMode::Guide));
+        assert!(!mode_allowed(ExecutionMode::DryRun, ExecutionMode::Confirm));
+        assert!(!mode_allowed(ExecutionMode::DryRun, ExecutionMode::Live));
+
+        assert!(mode_allowed(ExecutionMode::Guide, ExecutionMode::DryRun));
+        assert!(mode_allowed(ExecutionMode::Guide, ExecutionMode::Guide));
+        assert!(!mode_allowed(ExecutionMode::Guide, ExecutionMode::Confirm));
+        assert!(!mode_allowed(ExecutionMode::Guide, ExecutionMode::Live));
+
+        assert!(mode_allowed(ExecutionMode::Confirm, ExecutionMode::DryRun));
+        assert!(mode_allowed(ExecutionMode::Confirm, ExecutionMode::Guide));
+        assert!(mode_allowed(ExecutionMode::Confirm, ExecutionMode::Confirm));
+        assert!(!mode_allowed(ExecutionMode::Confirm, ExecutionMode::Live));
+
+        assert!(mode_allowed(ExecutionMode::Live, ExecutionMode::DryRun));
+        assert!(mode_allowed(ExecutionMode::Live, ExecutionMode::Guide));
+        assert!(mode_allowed(ExecutionMode::Live, ExecutionMode::Confirm));
+        assert!(mode_allowed(ExecutionMode::Live, ExecutionMode::Live));
+    }
+
+    #[test]
+    fn tool_names_has_39_tools() {
+        assert_eq!(TOOL_NAMES.len(), 39);
+        assert!(TOOL_NAMES.contains(&"gliderun.observe"));
+        assert!(TOOL_NAMES.contains(&"gliderun.act"));
+        assert!(TOOL_NAMES.contains(&"gliderun.annotate"));
+    }
+
+    #[tokio::test]
+    async fn observe_demo_returns_null_frame_seq() {
+        let config = DevServerConfig::default();
+        let (app_state, _state, token) = build_dev_app_state(&config)
+            .await
+            .expect("build_dev_app_state");
+        let (session_id, cap_token) = open_test_session(&app_state, &token).await;
+
+        let resp = dispatch(
+            &app_state,
+            JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(201)),
+                method: "job.start".to_string(),
+                params: json!({
+                    "session_id": session_id,
+                    "cap_token": cap_token,
+                    "kind": "capability",
+                    "name": "gliderun.observe",
+                    "params": { "backend": "demo" },
+                    "wait_ms": 5000
+                }),
+            },
+        )
+        .await;
+        let val = serde_json::to_value(&resp).expect("serialize");
+        assert_eq!(
+            val["result"]["status"]["status"], "exited",
+            "expected exited job status, got {val}"
+        );
+        let output = &val["result"]["result"];
+        assert!(
+            output.is_object(),
+            "expected object result for demo observe, got {val}"
+        );
+        assert!(
+            output["frame_seq"].is_null(),
+            "expected frame_seq == null for demo backend, got {val}"
+        );
+    }
+
+    #[tokio::test]
+    async fn act_returns_structured_confirmation_when_wait_for_confirm_false() {
+        let config = DevServerConfig::default();
+        let (app_state, _state, token) = build_dev_app_state(&config)
+            .await
+            .expect("build_dev_app_state");
+        let (session_id, cap_token) = open_test_session(&app_state, &token).await;
+
+        let resp = dispatch(
+            &app_state,
+            JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(202)),
+                method: "job.start".to_string(),
+                params: json!({
+                    "session_id": session_id,
+                    "cap_token": cap_token,
+                    "kind": "capability",
+                    "name": "gliderun.act",
+                    "params": {
+                        "backend": "demo",
+                        "mode": "confirm",
+                        "wait_for_confirm": false,
+                        "actions": [
+                            { "kind": "hotkey", "keys": ["cmd", "q"] }
+                        ]
+                    },
+                    "wait_ms": 5000
+                }),
+            },
+        )
+        .await;
+        let val = serde_json::to_value(&resp).expect("serialize");
+        let output = &val["result"]["result"];
+        assert_eq!(
+            output["confirmation_required"],
+            json!(true),
+            "expected structured confirmation_required, got {val}"
+        );
+        assert!(output["action_summary"].is_string());
+        assert!(output["risk"].is_string());
+        assert!(output["reason"].is_string());
+    }
+
+    #[tokio::test]
+    async fn act_rejects_mode_above_max_mode() {
+        let config = DevServerConfig {
+            max_mode: ExecutionMode::DryRun,
+            allow_live: false,
+            ..DevServerConfig::default()
+        };
+        let (app_state, _state, token) = build_dev_app_state(&config)
+            .await
+            .expect("build_dev_app_state");
+        let (session_id, cap_token) = open_test_session(&app_state, &token).await;
+
+        let resp = dispatch(
+            &app_state,
+            JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(203)),
+                method: "job.start".to_string(),
+                params: json!({
+                    "session_id": session_id,
+                    "cap_token": cap_token,
+                    "kind": "capability",
+                    "name": "gliderun.act",
+                    "params": {
+                        "backend": "demo",
+                        "mode": "confirm",
+                        "actions": [
+                            { "kind": "label", "text": "hi" }
+                        ]
+                    },
+                    "wait_ms": 5000
+                }),
+            },
+        )
+        .await;
+        let val = serde_json::to_value(&resp).expect("serialize");
+        let failed = val.get("error").is_some_and(|e| !e.is_null())
+            || val["result"]["status"]["status"].as_str() == Some("failed");
+        assert!(
+            failed,
+            "expected confirm mode rejected under max_mode=DryRun, got {val}"
+        );
     }
 }

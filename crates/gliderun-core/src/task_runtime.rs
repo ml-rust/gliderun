@@ -112,6 +112,20 @@ pub struct RunSpec {
     pub capture_guard: Option<Arc<dyn crate::runner::CaptureVisibilityGuard>>,
 }
 
+/// Specification for executing a bounded batch (`1..=8`) of direct [`Action`]s
+/// under [`DesktopControlLease`].
+pub struct ActionBatchSpec {
+    pub actions: Vec<Action>,
+    pub mode: ExecutionMode,
+    pub backend: BackendKind,
+    pub expected_frame_seq: Option<u64>,
+    pub wait_for_confirm: bool,
+    pub screen_hub: Option<Arc<crate::screen_hub::WarmScreenHub>>,
+    pub capture_guard: Option<Arc<dyn crate::runner::CaptureVisibilityGuard>>,
+    pub trace_bus: Option<TraceBus>,
+    pub config: RunConfig,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerEvent {
@@ -665,6 +679,221 @@ impl TaskSupervisor {
 
                         runner
                             .run_with_events_and_source(&spec.prompt, spec.source, |ev| {
+                                if let RunEvent::StepCompleted(report) = ev
+                                    && report.executed
+                                {
+                                    match &report.action {
+                                        Action::Annotate { .. } => {
+                                            let _ =
+                                                events_tx.send(WorkerEvent::AnnotationEmitted {
+                                                    run_id,
+                                                    action: report.action.clone(),
+                                                });
+                                        }
+                                        Action::ClearAnnotations => {
+                                            let _ = events_tx
+                                                .send(WorkerEvent::AnnotationsCleared { run_id });
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if let Some(worker_ev) = reducer.reduce_run_event(ev) {
+                                    if let Ok(mut snap) = snapshot.lock() {
+                                        match &worker_ev {
+                                            WorkerEvent::StatusChanged { phase, label, .. } => {
+                                                snap.phase = *phase;
+                                                snap.label = label.clone();
+                                            }
+                                            WorkerEvent::StepSummary { verb, .. } => {
+                                                snap.phase = TaskPhase::Working;
+                                                snap.label = format!("{verb}…");
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    let _ = events_tx.send(worker_ev);
+                                }
+                            })
+                            .await
+                    }
+                    Err(err) => Err(err.into()),
+                }
+            };
+
+            let terminal = reducer.reduce_terminal(&result);
+
+            drop(_permit);
+            drain_pending_maps(&pending_confirm, &pending_ask_user, run_id);
+
+            if let Ok(mut snap) = snapshot.lock()
+                && snap.active_run_id == Some(run_id)
+            {
+                snap.active_run_id = None;
+                snap.pending_confirm = None;
+                snap.pending_ask_user = None;
+                snap.phase = match &terminal {
+                    WorkerEvent::RunFinished { .. } => TaskPhase::Completed,
+                    WorkerEvent::RunCancelled { .. } => TaskPhase::Cancelled,
+                    WorkerEvent::RunFailed { .. } => TaskPhase::Failed,
+                    _ => TaskPhase::Idle,
+                };
+                snap.label.clear();
+            }
+
+            let _ = events_tx.send(terminal);
+
+            if let Ok(mut active) = active_desktop.lock()
+                && active.as_ref().is_some_and(|slot| slot.run_id == run_id)
+            {
+                *active = None;
+            }
+            done.store(true, Ordering::Release);
+            done_notify.notify_waiters();
+
+            let _ = outcome_tx.send(result);
+        });
+
+        Ok(TaskHandle {
+            run_id,
+            kind: TaskKind::ComputerUse,
+            outcome_rx,
+        })
+    }
+
+    /// Executes a bounded batch (`1..=8`) of direct [`Action`]s under [`DesktopControlLease`].
+    ///
+    /// Attaches [`SupervisorConfirmBridge`] ONLY when `spec.wait_for_confirm` is `true`;
+    /// when `false`, `run_step` returns structured [`GlideError::ConfirmationRequired`].
+    pub fn submit_computer_use_actions(&self, spec: ActionBatchSpec) -> GlideResult<TaskHandle> {
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = CancelSignal::new();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_notify = Arc::new(Notify::new());
+
+        let prior_done = {
+            let mut active = self
+                .active_desktop
+                .lock()
+                .map_err(|_| GlideError::Provider("active_desktop mutex poisoned".into()))?;
+            let prior = active.take().map(|old| {
+                old.cancel.cancel();
+                self.drain_pending_for_run(old.run_id);
+                (old.done, old.done_notify)
+            });
+            *active = Some(ActiveDesktopSlot {
+                run_id,
+                cancel: cancel.clone(),
+                done: Arc::clone(&done),
+                done_notify: Arc::clone(&done_notify),
+            });
+            prior
+        };
+
+        if let Ok(mut snap) = self.snapshot.lock() {
+            snap.active_run_id = Some(run_id);
+            snap.phase = TaskPhase::Working;
+            snap.label = "Acting…".to_string();
+            snap.pending_confirm = None;
+            snap.pending_ask_user = None;
+        }
+
+        let _ = self.events_tx.send(WorkerEvent::RunStarted {
+            run_id,
+            prompt: String::new(),
+            source: InputSource::Typed,
+            kind: TaskKind::ComputerUse,
+        });
+
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let desktop_lease = self.desktop_lease.clone();
+        let active_desktop = Arc::clone(&self.active_desktop);
+        let pending_confirm = Arc::clone(&self.pending_confirm);
+        let pending_ask_user = Arc::clone(&self.pending_ask_user);
+        let events_tx = self.events_tx.clone();
+        let snapshot = Arc::clone(&self.snapshot);
+        let shared_backend = self.shared_backend.clone();
+
+        tokio::spawn(async move {
+            if let Some((old_done, old_notify)) = prior_done {
+                while !old_done.load(Ordering::Acquire) {
+                    let notified = old_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if old_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    notified.await;
+                }
+            }
+
+            let _permit = if cancel.is_cancelled() {
+                None
+            } else {
+                Some(desktop_lease.acquire_owned().await)
+            };
+
+            let mut reducer = EventReducer::new(run_id);
+            let result = if cancel.is_cancelled() {
+                Err(GlideError::Cancelled)
+            } else {
+                let backend = if spec.backend == BackendKind::Auto {
+                    if let Some(b) = shared_backend {
+                        Ok(b)
+                    } else {
+                        DesktopBackend::resolve(BackendKind::Auto).map(Arc::new)
+                    }
+                } else {
+                    DesktopBackend::resolve(spec.backend).map(Arc::new)
+                };
+
+                match backend {
+                    Ok(backend) => {
+                        let planners = Arc::new(PlannerRegistry::with_defaults());
+                        let voice = Arc::new(VoiceRegistry::with_defaults());
+                        let mut runner = GlideRunner::from_shared_backend(
+                            backend,
+                            planners,
+                            voice,
+                            ProviderSpec::demo(),
+                            spec.mode,
+                        )
+                        .with_config(spec.config)
+                        .with_cancel_signal(cancel.clone())
+                        .with_run_id(run_id);
+
+                        if spec.wait_for_confirm {
+                            runner =
+                                runner.with_confirm_handler(Arc::new(SupervisorConfirmBridge {
+                                    run_id,
+                                    cancel: cancel.clone(),
+                                    pending: Arc::clone(&pending_confirm),
+                                    events_tx: events_tx.clone(),
+                                    snapshot: Arc::clone(&snapshot),
+                                }));
+                        }
+
+                        struct CadenceGuard(Arc<crate::screen_hub::WarmScreenHub>);
+                        impl Drop for CadenceGuard {
+                            fn drop(&mut self) {
+                                self.0.set_cadence(crate::screen_hub::HubCadence::Idle);
+                            }
+                        }
+                        let _cadence_guard = spec.screen_hub.as_ref().map(|hub| {
+                            hub.set_cadence(crate::screen_hub::HubCadence::Active);
+                            CadenceGuard(Arc::clone(hub))
+                        });
+                        if let Some(hub) = spec.screen_hub {
+                            runner = runner.with_screen_hub(hub);
+                        }
+                        if let Some(guard) = spec.capture_guard {
+                            runner = runner.with_capture_guard(guard);
+                        }
+                        if let Some(bus) = spec.trace_bus {
+                            runner = runner.with_trace_bus(bus);
+                        }
+
+                        runner
+                            .run_actions(spec.actions, spec.expected_frame_seq, |ev| {
                                 if let RunEvent::StepCompleted(report) = ev
                                     && report.executed
                                 {

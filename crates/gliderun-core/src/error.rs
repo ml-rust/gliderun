@@ -26,8 +26,12 @@ pub enum GlideError {
     Blocked(String),
 
     /// Action requires user confirmation before executing.
-    #[error("confirmation required: {0}")]
-    ConfirmationRequired(String),
+    #[error("confirmation required: {action_summary}: {reason}")]
+    ConfirmationRequired {
+        action_summary: String,
+        risk: crate::safety::RiskLevel,
+        reason: String,
+    },
 
     /// Run was cancelled by the user (e.g. Esc or Stop button).
     #[error("run cancelled by user")]
