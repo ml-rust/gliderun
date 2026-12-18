@@ -1,0 +1,350 @@
+<!doctype html>
+<!-- README section visuals. Each [data-panel] is captured to docs/hero/<name>.png at 2x by render.mjs --visuals.
+     Styles, icons and fonts come from apps/desktop/ui, so the visuals follow the live app.
+     Facts shown: modes and texts from settings.html, safety outcomes from safety.rs,
+     wake and stop words from router.rs and voice_pipeline.rs, benchmark from AXP-Bench. -->
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="/apps/desktop/ui/theme.css">
+<style>
+  html, body { margin: 0; background: transparent; }
+  body { padding: 20px; display: flex; flex-direction: column; gap: 40px; width: 1000px; font-family: var(--font-sans); color: #162139; }
+  .panel { position: relative; width: 960px; border-radius: 22px; overflow: hidden; box-sizing: border-box; padding: 34px 36px;
+    background:
+      radial-gradient(700px 420px at 0% 0%, #bfe8ff 0%, #8cc6ff 40%, transparent 75%),
+      radial-gradient(700px 460px at 100% 100%, #4936db 0%, #3d58e8 50%, transparent 85%),
+      linear-gradient(135deg, #8fd2ff 0%, #4f86f7 55%, #4141d2 100%); }
+  .panel::after { content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 960 400' preserveAspectRatio='none'%3E%3Cg fill='none' stroke='white' stroke-opacity='.14' stroke-width='2'%3E%3Cpath d='M-20 330 C 260 250 520 400 980 220'/%3E%3Cpath d='M-20 360 C 280 290 540 430 980 260'/%3E%3C/g%3E%3C/svg%3E") center / 100% 100% no-repeat; }
+  .panel > * { position: relative; z-index: 1; }
+  .card { background: #fff; border-radius: 16px; box-shadow: 0 14px 34px #0b1a4a3d, 0 2px 6px #0b1a4a26; }
+  .ico { display: inline-block; width: 20px; height: 20px; background: currentColor; -webkit-mask: var(--i) center / contain no-repeat; mask: var(--i) center / contain no-repeat; flex: none; }
+  .ic-mic { --i: url(/apps/desktop/ui/icons/microphone.svg); }
+  .ic-shield { --i: url(/apps/desktop/ui/icons/confirm.svg); }
+  .ic-screen { --i: url(/apps/desktop/ui/icons/screen.svg); }
+  .ic-click { --i: url(/apps/desktop/ui/icons/click.svg); }
+  .ic-check { --i: url(/apps/desktop/ui/icons/check.svg); }
+  .ic-blocked { --i: url(/apps/desktop/ui/icons/blocked.svg); }
+  .ic-preview { --i: url(/apps/desktop/ui/icons/preview.svg); }
+  .ic-label { --i: url(/apps/desktop/ui/icons/label.svg); }
+  .ic-activity { --i: url(/apps/desktop/ui/icons/activity.svg); }
+  .ic-listen { --i: url(/apps/desktop/ui/icons/listening.svg); }
+  .ic-run { --i: url(/apps/desktop/ui/icons/run.svg); }
+  .eyebrow { font-size: 13px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: #ffffffd9; }
+  .lead { font-size: 26px; font-weight: 700; color: #fff; margin: 6px 0 22px; letter-spacing: -.3px; text-shadow: 0 2px 12px #0b1a4a40; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 11px; border-radius: 999px; font-size: 13px; font-weight: 600; background: #eef2fb; color: #34405a; white-space: nowrap; }
+
+  /* ---------- flow ---------- */
+  .flow { display: grid; grid-template-columns: 140px 22px 172px 22px 214px 22px 150px 22px 124px; align-items: center; }
+  .node { padding: 16px 15px; min-height: 150px; box-sizing: border-box; }
+  .node .head { display: flex; align-items: center; gap: 9px; }
+  .node .badge { width: 32px; height: 32px; border-radius: 10px; display: grid; place-items: center; color: #fff; background: linear-gradient(#2563eb, #1d4ed8); }
+  .node h4 { margin: 0; font-size: 16px; font-weight: 700; white-space: nowrap; }
+  .node p { margin: 8px 0 0; font-size: 13px; color: #566681; line-height: 1.4; }
+  .node .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; }
+  .node .chips .chip { height: 22px; font-size: 11.5px; padding: 0 8px; }
+  .arrow { height: 3px; background: #fff; position: relative; border-radius: 2px; opacity: .95; }
+  .arrow::after { content: ""; position: absolute; right: -2px; top: -5px; border: 6.5px solid transparent; border-left: 9px solid #fff; border-right: 0; }
+  .outcome { display: flex; align-items: center; gap: 8px; font-size: 13px; margin-top: 7px; }
+  .outcome .dot { width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; color: #fff; flex: none; }
+  .outcome .dot .ico { width: 14px; height: 14px; }
+  .outcome b { font-weight: 700; min-width: 58px; }
+  .outcome span { color: #566681; }
+  .loop { margin: 22px 0 0 176px; width: 690px; height: 54px; border: 3px dashed #ffffffcc; border-top: 0; border-radius: 0 0 22px 22px; position: relative; }
+  .loop::before { content: ""; position: absolute; left: -9.5px; top: -10px; border: 8px solid transparent; border-bottom: 11px solid #ffffffcc; border-top: 0; }
+  .loop .lbl { position: absolute; left: 50%; bottom: -16px; transform: translateX(-50%); background: #fff; color: #162139; border-radius: 999px; padding: 6px 16px; font-size: 14px; font-weight: 650; white-space: nowrap; box-shadow: 0 6px 16px #0b1a4a40; }
+  .loop .lbl em { font-style: normal; color: #566681; font-weight: 500; }
+
+  /* ---------- modes ---------- */
+  .modes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+  .mode { padding: 18px 18px 16px; display: flex; flex-direction: column; }
+  .mode .top { display: flex; align-items: center; justify-content: space-between; }
+  .mode h4 { margin: 0; font-size: 19px; font-weight: 750; }
+  .mode .tag { font-size: 11.5px; font-weight: 700; color: #245bd9; background: #eaf1ff; border-radius: 999px; padding: 3px 9px; }
+  .mode p { margin: 6px 0 14px; font-size: 13.5px; color: #566681; line-height: 1.4; min-height: 57px; }
+  .stage { height: 128px; border-radius: 12px; background: #f3f5fa; border: 1px solid #e3e7ef; position: relative; overflow: hidden; }
+  .who { margin-top: 12px; font-size: 13px; font-weight: 650; display: flex; align-items: center; gap: 7px; }
+  .who .ico { width: 16px; height: 16px; color: #245bd9; }
+  .plan { position: absolute; inset: 12px; display: flex; flex-direction: column; gap: 7px; }
+  .plan div { height: 26px; border: 1.5px dashed #a7b3c9; border-radius: 8px; font-size: 12px; color: #566681; display: flex; align-items: center; gap: 7px; padding: 0 9px; background: #fff; }
+  .plan i { width: 16px; height: 16px; border-radius: 50%; background: #dce2ee; color: #566681; font-size: 10px; font-style: normal; font-weight: 700; display: grid; place-items: center; }
+  .fakebtn { position: absolute; height: 30px; border-radius: 8px; font-size: 12.5px; font-weight: 650; display: grid; place-items: center; }
+  .fakefield { position: absolute; height: 28px; border-radius: 8px; background: #fff; border: 1px solid #d4dae6; font-size: 12px; color: #8a94a8; display: flex; align-items: center; padding: 0 9px; }
+  .mini-confirm { position: absolute; inset: 12px; background: #fff; border-radius: 12px; border: 1px solid #dce2ee; box-shadow: 0 6px 16px #06132b22; padding: 11px 12px; }
+  .mini-confirm .q { font-size: 12.5px; line-height: 1.35; }
+  .mini-confirm .btns { position: absolute; right: 10px; bottom: 10px; display: flex; gap: 6px; }
+  .mini-confirm .b { font-size: 11.5px; border-radius: 7px; padding: 5px 10px; border: 1px solid #dce2ee; }
+  .mini-confirm .allow { background: linear-gradient(#2563eb, #1d4ed8); color: #fff; border-color: transparent; font-weight: 650; }
+  .mini-confirm .deny { color: #c81e3a; border-color: #c81e3a61; }
+  .cur { position: absolute; width: 18px; height: 25px; filter: drop-shadow(0 2px 2px #0006); }
+  .rip { position: absolute; width: 40px; height: 40px; margin: -20px 0 0 -20px; border-radius: 50%; border: 3px solid #3b82f6; background: #3b82f62e; }
+  .blockline { margin-top: 18px; display: flex; align-items: center; justify-content: center; gap: 10px; color: #fff; font-size: 16px; font-weight: 650; }
+  .blockline .ico { color: #ffb3bf; width: 22px; height: 22px; }
+
+  /* ---------- voice ---------- */
+  .track { padding: 22px 24px 18px; margin-top: 30px; }
+  .wave { display: flex; align-items: center; height: 76px; gap: 0; position: relative; }
+  .seg { display: flex; align-items: center; gap: 3px; height: 100%; }
+  .seg i { width: 4px; border-radius: 2px; background: #245bd9; display: block; }
+  .gap { width: 150px; height: 100%; margin: 0 10px; border-radius: 10px; background: repeating-linear-gradient(135deg, #f3f5fa 0 8px, #eaeef6 8px 16px); border: 1.5px dashed #b9c4d8; display: grid; place-items: center; font-size: 12.5px; font-weight: 650; color: #566681; }
+  .words { display: flex; margin-top: 10px; font-size: 15px; font-weight: 600; }
+  .callout { position: absolute; top: -50px; left: 0; transform: translateX(-50%); background: #162139; color: #fff; border-radius: 10px; padding: 8px 12px; font-size: 13px; font-weight: 600; white-space: nowrap; box-shadow: 0 6px 16px #06132b44; }
+  .callout::after { content: ""; position: absolute; left: 50%; bottom: -6px; margin-left: -6px; border: 6px solid transparent; border-top-color: #162139; border-bottom: 0; }
+  .callout b { color: #7fd4ff; }
+  .sent { display: flex; align-items: center; gap: 8px; margin-left: 16px; padding: 0 14px; height: 38px; border-radius: 999px; background: linear-gradient(#2563eb, #1d4ed8); color: #fff; font-size: 14px; font-weight: 700; white-space: nowrap; box-shadow: 0 4px 12px #275eed55; }
+  .sent .ico { width: 16px; height: 16px; }
+  .pipes { display: flex; align-items: stretch; gap: 12px; margin-top: 18px; }
+  .pipe { flex: 1; padding: 14px 16px; display: flex; gap: 12px; align-items: flex-start; }
+  .pipe .n { width: 30px; height: 30px; border-radius: 9px; background: #eaf1ff; color: #245bd9; display: grid; place-items: center; flex: none; }
+  .pipe h5 { margin: 0; font-size: 15px; font-weight: 700; }
+  .pipe p { margin: 3px 0 0; font-size: 13px; color: #566681; }
+  .pchev { align-self: center; color: #fff; font-size: 22px; font-weight: 800; }
+  .onDevice { margin-top: 14px; display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+  .onDevice .chip { background: #ffffff26; color: #fff; border: 1px solid #ffffff40; height: 32px; font-size: 14px; padding: 0 14px; }
+
+  /* ---------- models ---------- */
+  .models { display: grid; grid-template-columns: 1fr 400px 1fr; align-items: center; gap: 18px; }
+  .col h5 { margin: 0 0 10px; font-size: 13px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: #ffffffe0; }
+  .col .list { display: flex; flex-direction: column; gap: 8px; }
+  .prov { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: #fff; border-radius: 11px; padding: 9px 12px; font-size: 14.5px; font-weight: 700; box-shadow: 0 6px 16px #0b1a4a30; }
+  .prov span { font-size: 11.5px; font-weight: 600; color: #566681; }
+  .prov.on { outline: 2.5px solid #7fd4ff; }
+  #barframe { width: 656px; height: 200px; border: 0; transform: scale(.62); transform-origin: 0 0; margin: -30px 0 -76px -4px; }
+  .same { display: flex; flex-direction: column; gap: 8px; align-items: center; margin-top: 8px; }
+  .same .chip { background: #fff; color: #162139; height: 32px; font-size: 14px; box-shadow: 0 6px 16px #0b1a4a30; }
+  .same .chip .ico { width: 16px; height: 16px; color: #087759; }
+
+  /* ---------- bench ---------- */
+  .legend { display: flex; gap: 18px; margin-bottom: 14px; font-size: 14px; font-weight: 650; color: #fff; }
+  .legend i { display: inline-block; width: 13px; height: 13px; border-radius: 4px; margin-right: 7px; vertical-align: -1px; box-shadow: 0 0 0 2px #fff; }
+  .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .metric { padding: 18px 18px 16px; }
+  .metric h5 { margin: 0; font-size: 15px; font-weight: 700; }
+  .metric .note { font-size: 12.5px; color: #566681; margin-top: 2px; }
+  .metric .big { font-size: 30px; font-weight: 800; color: #245bd9; margin: 10px 0 12px; letter-spacing: -.5px; }
+  .bar { margin-top: 9px; }
+  .bar .lab { display: flex; justify-content: space-between; font-size: 12.5px; color: #566681; margin-bottom: 4px; }
+  .bar .lab b { color: #162139; font-weight: 700; }
+  .bar .rail { height: 14px; border-radius: 4px; background: #f0f3f8; }
+  .bar .fill { height: 100%; border-radius: 4px; min-width: 4px; }
+  .fill.v { background: #9aa5b8; }
+  .fill.h { background: #245bd9; }
+  .source { margin-top: 14px; font-size: 13px; color: #ffffffd0; }
+</style>
+</head>
+<body>
+
+<!-- 1. How a request runs -->
+<section class="panel" data-panel="flow">
+  <div class="eyebrow">How a request runs</div>
+  <div class="lead">Every step passes a safety check before it touches your desktop.</div>
+  <div class="flow">
+    <div class="card node">
+      <div class="head"><span class="badge"><span class="ico ic-mic"></span></span><h4>You</h4></div>
+      <p>Speak or type a task.</p>
+      <div class="chips"><span class="chip">Voice</span><span class="chip">Text</span></div>
+    </div>
+    <div class="arrow"></div>
+    <div class="card node">
+      <div class="head"><span class="badge"><span class="ico ic-activity"></span></span><h4>Your model</h4></div>
+      <p>Plans the next step.</p>
+      <div class="chips"><span class="chip">Ollama</span><span class="chip">Claude</span><span class="chip">OpenAI</span><span class="chip">Gemini</span></div>
+    </div>
+    <div class="arrow"></div>
+    <div class="card node">
+      <div class="head"><span class="badge"><span class="ico ic-shield"></span></span><h4>Safety check</h4></div>
+      <div class="outcome"><span class="dot" style="background:#087759"><span class="ico ic-check"></span></span><b>Safe</b><span>runs</span></div>
+      <div class="outcome"><span class="dot" style="background:#245bd9"><span class="ico ic-shield"></span></span><b>Confirm</b><span>asks you</span></div>
+      <div class="outcome"><span class="dot" style="background:#a44314"><span class="ico ic-shield"></span></span><b>Strict</b><span>asks, even in Live</span></div>
+      <div class="outcome"><span class="dot" style="background:#c81e3a"><span class="ico ic-blocked"></span></span><b>Blocked</b><span>never runs</span></div>
+    </div>
+    <div class="arrow"></div>
+    <div class="card node">
+      <div class="head"><span class="badge"><span class="ico ic-screen"></span></span><h4>AXP-CU</h4></div>
+      <p>Reads the screen two ways.</p>
+      <div class="chips"><span class="chip">Vision + OCR</span><span class="chip">Accessibility tree</span></div>
+    </div>
+    <div class="arrow"></div>
+    <div class="card node">
+      <div class="head"><span class="badge"><span class="ico ic-click"></span></span><h4>Desktop</h4></div>
+      <p>Clicks, types and scrolls.</p>
+    </div>
+  </div>
+  <div class="loop"><div class="lbl">Looks again after every step <em>· stops if the window changes or you take the mouse</em></div></div>
+</section>
+
+<!-- 2. Modes -->
+<section class="panel" data-panel="modes">
+  <div class="eyebrow">Settings → Execution</div>
+  <div class="lead">You choose how much Gliderun does on its own.</div>
+  <div class="modes">
+    <div class="card mode">
+      <div class="top"><h4>Preview</h4><span class="tag">CLI default</span></div>
+      <p>Plans the first step without sending clicks or keystrokes.</p>
+      <div class="stage"><div class="plan">
+        <div><i>1</i>Click search</div>
+        <div><i>2</i>Type the query</div>
+        <div><i>3</i>Press Enter</div>
+      </div></div>
+      <div class="who"><span class="ico ic-preview"></span>Plans only</div>
+    </div>
+    <div class="card mode">
+      <div class="top"><h4>Guide</h4></div>
+      <p>Highlights targets on screen without clicking or typing.</p>
+      <div class="stage">
+        <div class="fakefield" style="left:14px;top:16px;width:150px">Search hotels</div>
+        <div class="fakebtn" style="left:14px;top:62px;width:96px;background:#245bd9;color:#fff">Search</div>
+        <svg style="position:absolute;inset:0" width="100%" height="100%">
+          <rect x="8" y="56" width="108" height="42" rx="11" fill="rgba(37,99,235,.08)" stroke="#3b82f6" stroke-width="2.5"/>
+          <circle cx="116" cy="56" r="11" fill="#2563eb" stroke="#fff" stroke-width="2"/>
+          <text x="116" y="60.5" text-anchor="middle" fill="#fff" font-size="12" font-weight="700" font-family="Orlo Sans">1</text>
+          <rect x="96" y="100" width="70" height="24" rx="7" fill="rgba(17,21,32,.92)" stroke="rgba(145,184,255,.6)"/>
+          <text x="131" y="116" text-anchor="middle" fill="#f4f7ff" font-size="11.5" font-weight="600" font-family="Orlo Sans">Click here</text>
+        </svg>
+      </div>
+      <div class="who"><span class="ico ic-label"></span>Points, you click</div>
+    </div>
+    <div class="card mode" style="outline:3px solid #7fd4ff">
+      <div class="top"><h4>Confirm</h4><span class="tag">App default</span></div>
+      <p>Runs safe actions and stops when approval is required.</p>
+      <div class="stage"><div class="mini-confirm">
+        <div class="q">Click “Share my contacts”?</div>
+        <div class="btns"><span class="b allow">Allow</span><span class="b deny">Cancel</span></div>
+      </div></div>
+      <div class="who"><span class="ico ic-shield"></span>Acts, asks on risky steps</div>
+    </div>
+    <div class="card mode">
+      <div class="top"><h4>Live</h4></div>
+      <p>Approves ordinary requests. Strict actions still need your OK.</p>
+      <div class="stage">
+        <div class="fakefield" style="left:14px;top:16px;width:150px;color:#162139">hotels near the venue</div>
+        <div class="fakebtn" style="left:14px;top:62px;width:96px;background:#245bd9;color:#fff">Search</div>
+        <div class="rip" style="left:70px;top:79px"></div>
+        <svg class="cur" style="left:66px;top:76px" viewBox="0 0 22 30"><path d="M2 2 L2 24 L7.5 18.8 L11.2 27.4 L15 25.8 L11.4 17.4 L19 17.4 Z" fill="#111" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>
+      </div>
+      <div class="who"><span class="ico ic-run"></span>Acts on its own</div>
+    </div>
+  </div>
+  <div class="blockline"><span class="ico ic-blocked"></span>Blocked actions stay blocked in every mode.</div>
+</section>
+
+<!-- 3. Voice -->
+<section class="panel" data-panel="voice">
+  <div class="eyebrow">Voice</div>
+  <div class="lead">Pause mid-sentence. Gliderun waits for the rest.</div>
+  <div class="card track">
+    <div class="wave" id="wave">
+      <div class="seg" id="segA"></div>
+      <div class="gap" id="gap">you pause…</div>
+      <div class="seg" id="segB"></div>
+      <div class="sent"><span class="ico ic-check"></span>One request</div>
+      <div class="callout" id="callout"><b>Smart Turn v3:</b> not finished, keep listening</div>
+    </div>
+    <div class="words"><span id="wA">“Find three hotels near the venue…</span><span id="wB">…and save them to a note.”</span></div>
+  </div>
+  <div class="pipes">
+    <div class="card pipe"><span class="n"><span class="ico ic-listen"></span></span><div><h5>Silero VAD</h5><p>Hears when you speak.</p></div></div>
+    <span class="pchev">›</span>
+    <div class="card pipe"><span class="n"><span class="ico ic-activity"></span></span><div><h5>Smart Turn v3</h5><p>Knows when you are done.</p></div></div>
+    <span class="pchev">›</span>
+    <div class="card pipe"><span class="n"><span class="ico ic-mic"></span></span><div><h5>Local Whisper</h5><p>Writes it down on your device.</p></div></div>
+  </div>
+  <div class="onDevice"><span class="chip">Say “Hey Gliderun” or “Computer”</span><span class="chip">Say “stop” to end a run</span></div>
+</section>
+
+<!-- 4. Models -->
+<section class="panel" data-panel="models">
+  <div class="eyebrow">Settings → Connection</div>
+  <div class="lead">Switch models. Your voice config and approval rules stay.</div>
+  <div class="models">
+    <div class="col">
+      <h5>On your machine</h5>
+      <div class="list">
+        <div class="prov on">Ollama <span>local</span></div>
+        <div class="prov">Blazr <span>local</span></div>
+        <div class="prov">Demo <span>offline</span></div>
+      </div>
+    </div>
+    <div>
+      <iframe id="barframe" src="bar.html" scrolling="no"></iframe>
+      <div class="same">
+        <span class="chip"><span class="ico ic-check"></span>Same voice config</span>
+        <span class="chip"><span class="ico ic-check"></span>Same approval rules</span>
+      </div>
+    </div>
+    <div class="col">
+      <h5>Hosted</h5>
+      <div class="list">
+        <div class="prov">Claude <span>API key</span></div>
+        <div class="prov">OpenAI · Gemini <span>API key</span></div>
+        <div class="prov">OpenRouter <span>API key</span></div>
+        <div class="prov">OpenAI Codex <span>CLI sign-in</span></div>
+        <div class="prov">Own server <span>compatible API</span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 5. Benchmark -->
+<section class="panel" data-panel="bench">
+  <div class="eyebrow">AXP-Bench · same model, same Ubuntu VM</div>
+  <div class="lead">Reading the accessibility tree beats screenshots alone.</div>
+  <div class="legend"><span><i style="background:#9aa5b8"></i>Vision only</span><span><i style="background:#245bd9"></i>Hybrid: vision + accessibility tree</span></div>
+  <div class="metrics">
+    <div class="card metric">
+      <h5>Tasks completed</h5><div class="note">out of 20, higher is better</div>
+      <div class="big">3× more</div>
+      <div class="bar"><div class="lab">Vision only<b>4</b></div><div class="rail"><div class="fill v" style="width:20%"></div></div></div>
+      <div class="bar"><div class="lab">Hybrid<b>13</b></div><div class="rail"><div class="fill h" style="width:65%"></div></div></div>
+    </div>
+    <div class="card metric">
+      <h5>Mean agent time per task</h5><div class="note">lower is better</div>
+      <div class="big">34% faster</div>
+      <div class="bar"><div class="lab">Vision only<b>145.1 s</b></div><div class="rail"><div class="fill v" style="width:100%"></div></div></div>
+      <div class="bar"><div class="lab">Hybrid<b>95.3 s</b></div><div class="rail"><div class="fill h" style="width:65.7%"></div></div></div>
+    </div>
+    <div class="card metric">
+      <h5>Host-to-agent traffic per task</h5><div class="note">lower is better</div>
+      <div class="big">35× less</div>
+      <div class="bar"><div class="lab">Vision only<b>8.38 MB</b></div><div class="rail"><div class="fill v" style="width:100%"></div></div></div>
+      <div class="bar"><div class="lab">Hybrid<b>235 KB</b></div><div class="rail"><div class="fill h" style="width:2.8%"></div></div></div>
+    </div>
+  </div>
+  <div class="source">Measured with AXP-CU Hybrid v0.9.0. Gliderun uses AXP-CU 0.15 and has no end-to-end score in this study.</div>
+</section>
+
+<script>
+// Waveform bars: a fixed pseudo-random pattern so every render is identical.
+function bars(el, n, seed) {
+  let x = seed;
+  for (let i = 0; i < n; i++) {
+    x = (x * 9301 + 49297) % 233280;
+    const h = 14 + (x / 233280) * 52 * Math.sin((i / n) * Math.PI * 0.9 + 0.3);
+    const b = document.createElement("i"); b.style.height = Math.max(8, h).toFixed(1) + "px"; el.appendChild(b);
+  }
+}
+bars(document.getElementById("segA"), 44, 7);
+bars(document.getElementById("segB"), 34, 19);
+
+window.ready = (async () => {
+  const f = document.getElementById("barframe");
+  await new Promise((ok) => {
+    const done = () => f.contentDocument && f.contentDocument.getElementById("prompt-form") && f.contentDocument.readyState === "complete";
+    if (done()) ok(); else f.addEventListener("load", function l() { if (done()) { f.removeEventListener("load", l); ok(); } });
+  });
+  const d = f.contentDocument;
+  d.getElementById("prompt-input").value = "";
+  d.getElementById("status-text").textContent = "Ready";
+  d.getElementById("provider").textContent = "Ollama";
+  await Promise.all([document.fonts.ready, d.fonts.ready]);
+  // Align the voice callout and word labels with the waveform segments.
+  const wave = document.getElementById("wave").getBoundingClientRect();
+  const gap = document.getElementById("gap").getBoundingClientRect();
+  const segB = document.getElementById("segB").getBoundingClientRect();
+  document.getElementById("callout").style.left = (gap.left - wave.left + gap.width / 2) + "px";
+  document.getElementById("wB").style.marginLeft = (segB.left - document.getElementById("wA").getBoundingClientRect().right) + "px";
+})();
+</script>
+</body>
+</html>

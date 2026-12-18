@@ -201,6 +201,27 @@ jobs:
           else:
               print("Skipping latest.json (no desktop updater bundles present)")
           PY
+      - name: Add version-free installer names
+        # README links use releases/latest/download/<name>, so these names must never change.
+        if: inputs.build_desktop
+        run: |
+          set -euo pipefail
+          cd release-assets
+          copy_stable() {
+            local pattern="$1" stable="$2"
+            local matches=()
+            # Skip the stable copy itself: a re-run downloads it again from the draft release.
+            for f in $pattern; do [ -f "$f" ] && [ "$f" != "$stable" ] && matches+=("$f"); done
+            if [ "${#matches[@]}" -ne 1 ]; then
+              echo "::error::Expected exactly one installer matching '$pattern' for $stable, found ${#matches[@]}: ${matches[*]:-none}. Check the Tauri bundle names." >&2
+              exit 1
+            fi
+            cp "${matches[0]}" "$stable"
+            echo "$stable <- ${matches[0]}"
+          }
+          copy_stable "*_aarch64.dmg" "Gliderun_macOS_aarch64.dmg"
+          copy_stable "*_x64-setup.exe" "Gliderun_Windows_x64-setup.exe"
+          copy_stable "*_amd64.AppImage" "Gliderun_Linux_x86_64.AppImage"
       - name: Generate SHA256SUMS.txt
         run: |
           cd release-assets

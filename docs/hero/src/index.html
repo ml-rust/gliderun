@@ -108,16 +108,6 @@
   .step.on.done { color: #162139; }
   .chev { color: #ffffffa0; font-size: 18px; font-weight: 700; }
 
-  /* Title card */
-  #endcard { inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center;
-    background: radial-gradient(900px 520px at 50% 45%, #1d3a9e 0%, #14246b 55%, #0c1440 100%); color: #fff; }
-  #endcard .logo { display: flex; align-items: center; gap: 18px; }
-  #endcard .logo img { width: 76px; height: 76px; filter: drop-shadow(0 8px 24px #31c4ff55); }
-  #endcard .logo span { font-size: 64px; font-weight: 750; letter-spacing: -1.5px; }
-  #endcard .tag { margin-top: 26px; font-size: 38px; font-weight: 650; letter-spacing: -.5px; line-height: 1.25; }
-  #endcard .tag em { font-style: normal; color: #7fd4ff; }
-  #endcard .sub { margin-top: 22px; display: flex; gap: 10px; }
-  #endcard .sub span { font-size: 16px; font-weight: 550; color: #d6e4ff; border: 1px solid #ffffff33; background: #ffffff14; border-radius: 999px; padding: 7px 16px; }
 </style>
 </head>
 <body>
@@ -205,11 +195,11 @@
     <path id="a1" class="ann-arrow-line" marker-end="url(#head)" d="M470 122 C 420 175, 300 180, 236 238"/>
     <path id="a2" class="ann-arrow-line" marker-end="url(#head)" d="M626 372 C 720 300, 800 300, 884 318"/>
     <path id="a3" class="ann-arrow-line" marker-end="url(#head)" d="M664 552 C 760 560, 820 470, 884 452"/>
-    <path id="a4" class="ann-arrow-line" marker-end="url(#head)" d="M318 226 C 250 300, 236 400, 272 466"/>
+    <path id="a4" class="ann-arrow-line" marker-end="url(#head)" d="M318 226 C 250 300, 236 420, 276 486"/>
     <g id="hl">
-      <rect class="ann-highlight" x="279" y="453" width="174" height="52" rx="12"/>
-      <rect class="ann-label-bg" x="279" y="512" width="174" height="26" rx="7"/>
-      <text class="ann-label-text" x="366" y="529" text-anchor="middle">Not in your request</text>
+      <rect class="ann-highlight" x="281" y="467" width="170" height="46" rx="11"/>
+      <rect class="ann-label-bg" x="281" y="519" width="170" height="26" rx="7"/>
+      <text class="ann-label-text" x="366" y="536" text-anchor="middle">Not in your request</text>
     </g>
     <g id="s1"><circle class="ann-step-circle" cx="626" cy="366" r="13"/><text class="ann-step-number" x="626" y="371" text-anchor="middle">1</text></g>
     <g id="s2"><circle class="ann-step-circle" cx="746" cy="426" r="13"/><text class="ann-step-number" x="746" y="431" text-anchor="middle">2</text></g>
@@ -228,11 +218,7 @@
     <div class="step" id="st4"><span class="k">4</span>Done</div>
   </div>
 
-  <div id="endcard" class="abs">
-    <div class="logo"><img src="/apps/desktop/ui/icons/app.svg" alt=""><span>Gliderun</span></div>
-    <div class="tag">Tell your computer what to do.<br><em>It asks before anything risky.</em></div>
-    <div class="sub"><span>Voice or text</span><span>Any model, even fully local</span><span>macOS · Windows · Linux</span></div>
-  </div>
+</div>
 </div>
 
 <script>
@@ -293,12 +279,30 @@ const ripples = CLICKS.concat([12.85]).map(() => {
   const d = document.createElement("div"); d.className = "abs ripple"; $("ripples").appendChild(d); return d;
 });
 
+// The loop opens on the finished run (GitHub shows frame 0 before play), then resets
+// as if "New chat" was pressed, and plays the story. The end holds the same finished state.
+const FINAL_T = 16.5;
+const RESET_FADE = [0.8, 1.3];
+const RESET_ELEMENTS = ["n1", "n2", "n3", "saved", "p1", "p2", "p3", "r1", "r2", "r3", "s1", "s2", "s3", "c1", "c2", "c3", "qtext", "cursor"];
 window.seek = function seek(t) {
-  // Title card: holds at both ends so the loop seam sits under it.
-  const card = t < 1.0 ? 1 : t < 1.6 ? 1 - ease(prog(t, 1.0, 1.6)) : t > 15.8 ? ease(prog(t, 15.8, 16.4)) : 0;
-  $("endcard").style.opacity = card;
-  $("endcard").style.transform = `scale(${1.02 - 0.02 * card})`;
-  const reset = t < 1.0 ? -1 : t; // under the opening card, show the empty start state
+  if (t >= RESET_FADE[1]) return scene(t);
+  scene(FINAL_T);
+  const fade = t < RESET_FADE[0] ? 1 : 1 - ease(prog(t, RESET_FADE[0], RESET_FADE[1]));
+  for (const id of RESET_ELEMENTS) {
+    const el = $(id); const base = el.style.opacity === "" ? 1 : +el.style.opacity;
+    el.style.opacity = base * fade;
+  }
+  if (t >= RESET_FADE[0] && bar) {
+    bar.getElementById("reply-bar").classList.add("hidden");
+    bar.getElementById("prompt-input").value = "";
+    bar.getElementById("status-text").textContent = "Ready";
+    for (let i = 1; i <= 4; i++) $("st" + i).classList.remove("on", "done");
+    $("st1").classList.add("on");
+  }
+};
+
+function scene(t) {
+  const reset = t;
 
   // ---- command bar (live app markup) ----
   const d = bar;
@@ -402,7 +406,7 @@ window.seek = function seek(t) {
     el.classList.toggle("on", i === phase);
     el.classList.toggle("done", i < phase || (i === 4 && t >= 15.0));
   }
-};
+}
 
 window.ready = new Promise((resolve) => {
   const f = $("barframe");

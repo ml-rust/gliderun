@@ -1,6 +1,7 @@
 // Renders the README hero from index.html.
 //   node render.mjs              -> ../gliderun-hero.mp4 and ../gliderun-hero.png (poster)
 //   node render.mjs --still 11.8 -> ../stills/t11.8.png
+//   node render.mjs --visuals    -> ../<panel>.png for each [data-panel] in visuals.html
 // Serves the repo root over local HTTP so the scene can load apps/desktop/ui assets.
 import { createServer } from "node:http";
 import { readFile, mkdir } from "node:fs/promises";
@@ -40,15 +41,18 @@ function ffmpeg(args) {
 
 const args = process.argv.slice(2);
 const stillAt = args.includes("--still") ? args.slice(args.indexOf("--still") + 1).map(Number) : null;
+const visuals = args.includes("--visuals");
 
 const server = await serve();
 const browser = await chromium.launch({ executablePath: CHROME, args: ["--font-render-hinting=none", "--hide-scrollbars"] });
-const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: SCALE });
+const page = visuals
+  ? await browser.newPage({ viewport: { width: 1040, height: 900 }, deviceScaleFactor: 2 })
+  : await browser.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: SCALE });
 const errors = [];
 page.on("pageerror", (e) => errors.push(e.message));
 page.on("requestfailed", (r) => errors.push(`request failed: ${r.url()}`));
 page.on("response", (r) => { if (r.status() >= 400) errors.push(`HTTP ${r.status()}: ${r.url()}`); });
-await page.goto(`http://127.0.0.1:${server.address().port}/docs/hero/src/index.html`);
+await page.goto(`http://127.0.0.1:${server.address().port}/docs/hero/src/${visuals ? "visuals" : "index"}.html`);
 page.setDefaultTimeout(30000);
 try {
   await page.waitForFunction(() => window.ready, null, { timeout: 30000 });
@@ -64,7 +68,13 @@ async function frame(t) {
   return page.screenshot({ type: "png" });
 }
 
-if (stillAt) {
+if (visuals) {
+  for (const panel of await page.locator("[data-panel]").all()) {
+    const file = join(OUT, `${await panel.getAttribute("data-panel")}.png`);
+    await panel.screenshot({ path: file, omitBackground: true });
+    console.log(file);
+  }
+} else if (stillAt) {
   await mkdir(join(OUT, "stills"), { recursive: true });
   for (const t of stillAt) {
     const file = join(OUT, "stills", `t${t}.png`);
