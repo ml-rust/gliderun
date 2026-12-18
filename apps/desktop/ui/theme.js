@@ -35,6 +35,8 @@ window.addEventListener("contextmenu", (e) => {
   if (document.getElementById("prompt-form")) {
     void invoke("show_pill_context_menu", {
       collapsed: document.body.classList.contains("compact"),
+      running: document.body.dataset.running === "1",
+      hasMessages: document.body.dataset.hasMessages === "1",
     }).catch(() => {});
   }
 });

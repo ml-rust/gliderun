@@ -25,15 +25,16 @@ input {
 input::placeholder { color: var(--muted); opacity: 1; }
 input:focus-visible { outline: none; }
 main:focus-within { border-color: color-mix(in srgb, var(--accent) 42%, var(--line)); }
-.meta { gap: 7px; margin-top: 2px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.meta { gap: 5px; margin-top: 2px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.meta > :not(:first-child)::before { margin-right: 5px; }
 #status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--good); flex: none; }
-#status-text { flex: 0 1 auto; min-width: 0; max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
-#provider { flex-shrink: 0; }
-#mode { flex: 0 0 auto; font-weight: 600; color: var(--accent); }
-#mode::before { content: "·"; margin-right: 7px; color: var(--muted); }
-#provider::before { content: "·"; margin-right: 7px; }
-#session-turns { flex: none; color: var(--muted); }
-#session-turns::before { content: "·"; margin-right: 7px; }
+#status-text { flex: 0 1 auto; min-width: 0; max-width: 165px; overflow: hidden; text-overflow: ellipsis; }
+#provider { flex: 0 1 auto; min-width: 44px; max-width: 96px; overflow: hidden; text-overflow: ellipsis; }
+#mode { flex-shrink: 0; font-weight: 600; color: var(--accent); }
+#mode::before { content: "·"; color: var(--muted); }
+#provider::before { content: "·"; }
+#session-turns { flex-shrink: 0; cursor: pointer; color: var(--muted); }
+#session-turns::before { content: "·"; }
 #mode[data-mode=live] { color: var(--warn); }
 button { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; color: var(--muted); flex: none; }
 button:hover { color: var(--ink); }

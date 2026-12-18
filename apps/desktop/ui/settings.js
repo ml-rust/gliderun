@@ -53,39 +53,6 @@ if (whisperModelSelect) {
 
 let installingSmartTurn = false;
 
-async function refreshSmartTurnCard() {
-  const btn = byId("install-smart-turn-btn");
-  const statusEl = byId("smart-turn-status");
-  const toggleEl = byId("smart-turn-enabled");
-  if (!btn || !statusEl || !invoke) return;
-  try {
-    const st = await invoke("smart_turn_status", {});
-    if (st && st.installed) {
-      btn.textContent = "Reinstall Smart Turn v3";
-      statusEl.textContent = "Installed ✓";
-      if (toggleEl) {
-        const stored = get("smartTurnEnabled");
-        toggleEl.checked = stored === null || stored === undefined ? true : stored !== "false";
-        toggleEl.disabled = false;
-        toggleEl.onchange = () => {
-          save("smartTurnEnabled", toggleEl.checked ? "true" : "false");
-          invoke("set_smart_turn_enabled", { enabled: toggleEl.checked }).catch(() => {});
-        };
-      }
-    } else {
-      btn.textContent = "Install Smart Turn v3 (~31 MB)";
-      statusEl.textContent = "Not installed (optional)";
-      if (toggleEl) {
-        toggleEl.checked = false;
-        toggleEl.disabled = true;
-      }
-    }
-    btn.disabled = false;
-  } catch (err) {
-    statusEl.textContent = window.formatUserError(err, "Installation failed.");
-  }
-}
-
 async function runInstallSmartTurn() {
   const btn = byId("install-smart-turn-btn");
   const statusEl = byId("smart-turn-status");
@@ -95,17 +62,18 @@ async function runInstallSmartTurn() {
     btn.disabled = true;
     btn.textContent = "Downloading…";
   }
-  if (statusEl) statusEl.textContent = "Downloading Smart Turn v3 (~31 MB)…";
+  if (statusEl) statusEl.textContent = "Downloading…";
   try {
     await invoke("install_smart_turn", {});
     installingSmartTurn = false;
     save("smartTurnEnabled", "true");
-    await refreshSmartTurnCard();
+    await load();
   } catch (err) {
     installingSmartTurn = false;
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "Install Smart Turn v3 (~31 MB)";
+      btn.className = "open-settings-btn";
+      btn.textContent = "Install Smart Turn v3";
     }
     if (statusEl) statusEl.textContent = window.formatUserError(err, "Could not install Smart Turn.");
   }
@@ -113,7 +81,6 @@ async function runInstallSmartTurn() {
 
 if (byId("install-smart-turn-btn")) {
   byId("install-smart-turn-btn").onclick = runInstallSmartTurn;
-  refreshSmartTurnCard();
 }
 
 async function runInstallVad(btn, statusEl) {
@@ -133,7 +100,7 @@ async function runInstallVad(btn, statusEl) {
     installingVad = false;
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "Install Silero VAD (1.2 MB)";
+      btn.textContent = "Install Silero VAD";
     }
     if (statusEl) statusEl.textContent = window.formatUserError(err, "Could not install Silero VAD.");
   }
@@ -361,9 +328,17 @@ if (voiceLanguage) {
 const voiceMode = byId("voice-mode");
 if (voiceMode) {
   voiceMode.value = get("voiceMode") || "stt";
-  voiceMode.onchange = () => save("voiceMode", voiceMode.value);
+  voiceMode.onchange = () => {
+    save("voiceMode", voiceMode.value);
+    const liveModelGroup = byId("live-model-group");
+    if (liveModelGroup) liveModelGroup.hidden = voiceMode.value === "stt";
+  };
 }
 
+const liveModelGroup = byId("live-model-group");
+if (liveModelGroup && voiceMode) {
+  liveModelGroup.hidden = voiceMode.value === "stt";
+}
 const liveModelOverride = byId("live-model-override");
 if (liveModelOverride) {
   liveModelOverride.value = get("liveModelOverride") || "";
@@ -433,11 +408,12 @@ async function load() {
   if (quickStart) quickStart.textContent = "Checking…";
   try {
     if (!invoke) throw Error("Open Settings in the desktop app.");
-    const [report, voiceList, liveList, providersCfg] = await Promise.all([
+    const [report, voiceList, liveList, providersCfg, smartTurnStatus] = await Promise.all([
       invoke("doctor"),
       invoke("voice_engines"),
       invoke("live_providers"),
       invoke("get_providers_config").catch(() => null),
+      invoke("smart_turn_status", {}).catch(() => null),
     ]);
     const { providers, checks } = report;
     lastProviders = Array.isArray(providers) ? providers : [];
@@ -549,6 +525,8 @@ async function load() {
         voiceMode.value = "stt";
         save("voiceMode", "stt");
       }
+      const liveGroup = byId("live-model-group");
+      if (liveGroup) liveGroup.hidden = voiceMode.value === "stt";
     }
     byId("engines").replaceChildren(...engines.map(e => {
       const r = row(e.id, e.detail, e.available ? "Ready" : "Unavailable", e.available);
@@ -571,7 +549,8 @@ async function load() {
       return r;
     }));
     byId("checks").replaceChildren(...checks.map(c => {
-      const r = row(c.name, c.detail, c.status, c.status === "ok");
+      const statusLabel = c.status === "ok" ? "Ready" : c.status === "warn" ? "Review" : "Error";
+      const r = row(c.name, c.detail, statusLabel, c.status === "ok");
       if (c.status !== "ok" && c.settings_uri) {
         const btn = document.createElement("button");
         btn.type = "button";
@@ -608,7 +587,7 @@ async function load() {
     }));
     const requiredChecks = checks.filter(c => {
       const lower = c.name.toLowerCase();
-      return !lower.includes("ocr") && !lower.includes("whisper") && !lower.includes("vad");
+      return !lower.includes("ocr") && !lower.includes("whisper") && !lower.includes("vad") && !lower.includes("smart turn");
     });
     const issues = requiredChecks.filter(c => c.status !== "ok").length;
     byId("health").textContent = issues ? issues + " to review" : "All clear";
@@ -618,7 +597,7 @@ async function load() {
 
     const permChecks = checks.filter(c => {
       const lower = c.name.toLowerCase();
-      return !lower.includes("ocr") && !lower.includes("whisper") && !lower.includes("vad");
+      return !lower.includes("ocr") && !lower.includes("whisper") && !lower.includes("vad") && !lower.includes("smart turn");
     });
     const missingPerms = permChecks.filter(c => c.status !== "ok").length;
     const permOk = missingPerms === 0;
@@ -736,18 +715,38 @@ async function load() {
     }
     setupItems.push(vadRow);
 
+    const smartTurnOk = Boolean(smartTurnStatus && smartTurnStatus.installed);
+    const smartTurnRow = row(
+      "Smart Turn v3",
+      smartTurnOk ? "Natural end-of-turn pause detection ready" : "Natural end-of-turn pause detection (~31 MB)",
+      smartTurnOk ? "Ready" : "Missing",
+      smartTurnOk
+    );
+    if (!smartTurnOk) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "open-settings-btn";
+      btn.disabled = installingSmartTurn;
+      btn.textContent = installingSmartTurn ? "Downloading…" : "Install Smart Turn v3";
+      btn.onclick = () => runInstallSmartTurn();
+      smartTurnRow.append(btn);
+    }
+    setupItems.push(smartTurnRow);
+
     const checklistEl = byId("setup-checklist");
     if (checklistEl) checklistEl.replaceChildren(...setupItems);
 
     const requiredReady = [permOk, providerOk].filter(Boolean).length;
     const remainingRequired = 2 - requiredReady;
-    const totalReady = [permOk, providerOk, ocrOk, whisperOk, vadOk].filter(Boolean).length;
+    const totalReady = [permOk, providerOk, ocrOk, whisperOk, vadOk, smartTurnOk].filter(Boolean).length;
     const summaryEl = byId("setup-summary");
     if (summaryEl) {
       summaryEl.textContent = remainingRequired === 0
-        ? (totalReady === 5
-            ? "All 5 steps ready — you're good to go!"
-            : `Required setup complete (${totalReady} of 5 total, optional add-ons available)`)
+        ? (totalReady === 6
+            ? "All 6 steps ready — you're good to go!"
+            : !smartTurnOk
+              ? `${totalReady} of 6 ready — Smart Turn v3 missing`
+              : `Required setup complete (${totalReady} of 6 total, optional add-ons available)`)
         : `${requiredReady} of 2 required ready — ${remainingRequired} step${remainingRequired === 1 ? "" : "s"} remaining`;
     }
     const navBadge = byId("setup-nav-badge");
@@ -758,7 +757,7 @@ async function load() {
     const quickSetupStatus = byId("setup-quick-status");
     if (quickSetupStatus) {
       quickSetupStatus.textContent = remainingRequired === 0
-        ? (totalReady === 5 ? "All 5 ready ✓" : "Required ready ✓")
+        ? (totalReady === 6 ? "All 6 ready ✓" : !smartTurnOk ? "Smart Turn missing" : "Required ready ✓")
         : `${requiredReady} of 2 required`;
     }
 
@@ -771,18 +770,22 @@ async function load() {
       } else if (vadOk) {
         voiceVadBtn.disabled = false;
         voiceVadBtn.className = "secondary-btn";
-        voiceVadBtn.textContent = "Reinstall Silero VAD";
-        if (voiceVadStatus && !voiceVadStatus.textContent) {
-          voiceVadStatus.textContent = "Installed ✓";
+        voiceVadBtn.textContent = "Reinstall";
+        if (voiceVadStatus) {
+          voiceVadStatus.textContent = "Ready";
+          voiceVadStatus.classList.toggle("warn", false);
         }
       } else {
         voiceVadBtn.disabled = false;
-        voiceVadBtn.className = "primary-btn";
-        voiceVadBtn.textContent = "Install Silero VAD (1.2 MB)";
+        voiceVadBtn.className = "open-settings-btn";
+        voiceVadBtn.textContent = "Install Silero VAD";
+        if (voiceVadStatus) {
+          voiceVadStatus.textContent = "Missing";
+          voiceVadStatus.classList.toggle("warn", true);
+        }
       }
     }
 
-    const whisperComputeCheck = checks.find(c => c.name.toLowerCase().includes("whisper compute"));
     const voiceWhisperBtn = byId("install-whisper-btn");
     const voiceWhisperStatus = byId("whisper-install-status");
     if (voiceWhisperBtn) {
@@ -792,16 +795,58 @@ async function load() {
       } else if (whisperOk) {
         voiceWhisperBtn.disabled = false;
         voiceWhisperBtn.className = "secondary-btn";
-        voiceWhisperBtn.textContent = "Reinstall / Switch Model";
-        if (voiceWhisperStatus && !voiceWhisperStatus.textContent) {
-          voiceWhisperStatus.textContent = whisperComputeCheck
-            ? `Installed ✓ (${whisperComputeCheck.detail})`
-            : "Installed ✓";
+        voiceWhisperBtn.textContent = "Reinstall";
+        if (voiceWhisperStatus) {
+          voiceWhisperStatus.textContent = "Ready";
+          voiceWhisperStatus.classList.toggle("warn", false);
         }
       } else {
         voiceWhisperBtn.disabled = false;
-        voiceWhisperBtn.className = "primary-btn";
+        voiceWhisperBtn.className = "open-settings-btn";
         voiceWhisperBtn.textContent = "Install Local Whisper";
+        if (voiceWhisperStatus) {
+          voiceWhisperStatus.textContent = "Missing";
+          voiceWhisperStatus.classList.toggle("warn", true);
+        }
+      }
+    }
+
+    const smartTurnBtn = byId("install-smart-turn-btn");
+    const smartTurnStatusEl = byId("smart-turn-status");
+    const smartTurnToggle = byId("smart-turn-enabled");
+    if (smartTurnBtn) {
+      if (installingSmartTurn) {
+        smartTurnBtn.disabled = true;
+        smartTurnBtn.textContent = "Downloading…";
+      } else if (smartTurnOk) {
+        smartTurnBtn.disabled = false;
+        smartTurnBtn.className = "secondary-btn";
+        smartTurnBtn.textContent = "Reinstall";
+        if (smartTurnStatusEl) {
+          smartTurnStatusEl.textContent = "Ready";
+          smartTurnStatusEl.classList.toggle("warn", false);
+        }
+        if (smartTurnToggle) {
+          const stored = get("smartTurnEnabled");
+          smartTurnToggle.checked = stored === null || stored === undefined ? true : stored !== "false";
+          smartTurnToggle.disabled = false;
+          smartTurnToggle.onchange = () => {
+            save("smartTurnEnabled", smartTurnToggle.checked ? "true" : "false");
+            invoke("set_smart_turn_enabled", { enabled: smartTurnToggle.checked }).catch(() => {});
+          };
+        }
+      } else {
+        smartTurnBtn.disabled = false;
+        smartTurnBtn.className = "open-settings-btn";
+        smartTurnBtn.textContent = "Install Smart Turn v3";
+        if (smartTurnStatusEl) {
+          smartTurnStatusEl.textContent = "Missing";
+          smartTurnStatusEl.classList.toggle("warn", true);
+        }
+        if (smartTurnToggle) {
+          smartTurnToggle.checked = false;
+          smartTurnToggle.disabled = true;
+        }
       }
     }
   } catch (err) {
@@ -1506,6 +1551,13 @@ if (listen) {
     show("general");
     checkUpdateBtn?.scrollIntoView({ block: "nearest" });
     runUpdateCheck({ silent: false });
+  });
+
+  listen("gliderun://trace-rotated", () => {
+    const logsSection = byId("logs");
+    if (logsSection && !logsSection.hidden) {
+      void refreshLogsList();
+    }
   });
 }
 

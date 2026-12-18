@@ -129,35 +129,56 @@
       <select id="voice-mode">
         <option value="stt">Turn-based STT (local Whisper / Gemini)</option>
       </select>
-      <div class="group provider-form">
+      <div id="live-model-group" class="group provider-form">
         <label><b>Live model override</b><input id="live-model-override" type="text" placeholder="Optional — e.g. gemini-2.5-flash-native-audio-preview"></label>
       </div>
       <h2><label for="engine">Transcription engine</label></h2>
       <select id="engine"><option value="">Automatic</option></select>
       <div class="group provider-form">
-        <label><b>Local Whisper model directory</b><input id="voice-model-dir" type="text" placeholder="Optional — path to local Whisper GGUF / SafeTensors dir"></label>
+        <label><b>Whisper model dir</b><input id="voice-model-dir" type="text" placeholder="Optional — custom Whisper dir"></label>
       </div>
-      <div class="setup-row-actions">
-        <select id="whisper-model-select" aria-label="Local Whisper model">
-          <option value="base.en-q6" selected>Whisper Base English Q6_K — ~63 MB (recommended)</option>
-          <option value="base-q6">Whisper Base Multilingual Q6_K — ~63 MB</option>
-          <option value="tiny.en-q8">Whisper Tiny English Q8_0 — ~42 MB (fastest CPU)</option>
-          <option value="base.en">Whisper base.en (~290 MB — English)</option>
-          <option value="base">Whisper base (~290 MB — Multilingual)</option>
-          <option value="tiny">Whisper tiny (~151 MB — SafeTensors)</option>
-          <option value="small">Whisper small (~970 MB — High accuracy)</option>
-        </select>
-        <button type="button" id="install-whisper-btn" class="primary-btn">Install Local Whisper</button>
-        <span id="whisper-install-status"></span>
-      </div>
-      <div class="setup-row-actions">
-        <button type="button" id="install-vad-btn" class="primary-btn">Install Silero VAD (1.2 MB)</button>
-        <span id="vad-install-status"></span>
-      </div>
-      <div class="group" id="smart-turn-card">
-        <div class="setup-row-actions">
-          <button type="button" id="install-smart-turn-btn" class="primary-btn">Install Smart Turn v3 (~31 MB)</button>
-          <span id="smart-turn-status"></span>
+      <h2>Local Voice Models</h2>
+      <div class="group" id="local-voice-models">
+        <div class="row">
+          <div>
+            <strong>Local Whisper</strong>
+            <small>On-device speech-to-text model</small>
+            <div class="setup-row-actions">
+              <select id="whisper-model-select" aria-label="Local Whisper model">
+                <option value="base.en-q6" selected>Whisper Base English Q6_K — ~63 MB (recommended)</option>
+                <option value="base-q6">Whisper Base Multilingual Q6_K — ~63 MB</option>
+                <option value="tiny.en-q8">Whisper Tiny English Q8_0 — ~42 MB (fastest CPU)</option>
+                <option value="base.en">Whisper base.en (~290 MB — English)</option>
+                <option value="base">Whisper base (~290 MB — Multilingual)</option>
+                <option value="tiny">Whisper tiny (~151 MB — SafeTensors)</option>
+                <option value="small">Whisper small (~970 MB — High accuracy)</option>
+              </select>
+            </div>
+          </div>
+          <div class="setup-row-actions">
+            <em id="whisper-install-status">Missing</em>
+            <button type="button" id="install-whisper-btn" class="open-settings-btn">Install Local Whisper</button>
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <strong>Silero VAD</strong>
+            <small>Voice activity detection (1.2 MB)</small>
+          </div>
+          <div class="setup-row-actions">
+            <em id="vad-install-status">Missing</em>
+            <button type="button" id="install-vad-btn" class="open-settings-btn">Install Silero VAD</button>
+          </div>
+        </div>
+        <div class="row" id="smart-turn-card">
+          <div>
+            <strong>Smart Turn v3</strong>
+            <small>Natural end-of-turn pause detection (~31 MB)</small>
+          </div>
+          <div class="setup-row-actions">
+            <em id="smart-turn-status">Missing</em>
+            <button type="button" id="install-smart-turn-btn" class="open-settings-btn">Install Smart Turn v3</button>
+          </div>
         </div>
         <label class="toggle-row" for="smart-turn-enabled">
           <span><b>Enable Smart Turn end-of-turn detection</b></span>

@@ -117,6 +117,8 @@ function updateSubtitle(extra = activity) {
   const mode = running ? runMode : activeMode;
   modeBadge.textContent = MODE_LABELS[mode] || mode;
   modeBadge.dataset.mode = mode;
+  document.body.dataset.running = running ? "1" : "0";
+  document.body.dataset.hasMessages = sessionTurns > 0 ? "1" : "0";
   providerLabel.textContent = running ? runProvider : activeProvider;
   providerLabel.title = (modelsByProvider[activeProvider] || "").trim() || activeModel;
   if (sessionTurnsLabel) {
@@ -127,10 +129,14 @@ function updateSubtitle(extra = activity) {
       !extra &&
       sessionTurns > 0
     ) {
-      sessionTurnsLabel.textContent = sessionTurns === 1 ? "1 message" : `${sessionTurns} messages`;
+      sessionTurnsLabel.textContent = sessionTurns === 1 ? "1 msg" : `${sessionTurns} msgs`;
+      sessionTurnsLabel.title = "Click to start a new chat";
+      sessionTurnsLabel.setAttribute("role", "button");
+      sessionTurnsLabel.setAttribute("tabindex", "0");
       sessionTurnsLabel.classList.remove("hidden");
     } else {
       sessionTurnsLabel.textContent = "";
+      sessionTurnsLabel.removeAttribute("title");
       sessionTurnsLabel.classList.add("hidden");
     }
   }
@@ -800,9 +806,15 @@ if (listen) {
       }
       void refreshSessionTurns();
     } else if (type === "RunCancelled" || type === "run_cancelled") {
-      const takeover = Boolean(ev.reason && /takeover|user_takeover/i.test(String(ev.reason)));
-      takeoverNoticeActive = takeover;
-      setExecutionState("idle", takeover ? "Paused — you took control" : "");
+      const reason = String(ev.reason || "");
+      if (reason === "ask_user_timeout") {
+        cancelNoticeText = "Timed out waiting for reply";
+      } else if (/takeover|user_takeover/i.test(reason)) {
+        cancelNoticeText = "Paused — you took control";
+      } else {
+        cancelNoticeText = "";
+      }
+      setExecutionState("idle", cancelNoticeText);
       void refreshSessionTurns();
     } else if (type === "RunFailed" || type === "run_failed") {
       runFailedRenderedForId = activeRunId;
@@ -823,6 +835,10 @@ if (listen) {
   let lastLiveReply = "";
   listen("gliderun://toggle-collapse", () => {
     setCollapsed(!collapsed);
+  });
+
+  listen("gliderun://menu-new-chat", () => {
+    void startNewChat();
   });
   listen("gliderun://live-event", (event) => {
     const ev = event.payload;
@@ -901,10 +917,10 @@ if (listen) {
 
 let pendingInputSource = "typed";
 let activeSubmittedPrompt = "";
-let takeoverNoticeActive = false;
+let cancelNoticeText = "";
 
 input?.addEventListener("input", () => {
-  takeoverNoticeActive = false;
+  cancelNoticeText = "";
 });
 
 form.addEventListener("submit", async (event) => {
@@ -922,7 +938,7 @@ form.addEventListener("submit", async (event) => {
     return;
   }
   if (executionState !== "idle") return;
-  takeoverNoticeActive = false;
+  cancelNoticeText = "";
   if (onboardingCard) onboardingCard.classList.add("hidden");
 
   const runModeValue = override?.mode || activeMode;
@@ -954,7 +970,7 @@ form.addEventListener("submit", async (event) => {
     }
   } finally {
     if (activeRunId === runId) {
-      setExecutionState("idle", takeoverNoticeActive ? "Paused — you took control" : "");
+      setExecutionState("idle", cancelNoticeText);
     }
     const next = pendingUtterance;
     pendingUtterance = null;
@@ -1082,10 +1098,35 @@ async function disableListening() {
 }
 
 
-async function dispatchVoiceTranscript(transcribedText) {
+const AMBIENT_FILLER_PHRASES = new Set([
+  "wow that's good", "wow thats good", "haha", "okay", "ok", "thank you",
+  "thank you very much", "thanks", "sounds good", "got it", "awesome",
+  "awesome that's good", "awesome thats good", "no problem", "lol",
+  "yeah", "yep", "nope", "uh huh", "hmm", "hm", "cool", "nice", "great",
+]);
+
+function isAmbientFiller(norm) {
+  return AMBIENT_FILLER_PHRASES.has(norm);
+}
+
+const NEW_CHAT_COMMANDS = new Set([
+  "new chat", "start a new chat", "start new chat", "reset chat",
+  "clear chat", "new conversation", "start a new conversation",
+  "reset session", "clear conversation", "start on your chat",
+]);
+
+function isNewChatCommand(norm) {
+  return NEW_CHAT_COMMANDS.has(norm);
+}
+
+async function dispatchVoiceTranscript(transcribedText, { wakeWordAddressed = false } = {}) {
   if (!transcribedText) return;
   if (isProbableTtsEcho(transcribedText)) return;
-  const norm = transcribedText.toLowerCase().replace(/[.,!?]+$/g, "");
+  const norm = transcribedText
+    .toLowerCase()
+    .replace(/[.,!?;:]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 
   if (executionState === "awaiting_ask_user") {
     if (["stop", "cancel", "abort", "never mind"].includes(norm)) {
@@ -1112,6 +1153,25 @@ async function dispatchVoiceTranscript(transcribedText) {
   }
 
   if (executionState === "idle") {
+    if (!wakeWordAddressed && isAmbientFiller(norm)) {
+      invoke?.("record_voice_trace", {
+        stage: "intent",
+        outcome: "dropped_ambient_filler",
+        detail: transcribedText,
+        latencyMs: null,
+      }).catch(() => {});
+      return;
+    }
+    if (sessionTurns > 0 && isNewChatCommand(norm)) {
+      invoke?.("record_voice_trace", {
+        stage: "intent",
+        outcome: "self_command",
+        detail: "new_chat",
+        latencyMs: null,
+      }).catch(() => {});
+      await startNewChat();
+      return;
+    }
     pendingInputSource = "voice";
     if (input) input.value = transcribedText;
     form.dispatchEvent(new Event("submit", { cancelable: true }));
@@ -1208,16 +1268,17 @@ async function enableListening() {
           language: localStorage.getItem("gliderun.language") || null,
           skipVad: true,
         })
-          .then((transcript) => {
-            if (isStrictStopCommand(transcript)) {
+          .then((res) => {
+            const text = typeof res === "string" ? res : res?.text;
+            if (isStrictStopCommand(text)) {
               invoke("record_voice_trace", {
                 stage: "voice_command",
                 outcome: "stop_matched",
-                detail: String(transcript || "").trim().toLowerCase(),
+                detail: String(text || "").trim().toLowerCase(),
                 latencyMs: null,
               }).catch(() => {});
               invoke("stop_run").catch(() => {});
-            } else if (transcript && String(transcript).trim()) {
+            } else if (text && String(text).trim()) {
               invoke("record_voice_trace", {
                 stage: "running_guard",
                 outcome: "dropped",
@@ -1241,10 +1302,12 @@ async function enableListening() {
           addressingMode: localStorage.getItem("gliderun.addressingMode") || null,
           skipVad: true,
         })
-          .then(async (text) => {
+          .then(async (res) => {
+            const text = typeof res === "string" ? res : res?.text;
+            const wakeWordAddressed = Boolean(res?.wake_word_addressed);
             const cleaned = String(text || "").trim();
             if (!cleaned) return;
-            await dispatchVoiceTranscript(cleaned);
+            await dispatchVoiceTranscript(cleaned, { wakeWordAddressed });
           })
           .catch(surfaceVoiceSttError)
           .finally(() => {
@@ -1439,6 +1502,7 @@ orbBtn.addEventListener("click", (event) => {
 
 async function startNewChat() {
   if (running) return;
+  cancelNoticeText = "";
   stopSpeaking();
   if (invoke) {
     try {
@@ -1455,11 +1519,24 @@ async function startNewChat() {
   input.value = "";
   updateSubtitle("");
   resizePill();
-  input.focus();
+  if (!document.body.classList.contains("compact")) {
+    input.focus();
+  }
 }
 
 if (newChatBtn) newChatBtn.addEventListener("click", startNewChat);
 if (activityNewChatBtn) activityNewChatBtn.addEventListener("click", startNewChat);
+if (sessionTurnsLabel) {
+  sessionTurnsLabel.addEventListener("click", () => {
+    if (executionState === "idle" && sessionTurns > 0) void startNewChat();
+  });
+  sessionTurnsLabel.addEventListener("keydown", (event) => {
+    if ((event.key === "Enter" || event.key === " ") && executionState === "idle" && sessionTurns > 0) {
+      event.preventDefault();
+      void startNewChat();
+    }
+  });
+}
 
 replyClose.addEventListener("click", () => {
   replyBar.classList.add("hidden");
