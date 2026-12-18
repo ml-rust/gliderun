@@ -2058,6 +2058,7 @@ async fn run_prompt_inner(
         voice: Some(warm.voice_snapshot()),
         cached_ocr: Some(warm.ocr_snapshot().await),
         trace_bus: Some(trace_bus),
+        screen_hub: None,
     };
     let handle = supervisor
         .0

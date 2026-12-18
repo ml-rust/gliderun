@@ -28,6 +28,7 @@ pub mod provider;
 pub mod router;
 pub mod runner;
 pub mod safety;
+pub mod screen_hub;
 pub mod session;
 pub mod smart_turn_install;
 pub mod state;
@@ -48,9 +49,10 @@ pub use axp_cu::{
 };
 pub use backend::{BackendKind, DesktopBackend};
 pub use config::{
-    CustomProviderEntry, CustomVoiceConfig, ProviderApi, ProvidersConfig, default_config_path,
-    default_credentials_path, load_credentials_map, load_providers_config, sample_providers_toml,
-    save_credential, save_providers_config,
+    ActionSpeed, CdpConfig, CustomProviderEntry, CustomVoiceConfig, ExecutionConfig, ProviderApi,
+    ProvidersConfig, RuntimeConfig, System1Config, default_config_path, default_credentials_path,
+    default_runtime_config_path, load_credentials_map, load_providers_config, load_runtime_config,
+    sample_providers_toml, save_credential, save_providers_config, save_runtime_config,
 };
 pub use doctor::{
     CheckStatus, DoctorCheck, DoctorReport, run_doctor, run_doctor_async_with_registry,
@@ -87,6 +89,7 @@ pub use safety::{
     needs_semantic_review, normalize_host, normalize_trusted_host, sanitize_untrusted_text,
     save_trust_policy,
 };
+pub use screen_hub::{HubCadence, WarmFrameState, WarmScreenHub};
 pub use session::{ConversationSession, ConversationTurn, InputSource, SharedSession, TurnOutcome};
 pub use smart_turn_install::{
     SMART_TURN_ENV_VAR, SMART_TURN_MODEL_FILENAME, SMART_TURN_MODEL_SHA256, SMART_TURN_MODEL_URL,

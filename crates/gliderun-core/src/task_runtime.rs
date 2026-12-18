@@ -108,6 +108,7 @@ pub struct RunSpec {
     pub voice: Option<Arc<VoiceRegistry>>,
     pub cached_ocr: Option<Option<Arc<dyn axp_cu::reactive::OcrEngine>>>,
     pub trace_bus: Option<TraceBus>,
+    pub screen_hub: Option<Arc<crate::screen_hub::WarmScreenHub>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -631,6 +632,19 @@ impl TaskSupervisor {
                         if let Some(ocr) = spec.cached_ocr {
                             runner = runner.with_cached_ocr(ocr);
                         }
+                        struct CadenceGuard(Arc<crate::screen_hub::WarmScreenHub>);
+                        impl Drop for CadenceGuard {
+                            fn drop(&mut self) {
+                                self.0.set_cadence(crate::screen_hub::HubCadence::Idle);
+                            }
+                        }
+                        let _cadence_guard = spec.screen_hub.as_ref().map(|hub| {
+                            hub.set_cadence(crate::screen_hub::HubCadence::Active);
+                            CadenceGuard(Arc::clone(hub))
+                        });
+                        if let Some(hub) = spec.screen_hub {
+                            runner = runner.with_screen_hub(hub);
+                        }
                         runner = runner.with_run_id(run_id);
                         if let Some(bus) = spec.trace_bus {
                             runner = runner.with_trace_bus(bus);
@@ -1099,6 +1113,7 @@ mod tests {
             voice: None,
             cached_ocr: None,
             trace_bus: None,
+            screen_hub: None,
         };
         let h1 = supervisor.submit_computer_use(make_spec("first")).unwrap();
         let h2 = supervisor.submit_computer_use(make_spec("second")).unwrap();

@@ -559,6 +559,192 @@ pub fn secret_present(key: &str) -> bool {
     resolve_secret(key).is_some()
 }
 
+/// Controls pacing between injected desktop actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionSpeed {
+    Deliberate,
+    #[default]
+    Balanced,
+    Fast,
+}
+
+/// Configuration for the optional fast System-1 action policy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct System1Config {
+    pub enabled: bool,
+    pub act_threshold: f32,
+    pub margin_threshold: f32,
+    pub model_dir: Option<PathBuf>,
+}
+
+impl Default for System1Config {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            act_threshold: 0.82,
+            margin_threshold: 0.15,
+            model_dir: None,
+        }
+    }
+}
+
+/// Execution pacing configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExecutionConfig {
+    pub speed: ActionSpeed,
+}
+
+/// Optional Chrome DevTools Protocol (CDP) bridge configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CdpConfig {
+    pub enabled: bool,
+    pub port: u16,
+    pub rpc_timeout_ms: u64,
+    pub max_nodes: usize,
+}
+
+impl Default for CdpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 9222,
+            rpc_timeout_ms: 150,
+            max_nodes: 80,
+        }
+    }
+}
+
+/// Top-level runtime configuration (`~/.config/gliderun/config.toml`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeConfig {
+    pub system1: System1Config,
+    pub execution: ExecutionConfig,
+    pub cdp: CdpConfig,
+}
+
+impl RuntimeConfig {
+    /// Parses a [`RuntimeConfig`] from TOML and validates its invariants.
+    pub fn from_toml(raw: &str) -> GlideResult<Self> {
+        let cfg: Self = toml::from_str(raw)
+            .map_err(|err| GlideError::InvalidInput(format!("invalid config.toml: {err}")))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates numeric ranges and invariants.
+    pub fn validate(&self) -> GlideResult<()> {
+        if !self.system1.act_threshold.is_finite()
+            || !(0.0..=1.0).contains(&self.system1.act_threshold)
+        {
+            return Err(GlideError::InvalidInput(
+                "system1.act_threshold must be a finite number in [0.0, 1.0]".into(),
+            ));
+        }
+        if !self.system1.margin_threshold.is_finite()
+            || !(0.0..=1.0).contains(&self.system1.margin_threshold)
+        {
+            return Err(GlideError::InvalidInput(
+                "system1.margin_threshold must be a finite number in [0.0, 1.0]".into(),
+            ));
+        }
+        if self.cdp.port == 0 {
+            return Err(GlideError::InvalidInput(
+                "cdp.port must be greater than 0".into(),
+            ));
+        }
+        if self.cdp.max_nodes == 0 {
+            return Err(GlideError::InvalidInput(
+                "cdp.max_nodes must be greater than 0".into(),
+            ));
+        }
+        if self.cdp.rpc_timeout_ms == 0 {
+            return Err(GlideError::InvalidInput(
+                "cdp.rpc_timeout_ms must be greater than 0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Resolves the default `config.toml` path (`GLIDERUN_RUNTIME_CONFIG`, else XDG/HOME config dir).
+pub fn default_runtime_config_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("GLIDERUN_RUNTIME_CONFIG")
+        && !explicit.is_empty()
+    {
+        return Some(PathBuf::from(explicit));
+    }
+    if cfg!(windows)
+        && let Some(appdata) = std::env::var_os("APPDATA")
+    {
+        return Some(PathBuf::from(appdata).join("gliderun").join("config.toml"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("gliderun").join("config.toml"));
+    }
+    std::env::var_os("HOME").map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join("gliderun")
+            .join("config.toml")
+    })
+}
+
+/// Loads `config.toml` from `path` (or [`default_runtime_config_path`]).
+///
+/// Returns `Ok(None)` when no config file exists.
+pub fn load_runtime_config(path: Option<&Path>) -> GlideResult<Option<RuntimeConfig>> {
+    let resolved = match path {
+        Some(p) => p.to_path_buf(),
+        None => match default_runtime_config_path() {
+            Some(p) => p,
+            None => return Ok(None),
+        },
+    };
+    if !resolved.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&resolved).map_err(|err| {
+        GlideError::InvalidInput(format!("failed to read `{}`: {err}", resolved.display()))
+    })?;
+    let cfg = RuntimeConfig::from_toml(&raw)?;
+    Ok(Some(cfg))
+}
+
+/// Validates and writes `config.toml` to `path` (or [`default_runtime_config_path`]).
+pub fn save_runtime_config(cfg: &RuntimeConfig, path: Option<&Path>) -> GlideResult<PathBuf> {
+    cfg.validate()?;
+    let resolved = match path {
+        Some(p) => p.to_path_buf(),
+        None => default_runtime_config_path().ok_or_else(|| {
+            GlideError::InvalidInput("cannot resolve default config.toml path".into())
+        })?,
+    };
+    if let Some(parent) = resolved.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            GlideError::InvalidInput(format!(
+                "failed to create directory `{}`: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    let toml_str = toml::to_string_pretty(cfg).map_err(|err| {
+        GlideError::InvalidInput(format!("failed to serialize config.toml: {err}"))
+    })?;
+    std::fs::write(&resolved, toml_str).map_err(|err| {
+        GlideError::InvalidInput(format!("failed to write `{}`: {err}", resolved.display()))
+    })?;
+    Ok(resolved)
+}
+
 /// Starter `providers.toml` written by `gliderun providers init`.
 pub fn sample_providers_toml() -> &'static str {
     r#"# Gliderun provider configuration (~/.config/gliderun/providers.toml)
@@ -797,5 +983,71 @@ codex_home = "/tmp/custom-codex-home"
                 .get(key)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn runtime_config_round_trip_and_partial_defaults() {
+        let cfg = RuntimeConfig::default();
+        let toml_str = toml::to_string_pretty(&cfg).expect("serialize runtime config");
+        let parsed = RuntimeConfig::from_toml(&toml_str).expect("parse runtime config");
+        assert_eq!(parsed, cfg);
+
+        let partial = RuntimeConfig::from_toml("[execution]\nspeed = \"fast\"\n").expect("partial");
+        assert_eq!(partial.execution.speed, ActionSpeed::Fast);
+        assert!(partial.system1.enabled);
+        assert_eq!(partial.system1.act_threshold, 0.82);
+        assert_eq!(partial.system1.margin_threshold, 0.15);
+        assert!(!partial.cdp.enabled);
+        assert_eq!(partial.cdp.port, 9222);
+        assert_eq!(partial.cdp.rpc_timeout_ms, 150);
+        assert_eq!(partial.cdp.max_nodes, 80);
+    }
+
+    #[test]
+    fn runtime_config_validation_rejects_invalid_values() {
+        let mut cfg = RuntimeConfig::default();
+        cfg.system1.act_threshold = f32::NAN;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = RuntimeConfig::default();
+        cfg.system1.margin_threshold = 1.5;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = RuntimeConfig::default();
+        cfg.cdp.port = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = RuntimeConfig::default();
+        cfg.cdp.max_nodes = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = RuntimeConfig::default();
+        cfg.cdp.rpc_timeout_ms = 0;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn runtime_config_missing_file_returns_none_and_save_load_works() {
+        let dir = std::env::temp_dir().join(format!(
+            "gliderun-runtime-cfg-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = dir.join("config.toml");
+        assert_eq!(load_runtime_config(Some(&path)).expect("missing ok"), None);
+
+        let mut cfg = RuntimeConfig::default();
+        cfg.execution.speed = ActionSpeed::Deliberate;
+        cfg.cdp.enabled = true;
+        save_runtime_config(&cfg, Some(&path)).expect("save runtime config");
+        let loaded = load_runtime_config(Some(&path))
+            .expect("load runtime config")
+            .expect("present");
+        assert_eq!(loaded, cfg);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

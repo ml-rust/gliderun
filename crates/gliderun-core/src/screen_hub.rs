@@ -1,0 +1,596 @@
+//! Warm screen frame hub shared across turns and background UI previews.
+//!
+//! Runs an adaptive Tokio polling loop directly against `Arc<DesktopBackend>`
+//! using `axp_cu::ScreenCapture::capture_raw` and `axp_cu::{LumaGrid, hash_frame, StreamFrame}`.
+//! Static screens refresh `last_verified_at` without cloning the `RawFrame` or
+//! bumping `frame_seq`. On backends where `capture_raw()` returns `Ok(None)`
+//! (e.g. Wayland without raw capture), `raw_capture_supported` is cleared and
+//! the active cadence is clamped to at least [`ACTIVE_FALLBACK_INTERVAL_MS`].
+
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use axp_cu::{LumaGrid, ScreenCapture, StreamFrame, hash_frame};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+
+use crate::backend::DesktopBackend;
+
+/// Default poll interval when no run is actively observing the screen.
+pub const IDLE_INTERVAL_MS: u64 = 1000;
+/// Default poll interval during an active run on raw-capture backends.
+pub const ACTIVE_RAW_INTERVAL_MS: u64 = 200;
+/// Minimum active poll interval when `capture_raw()` returns `Ok(None)` (<= 1.5 FPS).
+pub const ACTIVE_FALLBACK_INTERVAL_MS: u64 = 667;
+
+/// Adaptive polling cadence for [`WarmScreenHub`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum HubCadence {
+    #[default]
+    Idle = 0,
+    Active = 1,
+}
+
+impl HubCadence {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Active,
+            _ => Self::Idle,
+        }
+    }
+}
+
+/// Snapshot of the latest warm frame state maintained by [`WarmScreenHub`].
+#[derive(Debug, Clone)]
+pub struct WarmFrameState {
+    pub frame: Option<StreamFrame>,
+    pub frame_seq: u64,
+    pub last_verified_at: Instant,
+    pub active_window_id: Option<String>,
+    pub raw_capture_supported: bool,
+}
+
+impl Default for WarmFrameState {
+    fn default() -> Self {
+        Self {
+            frame: None,
+            frame_seq: 0,
+            last_verified_at: Instant::now(),
+            active_window_id: None,
+            raw_capture_supported: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HubIntervals {
+    idle_ms: u64,
+    active_raw_ms: u64,
+    active_fallback_ms: u64,
+}
+
+impl Default for HubIntervals {
+    fn default() -> Self {
+        Self {
+            idle_ms: IDLE_INTERVAL_MS,
+            active_raw_ms: ACTIVE_RAW_INTERVAL_MS,
+            active_fallback_ms: ACTIVE_FALLBACK_INTERVAL_MS,
+        }
+    }
+}
+
+struct HubInner {
+    state: RwLock<WarmFrameState>,
+    cadence: AtomicU8,
+    stopped: AtomicBool,
+    notify: Notify,
+}
+
+/// Shared adaptive frame-polling hub backed by `Arc<DesktopBackend>`.
+pub struct WarmScreenHub {
+    inner: Arc<HubInner>,
+    task: RwLock<Option<JoinHandle<()>>>,
+}
+
+impl WarmScreenHub {
+    /// Starts a [`WarmScreenHub`] with default production intervals.
+    #[must_use]
+    pub fn start(backend: Arc<DesktopBackend>) -> Self {
+        Self::start_with_intervals(
+            backend,
+            IDLE_INTERVAL_MS,
+            ACTIVE_RAW_INTERVAL_MS,
+            ACTIVE_FALLBACK_INTERVAL_MS,
+        )
+    }
+
+    /// Starts a [`WarmScreenHub`] with custom poll intervals (used by deterministic tests).
+    #[must_use]
+    pub(crate) fn start_with_intervals(
+        backend: Arc<DesktopBackend>,
+        idle_ms: u64,
+        active_raw_ms: u64,
+        active_fallback_ms: u64,
+    ) -> Self {
+        let intervals = HubIntervals {
+            idle_ms,
+            active_raw_ms,
+            active_fallback_ms: active_fallback_ms.max(ACTIVE_FALLBACK_INTERVAL_MS),
+        };
+        let inner = Arc::new(HubInner {
+            state: RwLock::new(WarmFrameState::default()),
+            cadence: AtomicU8::new(HubCadence::Idle as u8),
+            stopped: AtomicBool::new(false),
+            notify: Notify::new(),
+        });
+        let loop_inner = Arc::clone(&inner);
+        let handle = tokio::spawn(async move {
+            poll_loop(backend, loop_inner, intervals).await;
+        });
+        Self {
+            inner,
+            task: RwLock::new(Some(handle)),
+        }
+    }
+
+    /// Updates the adaptive polling cadence and wakes the poll loop immediately.
+    pub fn set_cadence(&self, cadence: HubCadence) {
+        self.inner.cadence.store(cadence as u8, Ordering::Release);
+        self.inner.notify.notify_waiters();
+    }
+
+    /// Returns the currently configured polling cadence.
+    #[must_use]
+    pub fn cadence(&self) -> HubCadence {
+        HubCadence::from_u8(self.inner.cadence.load(Ordering::Acquire))
+    }
+
+    /// Returns the latest warm frame state snapshot.
+    #[must_use]
+    pub fn latest(&self) -> WarmFrameState {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns the latest frame state if `last_verified_at` is within `max_age_ms`.
+    #[must_use]
+    pub fn latest_fresh(&self, max_age_ms: u64) -> Option<WarmFrameState> {
+        let guard = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+        if guard.frame.is_some()
+            && guard.last_verified_at.elapsed() <= Duration::from_millis(max_age_ms)
+        {
+            Some(guard.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Returns the latest frame state if a frame was captured at or after `since`.
+    #[must_use]
+    pub fn latest_since(&self, since: Instant) -> Option<WarmFrameState> {
+        let guard = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(frame) = &guard.frame
+            && frame.captured_at >= since
+        {
+            Some(guard.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Signals the polling loop to stop and aborts its background task.
+    pub fn stop(&self) {
+        self.inner.stopped.store(true, Ordering::Release);
+        self.inner.notify.notify_waiters();
+        if let Some(handle) = self.task.write().unwrap_or_else(|e| e.into_inner()).take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for WarmScreenHub {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals: HubIntervals) {
+    let mut last_hash: Option<u64> = None;
+    let mut last_luma: Option<LumaGrid> = None;
+
+    loop {
+        if inner.stopped.load(Ordering::Acquire) {
+            break;
+        }
+
+        let active_window_id = backend
+            .active_window()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|w| w.window_id);
+
+        match backend.capture_raw().await {
+            Ok(Some(raw)) => {
+                let now = Instant::now();
+                let processed = tokio::task::spawn_blocking(move || {
+                    let frame_hash = hash_frame(&raw.bytes);
+                    let luma_res =
+                        LumaGrid::from_raw(&raw.bytes, raw.width, raw.height, raw.format);
+                    (raw, frame_hash, luma_res)
+                })
+                .await;
+                if let Ok((raw, frame_hash, Ok(luma))) = processed {
+                    let unchanged = last_hash == Some(frame_hash);
+
+                    let mut guard = inner.state.write().unwrap_or_else(|e| e.into_inner());
+                    guard.raw_capture_supported = true;
+                    guard.active_window_id = active_window_id;
+                    guard.last_verified_at = now;
+
+                    if !unchanged || guard.frame.is_none() {
+                        let changed_from_prev = last_luma.as_ref().is_none_or(|prev| {
+                            prev.max_abs_diff(&luma) > axp_cu::DEFAULT_LUMA_THRESHOLD
+                        });
+                        let seq = guard.frame_seq.saturating_add(1);
+                        guard.frame_seq = seq;
+                        guard.frame = Some(StreamFrame {
+                            seq,
+                            frame: Arc::new(raw),
+                            frame_hash,
+                            luma: luma.clone(),
+                            captured_at: now,
+                            changed_from_prev,
+                        });
+                        last_hash = Some(frame_hash);
+                        last_luma = Some(luma);
+                    }
+                }
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                let mut guard = inner.state.write().unwrap_or_else(|e| e.into_inner());
+                guard.raw_capture_supported = false;
+                guard.frame = None;
+                guard.active_window_id = active_window_id;
+                guard.last_verified_at = now;
+            }
+            Err(_) => {
+                // Intentionally do NOT update `last_verified_at` on backend errors.
+            }
+        }
+
+        let raw_supported = inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .raw_capture_supported;
+        let wait_ms = match HubCadence::from_u8(inner.cadence.load(Ordering::Acquire)) {
+            HubCadence::Idle => intervals.idle_ms,
+            HubCadence::Active if raw_supported => intervals.active_raw_ms,
+            HubCadence::Active => intervals
+                .active_fallback_ms
+                .max(ACTIVE_FALLBACK_INTERVAL_MS),
+        };
+
+        let notified = inner.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if inner.stopped.load(Ordering::Acquire) {
+            break;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axp_cu::{
+        A11yEvent, A11yEventSubscription, A11yNode, A11yReader, A11ySnapshot, BoxFuture,
+        ClickButton, Clipboard, CuResult, CursorState, ExecResult, InputInjector, MonitorInfo,
+        PermissionReport, PhysicalInputEvent, PhysicalInputSubscription, PixelFormat, RawFrame,
+        Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct ScriptedBackend {
+        inner: DesktopBackend,
+        raw_value: AtomicU8,
+        raw_none: AtomicBool,
+        raw_calls: AtomicUsize,
+    }
+
+    impl ScriptedBackend {
+        fn new(initial: u8, raw_none: bool) -> Self {
+            Self {
+                inner: DesktopBackend::Demo,
+                raw_value: AtomicU8::new(initial),
+                raw_none: AtomicBool::new(raw_none),
+                raw_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl ScreenCapture for ScriptedBackend {
+        fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
+            self.inner.capture_screen()
+        }
+        fn capture_raw(&self) -> BoxFuture<'_, CuResult<Option<RawFrame>>> {
+            self.raw_calls.fetch_add(1, Ordering::Relaxed);
+            if self.raw_none.load(Ordering::Acquire) {
+                return Box::pin(async { Ok(None) });
+            }
+            let v = self.raw_value.load(Ordering::Acquire);
+            Box::pin(async move {
+                Ok(Some(RawFrame {
+                    width: 2,
+                    height: 2,
+                    bytes: vec![v; 2 * 2 * 4],
+                    format: PixelFormat::Rgba8,
+                    display: None,
+                }))
+            })
+        }
+        fn cursor_state(&self) -> BoxFuture<'_, CuResult<Option<CursorState>>> {
+            self.inner.cursor_state()
+        }
+        fn active_window(&self) -> BoxFuture<'_, CuResult<Option<WindowInfo>>> {
+            self.inner.active_window()
+        }
+        fn is_escape_pressed(&self) -> BoxFuture<'_, CuResult<Option<bool>>> {
+            self.inner.is_escape_pressed()
+        }
+        fn subscribe_physical_input(
+            &self,
+            tx: tokio::sync::mpsc::Sender<PhysicalInputEvent>,
+        ) -> CuResult<Option<PhysicalInputSubscription>> {
+            self.inner.subscribe_physical_input(tx)
+        }
+        fn check_permissions(&self) -> BoxFuture<'_, CuResult<PermissionReport>> {
+            self.inner.check_permissions()
+        }
+        fn list_monitors(&self) -> BoxFuture<'_, CuResult<Vec<MonitorInfo>>> {
+            self.inner.list_monitors()
+        }
+        fn capture_monitor<'a>(
+            &'a self,
+            monitor_id: &'a str,
+        ) -> BoxFuture<'a, CuResult<Screenshot>> {
+            self.inner.capture_monitor(monitor_id)
+        }
+        fn capture_monitor_raw<'a>(
+            &'a self,
+            monitor_id: &'a str,
+        ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+            self.inner.capture_monitor_raw(monitor_id)
+        }
+    }
+
+    impl InputInjector for ScriptedBackend {
+        fn click(
+            &self,
+            x: i32,
+            y: i32,
+            button: ClickButton,
+            double: bool,
+        ) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner.click(x, y, button, double)
+        }
+        fn type_text(&self, text: &str, press_enter: bool) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner.type_text(text, press_enter)
+        }
+        fn hotkey(&self, keys: &[String]) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner.hotkey(keys)
+        }
+        fn scroll(&self, x: i32, y: i32, clicks: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner.scroll(x, y, clicks)
+        }
+        fn mouse_drag(
+            &self,
+            from_x: i32,
+            from_y: i32,
+            to_x: i32,
+            to_y: i32,
+            button: ClickButton,
+            duration_ms: u32,
+            steps: u16,
+        ) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner
+                .mouse_drag(from_x, from_y, to_x, to_y, button, duration_ms, steps)
+        }
+        fn mouse_move(&self, x: i32, y: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner.mouse_move(x, y)
+        }
+        fn mouse_move_rel(&self, dx: i32, dy: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner.mouse_move_rel(dx, dy)
+        }
+        fn mouse_down(
+            &self,
+            x: i32,
+            y: i32,
+            button: ClickButton,
+        ) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner.mouse_down(x, y, button)
+        }
+        fn mouse_up(
+            &self,
+            x: i32,
+            y: i32,
+            button: ClickButton,
+        ) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner.mouse_up(x, y, button)
+        }
+        fn mouse_up_current(&self, button: ClickButton) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner.mouse_up_current(button)
+        }
+        fn mouse_drag_path(
+            &self,
+            points: &[(i32, i32)],
+            button: ClickButton,
+            duration_ms: u32,
+        ) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner.mouse_drag_path(points, button, duration_ms)
+        }
+        fn key_press(&self, key: &str, hold_ms: u32) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner.key_press(key, hold_ms)
+        }
+        fn key_down(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner.key_down(key)
+        }
+        fn key_up(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner.key_up(key)
+        }
+        fn type_text_with_mode(
+            &self,
+            text: &str,
+            press_enter: bool,
+            mode: TypeMode,
+            restore_clipboard: bool,
+        ) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner
+                .type_text_with_mode(text, press_enter, mode, restore_clipboard)
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner.release_all_inputs()
+        }
+    }
+
+    impl A11yReader for ScriptedBackend {
+        fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>> {
+            self.inner.read_a11y()
+        }
+        fn a11y_invoke(&self, node_id: &str) -> BoxFuture<'_, CuResult<()>> {
+            self.inner.a11y_invoke(node_id)
+        }
+        fn a11y_set_value(&self, node_id: &str, text: &str) -> BoxFuture<'_, CuResult<()>> {
+            self.inner.a11y_set_value(node_id, text)
+        }
+        fn subscribe_a11y_events(
+            &self,
+            tx: tokio::sync::mpsc::Sender<A11yEvent>,
+        ) -> CuResult<Option<A11yEventSubscription>> {
+            self.inner.subscribe_a11y_events(tx)
+        }
+        fn focused_node(&self) -> BoxFuture<'_, CuResult<Option<A11yNode>>> {
+            self.inner.focused_node()
+        }
+    }
+
+    impl ShellExecutor for ScriptedBackend {
+        fn exec_shell(&self, command: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.inner.exec_shell(command)
+        }
+    }
+
+    impl Clipboard for ScriptedBackend {
+        fn read_clipboard(&self) -> BoxFuture<'_, CuResult<Option<String>>> {
+            self.inner.read_clipboard()
+        }
+        fn write_clipboard<'a>(&'a self, text: &'a str) -> BoxFuture<'a, CuResult<()>> {
+            self.inner.write_clipboard(text)
+        }
+    }
+
+    impl WindowManager for ScriptedBackend {
+        fn list_windows(&self) -> BoxFuture<'_, CuResult<Vec<WindowInfo>>> {
+            self.inner.list_windows()
+        }
+        fn focus_window<'a>(&'a self, id_or_title: &'a str) -> BoxFuture<'a, CuResult<WindowInfo>> {
+            self.inner.focus_window(id_or_title)
+        }
+    }
+
+    #[tokio::test]
+    async fn static_screen_refreshes_last_verified_at_without_bumping_seq() {
+        let mock = Arc::new(ScriptedBackend::new(10, false));
+        let backend = Arc::new(DesktopBackend::Mock(mock));
+        let hub = WarmScreenHub::start_with_intervals(backend, 20, 20, ACTIVE_FALLBACK_INTERVAL_MS);
+
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let first = hub.latest();
+        assert!(first.frame.is_some());
+        assert_eq!(first.frame_seq, 1);
+        assert!(first.raw_capture_supported);
+
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        let second = hub.latest();
+        assert_eq!(second.frame_seq, 1, "unchanged frame must not bump seq");
+        assert!(
+            second.last_verified_at > first.last_verified_at,
+            "unchanged poll must refresh last_verified_at"
+        );
+        hub.stop();
+    }
+
+    #[tokio::test]
+    async fn changed_frame_increments_seq_and_satisfies_latest_since() {
+        let mock = Arc::new(ScriptedBackend::new(10, false));
+        let backend = Arc::new(DesktopBackend::Mock(mock.clone()));
+        let hub = WarmScreenHub::start_with_intervals(backend, 20, 20, ACTIVE_FALLBACK_INTERVAL_MS);
+
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let initial = hub.latest();
+        assert!(initial.frame.is_some());
+        assert_eq!(initial.frame_seq, 1);
+        let before_change = Instant::now();
+        assert!(hub.latest_since(before_change).is_none());
+
+        mock.raw_value.store(220, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let after = hub.latest();
+        assert!(after.frame_seq > initial.frame_seq);
+        assert!(after.frame.as_ref().is_some_and(|f| f.changed_from_prev));
+        assert!(hub.latest_fresh(500).is_some());
+        assert!(hub.latest_since(before_change).is_some());
+        hub.stop();
+    }
+
+    #[tokio::test]
+    async fn wayland_none_clears_raw_support_and_caps_active_cadence() {
+        let mock = Arc::new(ScriptedBackend::new(0, true));
+        let backend = Arc::new(DesktopBackend::Mock(mock.clone()));
+        let hub = WarmScreenHub::start_with_intervals(backend, 20, 20, 50);
+        hub.set_cadence(HubCadence::Active);
+        assert_eq!(hub.cadence(), HubCadence::Active);
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let state = hub.latest();
+        assert!(!state.raw_capture_supported);
+        let calls_after_first = mock.raw_calls.load(Ordering::Relaxed);
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let calls_later = mock.raw_calls.load(Ordering::Relaxed);
+        assert_eq!(
+            calls_later, calls_after_first,
+            "Active cadence must be capped to >= ACTIVE_FALLBACK_INTERVAL_MS when capture_raw returns Ok(None)"
+        );
+        const { assert!(ACTIVE_FALLBACK_INTERVAL_MS >= 650) };
+        hub.stop();
+    }
+
+    #[tokio::test]
+    async fn stop_and_drop_terminate_loop_cleanly() {
+        let mock = Arc::new(ScriptedBackend::new(10, false));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&mock) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let hub = WarmScreenHub::start_with_intervals(backend, 15, 15, ACTIVE_FALLBACK_INTERVAL_MS);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        hub.stop();
+        assert!(hub.task.read().unwrap_or_else(|e| e.into_inner()).is_none());
+        let calls_at_stop = mock.raw_calls.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            mock.raw_calls.load(Ordering::Relaxed),
+            calls_at_stop,
+            "raw_calls must stop incrementing after hub.stop()"
+        );
+        drop(hub);
+    }
+}

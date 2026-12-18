@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::action::Action;
 use crate::backend::DesktopBackend;
+use crate::config::{ActionSpeed, CdpConfig, System1Config};
 use crate::error::{GlideError, GlideResult};
 use crate::memory::{TrajectoryLogger, candidate_to_action_for_display};
 use crate::perception::{
@@ -33,6 +34,7 @@ use crate::safety::{
     RiskLevel, SafetyContext, SafetyDecision, SemanticJudgeVerdict, SemanticSafetyJudge,
     evaluate_action, evaluate_action_with_context, needs_semantic_review,
 };
+use crate::screen_hub::WarmScreenHub;
 use crate::state::{
     JournalEntry, RecoveryLevel, RunPhase, RunState, StepOutcomeKind, format_action_dsl,
     format_action_human,
@@ -113,7 +115,7 @@ pub trait AskUserHandler: Send + Sync {
 }
 
 /// Runtime parameters controlling the multi-turn observation loop.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunConfig {
     /// Maximum observe -> plan -> act iterations before stopping.
     pub max_turns: usize,
@@ -150,6 +152,15 @@ pub struct RunConfig {
     /// Optional timeout in milliseconds for `AskUser` prompts (`None` disables timeout).
     #[serde(default = "default_ask_user_timeout_ms")]
     pub ask_user_timeout_ms: Option<u64>,
+    /// System-1 tiered action policy settings.
+    #[serde(default)]
+    pub system1: System1Config,
+    /// Action execution pacing preset.
+    #[serde(default)]
+    pub action_speed: ActionSpeed,
+    /// Optional CDP bridge settings.
+    #[serde(default)]
+    pub cdp: CdpConfig,
 }
 
 fn default_ask_user_timeout_ms() -> Option<u64> {
@@ -165,19 +176,17 @@ impl Default for RunConfig {
             max_a11y_nodes: 80,
             speak_replies: false,
             a11y_first: false,
-            system1_provider: std::env::var("GLIDERUN_SYSTEM1")
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty()),
-            record_trajectories: std::env::var("GLIDERUN_RECORD_TRAJECTORIES")
-                .ok()
-                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes")),
+            system1_provider: None,
+            record_trajectories: false,
             monitor_id: None,
             fallback_provider: None,
             l2_thinking_override: None,
             trust_policy: crate::safety::TrustPolicy::default(),
             input_source: crate::session::InputSource::Typed,
             ask_user_timeout_ms: default_ask_user_timeout_ms(),
+            system1: System1Config::default(),
+            action_speed: ActionSpeed::default(),
+            cdp: CdpConfig::default(),
         }
     }
 }
@@ -339,6 +348,8 @@ pub struct GlideRunner {
     voice: Arc<VoiceRegistry>,
     cancel_signal: CancelSignal,
     tiered: Option<TieredController>,
+    custom_tiered: bool,
+    screen_hub: Option<Arc<WarmScreenHub>>,
     ocr: OcrSlot,
     trajectory_logger: Option<TrajectoryLogger>,
     confirm_handler: Option<Arc<dyn ConfirmHandler>>,
@@ -391,6 +402,8 @@ impl GlideRunner {
                 TieredController::new(TieredConfig::default())
                     .with_tier0(Arc::new(LabelMatchPolicy)),
             ),
+            custom_tiered: false,
+            screen_hub: None,
             ocr: OcrSlot::Uninitialized,
             trajectory_logger,
             confirm_handler: None,
@@ -503,7 +516,32 @@ impl GlideRunner {
         if config.record_trajectories && self.trajectory_logger.is_none() {
             self.trajectory_logger = TrajectoryLogger::default_location();
         }
+        if !config.system1.enabled {
+            self.tiered = None;
+            self.custom_tiered = false;
+        } else if !self.custom_tiered {
+            let t = config.system1.act_threshold;
+            let min_action_prob = if t.is_finite() {
+                t.clamp(0.0, 1.0)
+            } else {
+                0.82
+            };
+            self.tiered = Some(
+                TieredController::new(TieredConfig {
+                    min_action_prob,
+                    ..TieredConfig::default()
+                })
+                .with_tier0(Arc::new(LabelMatchPolicy)),
+            );
+        }
         self.config = config;
+        self
+    }
+
+    /// Attaches a shared [`WarmScreenHub`] to reuse fresh captured frames during `observe`.
+    #[must_use]
+    pub fn with_screen_hub(mut self, hub: Arc<WarmScreenHub>) -> Self {
+        self.screen_hub = Some(hub);
         self
     }
 
@@ -516,6 +554,7 @@ impl GlideRunner {
                 .with_tier0(Arc::new(LabelMatchPolicy))
                 .with_tier1(policy),
         );
+        self.custom_tiered = true;
         self
     }
 
@@ -523,6 +562,7 @@ impl GlideRunner {
     #[must_use]
     pub fn with_tiered_controller(mut self, controller: TieredController) -> Self {
         self.tiered = Some(controller);
+        self.custom_tiered = true;
         self
     }
 
@@ -928,6 +968,7 @@ impl GlideRunner {
         let mut expected_cursor: Option<(i32, i32)> = None;
         let takeover = AtomicBool::new(false);
         let mut last_frame_hash: Option<u64> = None;
+        let mut last_mutation_at: Option<Instant> = None;
         let approve_all = AtomicBool::new(false);
         let monitor = if self.backend.is_native_os() {
             UserTakeoverMonitor::start(Arc::clone(&self.backend), TakeoverConfig::default()).ok()
@@ -961,6 +1002,7 @@ impl GlideRunner {
             run_state.phase = RunPhase::Planning;
             if turn == 1 && self.mode != ExecutionMode::DryRun {
                 let _ = self.ensure_non_gliderun_focus(&prompt_lower).await;
+                last_mutation_at = Some(Instant::now());
             }
             let (
                 mut observation,
@@ -976,7 +1018,7 @@ impl GlideRunner {
                     let _ = self.backend.release_all_inputs().await;
                     return Err(GlideError::Cancelled);
                 }
-                res = self.observe(turn, &history, last_frame_hash) => res,
+                res = self.observe(turn, &history, last_frame_hash, last_mutation_at) => res,
             };
             last_frame_hash = frame_hash;
             let wm = run_state.render_prompt_window(last_structural_hash);
@@ -1659,6 +1701,7 @@ impl GlideRunner {
                                 active_win = Some(pw.clone());
                             }
                             last_structural_hash = post_struct_hash;
+                            last_mutation_at = Some(Instant::now());
 
                             if exec.failed {
                                 let failed_output =
@@ -2068,6 +2111,7 @@ impl GlideRunner {
         turn: usize,
         history: &[String],
         prev_frame_hash: Option<u64>,
+        min_frame_at: Option<Instant>,
     ) -> (
         Observation,
         usize,
@@ -2094,7 +2138,23 @@ impl GlideRunner {
                         self.backend.capture_monitor_raw(id)
                     )
                 }
-                None => tokio::join!(self.backend.read_a11y(), self.backend.capture_raw()),
+                None => {
+                    let warm_raw = self
+                        .screen_hub
+                        .as_ref()
+                        .and_then(|hub| match min_frame_at {
+                            Some(t) => hub.latest_since(t),
+                            None => hub.latest_fresh(500),
+                        })
+                        .and_then(|state| state.frame)
+                        .map(|f| f.frame.as_ref().clone());
+                    if let Some(raw) = warm_raw {
+                        let a11y_res = self.backend.read_a11y().await;
+                        (a11y_res, Ok(Some(raw)))
+                    } else {
+                        tokio::join!(self.backend.read_a11y(), self.backend.capture_raw())
+                    }
+                }
             };
             (Some(a11y_res), Some(raw_res))
         } else {
@@ -5222,5 +5282,50 @@ mod tests {
             ),
             (2880, 0, 1920, 1080)
         );
+    }
+
+    #[test]
+    fn run_config_default_is_pure_and_deterministic() {
+        let cfg = RunConfig::default();
+        assert_eq!(cfg.system1_provider, None);
+        assert!(!cfg.record_trajectories);
+        assert!(cfg.system1.enabled);
+        assert_eq!(cfg.action_speed, ActionSpeed::Balanced);
+        assert!(!cfg.cdp.enabled);
+    }
+
+    #[test]
+    fn with_config_disables_and_syncs_system1_unless_custom() {
+        let runner = GlideRunner::new(
+            DesktopBackend::Demo,
+            ProviderSpec::demo(),
+            ExecutionMode::DryRun,
+        );
+        assert!(runner.tiered.is_some());
+        assert!(!runner.custom_tiered);
+
+        let mut cfg = RunConfig::default();
+        cfg.system1.enabled = false;
+        let disabled = runner.with_config(cfg);
+        assert!(disabled.tiered.is_none());
+
+        let mut cfg_enabled = RunConfig::default();
+        cfg_enabled.system1.enabled = true;
+        cfg_enabled.system1.act_threshold = 0.91;
+        let resynced = disabled.with_config(cfg_enabled);
+        assert!(resynced.tiered.is_some());
+        assert!(!resynced.custom_tiered);
+        assert!((resynced.config.system1.act_threshold - 0.91).abs() < f32::EPSILON);
+
+        let custom = GlideRunner::new(
+            DesktopBackend::Demo,
+            ProviderSpec::demo(),
+            ExecutionMode::DryRun,
+        )
+        .with_system1_policy(Arc::new(LabelMatchPolicy));
+        assert!(custom.custom_tiered);
+        let kept = custom.with_config(RunConfig::default());
+        assert!(kept.tiered.is_some());
+        assert!(kept.custom_tiered);
     }
 }
