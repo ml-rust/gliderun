@@ -377,6 +377,18 @@ fn build_doctor_report(
         }
     }
 
+    let smart_turn = crate::smart_turn_install::smart_turn_status();
+    checks.push(DoctorCheck {
+        name: "Local Smart Turn v3".into(),
+        status: CheckStatus::Ok,
+        detail: if smart_turn.installed && smart_turn.feature_enabled {
+            smart_turn.detail
+        } else {
+            format!("optional — {}", smart_turn.detail)
+        },
+        settings_uri: None,
+    });
+
     DoctorReport {
         host_os,
         backend: backend_label,
@@ -412,5 +424,11 @@ mod tests {
         assert!(report.checks.iter().any(|c| c.name == "desktop backend"));
         assert!(report.checks.iter().any(|c| c.name == "providers"));
         assert!(report.checks.iter().any(|c| c.name == "voice engines"));
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|c| c.name == "Local Smart Turn v3" && c.status == CheckStatus::Ok)
+        );
     }
 }

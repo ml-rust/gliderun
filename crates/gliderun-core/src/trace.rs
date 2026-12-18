@@ -93,6 +93,16 @@ pub enum TraceEvent {
         reason: String,
         timestamp_ms: u64,
     },
+    /// Voice capture, VAD, Smart Turn, running-guard, STT, and voice-command telemetry.
+    VoiceEvent {
+        stage: String,
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latency_ms: Option<u64>,
+        timestamp_ms: u64,
+    },
 }
 
 /// Non-blocking broadcast bus for [`TraceEvent`] observers.
@@ -195,7 +205,8 @@ fn event_timestamp_ms(ev: &TraceEvent) -> u64 {
         | TraceEvent::SupervisorDecision { timestamp_ms, .. }
         | TraceEvent::PhaseChanged { timestamp_ms, .. }
         | TraceEvent::UserDecision { timestamp_ms, .. }
-        | TraceEvent::SessionEvent { timestamp_ms, .. } => *timestamp_ms,
+        | TraceEvent::SessionEvent { timestamp_ms, .. }
+        | TraceEvent::VoiceEvent { timestamp_ms, .. } => *timestamp_ms,
     }
 }
 
@@ -340,6 +351,26 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
                     fmt_rel(*timestamp_ms)
                 );
             }
+            TraceEvent::VoiceEvent {
+                stage,
+                outcome,
+                detail,
+                latency_ms,
+                timestamp_ms,
+            } => {
+                let latency_str = latency_ms
+                    .map(|ms| format!(" ({ms}ms)"))
+                    .unwrap_or_default();
+                let detail_str = detail
+                    .as_deref()
+                    .map(|d| format!(" detail={d:?}"))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "[{}] voice stage={stage} outcome={outcome}{latency_str}{detail_str}",
+                    fmt_rel(*timestamp_ms)
+                );
+            }
         }
     }
     out
@@ -473,6 +504,7 @@ mod tests {
                 TraceEvent::RunStarted { .. }
                 | TraceEvent::RunFinished { .. }
                 | TraceEvent::SessionEvent { .. }
+                | TraceEvent::VoiceEvent { .. }
                 | TraceEvent::TurnStarted { .. }
                 | TraceEvent::ActionPlanned { .. }
                 | TraceEvent::GuardianChecked { .. }
@@ -550,5 +582,36 @@ mod tests {
         assert!(txt.contains("[+0.0s]"), "got: {txt}");
         assert!(txt.contains("[+4.6s]"), "got: {txt}");
         assert!(!txt.contains("1797547900000ms"), "got: {txt}");
+    }
+
+    #[test]
+    fn voice_event_serializes_and_formats_readably() {
+        let events = vec![
+            TraceEvent::RunStarted {
+                run_id: 1,
+                prompt: "voice".into(),
+                input_source: InputSource::Voice,
+                mode: ExecutionMode::Confirm,
+                provider: "demo".into(),
+                timestamp_ms: 1_797_547_900_000,
+            },
+            TraceEvent::VoiceEvent {
+                stage: "smart_turn".into(),
+                outcome: "waiting_more".into(),
+                detail: Some("prob=0.312 waited_ms=0".into()),
+                latency_ms: Some(38),
+                timestamp_ms: 1_797_547_900_500,
+            },
+        ];
+        let json = serde_json::to_string(&events[1]).expect("serialize VoiceEvent");
+        assert!(json.contains("\"event\":\"voice_event\""), "got: {json}");
+        assert!(json.contains("\"stage\":\"smart_turn\""), "got: {json}");
+
+        let txt = format_trace_events_txt(&events);
+        assert!(
+            txt.contains("[+0.5s] voice stage=smart_turn outcome=waiting_more (38ms)"),
+            "got: {txt}"
+        );
+        assert!(txt.contains("prob=0.312 waited_ms=0"), "got: {txt}");
     }
 }

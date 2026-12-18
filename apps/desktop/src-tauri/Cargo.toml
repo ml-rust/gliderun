@@ -20,7 +20,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 base64 = "0.22"
-gliderun-core = { path = "../../../crates/gliderun-core", features = ["plugin-voice-whisper", "plugin-voice-vad", "plugin-voice-wgpu"] }
+gliderun-core = { path = "../../../crates/gliderun-core", features = ["plugin-voice-whisper", "plugin-voice-vad", "plugin-voice-smart-turn", "plugin-voice-wgpu"] }
+
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon"] }

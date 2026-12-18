@@ -26,7 +26,6 @@ use crate::config_ops::{self, SaveProviderRequest};
 use crate::doctor::{run_doctor, run_doctor_async_with_registry};
 use crate::error::{GlideError, GlideResult};
 use crate::live::{LiveRegistry, LiveSession, LiveSessionConfig};
-use crate::ocr_install::install_tiny_ocr_models;
 use crate::provider::{PlanContext, Planner, PlannerRegistry, ProviderSpec, ProviderStatus};
 use crate::runner::{
     AskUserHandler, AskUserReply, AskUserRequest, ConfirmDecision, ConfirmHandler, ConfirmRequest,
@@ -36,13 +35,11 @@ use crate::safety::{SafetyContext, TargetInfo, evaluate_action_with_context};
 use crate::session::{ConversationSession, SharedSession};
 use crate::state::{DeadEnd, RunState};
 use crate::trace::{TraceBus, TraceEvent};
-use crate::vad_gate::install_vad_model;
 use crate::voice::{SpeakOptions, TranscribeRequest, VoiceRegistry};
-use crate::whisper_install::{WhisperModelKind, install_whisper_model};
 
 const MAX_TRACE_EVENTS: usize = 512;
 
-const TOOL_NAMES: [&str; 35] = [
+const TOOL_NAMES: [&str; 36] = [
     "gliderun.doctor",
     "gliderun.run",
     "gliderun.stop",
@@ -54,6 +51,7 @@ const TOOL_NAMES: [&str; 35] = [
     "gliderun.config",
     "gliderun.providers",
     "gliderun.voice_engines",
+    "gliderun.voice_status",
     "gliderun.live_providers",
     "gliderun.monitors",
     "gliderun.version",
@@ -1467,6 +1465,15 @@ pub fn build_gliderun_provider_with_options(
             },
         )
         .capability(
+            "gliderun.voice_status",
+            "Report installed voice model status (VAD, Whisper, Smart Turn v3) and engines",
+            "voice_status() -> VoiceSetupStatus",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                Box::pin(async move { json_out(&config_ops::get_voice_setup_status()) })
+            },
+        )
+        .capability(
             "gliderun.live_providers",
             "List all realtime audio and vision backends",
             "live_providers() -> [ProviderStatus]",
@@ -2333,12 +2340,12 @@ pub fn build_gliderun_provider_with_options(
         )
         .capability(
             "gliderun.install_models",
-            "Download and install local OCR, VAD, or Whisper weights",
-            "install_models(kind: \"ocr\" | \"vad\" | \"whisper\", model?: string, dir?: string) -> { path: string }",
+            "Download and install local OCR, VAD, Whisper, or Smart Turn v3 weights",
+            "install_models(kind: \"ocr\" | \"vad\" | \"whisper\" | \"smart_turn\", model?: string, dir?: string) -> { path: string }",
             json!({
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["ocr", "vad", "whisper"] },
+                    "kind": { "type": "string", "enum": ["ocr", "vad", "whisper", "smart_turn"] },
                     "model": { "type": "string" },
                     "dir": { "type": "string" }
                 },
@@ -2366,27 +2373,16 @@ pub fn build_gliderun_provider_with_options(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(std::path::Path::new);
-                    let path = match parsed.kind.as_str() {
-                        "ocr" => install_tiny_ocr_models(dir_opt)
-                            .await
-                            .map_err(|e| axp_exec_err(e.to_string()))?,
-                        "vad" => install_vad_model(dir_opt)
-                            .await
-                            .map_err(|e| axp_exec_err(e.to_string()))?,
-                        "whisper" => {
-                            let kind = WhisperModelKind::from_str_loose(
-                                parsed.model.as_deref().unwrap_or("base.en-q6"),
-                            );
-                            install_whisper_model(kind, dir_opt)
-                                .await
-                                .map_err(|e| axp_exec_err(e.to_string()))?
-                        }
-                        other => {
-                            return Err(axp_invalid_params(format!(
-                                "invalid model kind `{other}`"
-                            )));
-                        }
-                    };
+                    let path = config_ops::install_model_by_kind(
+                        &parsed.kind,
+                        parsed.model.as_deref(),
+                        dir_opt,
+                    )
+                    .await
+                    .map_err(|e| match e {
+                        GlideError::InvalidInput(msg) => axp_invalid_params(msg),
+                        other => axp_exec_err(other.to_string()),
+                    })?;
                     json_out(&json!({ "path": path.display().to_string() }))
                 })
             },
@@ -3128,6 +3124,7 @@ mod tests {
             ("gliderun.version", json!({})),
             ("gliderun.providers", json!({})),
             ("gliderun.voice_engines", json!({})),
+            ("gliderun.voice_status", json!({})),
             ("gliderun.live_providers", json!({})),
             ("gliderun.monitors", json!({ "backend": "demo" })),
             ("gliderun.provider_get", json!({ "id": "openai" })),
@@ -3317,6 +3314,7 @@ mod tests {
                 json!({ "env_name": "TEST_KEY", "secret": "val" }),
             ),
             ("gliderun.install_models", json!({ "kind": "vad" })),
+            ("gliderun.install_models", json!({ "kind": "smart_turn" })),
         ];
 
         for (idx, (tool, params)) in calls.into_iter().enumerate() {

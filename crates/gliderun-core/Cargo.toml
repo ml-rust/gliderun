@@ -6,14 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Core runtime, instant commands, safety gate, and provider adapters for Gliderun (powered by axp-cu 0.13)"
+description = "Core runtime, instant commands, safety gate, and provider adapters for Gliderun (powered by axp-cu 0.15)"
 
 [features]
 default = []
 plugin-voice = ["dep:axp-cu-plugin-voice"]
 plugin-voice-whisper = ["plugin-voice", "axp-cu-plugin-voice/whisper"]
 plugin-voice-vad = ["plugin-voice", "axp-cu-plugin-voice/vad"]
+plugin-voice-smart-turn = ["plugin-voice", "axp-cu-plugin-voice/smart-turn"]
 plugin-voice-wgpu = ["plugin-voice-whisper", "axp-cu-plugin-voice/wgpu"]
+
 dev-server = ["dep:axp-core", "dep:axp-proto", "dep:axp-transport"]
 
 [dependencies]

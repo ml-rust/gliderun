@@ -14,7 +14,7 @@ use gliderun_core::{
 #[command(
     name = "gliderun",
     version,
-    about = "Native desktop agent harness powered by axp-cu 0.8"
+    about = "Native desktop agent harness powered by axp-cu 0.15"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -66,6 +66,11 @@ enum Commands {
     Vad {
         #[command(subcommand)]
         action: VadAction,
+    },
+    /// Check or install local Smart Turn v3 end-of-turn model
+    SmartTurn {
+        #[command(subcommand)]
+        action: SmartTurnAction,
     },
     /// Check for or install a self-update from GitHub Releases
     Update {
@@ -184,6 +189,18 @@ enum VadAction {
     /// Download Silero VAD model for local speech pre-gating
     Install {
         /// Optional target directory (defaults to ~/.local/share/gliderun/vad)
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SmartTurnAction {
+    /// Show resolved local Smart Turn v3 model path or installation hint
+    Status,
+    /// Download Smart Turn v3 (.safetensors) model for semantic turn-end detection
+    Install {
+        /// Optional target directory (defaults to ~/.local/share/gliderun/voice/smart-turn)
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
     },
@@ -460,6 +477,23 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             VadAction::Install { dir } => {
                 let installed = gliderun_core::install_vad_model(dir.as_deref()).await?;
                 println!("Installed Silero VAD model to {}", installed.display());
+            }
+        },
+        Commands::SmartTurn { action } => match action {
+            SmartTurnAction::Status => {
+                let status = gliderun_core::smart_turn_status();
+                if let Some(path) = status.path {
+                    println!("Local Smart Turn v3 model installed at {path}");
+                } else {
+                    println!(
+                        "Local Smart Turn v3 model not installed (expected at {}). Run `gliderun smart-turn install`.",
+                        status.default_path
+                    );
+                }
+            }
+            SmartTurnAction::Install { dir } => {
+                let installed = gliderun_core::install_smart_turn(dir.as_deref()).await?;
+                println!("Installed Smart Turn v3 model to {}", installed.display());
             }
         },
         Commands::Update { check, version } => {

@@ -124,7 +124,7 @@ impl DesktopBackend {
             || (trimmed.len() >= 3 && trimmed.as_bytes()[1] == b':');
 
         if !is_url_or_path {
-            // If an existing window already matches this app name, focus it immediately via axp-cu 0.13 WindowManager.
+            // If an existing window already matches this app name, focus it immediately via axp-cu 0.15 WindowManager.
             if let Ok(win) = self.focus_window(trimmed).await {
                 return Ok(ExecResult {
                     status: "ok".to_string(),
@@ -134,7 +134,7 @@ impl DesktopBackend {
                 });
             }
             if let Some((launched, focus_hint)) = try_launch_app_by_name(trimmed)? {
-                // Poll axp-cu 0.13 WindowManager up to ~2.4s to bring the newly launched window to the foreground.
+                // Poll axp-cu 0.15 WindowManager up to ~2.4s to bring the newly launched window to the foreground.
                 for _ in 0..20 {
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                     if self.focus_window(trimmed).await.is_ok()

@@ -1,7 +1,7 @@
-//! Core runtime for Gliderun, built on `axp-cu` 0.13.
+//! Core runtime for Gliderun, built on `axp-cu` 0.15.
 //!
 //! Gliderun provides an extensible desktop-automation harness:
-//! - [`backend`]: Native `axp-cu` 0.13 backends (`linux`, `macos`, `windows`) + offline `Demo`.
+//! - [`backend`]: Native `axp-cu` 0.15 backends (`linux`, `macos`, `windows`) + offline `Demo`.
 //! - [`instant`]: Zero-API-key local command grammar.
 //! - [`safety`]: Default-safe action gate (`Safe`, `Confirm`, `Blocked`).
 //! - [`provider`]: Pluggable [`Planner`] trait and [`PlannerRegistry`] (official API keys,
@@ -28,12 +28,14 @@ pub mod router;
 pub mod runner;
 pub mod safety;
 pub mod session;
+pub mod smart_turn_install;
 pub mod state;
 pub mod supervisor;
 pub mod task_runtime;
 pub mod trace;
 pub mod vad_gate;
 pub mod voice;
+pub mod voice_pipeline;
 pub mod whisper_install;
 
 pub use action::{Action, ActionKind};
@@ -85,6 +87,12 @@ pub use safety::{
     save_trust_policy,
 };
 pub use session::{ConversationSession, ConversationTurn, InputSource, SharedSession, TurnOutcome};
+pub use smart_turn_install::{
+    SMART_TURN_ENV_VAR, SMART_TURN_MODEL_FILENAME, SMART_TURN_MODEL_SHA256, SMART_TURN_MODEL_URL,
+    SharedSmartTurn, SmartTurnPrediction, SmartTurnStatus, default_smart_turn_dir,
+    default_smart_turn_path, has_smart_turn_model, install_smart_turn, resolve_smart_turn_path,
+    smart_turn_status,
+};
 pub use state::{
     CoachDirective, DeadEnd, JournalEntry, RecoveryLevel, RunPhase, RunState, StepOutcomeKind,
     format_action_dsl, format_action_human,
@@ -107,6 +115,12 @@ pub use voice::{
     GeminiVoiceProvider, OpenAiCompatibleVoiceProvider, SpeakOptions, TranscribeRequest,
     TranscribeResult, VoiceProvider, VoiceRegistry, VoiceStatus, WhisperHttpVoiceProvider,
     clear_voice_caches, detect_voice_engines, transcribe_local_wav_bytes,
+};
+pub use voice_pipeline::{
+    PipelineCaptureState, PipelineVadEvent, RAW_TURN_RING_MAX_SAMPLES, RawTurnRing,
+    SMART_TURN_MAX_WAIT_MS, STOP_CHECK_RATE_LIMIT_MS, STOP_COMMAND_MAX_SAMPLES, TTS_COOLDOWN_MS,
+    TurnEndPredictor, VOICE_SAMPLE_RATE, VoiceCapturePipeline, VoiceListenMode, VoiceOutputState,
+    VoiceTurnAction, is_strict_stop_command,
 };
 pub use whisper_install::{
     WhisperModelKind, default_whisper_models_dir, has_whisper_models, install_whisper_dir,

@@ -309,6 +309,57 @@ pub fn set_or_clear_credential(env_name: &str, secret: &str) -> GlideResult<()> 
     save_credential(env_name.trim(), secret, None).map(|_| ())
 }
 
+/// Aggregated local voice model and engine availability snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceSetupStatus {
+    pub vad_installed: bool,
+    pub vad_path: Option<String>,
+    pub whisper_installed: bool,
+    pub whisper_dir: Option<String>,
+    pub smart_turn: crate::smart_turn_install::SmartTurnStatus,
+    pub engines: Vec<crate::voice::VoiceStatus>,
+}
+
+/// Returns local VAD, Whisper, Smart Turn v3, and voice engine status.
+pub fn get_voice_setup_status() -> VoiceSetupStatus {
+    let cfg = load_providers_config(None).ok().flatten();
+    let reg = crate::voice::VoiceRegistry::with_defaults_and_config(cfg.as_ref());
+    let vad_path = crate::vad_gate::default_vad_model_path().map(|p| p.display().to_string());
+    let whisper_dir =
+        crate::whisper_install::default_whisper_models_dir().map(|p| p.display().to_string());
+    VoiceSetupStatus {
+        vad_installed: vad_path.is_some(),
+        vad_path,
+        whisper_installed: whisper_dir.is_some(),
+        whisper_dir,
+        smart_turn: crate::smart_turn_install::smart_turn_status(),
+        engines: reg.statuses(),
+    }
+}
+
+/// Downloads and installs a local model bundle by canonical kind
+/// (`"ocr"`, `"vad"`, `"whisper"`, or `"smart_turn"`).
+pub async fn install_model_by_kind(
+    kind: &str,
+    model: Option<&str>,
+    dir: Option<&std::path::Path>,
+) -> GlideResult<PathBuf> {
+    match kind.trim() {
+        "ocr" => crate::ocr_install::install_tiny_ocr_models(dir).await,
+        "vad" => crate::vad_gate::install_vad_model(dir).await,
+        "whisper" => {
+            let variant = crate::whisper_install::WhisperModelKind::from_str_loose(
+                model.unwrap_or("base.en-q6"),
+            );
+            crate::whisper_install::install_whisper_model(variant, dir).await
+        }
+        "smart_turn" => crate::smart_turn_install::install_smart_turn(dir).await,
+        other => Err(GlideError::InvalidInput(format!(
+            "invalid model kind `{other}` (expected ocr, vad, whisper, or smart_turn)"
+        ))),
+    }
+}
+
 fn codex_models_from_cache() -> Option<Vec<String>> {
     let home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
@@ -696,5 +747,15 @@ mod tests {
             resolve_provider_api_flags("gemini", None, None),
             (true, false)
         );
+    }
+
+    #[tokio::test]
+    async fn voice_setup_status_and_invalid_model_kind_work() {
+        let status = get_voice_setup_status();
+        assert!(!status.smart_turn.default_path.is_empty());
+        let err = install_model_by_kind("unknown_kind", None, None)
+            .await
+            .expect_err("unknown kind must error");
+        assert!(matches!(err, GlideError::InvalidInput(_)));
     }
 }

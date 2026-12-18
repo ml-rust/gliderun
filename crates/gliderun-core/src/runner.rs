@@ -2,7 +2,7 @@
 //! `axp-cu` vision + accessibility observation, pluggable planners, and the safety gate.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use axp_cu::reactive::{
@@ -584,8 +584,9 @@ impl GlideRunner {
         let mut partial_steps: Vec<String> = Vec::new();
         let run_id = self.run_id_override.unwrap_or_else(now_timestamp_ms);
         let mut trace_guard = RunTraceGuard::new(run_id, self.trace_bus.clone());
+        let turns_started = trace_guard.turns_started();
         let result = self
-            .run_with_events_and_source_inner(trimmed, input_source, run_id, |ev| {
+            .run_with_events_and_source_inner(trimmed, input_source, run_id, &turns_started, |ev| {
                 if let RunEvent::StepCompleted(step) = ev {
                     partial_steps.push(step.action.describe());
                 }
@@ -660,6 +661,7 @@ impl GlideRunner {
         trimmed: &str,
         input_source: crate::session::InputSource,
         run_id: u64,
+        turns_started: &AtomicUsize,
         mut on_event: F,
     ) -> GlideResult<RunOutcome>
     where
@@ -687,6 +689,7 @@ impl GlideRunner {
         if route.tier == RouteTier::Rule
             && let Some(instant_action) = route.instant_action
         {
+            turns_started.fetch_add(1, Ordering::Relaxed);
             self.emit_trace(TraceEvent::TurnStarted {
                 turn: 1,
                 structural_hash: None,
@@ -876,13 +879,14 @@ impl GlideRunner {
                 has_screen,
                 a11y_nodes: a11y_count,
             });
+            turns_started.fetch_add(1, Ordering::Relaxed);
             self.emit_trace(TraceEvent::TurnStarted {
                 turn,
                 structural_hash: last_structural_hash,
                 timestamp_ms: now_timestamp_ms(),
             });
 
-            // Build ActionCandidates from a11y + optional pure-Rust local OCR (axp-cu 0.8).
+            // Build ActionCandidates from a11y + optional pure-Rust local OCR (axp-cu 0.15).
             let turn_display = raw_frame.as_ref().and_then(|r| r.display);
             let display_for_a11y = turn_display
                 .as_ref()
@@ -899,7 +903,7 @@ impl GlideRunner {
             }
 
             if let Some(m) = monitor.as_ref() {
-                m.clear_expected_cursor();
+                m.disarm_cursor_drift();
             }
             if self.mode != ExecutionMode::DryRun {
                 let _ = self.ensure_non_gliderun_focus(&prompt_lower).await;
@@ -2817,6 +2821,7 @@ fn post_action_check_for(
 struct RunTraceGuard {
     run_id: u64,
     trace_bus: Option<TraceBus>,
+    turns_started: Arc<AtomicUsize>,
     finished: bool,
 }
 
@@ -2825,8 +2830,13 @@ impl RunTraceGuard {
         Self {
             run_id,
             trace_bus,
+            turns_started: Arc::new(AtomicUsize::new(0)),
             finished: false,
         }
+    }
+
+    fn turns_started(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.turns_started)
     }
 
     fn finish(
@@ -2839,11 +2849,16 @@ impl RunTraceGuard {
             return;
         }
         self.finished = true;
+        let effective_turns = if turns > 0 {
+            turns
+        } else {
+            self.turns_started.load(Ordering::Relaxed)
+        };
         if let Some(bus) = self.trace_bus.as_ref() {
             bus.emit(TraceEvent::RunFinished {
                 run_id: self.run_id,
                 outcome,
-                turns,
+                turns: effective_turns,
                 reason,
                 timestamp_ms: now_timestamp_ms(),
             });
@@ -2854,9 +2869,10 @@ impl RunTraceGuard {
 impl Drop for RunTraceGuard {
     fn drop(&mut self) {
         if !self.finished {
+            let turns = self.turns_started.load(Ordering::Relaxed);
             self.finish(
                 crate::session::TurnOutcome::Cancelled,
-                0,
+                turns,
                 Some("aborted".to_string()),
             );
         }
@@ -4548,5 +4564,142 @@ mod tests {
             .await
             .expect_err("cross-window paste after mod+x must require ConfirmStrict");
         assert!(matches!(err, GlideError::ConfirmationRequired(_)));
+    }
+
+    #[tokio::test]
+    async fn cancelled_multi_turn_run_reports_nonzero_turns_in_run_finished_trace() {
+        struct CancelOnTurnTwoPlanner {
+            cancel: CancelSignal,
+            calls: AtomicUsize,
+        }
+        impl crate::provider::Planner for CancelOnTurnTwoPlanner {
+            fn id(&self) -> &str {
+                "cancel-on-t2"
+            }
+            fn default_model(&self) -> &str {
+                "test"
+            }
+            fn status(&self) -> crate::provider::ProviderStatus {
+                crate::provider::ProviderStatus {
+                    id: self.id().into(),
+                    aliases: vec![],
+                    kind: "mock".into(),
+                    available: true,
+                    default_model: "test".into(),
+                    source: "test".into(),
+                }
+            }
+            fn plan<'a>(
+                &'a self,
+                _model: &'a str,
+                _ctx: &'a PlanContext,
+            ) -> axp_cu::BoxFuture<'a, GlideResult<Vec<Action>>> {
+                Box::pin(async move {
+                    let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        Ok(vec![Action::Label {
+                            text: "turn1".into(),
+                        }])
+                    } else {
+                        self.cancel.cancel();
+                        Err(GlideError::Cancelled)
+                    }
+                })
+            }
+        }
+
+        let cancel = CancelSignal::new();
+        let bus = TraceBus::new(64);
+        let mut rx = bus.subscribe();
+
+        let mut planners = PlannerRegistry::with_defaults();
+        planners.register(Arc::new(CancelOnTurnTwoPlanner {
+            cancel: cancel.clone(),
+            calls: AtomicUsize::new(0),
+        }));
+
+        let runner = GlideRunner::from_shared_backend(
+            Arc::new(DesktopBackend::Demo),
+            Arc::new(planners),
+            Arc::new(VoiceRegistry::with_defaults()),
+            ProviderSpec {
+                provider: "cancel-on-t2".into(),
+                model: Some("test".into()),
+            },
+            ExecutionMode::Live,
+        )
+        .with_cancel_signal(cancel)
+        .with_trace_bus(bus)
+        .with_config(RunConfig {
+            observe_screen: false,
+            observe_a11y: false,
+            max_turns: 4,
+            ..RunConfig::default()
+        });
+
+        let err = runner
+            .run("multi turn cancel test")
+            .await
+            .expect_err("run should cancel on turn 2");
+        assert!(matches!(err, GlideError::Cancelled));
+
+        let mut finished_turns = None;
+        let mut finished_outcome = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let TraceEvent::RunFinished { outcome, turns, .. } = ev {
+                finished_outcome = Some(outcome);
+                finished_turns = Some(turns);
+            }
+        }
+        assert_eq!(
+            finished_outcome,
+            Some(crate::session::TurnOutcome::Cancelled)
+        );
+        assert_eq!(finished_turns, Some(2));
+    }
+
+    #[test]
+    fn window_identity_changed_ignores_tab_title_changes_when_identity_matches() {
+        let base = WindowInfo {
+            title: "Inbox - Google Chrome".into(),
+            bounds: Some(axp_cu::Rect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 800,
+            }),
+            focused: true,
+            coord_space: Default::default(),
+            window_id: Some("win-42".into()),
+            app_name: Some("Google Chrome".into()),
+            pid: Some(4242),
+        };
+
+        let tab_switched = WindowInfo {
+            title: "Settings - Google Chrome".into(),
+            ..base.clone()
+        };
+        assert!(
+            !window_identity_changed(&base, &tab_switched),
+            "changing tab title with identical window_id+pid+app_name must not trigger window change"
+        );
+
+        let diff_window_id = WindowInfo {
+            window_id: Some("win-99".into()),
+            ..base.clone()
+        };
+        assert!(window_identity_changed(&base, &diff_window_id));
+
+        let diff_pid = WindowInfo {
+            pid: Some(9999),
+            ..base.clone()
+        };
+        assert!(window_identity_changed(&base, &diff_pid));
+
+        let diff_app = WindowInfo {
+            app_name: Some("Firefox".into()),
+            ..base.clone()
+        };
+        assert!(window_identity_changed(&base, &diff_app));
     }
 }

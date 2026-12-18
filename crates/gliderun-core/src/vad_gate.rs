@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{GlideError, GlideResult};
 
-const VAD_CHUNK_SAMPLES: usize = 512;
 const VAD_FILE_CANDIDATES: [&str; 2] = ["silero_vad_16k.safetensors", "model.safetensors"];
 
 /// Returns the default Silero VAD model directory:
@@ -296,11 +295,12 @@ impl VoicePreGate {
             if samples.is_empty() {
                 return None;
             }
+            let chunk_samples = gate.chunk_samples().max(1);
             let _ = gate.reset();
             let mut collected: Vec<f32> = Vec::new();
-            let mut pad_buf = [0.0f32; 512];
-            for chunk in samples.chunks(512) {
-                let frame = if chunk.len() == 512 {
+            let mut pad_buf = vec![0.0f32; chunk_samples];
+            for chunk in samples.chunks(chunk_samples) {
+                let frame = if chunk.len() == chunk_samples {
                     chunk
                 } else {
                     pad_buf[..chunk.len()].copy_from_slice(chunk);
@@ -449,17 +449,18 @@ impl VoicePreGate {
             let Some(gate) = self.gate.as_mut() else {
                 return pcm16_le.to_vec();
             };
+            let chunk_samples = gate.chunk_samples().max(1);
             for pair in pcm16_le.chunks_exact(2) {
                 let sample = i16::from_le_bytes([pair[0], pair[1]]);
                 self.pending.push(f32::from(sample) / 32768.0);
             }
-            let full_chunks = self.pending.len() / VAD_CHUNK_SAMPLES;
+            let full_chunks = self.pending.len() / chunk_samples;
             if full_chunks == 0 {
                 return Vec::new();
             }
-            let processed = full_chunks * VAD_CHUNK_SAMPLES;
+            let processed = full_chunks * chunk_samples;
             let mut out = Vec::with_capacity(processed * 2);
-            for chunk in self.pending[..processed].chunks_exact(VAD_CHUNK_SAMPLES) {
+            for chunk in self.pending[..processed].chunks_exact(chunk_samples) {
                 match gate.process_chunk(chunk) {
                     Ok(
                         axp_cu_plugin_voice::VadGateEvent::Silence { .. }
@@ -484,7 +485,6 @@ impl VoicePreGate {
         }
         #[cfg(not(feature = "plugin-voice-vad"))]
         {
-            let _ = VAD_CHUNK_SAMPLES;
             pcm16_le.to_vec()
         }
     }
@@ -503,6 +503,7 @@ impl VoicePreGate {
             let Some(gate) = self.gate.as_mut() else {
                 return true;
             };
+            let chunk_samples = gate.chunk_samples().max(1);
             let mut samples = Vec::with_capacity(pcm_bytes.len() / 2);
             for pair in pcm_bytes.chunks_exact(2) {
                 let sample = i16::from_le_bytes([pair[0], pair[1]]);
@@ -510,15 +511,16 @@ impl VoicePreGate {
             }
 
             let mut speech_detected = false;
-            let mut chunk_buf = [0.0f32; VAD_CHUNK_SAMPLES];
-            for chunk in samples.chunks(VAD_CHUNK_SAMPLES) {
-                let slice = if chunk.len() == VAD_CHUNK_SAMPLES {
+            let mut chunk_buf = vec![0.0f32; chunk_samples];
+            for chunk in samples.chunks(chunk_samples) {
+                let slice = if chunk.len() == chunk_samples {
                     chunk
                 } else {
                     chunk_buf.fill(0.0);
                     chunk_buf[..chunk.len()].copy_from_slice(chunk);
                     &chunk_buf[..]
                 };
+
                 if let Ok(
                     axp_cu_plugin_voice::VadGateEvent::SpeechStart { .. }
                     | axp_cu_plugin_voice::VadGateEvent::SpeechChunk { .. }
