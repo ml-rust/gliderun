@@ -5,6 +5,19 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-18
+
+### Added
+- **Dedicated Settings → Logs Tab:** Replaced the ad-hoc General export box with a first-class **Logs** tab featuring session list browsing, inline `Readable` (`[+0.0s]` relative timestamps) and `JSONL` viewer, 1-click **Copy**, native OS **Save As…** dialog (remembering last saved directory via `tauri-plugin-dialog`), **Export All…**, and per-session **Delete** + macOS-safe inline **Clear All → Confirm Clear?**.
+- **Explicit Run & Session Trace Boundaries:** Added `RunStarted`, `RunFinished` (`completed` / `cancelled` / `user_takeover` / `failed` / `aborted`), and `SessionRotated` (`new_chat` / `idle_timeout` / `manual_reset`) events across Core, Desktop, and Live sessions via RAII `RunTraceGuard` / `LiveRunTraceGuard`.
+- **Native Pill & Orb Context Menu:** Right-clicking the Pill or Orb now opens a native Gliderun-only menu (`Hide to Tray`, `Collapse to Orb / Expand Pill`, `Settings`, `Quit`), suppresses default browser menus (`Save as`, `Print`, `Back`, `Refresh`), and provides native `Cut / Copy / Paste / Select All` on text fields and `Copy` on selected text.
+
+### Fixed
+- **Windows Dual-Monitor Flicker & WebView2 Environment Parity:** Disabled WebView2 GPU compositing (`--disable-gpu-compositing`) across all Windows webview windows (`main`, `settings`, `hud`, `overlay`) so transparent always-on-top surfaces no longer trigger DWM Multi-Plane Overlay (MPO) flashes, and removed idle background `xcap::Window::all()` focus polling.
+- **Smooth Web Safety (`Balanced` / `Smooth`) & Hardened Spoof Detection:** Split `WebUrlOrigin::OpenTargetNavigation` from `EmbeddedTextInput`, allowing clean, zero-query HTTPS browsing (e.g. `play2048.co`) without `ConfirmStrict` nagging in `Balanced` and `Smooth` while blocking integer/hex/octal IPs, percent-encoded sensitive paths (`/auth`, `/sso`, `/login`, `/billing`, `/wallet`), and brand/subdomain spoofs; removed internal `(Jarvis)` label from Settings.
+- **Smooth Batched Execution & User Takeover:** Stabilized Turn-1 focus before observing, switched window-change detection from volatile `<title>` diffs to OS window identity, deferred `RepeatGuard` and skipped per-key 120ms settle polling on intra-batch hotkeys, disarmed cursor-drift takeover during LLM inference waits, wired `"Paused — you took control"` end-to-end, and removed noisy `click(x, y)` overlay bubbles on routine clicks.
+- **Voice Echo Suppression & Pill Stability:** Added `VoiceLock` (`RunningMuted` + 1500ms post-TTS cooldown + acoustic echo dedupe) to prevent YouTube/TTS ghost runs, fixed `main` staying always-on-top when switching from Settings to Chrome, and prevented `"Speech detected"` status truncation next to session turns.
+
 ## [0.2.2] - 2026-12-17
 
 ### Added
