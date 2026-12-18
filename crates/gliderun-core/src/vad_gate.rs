@@ -650,4 +650,29 @@ mod tests {
         assert_eq!(&encoded[36..40], b"data");
         assert_eq!(encoded.len(), 44 + 160 * 2);
     }
+
+    #[test]
+    fn decode_wav_rejects_zero_channels_and_zero_sample_rate() {
+        let make_wav = |channels: u16, sample_rate: u32| {
+            let mut wav = Vec::new();
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&40u32.to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&channels.to_le_bytes());
+            wav.extend_from_slice(&sample_rate.to_le_bytes());
+            wav.extend_from_slice(&0u32.to_le_bytes());
+            wav.extend_from_slice(&0u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&4u32.to_le_bytes());
+            wav.extend_from_slice(&[0u8; 4]);
+            wav
+        };
+
+        assert!(VoicePreGate::decode_wav_to_16k_mono_f32(&make_wav(0, 16_000)).is_none());
+        assert!(VoicePreGate::decode_wav_to_16k_mono_f32(&make_wav(1, 0)).is_none());
+    }
 }

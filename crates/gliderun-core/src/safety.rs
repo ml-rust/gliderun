@@ -506,12 +506,9 @@ fn evaluate_text_input(
         );
     }
 
-    if let Some(worst_url_decision) = evaluate_embedded_urls(
-        effective_text,
-        effective_lower,
-        goal_lower,
-        &ctx.trust_policy,
-    ) {
+    if let Some(worst_url_decision) =
+        evaluate_embedded_urls(effective_text, goal_lower, &ctx.trust_policy)
+    {
         return worst_url_decision;
     }
 
@@ -1392,16 +1389,30 @@ fn risk_rank(risk: RiskLevel) -> u8 {
     }
 }
 
+fn find_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return None;
+    }
+    for i in 0..=bytes.len() - needle.len() {
+        if bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) && haystack.is_char_boundary(i) {
+            return Some(i);
+        }
+    }
+    None
+}
+
 fn evaluate_embedded_urls(
     text: &str,
-    text_lower: &str,
     goal_lower: &str,
     policy: &TrustPolicy,
 ) -> Option<SafetyDecision> {
     let mut worst: Option<SafetyDecision> = None;
     for prefix in ["https://", "http://"] {
         let mut search_from = 0;
-        while let Some(rel_idx) = text_lower[search_from..].find(prefix) {
+        while let Some(rel_idx) =
+            find_ascii_case_insensitive(&text[search_from..], prefix.as_bytes())
+        {
             let idx = search_from + rel_idx;
             let slice = &text[idx..];
             let token = slice.split_whitespace().next().unwrap_or(slice);
@@ -2283,5 +2294,20 @@ mod tests {
             );
             assert_eq!(d.risk, RiskLevel::Safe, "expected Safe for {benign}");
         }
+    }
+
+    #[test]
+    fn evaluate_embedded_urls_handles_non_ascii_lowercase_expansion() {
+        let policy = TrustPolicy::default();
+        let evil = "İİİ https://evil.example/secret";
+        let evil_decision = evaluate_embedded_urls(evil, "", &policy);
+        assert_eq!(
+            evil_decision.map(|d| d.risk),
+            Some(RiskLevel::ConfirmStrict)
+        );
+
+        let benign = "İ https://play2048.co/";
+        let benign_decision = evaluate_embedded_urls(benign, "open play2048.co", &policy);
+        assert!(benign_decision.is_none());
     }
 }

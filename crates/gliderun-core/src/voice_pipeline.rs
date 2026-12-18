@@ -1622,4 +1622,13 @@ mod tests {
             })
         ));
     }
+
+    #[test]
+    fn energy_vad_fallback_handles_empty_chunk_without_nan() {
+        let mut vad = EnergyVadFallback::default();
+        assert!(matches!(
+            vad.process_chunk(&[]),
+            PipelineVadEvent::Silence { prob } if prob == 0.0
+        ));
+    }
 }

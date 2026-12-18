@@ -301,7 +301,11 @@ async function playLiveAudio(ev, fallbackText = "") {
   const mime = String(ev.mime_type || "audio/pcm").toLowerCase();
   if (mime.startsWith("audio/pcm") || mime.startsWith("audio/l16")) {
     const rateMatch = mime.match(/rate=(\d+)/);
-    const sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
+    const parsedRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
+    const sampleRate =
+      Number.isFinite(parsedRate) && parsedRate >= 8000 && parsedRate <= 192000
+        ? parsedRate
+        : 24000;
     const sampleCount = Math.floor(bytes.byteLength / 2);
     if (!sampleCount) return;
     if (!livePlaybackCtx || livePlaybackCtx.state === "closed") {
@@ -1159,10 +1163,13 @@ async function enableListening() {
     pendingUtterance = null;
     livePcmBuf = [];
     livePcmSamples = 0;
-    micStream.getAudioTracks()[0].onended = () => {
-      disableListening();
-      showReply("Microphone disconnected. Check your input device and try again.");
-    };
+    const track = micStream.getAudioTracks?.()[0];
+    if (track) {
+      track.onended = () => {
+        disableListening();
+        showReply("Microphone disconnected. Check your input device and try again.");
+      };
+    }
 
     let pcm16StreamBuf = [];
     let pcm16StreamSamples = 0;

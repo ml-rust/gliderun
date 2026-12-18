@@ -1192,7 +1192,7 @@ async fn start_live_session(
                                     "Blocked (high risk): {} — cannot run autonomously in Live voice; run from the Pill to review and confirm.",
                                     action.describe()
                                 ),
-                                gliderun_core::RiskLevel::Safe => unreachable!(),
+                                gliderun_core::RiskLevel::Safe => continue,
                             };
                             emit_hud_overlay(&app, "Blocked", notice.clone());
                             let _ = app.emit(
@@ -2529,13 +2529,17 @@ async fn install_smart_turn(
 }
 
 #[tauri::command]
-fn prewarm_voice(warm: State<'_, WarmRegistries>, smart_turn: State<'_, SharedSmartTurnState>) {
+async fn prewarm_voice(
+    warm: State<'_, WarmRegistries>,
+    smart_turn: State<'_, SharedSmartTurnState>,
+) -> Result<(), String> {
     let voice = warm.voice_snapshot();
     let st = smart_turn.0.clone();
-    tokio::task::spawn_blocking(move || {
+    drop(tauri::async_runtime::spawn_blocking(move || {
         let _ = voice;
         let _ = st.get_or_load();
-    });
+    }));
+    Ok(())
 }
 
 #[tauri::command]
