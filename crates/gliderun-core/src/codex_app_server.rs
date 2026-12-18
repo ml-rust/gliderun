@@ -903,7 +903,9 @@ async fn run_actor(config: CodexAppServerConfig, mut cmd_rx: mpsc::Receiver<Acto
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     struct TempFileGuard(PathBuf);
+    #[cfg(unix)]
     impl Drop for TempFileGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
