@@ -379,6 +379,17 @@ struct SupervisorAskUserBridge {
 }
 
 impl AskUserHandler for SupervisorAskUserBridge {
+    fn on_timeout(&self, id: &str) {
+        if let Ok(mut guard) = self.pending.lock() {
+            guard.remove(id);
+        }
+        if let Ok(mut snap) = self.snapshot.lock()
+            && snap.pending_ask_user.as_ref().is_some_and(|r| r.id == id)
+        {
+            snap.pending_ask_user = None;
+        }
+    }
+
     fn ask_user<'a>(
         &'a self,
         req: &'a AskUserRequest,

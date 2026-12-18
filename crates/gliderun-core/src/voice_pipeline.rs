@@ -396,6 +396,11 @@ pub struct VoiceCapturePipeline {
     smart_turn_enabled: bool,
     predictor: Arc<dyn TurnEndPredictor>,
     trace_bus: Option<TraceBus>,
+    peak_vad_prob: f32,
+    voiced_samples: usize,
+    last_st_prob: Option<f32>,
+    had_speech_cancel: bool,
+    used_energy_fallback: bool,
 }
 
 impl VoiceCapturePipeline {
@@ -451,7 +456,47 @@ impl VoiceCapturePipeline {
             smart_turn_enabled: true,
             predictor,
             trace_bus,
+            peak_vad_prob: 0.0,
+            voiced_samples: 0,
+            last_st_prob: None,
+            had_speech_cancel: false,
+            used_energy_fallback: false,
         }
+    }
+
+    fn reset_turn_metrics(&mut self) {
+        self.peak_vad_prob = 0.0;
+        self.voiced_samples = 0;
+        self.last_st_prob = None;
+        self.had_speech_cancel = false;
+        self.used_energy_fallback = false;
+    }
+
+    fn voiced_ms(&self) -> u64 {
+        (self.voiced_samples as u64).saturating_mul(1000) / u64::from(VOICE_SAMPLE_RATE)
+    }
+
+    fn should_drop_low_conf_timeout(&self) -> bool {
+        !self.used_energy_fallback
+            && self.peak_vad_prob < 0.78
+            && self.last_st_prob.unwrap_or(1.0) < 0.45
+            && (self.voiced_ms() < 1600 || self.had_speech_cancel)
+    }
+
+    fn should_drop_short_burst(&self) -> bool {
+        !self.used_energy_fallback
+            && self.listen_mode == VoiceListenMode::Full
+            && self.voiced_ms() < 900
+            && self.peak_vad_prob < 0.72
+    }
+
+    fn drop_turn_to_idle(&mut self, stage: &str, event: &str, detail: Option<String>) {
+        self.emit_voice_event(stage, event, detail, None);
+        self.raw_ring.clear();
+        self.waiting_preroll.clear();
+        self.waiting_started_at = None;
+        self.state = PipelineCaptureState::Idle;
+        self.reset_turn_metrics();
     }
 
     /// Enables or disables SmartTurn end-of-turn prediction on `SpeechEnd`.
@@ -633,6 +678,7 @@ impl VoiceCapturePipeline {
         self.waiting_preroll.clear();
         self.state = PipelineCaptureState::Idle;
         self.waiting_started_at = None;
+        self.reset_turn_metrics();
         self.energy_fallback.reset();
         #[cfg(feature = "plugin-voice-vad")]
         if let Some(gate) = self.vad_gate.as_mut() {
@@ -726,14 +772,33 @@ impl VoiceCapturePipeline {
     }
 
     fn step_vad_chunk(&mut self, frame: &[f32]) -> PipelineVadEvent {
-        #[cfg(feature = "plugin-voice-vad")]
-        if let Some(gate) = self.vad_gate.as_mut() {
-            match gate.process_chunk(frame) {
-                Ok(ev) => return PipelineVadEvent::from(ev),
-                Err(_) => return PipelineVadEvent::Silence { prob: 0.0 },
+        let ev = {
+            #[cfg(feature = "plugin-voice-vad")]
+            if let Some(gate) = self.vad_gate.as_mut() {
+                self.used_energy_fallback = false;
+                match gate.process_chunk(frame) {
+                    Ok(ev) => PipelineVadEvent::from(ev),
+                    Err(_) => PipelineVadEvent::Silence { prob: 0.0 },
+                }
+            } else {
+                self.used_energy_fallback = true;
+                self.energy_fallback.process_chunk(frame)
             }
+            #[cfg(not(feature = "plugin-voice-vad"))]
+            {
+                self.used_energy_fallback = true;
+                self.energy_fallback.process_chunk(frame)
+            }
+        };
+        match &ev {
+            PipelineVadEvent::SpeechStart { prob, .. } | PipelineVadEvent::SpeechChunk { prob }
+                if *prob >= 0.35 =>
+            {
+                self.voiced_samples = self.voiced_samples.saturating_add(self.vad_chunk_samples());
+            }
+            _ => {}
         }
-        self.energy_fallback.process_chunk(frame)
+        ev
     }
 
     /// Processes a synthetic or external [`PipelineVadEvent`] alongside its raw 16 kHz PCM slice.
@@ -745,6 +810,7 @@ impl VoiceCapturePipeline {
         raw_samples: &[f32],
         now: Instant,
     ) -> Option<VoiceTurnAction> {
+        self.used_energy_fallback = false;
         if let Some(timeout_action) = self.poll_timeout_at(now) {
             return Some(timeout_action);
         }
@@ -752,12 +818,16 @@ impl VoiceCapturePipeline {
             let action = self.handle_vad_event_at(event, now);
             if !raw_samples.is_empty() && self.state == PipelineCaptureState::Collecting {
                 self.raw_ring.push(raw_samples);
+                self.voiced_samples = self.voiced_samples.saturating_add(raw_samples.len());
             }
             return action;
         }
         if !raw_samples.is_empty() {
             match self.state {
-                PipelineCaptureState::Collecting => self.raw_ring.push(raw_samples),
+                PipelineCaptureState::Collecting => {
+                    self.raw_ring.push(raw_samples);
+                    self.voiced_samples = self.voiced_samples.saturating_add(raw_samples.len());
+                }
                 PipelineCaptureState::WaitingMore => {
                     push_bounded(
                         &mut self.waiting_preroll,
@@ -773,6 +843,15 @@ impl VoiceCapturePipeline {
                     );
                 }
             }
+        }
+        if let PipelineVadEvent::SpeechEnd {
+            start_sample,
+            end_sample,
+            ..
+        } = &event
+            && self.voiced_samples == 0
+        {
+            self.voiced_samples = end_sample.saturating_sub(*start_sample);
         }
         self.handle_vad_event_at(event, now)
     }
@@ -794,6 +873,19 @@ impl VoiceCapturePipeline {
         if waited_ms < SMART_TURN_MAX_WAIT_MS {
             return None;
         }
+        if self.should_drop_low_conf_timeout() {
+            self.drop_turn_to_idle(
+                "smart_turn",
+                "dropped_low_conf_timeout",
+                Some(format!(
+                    "waited_ms={waited_ms} peak_vad={:.3} st_prob={:.3} voiced_ms={}",
+                    self.peak_vad_prob,
+                    self.last_st_prob.unwrap_or(1.0),
+                    self.voiced_ms()
+                )),
+            );
+            return None;
+        }
         self.emit_voice_event(
             "smart_turn",
             "timeout_complete",
@@ -809,7 +901,11 @@ impl VoiceCapturePipeline {
         now: Instant,
     ) -> Option<VoiceTurnAction> {
         match event {
-            PipelineVadEvent::Silence { .. } | PipelineVadEvent::SpeechChunk { .. } => None,
+            PipelineVadEvent::Silence { .. } => None,
+            PipelineVadEvent::SpeechChunk { prob } => {
+                self.peak_vad_prob = self.peak_vad_prob.max(prob);
+                None
+            }
             PipelineVadEvent::SpeechStart { prob, .. } => {
                 let resumed = self.state == PipelineCaptureState::WaitingMore;
                 if resumed {
@@ -821,11 +917,15 @@ impl VoiceCapturePipeline {
                 } else if self.state == PipelineCaptureState::Idle {
                     self.raw_ring.clear();
                     self.waiting_started_at = None;
+                    self.peak_vad_prob = 0.0;
+                    self.last_st_prob = None;
+                    self.had_speech_cancel = false;
                     if !self.idle_preroll.is_empty() {
                         let preroll: Vec<f32> = self.idle_preroll.drain(..).collect();
                         self.raw_ring.push(&preroll);
                     }
                 }
+                self.peak_vad_prob = self.peak_vad_prob.max(prob);
                 self.state = PipelineCaptureState::Collecting;
                 self.emit_voice_event(
                     "vad",
@@ -840,6 +940,7 @@ impl VoiceCapturePipeline {
                 None
             }
             PipelineVadEvent::SpeechCancel { duration_samples } => {
+                self.had_speech_cancel = true;
                 self.emit_voice_event(
                     "vad",
                     "speech_cancel",
@@ -852,6 +953,7 @@ impl VoiceCapturePipeline {
                 } else {
                     self.raw_ring.clear();
                     self.state = PipelineCaptureState::Idle;
+                    self.reset_turn_metrics();
                 }
                 None
             }
@@ -886,6 +988,7 @@ impl VoiceCapturePipeline {
             self.waiting_preroll.clear();
             self.waiting_started_at = None;
             self.state = PipelineCaptureState::Idle;
+            self.reset_turn_metrics();
             return None;
         }
 
@@ -931,10 +1034,23 @@ impl VoiceCapturePipeline {
 
         let (turn_pcm, asr_pcm) = preprocess_voxr_enhance(&raw_turn);
         if !self.smart_turn_enabled {
+            if self.should_drop_short_burst() {
+                self.drop_turn_to_idle(
+                    "vad",
+                    "dropped_low_conf_short",
+                    Some(format!(
+                        "voiced_ms={} peak_vad={:.3}",
+                        self.voiced_ms(),
+                        self.peak_vad_prob
+                    )),
+                );
+                return None;
+            }
             self.raw_ring.clear();
             self.waiting_preroll.clear();
             self.waiting_started_at = None;
             self.state = PipelineCaptureState::Idle;
+            self.reset_turn_metrics();
             return if asr_pcm.is_empty() {
                 None
             } else {
@@ -958,6 +1074,7 @@ impl VoiceCapturePipeline {
         }
 
         if let Some(pred) = prediction {
+            self.last_st_prob = Some(pred.probability);
             let waited_ms = self
                 .waiting_started_at
                 .map_or(0, |s| now.saturating_duration_since(s).as_millis() as u64);
@@ -980,6 +1097,20 @@ impl VoiceCapturePipeline {
                 return None;
             }
 
+            if !pred.complete && self.should_drop_low_conf_timeout() {
+                self.drop_turn_to_idle(
+                    "smart_turn",
+                    "dropped_low_conf_timeout",
+                    Some(format!(
+                        "waited_ms={waited_ms} peak_vad={:.3} st_prob={:.3} voiced_ms={}",
+                        self.peak_vad_prob,
+                        pred.probability,
+                        self.voiced_ms()
+                    )),
+                );
+                return None;
+            }
+
             let outcome = if pred.complete {
                 "complete"
             } else {
@@ -998,10 +1129,24 @@ impl VoiceCapturePipeline {
             self.emit_voice_event("smart_turn", "bypassed_unavailable", None, None);
         }
 
+        if self.should_drop_short_burst() {
+            self.drop_turn_to_idle(
+                "vad",
+                "dropped_low_conf_short",
+                Some(format!(
+                    "voiced_ms={} peak_vad={:.3}",
+                    self.voiced_ms(),
+                    self.peak_vad_prob
+                )),
+            );
+            return None;
+        }
+
         self.raw_ring.clear();
         self.waiting_preroll.clear();
         self.waiting_started_at = None;
         self.state = PipelineCaptureState::Idle;
+        self.reset_turn_metrics();
         Some(VoiceTurnAction::Transcribe {
             pcm_16k: asr_pcm,
             mode: self.listen_mode,
@@ -1009,11 +1154,24 @@ impl VoiceCapturePipeline {
     }
 
     fn finalize_transcribe_from_ring(&mut self) -> Option<VoiceTurnAction> {
+        if self.should_drop_short_burst() {
+            self.drop_turn_to_idle(
+                "vad",
+                "dropped_low_conf_short",
+                Some(format!(
+                    "voiced_ms={} peak_vad={:.3}",
+                    self.voiced_ms(),
+                    self.peak_vad_prob
+                )),
+            );
+            return None;
+        }
         let raw_turn = self.raw_ring.to_vec();
         self.raw_ring.clear();
         self.waiting_preroll.clear();
         self.waiting_started_at = None;
         self.state = PipelineCaptureState::Idle;
+        self.reset_turn_metrics();
         if raw_turn.is_empty() {
             return None;
         }
@@ -1629,6 +1787,146 @@ mod tests {
         assert!(matches!(
             vad.process_chunk(&[]),
             PipelineVadEvent::Silence { prob } if prob == 0.0
+        ));
+    }
+
+    #[test]
+    fn low_conf_timeout_guard_drops_low_prob_and_preserves_high_prob() {
+        let seg = vec![0.1f32; 8_000]; // 500ms < 1600ms
+        let t0 = Instant::now();
+
+        // Low-conf: peak_vad=0.524, st_prob=0.400 -> dropped on timeout_complete
+        let pred_low = Arc::new(ScriptedPredictor::new(vec![(
+            Some(SmartTurnPrediction {
+                complete: false,
+                probability: 0.400,
+            }),
+            None,
+        )]));
+        let mut pipe = VoiceCapturePipeline::with_predictor(None, pred_low, None);
+        pipe.process_vad_event_with_raw_at(
+            PipelineVadEvent::SpeechStart {
+                prob: 0.524,
+                audio: vec![],
+            },
+            &seg,
+            t0,
+        );
+        assert!(
+            pipe.process_vad_event_with_raw_at(
+                PipelineVadEvent::SpeechEnd {
+                    audio: seg.clone(),
+                    start_sample: 0,
+                    end_sample: seg.len(),
+                },
+                &[],
+                t0 + Duration::from_millis(100),
+            )
+            .is_none()
+        );
+        assert!(
+            pipe.poll_timeout_at(t0 + Duration::from_millis(100 + SMART_TURN_MAX_WAIT_MS))
+                .is_none()
+        );
+
+        // High-conf: peak_vad=0.95, st_prob=0.80 -> preserved
+        let pred_high = Arc::new(ScriptedPredictor::new(vec![(
+            Some(SmartTurnPrediction {
+                complete: false,
+                probability: 0.80,
+            }),
+            None,
+        )]));
+        let mut pipe_high = VoiceCapturePipeline::with_predictor(None, pred_high, None);
+        pipe_high.process_vad_event_with_raw_at(
+            PipelineVadEvent::SpeechStart {
+                prob: 0.95,
+                audio: vec![],
+            },
+            &seg,
+            t0,
+        );
+        assert!(
+            pipe_high
+                .process_vad_event_with_raw_at(
+                    PipelineVadEvent::SpeechEnd {
+                        audio: seg,
+                        start_sample: 0,
+                        end_sample: 8_000,
+                    },
+                    &[],
+                    t0 + Duration::from_millis(100),
+                )
+                .is_none()
+        );
+        assert!(matches!(
+            pipe_high.poll_timeout_at(t0 + Duration::from_millis(100 + SMART_TURN_MAX_WAIT_MS)),
+            Some(VoiceTurnAction::Transcribe { .. })
+        ));
+    }
+
+    #[test]
+    fn short_burst_guard_drops_in_full_mode_and_preserves_in_ask_user_reply() {
+        let seg = vec![0.1f32; 12_160]; // 0.76s < 900ms
+        let t0 = Instant::now();
+
+        let mut pipe_full = VoiceCapturePipeline::with_predictor(
+            None,
+            Arc::new(ScriptedPredictor::new(vec![])),
+            None,
+        );
+        pipe_full.set_smart_turn_enabled(false);
+        pipe_full.process_vad_event_with_raw_at(
+            PipelineVadEvent::SpeechStart {
+                prob: 0.587,
+                audio: vec![],
+            },
+            &seg,
+            t0,
+        );
+        assert!(
+            pipe_full
+                .process_vad_event_with_raw_at(
+                    PipelineVadEvent::SpeechEnd {
+                        audio: seg.clone(),
+                        start_sample: 0,
+                        end_sample: seg.len(),
+                    },
+                    &[],
+                    t0 + Duration::from_millis(50),
+                )
+                .is_none()
+        );
+
+        let mut pipe_reply = VoiceCapturePipeline::with_predictor(
+            None,
+            Arc::new(ScriptedPredictor::new(vec![])),
+            None,
+        );
+        pipe_reply.set_smart_turn_enabled(false);
+        pipe_reply.set_listen_mode(VoiceListenMode::AskUserReply);
+        pipe_reply.process_vad_event_with_raw_at(
+            PipelineVadEvent::SpeechStart {
+                prob: 0.587,
+                audio: vec![],
+            },
+            &seg,
+            t0,
+        );
+        assert!(matches!(
+            pipe_reply.process_vad_event_with_raw_at(
+                PipelineVadEvent::SpeechEnd {
+                    audio: seg,
+                    start_sample: 0,
+                    end_sample: 12_160,
+                },
+                &[],
+                t0 + Duration::from_millis(50),
+            ),
+            Some(VoiceTurnAction::Transcribe {
+                mode: VoiceListenMode::AskUserReply,
+                ..
+            })
         ));
     }
 }

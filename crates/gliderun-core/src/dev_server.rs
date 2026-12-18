@@ -628,6 +628,7 @@ struct RunArgs {
     l2_thinking_override: Option<String>,
     fallback_provider: Option<String>,
     trust_policy: Option<crate::safety::TrustPolicy>,
+    ask_user_timeout_ms: Option<u64>,
     #[serde(default)]
     yes: bool,
     #[serde(default = "default_true")]
@@ -712,6 +713,7 @@ struct RunExecParams {
     max_turns: Option<usize>,
     l2_thinking_override: Option<String>,
     fallback_provider: Option<String>,
+    ask_user_timeout_ms: Option<u64>,
     auto_yes: bool,
     use_session: bool,
     cancel: crate::CancelSignal,
@@ -814,13 +816,16 @@ async fn execute_run(
         || params.monitor_id.is_some()
         || l2_thinking_override.is_some()
         || fallback_provider.is_some()
+        || params.ask_user_timeout_ms.is_some()
     {
+        let defaults = RunConfig::default();
         runner = runner.with_config(RunConfig {
-            max_turns: params.max_turns.unwrap_or(RunConfig::default().max_turns),
+            max_turns: params.max_turns.unwrap_or(defaults.max_turns),
             monitor_id: params.monitor_id,
             fallback_provider,
             l2_thinking_override,
-            ..Default::default()
+            ask_user_timeout_ms: params.ask_user_timeout_ms.or(defaults.ask_user_timeout_ms),
+            ..defaults
         });
     }
     let effective_policy = params.trust_policy.unwrap_or_else(|| {
@@ -1019,7 +1024,8 @@ pub fn build_gliderun_provider_with_options(
                             "semantic_judge_mode": { "type": "string", "enum": ["confirm_strict", "safe"] }
                         },
                         "additionalProperties": false
-                    }
+                    },
+                    "ask_user_timeout_ms": { "type": "integer", "minimum": 1 }
                 },
                 "required": ["prompt"],
                 "additionalProperties": false
@@ -1072,6 +1078,7 @@ pub fn build_gliderun_provider_with_options(
                                 max_turns: parsed.max_turns,
                                 l2_thinking_override: parsed.l2_thinking_override,
                                 fallback_provider: parsed.fallback_provider,
+                                ask_user_timeout_ms: parsed.ask_user_timeout_ms,
                                 auto_yes: parsed.yes,
                                 use_session: parsed.use_session,
                                 cancel,
@@ -1098,6 +1105,7 @@ pub fn build_gliderun_provider_with_options(
                                     max_turns: parsed.max_turns,
                                     l2_thinking_override: parsed.l2_thinking_override,
                                     fallback_provider: parsed.fallback_provider,
+                                    ask_user_timeout_ms: parsed.ask_user_timeout_ms,
                                     auto_yes: parsed.yes,
                                     use_session: parsed.use_session,
                                     cancel,

@@ -163,6 +163,24 @@ impl DesktopBackend {
     }
 }
 
+/// Resolves common Windows built-in/UWP application display names to their launch target
+/// and friendly window-focus hints.
+#[must_use]
+pub fn resolve_windows_app_alias(target: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match target.trim().to_ascii_lowercase().as_str() {
+        "calculator" => Some(("calc.exe", &["Calculator", "calc"])),
+        "notepad" => Some(("notepad.exe", &["Notepad"])),
+        "paint" => Some(("mspaint.exe", &["Paint"])),
+        "task manager" => Some(("taskmgr.exe", &["Task Manager"])),
+        "file explorer" | "explorer" => Some(("explorer.exe", &["File Explorer"])),
+        "command prompt" | "cmd" => Some(("cmd.exe", &["Command Prompt"])),
+        "terminal" | "windows terminal" => Some(("wt.exe", &["Terminal"])),
+        "snipping tool" => Some(("snippingtool.exe", &["Snipping Tool"])),
+        "settings" => Some(("ms-settings:", &["Settings"])),
+        _ => None,
+    }
+}
+
 /// Attempts to launch an installed desktop application by display name (e.g. `"Notes"`,
 /// `"Google Chrome"`, `"Calculator"`) using native OS app metadata rather than hardcoded lists.
 fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
@@ -229,6 +247,35 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
     #[cfg(target_os = "windows")]
     {
         validate_windows_app_name(name)?;
+
+        if let Some((exe_or_uri, focus_hints)) = resolve_windows_app_alias(name) {
+            let focus_hint = focus_hints.first().copied().unwrap_or(name).to_string();
+            if exe_or_uri == "ms-settings:" {
+                std::process::Command::new("cmd")
+                    .args(["/C", "start", "", "ms-settings:"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|err| CuError::Backend(format!("failed to launch `{name}`: {err}")))?;
+                return Ok(Some((
+                    format!("launched `{name}` via ms-settings:"),
+                    focus_hint,
+                )));
+            }
+            std::process::Command::new(exe_or_uri)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|err| {
+                    CuError::Backend(format!("failed to launch `{exe_or_uri}`: {err}"))
+                })?;
+            return Ok(Some((
+                format!("launched `{name}` ({exe_or_uri})"),
+                focus_hint,
+            )));
+        }
 
         let mut dirs = Vec::new();
         if let Some(appdata) = std::env::var_os("APPDATA") {
@@ -1311,5 +1358,22 @@ mod tests {
             .a11y_set_value("n2", "hello")
             .await
             .expect("a11y_set_value");
+    }
+
+    #[test]
+    fn resolve_windows_app_alias_maps_builtin_apps() {
+        assert_eq!(
+            resolve_windows_app_alias("Calculator"),
+            Some(("calc.exe", &["Calculator", "calc"][..]))
+        );
+        assert_eq!(
+            resolve_windows_app_alias("  settings "),
+            Some(("ms-settings:", &["Settings"][..]))
+        );
+        assert_eq!(
+            resolve_windows_app_alias("Windows Terminal"),
+            Some(("wt.exe", &["Terminal"][..]))
+        );
+        assert_eq!(resolve_windows_app_alias("Firefox"), None);
     }
 }

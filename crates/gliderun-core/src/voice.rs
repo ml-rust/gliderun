@@ -527,11 +527,128 @@ pub fn sanitize_transcript(raw: &str) -> Option<String> {
 
     let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let alnum_count = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
-    if alnum_count <= 1 {
+    if alnum_count <= 1 || is_whisper_hallucination(&trimmed) {
         None
     } else {
         Some(trimmed)
     }
+}
+
+fn normalize_for_phrase_match(raw: &str) -> String {
+    let replaced: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '.' | ',' | '!' | '?' | ';' | ':') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    replaced
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Returns `true` if `raw` matches a known Whisper subtitle/silence hallucination artifact.
+#[must_use]
+pub fn is_whisper_hallucination(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(
+        trimmed.as_str(),
+        "www.mooji.org"
+            | "mooji.org"
+            | "amara.org"
+            | "thank you for watching"
+            | "thanks for watching"
+            | "please subscribe"
+            | "like and subscribe"
+            | "mbc 뉴스"
+            | "視聴ありがとうございました"
+            | "ご視聴ありがとうございました"
+    ) {
+        return true;
+    }
+    trimmed.starts_with("subtitles by ")
+        || trimmed == "subtitles by"
+        || trimmed.starts_with("transcribed by ")
+        || trimmed == "transcribed by"
+}
+
+/// Returns `true` if `raw` is a conversational ambient filler (not a command).
+#[must_use]
+pub fn is_ambient_filler(raw: &str) -> bool {
+    let norm = normalize_for_phrase_match(raw);
+    matches!(
+        norm.as_str(),
+        "wow"
+            | "wow that's good"
+            | "that's good"
+            | "haha"
+            | "hahaha"
+            | "lol"
+            | "ok"
+            | "okay"
+            | "thank you"
+            | "thank you very much"
+            | "thanks"
+            | "thanks a lot"
+            | "sounds good"
+            | "got it"
+            | "awesome"
+            | "awesome that's good"
+            | "no problem"
+            | "yeah"
+            | "yep"
+            | "nope"
+            | "yes"
+            | "no"
+            | "um"
+            | "uh"
+            | "hmm"
+            | "hm"
+            | "mhm"
+            | "uh huh"
+            | "oh"
+            | "ah"
+            | "cool"
+            | "nice"
+            | "great"
+            | "alright"
+            | "all right"
+            | "sure"
+            | "right"
+    )
+}
+
+/// Returns `true` if `raw` is a voice command to start a new chat/session.
+#[must_use]
+pub fn is_new_chat_command(raw: &str) -> bool {
+    let norm = normalize_for_phrase_match(raw);
+    matches!(
+        norm.as_str(),
+        "new chat"
+            | "start a new chat"
+            | "start new chat"
+            | "reset chat"
+            | "clear chat"
+            | "new conversation"
+            | "start a new conversation"
+            | "reset session"
+            | "clear conversation"
+            | "start on your chat"
+    )
 }
 
 pub(crate) fn wrap_pcm16_mono_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
@@ -1187,5 +1304,37 @@ mod tests {
         assert!(!WhisperHttpVoiceProvider::is_loopback_url(
             "https://localhost:8080/inference"
         ));
+    }
+
+    #[test]
+    fn whisper_hallucination_drops_artifacts_but_allows_commands() {
+        assert!(is_whisper_hallucination("www.mooji.org"));
+        assert!(is_whisper_hallucination("  Mooji.org! "));
+        assert!(is_whisper_hallucination("amara.org"));
+        assert!(is_whisper_hallucination("Subtitles by someone"));
+        assert!(is_whisper_hallucination("Transcribed by Whisper"));
+        assert!(is_whisper_hallucination("Thank you for watching."));
+        assert!(is_whisper_hallucination("ご視聴ありがとうございました"));
+        assert!(!is_whisper_hallucination("open mooji.org"));
+        assert!(!is_whisper_hallucination("open amara.org"));
+        assert_eq!(sanitize_transcript("www.mooji.org"), None);
+        assert_eq!(
+            sanitize_transcript("open mooji.org").as_deref(),
+            Some("open mooji.org")
+        );
+    }
+
+    #[test]
+    fn ambient_filler_and_new_chat_command_match_normalized_phrases() {
+        assert!(is_ambient_filler("Wow, that's good."));
+        assert!(is_ambient_filler("haha!"));
+        assert!(is_ambient_filler("okay."));
+        assert!(is_ambient_filler("Thank you."));
+        assert!(!is_ambient_filler("open notepad"));
+
+        assert!(is_new_chat_command("Start on your chat."));
+        assert!(is_new_chat_command("New chat!"));
+        assert!(is_new_chat_command("start a new conversation"));
+        assert!(!is_new_chat_command("open chat"));
     }
 }

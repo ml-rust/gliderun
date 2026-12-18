@@ -241,6 +241,15 @@ impl ConversationSession {
         self.session_id = next_session_id(now);
         self.turns.clear();
         self.last_activity_secs = now;
+        if let Some(dir) = self.persist_dir.as_ref() {
+            let _ = fs::create_dir_all(dir);
+            let path = dir.join(format!("{}.jsonl", self.session_id));
+            let _ = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path);
+        }
         self.session_id.clone()
     }
 
@@ -332,6 +341,20 @@ pub(crate) fn default_sessions_dir() -> Option<PathBuf> {
     })
 }
 
+fn parse_session_id_key(stem: &str) -> (u64, u64) {
+    let rest = stem.strip_prefix("axp-ses-").unwrap_or("");
+    let mut parts = rest.splitn(2, '-');
+    let ts = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let seq = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    (ts, seq)
+}
+
 fn load_recent_session(
     dir: &Path,
     now_secs: u64,
@@ -339,7 +362,7 @@ fn load_recent_session(
     max_turns: usize,
 ) -> Option<(String, Vec<ConversationTurn>, u64)> {
     let entries = fs::read_dir(dir).ok()?;
-    let mut best: Option<(PathBuf, u64)> = None;
+    let mut best: Option<(PathBuf, SystemTime, (u64, u64), u64)> = None;
 
     for entry in entries.flatten() {
         let path = entry.path();
@@ -365,15 +388,16 @@ fn load_recent_session(
         if now_secs.saturating_sub(modified_secs) > idle_timeout_secs {
             continue;
         }
-        if best
+        let id_key = parse_session_id_key(stem);
+        let is_newer = best
             .as_ref()
-            .is_none_or(|(_, prev_secs)| modified_secs > *prev_secs)
-        {
-            best = Some((path, modified_secs));
+            .is_none_or(|(_, prev_mod, prev_key, _)| (modified, id_key) > (*prev_mod, *prev_key));
+        if is_newer {
+            best = Some((path, modified, id_key, modified_secs));
         }
     }
 
-    let (path, modified_secs) = best?;
+    let (path, _, _, modified_secs) = best?;
     let session_id = path.file_stem()?.to_str()?.to_string();
     let file = fs::File::open(&path).ok()?;
     let reader = BufReader::new(file);

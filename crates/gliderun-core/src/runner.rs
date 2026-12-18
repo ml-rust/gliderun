@@ -107,6 +107,9 @@ pub trait AskUserHandler: Send + Sync {
         &'a self,
         req: &'a AskUserRequest,
     ) -> axp_cu::BoxFuture<'a, GlideResult<AskUserReply>>;
+
+    /// Optional synchronous cleanup hook invoked when `ask_user` times out.
+    fn on_timeout(&self, _id: &str) {}
 }
 
 /// Runtime parameters controlling the multi-turn observation loop.
@@ -144,6 +147,13 @@ pub struct RunConfig {
     /// Origin of the user prompt (`Typed`, `Voice`, or `Api`).
     #[serde(default)]
     pub input_source: crate::session::InputSource,
+    /// Optional timeout in milliseconds for `AskUser` prompts (`None` disables timeout).
+    #[serde(default = "default_ask_user_timeout_ms")]
+    pub ask_user_timeout_ms: Option<u64>,
+}
+
+fn default_ask_user_timeout_ms() -> Option<u64> {
+    Some(45_000)
 }
 
 impl Default for RunConfig {
@@ -167,6 +177,7 @@ impl Default for RunConfig {
             l2_thinking_override: None,
             trust_policy: crate::safety::TrustPolicy::default(),
             input_source: crate::session::InputSource::Typed,
+            ask_user_timeout_ms: default_ask_user_timeout_ms(),
         }
     }
 }
@@ -215,6 +226,28 @@ struct StepExec {
     post_frame: Option<RawFrame>,
     target_editable: Option<bool>,
     target: Option<crate::safety::TargetInfo>,
+    failed: bool,
+}
+
+struct MonitorScopedCapture<'a> {
+    inner: &'a DesktopBackend,
+    monitor_id: Option<&'a str>,
+}
+
+impl axp_cu::ScreenCapture for MonitorScopedCapture<'_> {
+    fn capture_screen(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::Screenshot>> {
+        match self.monitor_id {
+            Some(id) => Box::pin(self.inner.capture_monitor(id)),
+            None => self.inner.capture_screen(),
+        }
+    }
+
+    fn capture_raw(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<RawFrame>>> {
+        match self.monitor_id {
+            Some(id) => Box::pin(async move { self.inner.capture_monitor_raw(id).await }),
+            None => self.inner.capture_raw(),
+        }
+    }
 }
 
 struct StepSafetyInput<'a> {
@@ -232,6 +265,7 @@ struct StepSafetyInput<'a> {
     reused_pre_frame: Option<RawFrame>,
     ocr_candidates: &'a [axp_cu::reactive::ActionCandidate],
     display: Option<&'a axp_cu::DisplayGeometry>,
+    monitor_id: Option<&'a str>,
 }
 
 /// Final result of running a user prompt.
@@ -585,20 +619,32 @@ impl GlideRunner {
         let run_id = self.run_id_override.unwrap_or_else(now_timestamp_ms);
         let mut trace_guard = RunTraceGuard::new(run_id, self.trace_bus.clone());
         let turns_started = trace_guard.turns_started();
+        let mut terminal_cancel_reason: Option<String> = None;
         let result = self
-            .run_with_events_and_source_inner(trimmed, input_source, run_id, &turns_started, |ev| {
-                if let RunEvent::StepCompleted(step) = ev {
-                    partial_steps.push(step.action.describe());
-                }
-                on_event(ev);
-            })
+            .run_with_events_and_source_inner(
+                trimmed,
+                input_source,
+                run_id,
+                &turns_started,
+                &mut terminal_cancel_reason,
+                |ev| {
+                    if let RunEvent::StepCompleted(step) = ev {
+                        partial_steps.push(step.action.describe());
+                    }
+                    on_event(ev);
+                },
+            )
             .await;
         match &result {
             Ok(outcome) if outcome.done_summary.as_deref() == Some("Cancelled by user") => {
                 trace_guard.finish(
                     crate::session::TurnOutcome::Cancelled,
                     outcome.turns,
-                    Some("user_stop".to_string()),
+                    Some(
+                        terminal_cancel_reason
+                            .clone()
+                            .unwrap_or_else(|| "user_stop".to_string()),
+                    ),
                 );
                 if !trimmed.is_empty() {
                     self.record_session_turn(
@@ -622,7 +668,11 @@ impl GlideRunner {
                 trace_guard.finish(
                     crate::session::TurnOutcome::Cancelled,
                     0,
-                    Some("user_stop".to_string()),
+                    Some(
+                        terminal_cancel_reason
+                            .clone()
+                            .unwrap_or_else(|| "user_stop".to_string()),
+                    ),
                 );
                 if !trimmed.is_empty() {
                     self.record_session_turn(
@@ -656,12 +706,64 @@ impl GlideRunner {
         result
     }
 
+    async fn await_ask_user<F>(
+        &self,
+        handler: &dyn AskUserHandler,
+        req: &AskUserRequest,
+        turn: usize,
+        monitor: Option<&UserTakeoverMonitor>,
+        terminal_cancel_reason: &mut Option<String>,
+        on_event: &mut F,
+    ) -> GlideResult<AskUserReply>
+    where
+        F: FnMut(&RunEvent),
+    {
+        on_event(&RunEvent::AwaitingUser(req.clone()));
+        if let Some(m) = monitor {
+            m.set_suspended(true);
+        }
+        let reply = if let Some(timeout_ms) = self.config.ask_user_timeout_ms {
+            let timeout = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms));
+            tokio::pin!(timeout);
+            tokio::select! {
+                res = handler.ask_user(req) => res,
+                _ = self.cancel_signal.cancelled() => Err(GlideError::Cancelled),
+                _ = &mut timeout => {
+                    handler.on_timeout(&req.id);
+                    self.emit_trace(TraceEvent::UserDecision {
+                        timestamp_ms: now_timestamp_ms(),
+                        turn,
+                        kind: "ask_user".to_string(),
+                        decision: "timeout".to_string(),
+                        detail: None,
+                    });
+                    on_event(&RunEvent::Interrupted {
+                        reason: "ask_user_timeout".to_string(),
+                    });
+                    *terminal_cancel_reason = Some("ask_user_timeout".to_string());
+                    Err(GlideError::Cancelled)
+                }
+            }
+        } else {
+            tokio::select! {
+                res = handler.ask_user(req) => res,
+                _ = self.cancel_signal.cancelled() => Err(GlideError::Cancelled),
+            }
+        };
+        if let Some(m) = monitor {
+            m.set_suspended(false);
+            m.clear_expected_cursor();
+        }
+        reply
+    }
+
     async fn run_with_events_and_source_inner<F>(
         &self,
         trimmed: &str,
         input_source: crate::session::InputSource,
         run_id: u64,
         turns_started: &AtomicUsize,
+        terminal_cancel_reason: &mut Option<String>,
         mut on_event: F,
     ) -> GlideResult<RunOutcome>
     where
@@ -740,6 +842,7 @@ impl GlideRunner {
                         reused_pre_frame: None,
                         ocr_candidates: &[],
                         display: None,
+                        monitor_id: self.config.monitor_id.as_deref(),
                     },
                 )
                 .await?;
@@ -859,7 +962,15 @@ impl GlideRunner {
             if turn == 1 && self.mode != ExecutionMode::DryRun {
                 let _ = self.ensure_non_gliderun_focus(&prompt_lower).await;
             }
-            let (mut observation, a11y_count, frame_hash, raw_a11y, compact_a11y, raw_frame) = tokio::select! {
+            let (
+                mut observation,
+                a11y_count,
+                frame_hash,
+                raw_a11y,
+                compact_a11y,
+                raw_frame,
+                resolved_monitor_id,
+            ) = tokio::select! {
                 biased;
                 _ = self.cancel_signal.cancelled() => {
                     let _ = self.backend.release_all_inputs().await;
@@ -1098,6 +1209,7 @@ impl GlideRunner {
                                 ocr_candidates: &candidates,
                                 display: turn_display.as_ref(),
                                 skip_settle: false,
+                                monitor_id: resolved_monitor_id.as_deref(),
                             },
                         )
                         .await
@@ -1327,15 +1439,16 @@ impl GlideRunner {
                                         diagnosis: None,
                                         turn,
                                     };
-                                    on_event(&RunEvent::AwaitingUser(req.clone()));
-                                    if let Some(m) = monitor.as_ref() {
-                                        m.set_suspended(true);
-                                    }
-                                    let reply = handler.ask_user(&req).await;
-                                    if let Some(m) = monitor.as_ref() {
-                                        m.set_suspended(false);
-                                        m.clear_expected_cursor();
-                                    }
+                                    let reply = self
+                                        .await_ask_user(
+                                            handler.as_ref(),
+                                            &req,
+                                            turn,
+                                            monitor.as_ref(),
+                                            terminal_cancel_reason,
+                                            &mut on_event,
+                                        )
+                                        .await;
                                     match reply? {
                                         AskUserReply::Reply { text } => {
                                             self.emit_trace(TraceEvent::UserDecision {
@@ -1391,7 +1504,7 @@ impl GlideRunner {
 
                             let step_started = Instant::now();
                             let needs_pre = action_needs_pre_frame(&action);
-                            let skip_settle = matches!(
+                            let mut skip_settle = matches!(
                                 &action,
                                 Action::Hotkey { .. }
                                     | Action::TypeText {
@@ -1428,6 +1541,7 @@ impl GlideRunner {
                                         },
                                         ocr_candidates: &candidates,
                                         display: turn_display.as_ref(),
+                                        monitor_id: resolved_monitor_id.as_deref(),
                                     },
                                 )
                                 .await?;
@@ -1491,13 +1605,18 @@ impl GlideRunner {
                                 _ => false,
                             };
 
-                            let step_outcome = if !step_executed {
+                            let step_outcome = if exec.failed {
+                                StepOutcomeKind::Failed
+                            } else if !step_executed {
                                 StepOutcomeKind::Denied
                             } else if exec.changed == Some(false) {
                                 StepOutcomeKind::NoOp
                             } else {
                                 StepOutcomeKind::Succeeded
                             };
+                            if exec.failed {
+                                skip_settle = false;
+                            }
                             let step_dsl = format_action_human(&step_action, exec.target.as_ref());
                             if step_executed && let Some(count) = actions_since_ask.as_mut() {
                                 *count += 1;
@@ -1534,11 +1653,31 @@ impl GlideRunner {
                                 latency_ms: step_started.elapsed().as_millis() as u64,
                                 outcome: step_outcome,
                             });
+                            let pre_step_struct_hash = last_structural_hash;
                             if let Some(pw) = post_win.as_ref() {
                                 prev_window_info = Some(pw.clone());
                                 active_win = Some(pw.clone());
                             }
                             last_structural_hash = post_struct_hash;
+
+                            if exec.failed {
+                                let failed_output =
+                                    steps.last().map(|s| s.output.as_str()).unwrap_or_default();
+                                let action_key = crate::state::normalized_action_key(&step_action);
+                                run_state.record_dead_end(
+                                    action_key,
+                                    pre_step_struct_hash,
+                                    failed_output,
+                                );
+                                let dir = crate::CoachDirective {
+                                    level: crate::RecoveryLevel::L1Nudge,
+                                    reason: failed_output.to_string(),
+                                    constraint: "Previous action failed with invalid or unsupported input; choose a different valid action.".into(),
+                                    bump_thinking: false,
+                                };
+                                run_state.active_directive = Some(dir);
+                                break;
+                            }
 
                             let cand = action_to_candidate(&step_action);
                             let remaining_in_batch = !rx.is_empty();
@@ -1617,15 +1756,16 @@ impl GlideRunner {
                                                 diagnosis: Some(diagnosis),
                                                 turn,
                                             };
-                                            on_event(&RunEvent::AwaitingUser(req.clone()));
-                                            if let Some(m) = monitor.as_ref() {
-                                                m.set_suspended(true);
-                                            }
-                                            let reply = handler.ask_user(&req).await;
-                                            if let Some(m) = monitor.as_ref() {
-                                                m.set_suspended(false);
-                                                m.clear_expected_cursor();
-                                            }
+                                            let reply = self
+                                                .await_ask_user(
+                                                    handler.as_ref(),
+                                                    &req,
+                                                    turn,
+                                                    monitor.as_ref(),
+                                                    terminal_cancel_reason,
+                                                    &mut on_event,
+                                                )
+                                                .await;
                                             match reply? {
                                                 AskUserReply::Reply { text } => {
                                                     self.emit_trace(TraceEvent::UserDecision {
@@ -1870,6 +2010,43 @@ impl GlideRunner {
         }
     }
 
+    async fn resolve_active_monitor_id(&self) -> Option<String> {
+        if let Some(id) = self.config.monitor_id.as_ref() {
+            return Some(id.clone());
+        }
+        let active_win = self.backend.active_window().await.ok().flatten()?;
+        let monitors = self.backend.list_monitors().await.ok()?;
+        let bounds = active_win.bounds?;
+        let cx = bounds.x + (bounds.width / 2) as i32;
+        let cy = bounds.y + (bounds.height / 2) as i32;
+        for mon in &monitors {
+            let (mx, my, mw, mh) = match active_win.coord_space {
+                axp_cu::InputCoordSpace::PhysicalPixels => {
+                    let scale = f64::from(mon.geometry.scale_factor.max(0.1));
+                    (
+                        (f64::from(mon.geometry.origin_x) * scale).round() as i32,
+                        (f64::from(mon.geometry.origin_y) * scale).round() as i32,
+                        (f64::from(mon.geometry.width_pt) * scale).round() as i32,
+                        (f64::from(mon.geometry.height_pt) * scale).round() as i32,
+                    )
+                }
+                axp_cu::InputCoordSpace::LogicalPoints => (
+                    mon.geometry.origin_x,
+                    mon.geometry.origin_y,
+                    mon.geometry.width_pt as i32,
+                    mon.geometry.height_pt as i32,
+                ),
+            };
+            if cx >= mx && cx < mx + mw && cy >= my && cy < my + mh {
+                if mon.is_primary {
+                    return None;
+                }
+                return Some(mon.id.clone());
+            }
+        }
+        None
+    }
+
     async fn observe(
         &self,
         turn: usize,
@@ -1882,12 +2059,14 @@ impl GlideRunner {
         Option<A11ySnapshot>,
         Option<CompactA11ySnapshot>,
         Option<RawFrame>,
+        Option<String>,
     ) {
         let mut a11y_json = None;
         let mut a11y_count = 0;
         let mut raw_a11y_out = None;
         let mut compact_a11y = None;
-        let monitor_id = self.config.monitor_id.as_deref();
+        let resolved_monitor_id = self.resolve_active_monitor_id().await;
+        let monitor_id = resolved_monitor_id.as_deref();
         let (raw_a11y_res, prefetched_raw) = if self.config.observe_a11y
             && self.config.observe_screen
             && !(self.config.a11y_first && turn == 1)
@@ -2026,6 +2205,7 @@ impl GlideRunner {
             raw_a11y_out,
             compact_a11y,
             raw_frame,
+            resolved_monitor_id,
         )
     }
 
@@ -2129,6 +2309,7 @@ impl GlideRunner {
                 post_frame: None,
                 target_editable: None,
                 target,
+                failed: false,
             });
         }
 
@@ -2202,6 +2383,7 @@ impl GlideRunner {
                         post_frame: None,
                         target_editable: None,
                         target,
+                        failed: false,
                     });
                 }
             }
@@ -2245,8 +2427,12 @@ impl GlideRunner {
         } else {
             None
         };
+        let scoped_capture = MonitorScopedCapture {
+            inner: &self.backend,
+            monitor_id: safety_input.monitor_id,
+        };
         let probe = ProbeTarget::new()
-            .with_screen(&*self.backend)
+            .with_screen(&scoped_capture)
             .with_windows(&*self.backend);
         let pre_snapshot = if safety_input.skip_settle {
             None
@@ -2299,7 +2485,36 @@ impl GlideRunner {
                 }
             }
         }
-        let mut output = exec_res?;
+        let mut output = match exec_res {
+            Ok(out) => out,
+            Err(
+                ref err @ GlideError::Backend(
+                    axp_cu::CuError::InvalidInput(_) | axp_cu::CuError::Unsupported(_),
+                ),
+            ) if matches!(
+                action,
+                Action::Hotkey { .. } | Action::A11yInvoke { .. } | Action::A11ySetValue { .. }
+            ) =>
+            {
+                return Ok(StepExec {
+                    step: StepReport {
+                        turn,
+                        action,
+                        description,
+                        safety,
+                        executed: false,
+                        output: err.to_string(),
+                    },
+                    changed: Some(false),
+                    changed_ratio: None,
+                    post_frame: None,
+                    target_editable: None,
+                    target: None,
+                    failed: true,
+                });
+            }
+            Err(err) => return Err(err),
+        };
         if let Action::Hotkey { keys } = &action
             && is_copy_or_cut_hotkey(keys)
         {
@@ -2360,7 +2575,8 @@ impl GlideRunner {
                     stable_polls: 1,
                     ..axp_cu::SettleOptions::default()
                 };
-                if let Ok(outcome) = axp_cu::wait_for_frame_settle(&*self.backend, &pre, opts).await
+                if let Ok(outcome) =
+                    axp_cu::wait_for_frame_settle(&scoped_capture, &pre, opts).await
                 {
                     let tf = CoordTransform::new(pre.display, (pre.width, pre.height));
                     let patch_cfg = PatchVerifyConfig::default();
@@ -2464,6 +2680,7 @@ impl GlideRunner {
             post_frame,
             target_editable,
             target,
+            failed: false,
         })
     }
 
@@ -3815,6 +4032,7 @@ mod tests {
                     reused_pre_frame: None,
                     ocr_candidates: &[],
                     display: None,
+                    monitor_id: None,
                 },
             )
             .await
@@ -4016,6 +4234,7 @@ mod tests {
                         reused_pre_frame: None,
                         ocr_candidates: &[],
                         display: None,
+                        monitor_id: None,
                     },
                 )
                 .await
@@ -4089,6 +4308,7 @@ mod tests {
                     reused_pre_frame: None,
                     ocr_candidates: &[],
                     display: None,
+                    monitor_id: None,
                 },
             )
             .await
@@ -4524,6 +4744,7 @@ mod tests {
                     reused_pre_frame: None,
                     ocr_candidates: &[],
                     display: None,
+                    monitor_id: None,
                 },
             )
             .await
@@ -4564,6 +4785,7 @@ mod tests {
                     reused_pre_frame: None,
                     ocr_candidates: &[],
                     display: None,
+                    monitor_id: None,
                 },
             )
             .await
@@ -4706,5 +4928,241 @@ mod tests {
             ..base.clone()
         };
         assert!(window_identity_changed(&base, &diff_app));
+    }
+
+    #[tokio::test]
+    async fn await_ask_user_timeout_calls_on_timeout_and_emits_event() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct HangingAskUser {
+            timed_out: Arc<AtomicBool>,
+        }
+
+        impl AskUserHandler for HangingAskUser {
+            fn ask_user<'a>(
+                &'a self,
+                _req: &'a AskUserRequest,
+            ) -> axp_cu::BoxFuture<'a, GlideResult<AskUserReply>> {
+                Box::pin(async {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    Ok(AskUserReply::Cancel)
+                })
+            }
+
+            fn on_timeout(&self, _id: &str) {
+                self.timed_out.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let handler = HangingAskUser {
+            timed_out: Arc::clone(&timed_out),
+        };
+        let cfg = RunConfig {
+            ask_user_timeout_ms: Some(50),
+            ..Default::default()
+        };
+        let runner = GlideRunner::new(
+            DesktopBackend::Demo,
+            ProviderSpec::demo(),
+            ExecutionMode::Live,
+        )
+        .with_config(cfg);
+        let req = AskUserRequest {
+            id: "ask-1-0".to_string(),
+            question: "Proceed?".to_string(),
+            diagnosis: None,
+            turn: 1,
+        };
+        let mut events = Vec::new();
+        let mut cancel_reason = None;
+        let res = runner
+            .await_ask_user(&handler, &req, 1, None, &mut cancel_reason, &mut |ev| {
+                events.push(ev.clone());
+            })
+            .await;
+        assert!(matches!(res, Err(GlideError::Cancelled)));
+        assert!(timed_out.load(Ordering::SeqCst));
+        assert_eq!(cancel_reason.as_deref(), Some("ask_user_timeout"));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            RunEvent::Interrupted { reason } if reason == "ask_user_timeout"
+        )));
+    }
+
+    #[tokio::test]
+    async fn invalid_input_on_hotkey_returns_failed_step_and_recovers() {
+        struct InvalidHotkeyMockBackend;
+
+        impl axp_cu::ScreenCapture for InvalidHotkeyMockBackend {
+            fn capture_screen(
+                &self,
+            ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::Screenshot>> {
+                Box::pin(async {
+                    Ok(axp_cu::Screenshot {
+                        bytes: Vec::new(),
+                        mime_type: "image/jpeg".to_string(),
+                        width: Some(4),
+                        height: Some(4),
+                    })
+                })
+            }
+
+            fn capture_raw(
+                &self,
+            ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<axp_cu::RawFrame>>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        impl axp_cu::InputInjector for InvalidHotkeyMockBackend {
+            fn click(
+                &self,
+                x: i32,
+                y: i32,
+                _button: axp_cu::ClickButton,
+                _double: bool,
+            ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+                Box::pin(async move {
+                    Ok(axp_cu::ExecResult {
+                        status: "ok".to_string(),
+                        output: format!("mock: click ({x}, {y})"),
+                        error: String::new(),
+                        returncode: 0,
+                    })
+                })
+            }
+
+            fn type_text(
+                &self,
+                _text: &str,
+                _press_enter: bool,
+            ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+                Box::pin(async {
+                    Ok(axp_cu::ExecResult {
+                        status: "ok".to_string(),
+                        output: "mock: type".to_string(),
+                        error: String::new(),
+                        returncode: 0,
+                    })
+                })
+            }
+
+            fn hotkey(
+                &self,
+                keys: &[String],
+            ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+                let joined = keys.join("+");
+                Box::pin(async move {
+                    Err(axp_cu::CuError::InvalidInput(format!(
+                        "unsupported hotkey: {joined}"
+                    )))
+                })
+            }
+
+            fn scroll(
+                &self,
+                x: i32,
+                y: i32,
+                clicks: i32,
+            ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+                Box::pin(async move {
+                    Ok(axp_cu::ExecResult {
+                        status: "ok".to_string(),
+                        output: format!("mock: scroll {clicks} at ({x}, {y})"),
+                        error: String::new(),
+                        returncode: 0,
+                    })
+                })
+            }
+        }
+
+        impl axp_cu::A11yReader for InvalidHotkeyMockBackend {
+            fn read_a11y(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::A11ySnapshot>> {
+                Box::pin(async {
+                    Ok(axp_cu::A11ySnapshot {
+                        nodes: Vec::new(),
+                        truncated: false,
+                    })
+                })
+            }
+        }
+
+        impl axp_cu::ShellExecutor for InvalidHotkeyMockBackend {
+            fn exec_shell(
+                &self,
+                _command: &str,
+            ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+                Box::pin(async {
+                    Ok(axp_cu::ExecResult {
+                        status: "ok".to_string(),
+                        output: String::new(),
+                        error: String::new(),
+                        returncode: 0,
+                    })
+                })
+            }
+        }
+
+        impl axp_cu::Clipboard for InvalidHotkeyMockBackend {
+            fn read_clipboard(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<String>>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn write_clipboard(&self, _text: &str) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        impl axp_cu::WindowManager for InvalidHotkeyMockBackend {
+            fn list_windows(
+                &self,
+            ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Vec<axp_cu::WindowInfo>>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+
+            fn focus_window<'a>(
+                &'a self,
+                _id_or_title: &'a str,
+            ) -> axp_cu::BoxFuture<'a, axp_cu::CuResult<axp_cu::WindowInfo>> {
+                Box::pin(async { Err(axp_cu::CuError::Unsupported("mock".into())) })
+            }
+        }
+
+        let mut planners = crate::provider::PlannerRegistry::new();
+        planners.register(Arc::new(ScriptedPlanner::new(vec![
+            vec![
+                Action::Hotkey {
+                    keys: vec!["Win".to_string()],
+                },
+                Action::Done {
+                    summary: "should not run in same batch".to_string(),
+                },
+            ],
+            vec![Action::Done {
+                summary: "recovered on turn 2".to_string(),
+            }],
+        ])));
+        let spec = ProviderSpec::parse("scripted:test").expect("valid scripted spec");
+        let runner = GlideRunner::with_registries(
+            DesktopBackend::Mock(Arc::new(InvalidHotkeyMockBackend)),
+            spec,
+            ExecutionMode::Live,
+            Arc::new(planners),
+            Arc::new(crate::voice::VoiceRegistry::with_defaults()),
+        )
+        .with_config(RunConfig {
+            observe_screen: false,
+            observe_a11y: false,
+            ..RunConfig::default()
+        });
+        let mut events = Vec::new();
+        let outcome = runner
+            .run_with_events("open the start menu", |ev| events.push(ev.clone()))
+            .await
+            .expect("run should recover on turn 2");
+        assert_eq!(outcome.done_summary.as_deref(), Some("recovered on turn 2"));
+        assert_eq!(outcome.turns, 2);
+        assert!(!outcome.steps[0].executed);
     }
 }

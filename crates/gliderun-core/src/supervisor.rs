@@ -127,9 +127,17 @@ impl RecoveryEngine {
                     if state.recovery_level < RecoveryLevel::L1Nudge {
                         state.recovery_level = RecoveryLevel::L1Nudge;
                     }
+                    let enriched_reason = if self.consecutive_no_ops > 0 {
+                        format!(
+                            "{reason} (after {} prior no-op step(s) in batch)",
+                            self.consecutive_no_ops
+                        )
+                    } else {
+                        reason
+                    };
                     let dir = CoachDirective {
                         level: RecoveryLevel::L1Nudge,
-                        reason,
+                        reason: enriched_reason,
                         constraint: TEMPLATE_STALLED.into(),
                         bump_thinking: false,
                     };
@@ -144,9 +152,17 @@ impl RecoveryEngine {
                     );
                     if state.recovery_level <= RecoveryLevel::L1Nudge {
                         state.recovery_level = RecoveryLevel::L2Pivot;
+                        let enriched_reason = if self.consecutive_no_ops > 0 {
+                            format!(
+                                "{reason} (after {} prior no-op step(s) in batch)",
+                                self.consecutive_no_ops
+                            )
+                        } else {
+                            reason
+                        };
                         let dir = CoachDirective {
                             level: RecoveryLevel::L2Pivot,
-                            reason,
+                            reason: enriched_reason,
                             constraint: TEMPLATE_BLOCKED.into(),
                             bump_thinking: true,
                         };
