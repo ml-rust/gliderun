@@ -5,6 +5,19 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-18
+
+### Added
+- **Smart Turn v3 Neural End-of-Turn Detection:** Powered by `axp-cu 0.15`, Gliderun can now tell natural mid-sentence pauses from finished thoughts (~40 ms on CPU, optional ~31 MB local model installable in **Settings → Voice** or via `gliderun smart-turn install`), paired with a dual-path noise-suppression pipeline for cleaner live voice detection and transcription.
+- **Persistent AI Sessions & Prompt Caching:** Codex now runs as a warm persistent session across turns instead of cold-starting a new process every turn; Anthropic adds streaming responses and prompt caching; OpenAI and Ollama sessions reuse server-side prompt/model caches; and provider credentials are cached in memory for faster startup.
+- **Mid-Run Voice Stop & Full Voice Log Visibility:** Spoken `"stop"` / `"cancel"` commands now interrupt active runs cleanly without letting background or YouTube audio spawn ghost tasks, and **Settings → Logs** records voice activity (VAD, Smart Turn, transcripts, and stop commands) alongside run steps.
+- **Formatted Release Notes in Updates:** The **Settings → General → Updates** banner now renders release notes with clean headings, bullet lists, bold text, and inline code instead of raw Markdown.
+
+### Fixed
+- **Draggable Floating Orb & Snug Live HUD:** You can now drag the collapsed Orb anywhere on screen without accidentally dragging its icon image, and the live status HUD stays anchored snugly above or below the Orb with clean high-level status instead of raw keystroke labels.
+- **Friendly Error Messages Everywhere:** Microphone permission/device errors and unexpected runtime failures now display clear, human-readable guidance across the command bar and Settings instead of raw technical error text.
+- **Accurate Run & Session Telemetry:** Fixed turn counts on cancelled runs, accurate window-identity detection on Windows and macOS, cleaner status bar spacing for long provider names, and reliable 16 kHz resampling for Realtime Live voice sessions.
+
 ## [0.2.3] - 2026-12-18
 
 ### Added
