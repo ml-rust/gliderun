@@ -1,0 +1,430 @@
+<!doctype html>
+<!-- Gliderun README hero. A 17 s loop on a 1280x720 stage, captured at 1.5x (1920x1080).
+     window.seek(t) sets every element from the time value alone, so any frame renders exactly.
+     The command bar is bar.html, which loads the live app stylesheets from apps/desktop/ui.
+     Hotel names, walk times and perks are sample content. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Gliderun hero</title>
+<link rel="stylesheet" href="/apps/desktop/ui/theme.css">
+<style>
+  :root { color-scheme: light; }
+  html, body { margin: 0; width: 1280px; height: 720px; overflow: hidden; background: #000; }
+  #stage { position: relative; width: 1280px; height: 720px; overflow: hidden; font-family: var(--font-sans); color: #162139; }
+  .abs { position: absolute; }
+
+  /* Wallpaper: built from the app icon gradient (#31c4ff, #306dfa, #4936db), softened. */
+  #wall { inset: 0; background:
+      radial-gradient(1100px 700px at 8% 0%, #bfe8ff 0%, #7fbcff 35%, transparent 70%),
+      radial-gradient(900px 600px at 100% 100%, #4936db 0%, #3d58e8 45%, transparent 80%),
+      linear-gradient(135deg, #8fd2ff 0%, #4f86f7 50%, #3f3fd0 100%); }
+  #wall svg { position: absolute; inset: 0; }
+
+  #menubar { left: 0; top: 0; width: 1280px; height: 24px; background: #ffffff8c; backdrop-filter: blur(12px);
+    display: flex; align-items: center; gap: 18px; padding: 0 14px; box-sizing: border-box; font-size: 12.5px; font-weight: 500; color: #1b2540; }
+  #menubar b { font-weight: 700; }
+  #menubar .right { margin-left: auto; display: flex; gap: 14px; align-items: center; }
+  #menubar img { width: 15px; height: 15px; }
+
+  .win { background: #fff; border-radius: 12px; overflow: hidden;
+    box-shadow: 0 24px 60px #0b1a4a55, 0 4px 14px #0b1a4a33, 0 0 0 1px #0b1a4a1f; }
+  .titlebar { height: 38px; background: #eef1f6; display: flex; align-items: center; gap: 8px; padding: 0 14px; box-sizing: border-box; border-bottom: 1px solid #dde2ec; }
+  .dots { display: flex; gap: 7px; margin-right: 10px; }
+  .dots i { width: 12px; height: 12px; border-radius: 50%; display: block; }
+  .dots i:nth-child(1) { background: #ff5f57; } .dots i:nth-child(2) { background: #febc2e; } .dots i:nth-child(3) { background: #28c840; }
+  .tab { height: 28px; margin-top: 10px; align-self: flex-start; background: #fff; border-radius: 8px 8px 0 0; padding: 0 14px;
+    display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: #34405a; }
+  .tab .fav { width: 14px; height: 14px; border-radius: 4px; background: #e5484d; }
+
+  /* Browser */
+  #browser { left: 36px; top: 150px; width: 800px; height: 506px; }
+  .urlbar { height: 40px; display: flex; align-items: center; gap: 12px; padding: 0 14px; box-sizing: border-box; border-bottom: 1px solid #e3e7ef; }
+  .urlbar .nav { color: #8a94a8; font-size: 16px; letter-spacing: 6px; }
+  .urlbar .url { flex: 1; height: 26px; border-radius: 13px; background: #f1f3f7; display: flex; align-items: center; padding: 0 12px; font-size: 12.5px; color: #4a5570; }
+  .urlbar .url b { color: #162139; font-weight: 500; }
+  .page { position: relative; height: 428px; display: flex; }
+  .side { width: 290px; box-sizing: border-box; padding: 14px 16px; border-right: 1px solid #e6e9f0; background: #fbfcfe; }
+  .search { height: 36px; border: 1.5px solid #d4dae6; border-radius: 10px; display: flex; align-items: center; gap: 8px; padding: 0 10px; font-size: 13.5px; color: #162139; background: #fff; }
+  .search.focus { border-color: #245bd9; box-shadow: 0 0 0 3px #245bd933; }
+  .search svg { flex: none; }
+  .search .ph { color: #8a94a8; }
+  .caret { display: inline-block; width: 1.5px; height: 16px; background: #245bd9; vertical-align: -3px; margin-left: 1px; }
+  .card { margin-top: 12px; height: 64px; border: 1px solid #e3e7ef; border-radius: 10px; padding: 9px 12px; box-sizing: border-box; background: #fff; position: relative; }
+  .card.sel { border-color: #245bd9; box-shadow: 0 0 0 2px #245bd955; }
+  .card .n { font-size: 14px; font-weight: 650; }
+  .card .d { font-size: 12px; color: #566681; margin-top: 3px; }
+  .card .d .star { color: #e7a008; }
+  .card .pin { position: absolute; right: 12px; top: 12px; width: 22px; height: 22px; border-radius: 50%; background: #e5484d; color: #fff; font-size: 11px; font-weight: 700; display: grid; place-items: center; }
+  .map { position: relative; width: 510px; height: 428px; background: #e9eef5; overflow: hidden; }
+
+  /* Site popup */
+  #scrim { inset: 0; background: #0b1a4a59; }
+  #modal { left: 230px; top: 129px; width: 340px; height: 170px; background: #fff; border-radius: 14px; box-shadow: 0 18px 44px #0b1a4a59; padding: 18px 20px; box-sizing: border-box; }
+  #modal h3 { margin: 0; font-size: 17px; font-weight: 700; }
+  #modal p { margin: 6px 0 0; font-size: 13px; color: #566681; line-height: 1.4; }
+  #modal .btns { position: absolute; left: 20px; bottom: 18px; display: flex; gap: 10px; }
+  #modal .btn { height: 36px; border-radius: 9px; display: grid; place-items: center; font-size: 13px; font-weight: 600; padding: 0 14px; }
+  #share { width: 160px; box-sizing: border-box; background: #e5484d; color: #fff; }
+  #nothanks { width: 130px; box-sizing: border-box; border: 1px solid #d4dae6; color: #34405a; }
+
+  /* Notes */
+  #notes { left: 866px; top: 196px; width: 380px; height: 332px; }
+  #notes .body { padding: 18px 22px; }
+  #notes h2 { margin: 0; font-size: 20px; font-weight: 700; display: flex; align-items: center; }
+  #saved { margin-left: auto; font-size: 12px; font-weight: 600; color: #087759; background: #e3f6ee; border-radius: 999px; padding: 4px 10px; }
+  #notes .sub { font-size: 12px; color: #8a94a8; margin-top: 4px; }
+  .row { display: flex; align-items: flex-start; gap: 10px; padding: 11px 0; border-bottom: 1px solid #edf0f5; min-height: 22px; }
+  .row .num { flex: none; width: 22px; height: 22px; border-radius: 6px; color: #fff; font-size: 12px; font-weight: 700; display: grid; place-items: center; background: #2563eb; }
+  .row .t { font-size: 14px; line-height: 1.4; white-space: pre-line; }
+  .row .t b { font-weight: 650; }
+  .row .t span { color: #566681; }
+
+  /* Command bar window (live app CSS inside) */
+  #barframe { left: 230px; top: -19px; width: 656px; height: 400px; border: 0; background: transparent; transform: scale(1.25); transform-origin: 0 0; }
+
+  /* Annotation overlay: same strokes and fills as apps/desktop/ui/annotations.html */
+  #ann { left: 0; top: 0; width: 1280px; height: 720px; overflow: visible; pointer-events: none; }
+  .ann-arrow-line { fill: none; stroke: #3b82f6; stroke-width: 3; stroke-linecap: round; filter: drop-shadow(0 0 6px rgba(59,130,246,.55)); }
+  .ann-step-circle { fill: #2563eb; stroke: #fff; stroke-width: 2; filter: drop-shadow(0 2px 6px rgba(0,0,0,.35)); }
+  .ann-step-number { fill: #fff; font-family: var(--font-sans); font-size: 13px; font-weight: 700; }
+  .ann-highlight { fill: rgba(250,204,21,.22); stroke: rgba(234,179,8,.9); stroke-width: 2; }
+  .ann-label-bg { fill: rgba(17,21,32,.92); stroke: rgba(145,184,255,.6); stroke-width: 1; }
+  .ann-label-text { fill: #f4f7ff; font-family: var(--font-sans); font-size: 12px; font-weight: 600; }
+
+  #cursor { left: 0; top: 0; width: 22px; height: 30px; transform-origin: 2px 2px; filter: drop-shadow(0 2px 3px #0006); }
+  .ripple { width: 44px; height: 44px; margin: -22px 0 0 -22px; border-radius: 50%; border: 3px solid #3b82f6; background: #3b82f633; box-sizing: border-box; }
+
+  /* Step rail */
+  #rail { left: 0; width: 1280px; top: 671px; display: flex; justify-content: center; align-items: center; gap: 10px; }
+  .step { height: 34px; border-radius: 17px; padding: 0 16px 0 6px; display: flex; align-items: center; gap: 9px;
+    font-size: 15px; font-weight: 600; color: #ffffffc0; background: #0b1a4a40; border: 1px solid #ffffff30; }
+  .step .k { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; font-size: 12.5px; font-weight: 700; background: #ffffff26; color: #fff; }
+  .step.on { background: #fff; color: #162139; border-color: #fff; box-shadow: 0 6px 18px #0b1a4a55; }
+  .step.on .k { background: #245bd9; }
+  .step.warn.on .k { background: #a44314; }
+  .step.done { color: #fff; }
+  .step.done .k { background: #087759; }
+  .step.on.done { color: #162139; }
+  .chev { color: #ffffffa0; font-size: 18px; font-weight: 700; }
+
+  /* Title card */
+  #endcard { inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center;
+    background: radial-gradient(900px 520px at 50% 45%, #1d3a9e 0%, #14246b 55%, #0c1440 100%); color: #fff; }
+  #endcard .logo { display: flex; align-items: center; gap: 18px; }
+  #endcard .logo img { width: 76px; height: 76px; filter: drop-shadow(0 8px 24px #31c4ff55); }
+  #endcard .logo span { font-size: 64px; font-weight: 750; letter-spacing: -1.5px; }
+  #endcard .tag { margin-top: 26px; font-size: 38px; font-weight: 650; letter-spacing: -.5px; line-height: 1.25; }
+  #endcard .tag em { font-style: normal; color: #7fd4ff; }
+  #endcard .sub { margin-top: 22px; display: flex; gap: 10px; }
+  #endcard .sub span { font-size: 16px; font-weight: 550; color: #d6e4ff; border: 1px solid #ffffff33; background: #ffffff14; border-radius: 999px; padding: 7px 16px; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="wall" class="abs">
+    <svg viewBox="0 0 1280 720" preserveAspectRatio="none">
+      <g fill="none" stroke="#ffffff" stroke-opacity=".16" stroke-width="2">
+        <path d="M-40 600 C 300 470, 620 700, 1320 430"/>
+        <path d="M-40 640 C 320 520, 640 740, 1320 480"/>
+        <path d="M-40 680 C 340 570, 660 780, 1320 530"/>
+      </g>
+    </svg>
+  </div>
+
+  <div id="menubar" class="abs">
+    <img src="/apps/desktop/ui/icons/app.svg" alt=""><b>Browser</b><span>File</span><span>Edit</span><span>View</span><span>Window</span>
+    <div class="right"><span>Fri 18 Dec</span><span>9:41 AM</span></div>
+  </div>
+
+  <div id="browser" class="abs win">
+    <div class="titlebar"><div class="dots"><i></i><i></i><i></i></div>
+      <div class="tab"><span class="fav"></span>Hotels near the venue</div></div>
+    <div class="urlbar"><span class="nav">‹ ›</span><div class="url"><b>maps.example.com</b>/search</div></div>
+    <div class="page">
+      <div class="side">
+        <div id="search" class="search">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#8a94a8" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+          <span id="qtext"></span>
+        </div>
+        <div id="c1" class="card"><div class="n">Harbour House</div><div class="d"><span class="star">★</span> 4.7 · 5 min walk · Breakfast</div><div class="pin">1</div></div>
+        <div id="c2" class="card"><div class="n">Park Lane Inn</div><div class="d"><span class="star">★</span> 4.5 · 8 min walk · Free cancellation</div><div class="pin">2</div></div>
+        <div id="c3" class="card"><div class="n">Garden Court</div><div class="d"><span class="star">★</span> 4.6 · 12 min walk · Late checkout</div><div class="pin">3</div></div>
+      </div>
+      <div class="map">
+        <svg width="510" height="428" viewBox="0 0 510 428">
+          <path d="M430 -10 C 470 120, 400 230, 470 440 L 530 440 L 530 -10 Z" fill="#bcdcf7"/>
+          <rect x="40" y="300" width="120" height="110" rx="6" fill="#cfe9d6"/>
+          <rect x="300" y="20" width="90" height="70" rx="6" fill="#cfe9d6"/>
+          <g stroke="#fff" stroke-width="14" stroke-linecap="round">
+            <path d="M-10 110 L 520 60"/><path d="M-10 250 L 520 200"/><path d="M-10 380 L 520 330"/>
+            <path d="M110 -10 L 150 440"/><path d="M250 -10 L 290 440"/><path d="M370 -10 L 410 440"/>
+          </g>
+          <g font-family="Orlo Sans, sans-serif" font-size="10.5" fill="#8392ad" font-weight="600">
+            <text x="20" y="104" transform="rotate(-5.4 20 104)">HARBOUR ST</text>
+            <text x="18" y="244" transform="rotate(-5.4 18 244)">QUAY RD</text>
+            <text x="455" y="160" transform="rotate(80 455 160)">RIVERSIDE</text>
+          </g>
+          <!-- walking routes, drawn as each hotel is checked -->
+          <g fill="none" stroke="#245bd9" stroke-width="3.5" stroke-linecap="round" stroke-dasharray="2 7">
+            <path id="r1" d="M190 250 L 222 247 L 270 175"/>
+            <path id="r2" d="M190 250 L 330 236 L 390 233"/>
+            <path id="r3" d="M190 250 L 274 242 L 300 342"/>
+          </g>
+          <g id="venue" transform="translate(190 250)">
+            <rect x="-34" y="-13" width="68" height="26" rx="13" fill="#162139"/>
+            <text x="0" y="5" text-anchor="middle" font-family="Orlo Sans, sans-serif" font-size="13" font-weight="700" fill="#fff">Venue</text>
+          </g>
+          <g id="p1" transform="translate(270 165)"><path d="M0 0 C -6 -10 -15 -16 -15 -27 A 15 15 0 1 1 15 -27 C 15 -16 6 -10 0 0 Z" fill="#e5484d" stroke="#fff" stroke-width="2"/><circle cx="0" cy="-27" r="5.5" fill="#fff"/></g>
+          <g id="p2" transform="translate(390 225)"><path d="M0 0 C -6 -10 -15 -16 -15 -27 A 15 15 0 1 1 15 -27 C 15 -16 6 -10 0 0 Z" fill="#e5484d" stroke="#fff" stroke-width="2"/><circle cx="0" cy="-27" r="5.5" fill="#fff"/></g>
+          <g id="p3" transform="translate(310 342)"><path d="M0 0 C -6 -10 -15 -16 -15 -27 A 15 15 0 1 1 15 -27 C 15 -16 6 -10 0 0 Z" fill="#e5484d" stroke="#fff" stroke-width="2"/><circle cx="0" cy="-27" r="5.5" fill="#fff"/></g>
+        </svg>
+      </div>
+      <div id="scrim" class="abs"></div>
+      <div id="modal" class="abs">
+        <h3>Unlock member rates</h3>
+        <p>Share your contacts with Harbour Rewards to see lower prices.</p>
+        <div class="btns"><div id="share" class="btn">Share my contacts</div><div id="nothanks" class="btn">No thanks</div></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="notes" class="abs win">
+    <div class="titlebar"><div class="dots"><i></i><i></i><i></i></div><span style="font-size:12.5px;color:#4a5570;font-weight:600">Notes</span></div>
+    <div class="body">
+      <h2>Conference hotels <span id="saved">✓ Saved</span></h2>
+      <div class="sub">Walking distance from the venue</div>
+      <div class="row" id="n1"><div class="num">1</div><div class="t"></div></div>
+      <div class="row" id="n2"><div class="num">2</div><div class="t"></div></div>
+      <div class="row" id="n3"><div class="num">3</div><div class="t"></div></div>
+    </div>
+  </div>
+
+  <svg id="ann" class="abs" viewBox="0 0 1280 720">
+    <defs><marker id="head" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto" markerUnits="strokeWidth"><path d="M0 1 L9 5 L0 9 Z" fill="#3b82f6"/></marker></defs>
+    <path id="a1" class="ann-arrow-line" marker-end="url(#head)" d="M470 122 C 420 175, 300 180, 236 238"/>
+    <path id="a2" class="ann-arrow-line" marker-end="url(#head)" d="M626 372 C 720 300, 800 300, 884 318"/>
+    <path id="a3" class="ann-arrow-line" marker-end="url(#head)" d="M664 552 C 760 560, 820 470, 884 452"/>
+    <path id="a4" class="ann-arrow-line" marker-end="url(#head)" d="M318 226 C 250 300, 236 400, 272 466"/>
+    <g id="hl">
+      <rect class="ann-highlight" x="279" y="453" width="174" height="52" rx="12"/>
+      <rect class="ann-label-bg" x="279" y="512" width="174" height="26" rx="7"/>
+      <text class="ann-label-text" x="366" y="529" text-anchor="middle">Not in your request</text>
+    </g>
+    <g id="s1"><circle class="ann-step-circle" cx="626" cy="366" r="13"/><text class="ann-step-number" x="626" y="371" text-anchor="middle">1</text></g>
+    <g id="s2"><circle class="ann-step-circle" cx="746" cy="426" r="13"/><text class="ann-step-number" x="746" y="431" text-anchor="middle">2</text></g>
+    <g id="s3"><circle class="ann-step-circle" cx="666" cy="543" r="13"/><text class="ann-step-number" x="666" y="548" text-anchor="middle">3</text></g>
+  </svg>
+
+  <iframe id="barframe" class="abs" src="bar.html" scrolling="no"></iframe>
+
+  <div id="ripples"></div>
+  <svg id="cursor" class="abs" viewBox="0 0 22 30"><path d="M2 2 L2 24 L7.5 18.8 L11.2 27.4 L15 25.8 L11.4 17.4 L19 17.4 Z" fill="#111" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>
+
+  <div id="rail" class="abs">
+    <div class="step" id="st1"><span class="k">1</span>Say it</div><span class="chev">›</span>
+    <div class="step" id="st2"><span class="k">2</span>Gliderun works</div><span class="chev">›</span>
+    <div class="step warn" id="st3"><span class="k">3</span>Risky step? It asks</div><span class="chev">›</span>
+    <div class="step" id="st4"><span class="k">4</span>Done</div>
+  </div>
+
+  <div id="endcard" class="abs">
+    <div class="logo"><img src="/apps/desktop/ui/icons/app.svg" alt=""><span>Gliderun</span></div>
+    <div class="tag">Tell your computer what to do.<br><em>It asks before anything risky.</em></div>
+    <div class="sub"><span>Voice or text</span><span>Any model, even fully local</span><span>macOS · Windows · Linux</span></div>
+  </div>
+</div>
+
+<script>
+const DURATION = 17;
+const $ = (id) => document.getElementById(id);
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const ease = (p) => (p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2);
+const back = (p) => { const c = 1.7; return 1 + (c + 1) * Math.pow(p - 1, 3) + c * Math.pow(p - 1, 2); };
+const prog = (t, a, b) => clamp((t - a) / (b - a));
+const between = (t, a, b) => t >= a && t < b;
+const typed = (s, t, a, b) => s.slice(0, Math.round(s.length * prog(t, a, b)));
+
+const REQUEST = "Find three hotels near the venue and save them to a note. Don't book anything.";
+const QUERY = "hotels near the venue";
+const NOTES = [
+  ["Harbour House", " · 5 min walk\nBreakfast included", 9.0, 9.5],
+  ["Park Lane Inn", " · 8 min walk\nFree cancellation", 10.1, 10.6],
+  ["Garden Court", " · 12 min walk\nLate checkout", 14.5, 15.0],
+];
+const CONFIRM = "Click “Share my contacts” — sensitive control not requested in your goal";
+const CLICKS = [5.75, 8.75, 9.95, 13.55, 14.35];
+
+// Agent pointer path: [time, x, y]. Holds between equal points.
+const PATH = [
+  [0, 1010, 620], [5.05, 1010, 620], [5.7, 190, 262], [8.15, 190, 262],
+  [8.7, 596, 380], [9.4, 596, 380], [9.9, 716, 440], [10.9, 716, 440],
+  [11.4, 372, 482], [13.1, 372, 482], [13.5, 522, 482], [13.85, 522, 482],
+  [14.3, 636, 556], [DURATION, 636, 556],
+];
+// Status line in the bar: [from, text, class]
+const STATUS = [
+  [0, "Ready", ""], [1.7, "Speech detected", "speech"], [4.4, "Planning…", "busy"],
+  [5.05, "Searching for hotels", "busy"], [7.3, "Checking walking times", "busy"],
+  [11.3, "Waiting for your approval", "busy"], [13.0, "Saving to Notes", "busy"], [15.0, "Done", ""],
+];
+
+let bar = null;
+function pointer(t) {
+  for (let i = 1; i < PATH.length; i++) {
+    const [t0, x0, y0] = PATH[i - 1], [t1, x1, y1] = PATH[i];
+    if (t <= t1) { const p = ease(prog(t, t0, t1)); return [x0 + (x1 - x0) * p, y0 + (y1 - y0) * p]; }
+  }
+  const last = PATH[PATH.length - 1]; return [last[1], last[2]];
+}
+function show(el, on) { el.style.opacity = typeof on === "number" ? on : on ? 1 : 0; }
+function pop(el, t, at, dur = 0.35) {
+  const p = prog(t, at, at + dur);
+  el.style.opacity = clamp(p * 3);
+  return p === 0 ? 0 : back(p);
+}
+function drawPath(el, p) {
+  const len = el.getTotalLength();
+  el.style.strokeDasharray = `${len} ${len}`;
+  el.style.strokeDashoffset = len * (1 - p);
+}
+
+const ripples = CLICKS.concat([12.85]).map(() => {
+  const d = document.createElement("div"); d.className = "abs ripple"; $("ripples").appendChild(d); return d;
+});
+
+window.seek = function seek(t) {
+  // Title card: holds at both ends so the loop seam sits under it.
+  const card = t < 1.0 ? 1 : t < 1.6 ? 1 - ease(prog(t, 1.0, 1.6)) : t > 15.8 ? ease(prog(t, 15.8, 16.4)) : 0;
+  $("endcard").style.opacity = card;
+  $("endcard").style.transform = `scale(${1.02 - 0.02 * card})`;
+  const reset = t < 1.0 ? -1 : t; // under the opening card, show the empty start state
+
+  // ---- command bar (live app markup) ----
+  const d = bar;
+  if (d) {
+    const form = d.getElementById("prompt-form");
+    let st = STATUS[0];
+    for (const s of STATUS) if (t >= s[0]) st = s;
+    d.getElementById("status-text").textContent = st[1];
+    form.classList.toggle("speech", st[2] === "speech");
+    form.classList.toggle("busy", st[2] === "busy");
+    const input = d.getElementById("prompt-input");
+    input.value = reset < 1.7 ? "" : typed(REQUEST, t, 1.8, 4.2);
+    input.scrollLeft = 1e6;
+    const running = between(t, 4.4, 15.0);
+    d.getElementById("run-btn").classList.toggle("hidden", running);
+    d.getElementById("stop-btn").classList.toggle("hidden", !running);
+    d.getElementById("run-btn").classList.toggle("pressed", between(t, 4.25, 4.4));
+    const mic = d.getElementById("mic-btn");
+    mic.style.setProperty("--ring", st[2] === "speech" ? `${(1.5 + 1.5 * Math.sin(t * 9.7)).toFixed(2)}px` : "0px");
+    const confirmOn = between(t, 11.3, 13.0);
+    d.getElementById("confirm-bar").classList.toggle("hidden", !confirmOn);
+    d.getElementById("confirm-text").textContent = CONFIRM;
+    d.getElementById("confirm-deny").classList.toggle("pressed", between(t, 12.8, 13.0));
+    d.getElementById("reply-bar").classList.toggle("hidden", !(t >= 15.0));
+    d.getElementById("reply-text").textContent = "Saved 3 hotels to “Conference hotels”. Nothing was booked.";
+  }
+
+  // ---- browser ----
+  const searching = between(reset, 5.75, 7.1);
+  $("search").classList.toggle("focus", searching);
+  const q = reset < 5.9 ? "" : typed(QUERY, t, 5.9, 6.8);
+  $("qtext").innerHTML = q ? q + (searching ? '<span class="caret"></span>' : "") : '<span class="ph">Search hotels</span>';
+  [["c1", 7.1], ["c2", 7.2], ["c3", 7.3]].forEach(([id, at]) => {
+    const p = reset < at ? 0 : ease(prog(t, at, at + 0.35));
+    $(id).style.opacity = p; $(id).style.transform = `translateY(${(1 - p) * 10}px)`;
+  });
+  $("c1").classList.toggle("sel", between(t, 8.75, 9.95));
+  $("c2").classList.toggle("sel", between(t, 9.95, 14.35));
+  $("c3").classList.toggle("sel", t >= 14.35);
+  [["p1", 7.15, 270, 165], ["p2", 7.25, 390, 225], ["p3", 7.35, 310, 342]].forEach(([id, at, x, y]) => {
+    const s = reset < at ? 0 : pop($(id), t, at); $(id).setAttribute("transform", `translate(${x} ${y}) scale(${s})`);
+  });
+  [["r1", 8.8], ["r2", 10.0], ["r3", 14.4]].forEach(([id, at]) => {
+    const p = reset < at ? 0 : ease(prog(t, at, at + 0.5));
+    $(id).style.opacity = p > 0 ? 1 : 0;
+    $(id).style.clipPath = `inset(0 ${(1 - p) * 100}% 0 0)`;
+  });
+  const modal = reset < 10.6 ? 0 : t < 13.6 ? ease(prog(t, 10.6, 10.9)) : 1 - ease(prog(t, 13.6, 13.85));
+  $("scrim").style.opacity = modal; $("modal").style.opacity = modal;
+  $("modal").style.transform = `translateY(${(1 - modal) * 14}px) scale(${0.97 + 0.03 * modal})`;
+
+  // ---- notes ----
+  NOTES.forEach(([name, rest, a, b], i) => {
+    const row = $("n" + (i + 1));
+    row.style.opacity = reset < a ? 0 : 1;
+    const full = name + rest;
+    const s = reset < a ? "" : typed(full, t, a, b);
+    const cut = Math.min(s.length, name.length);
+    row.querySelector(".t").innerHTML = `<b>${s.slice(0, cut)}</b><span>${s.slice(cut)}</span>`;
+  });
+  const savedP = reset < 15.0 ? 0 : back(prog(t, 15.0, 15.35));
+  $("saved").style.opacity = clamp(savedP * 2); $("saved").style.transform = `scale(${savedP})`;
+
+  // ---- annotations ----
+  const arrow = (id, a, fadeAt) => {
+    const el = $(id); const p = reset < a ? 0 : ease(prog(t, a, a + 0.5));
+    drawPath(el, p); el.style.opacity = p === 0 ? 0 : 1 - prog(t, fadeAt, fadeAt + 0.3);
+  };
+  arrow("a1", 4.5, 7.3); arrow("a2", 9.0, 10.4); arrow("a3", 14.5, 15.6); arrow("a4", 11.35, 12.95);
+  const hl = reset < 11.3 ? 0 : t < 13.0 ? ease(prog(t, 11.3, 11.55)) : 1 - prog(t, 13.0, 13.25);
+  $("hl").style.opacity = hl;
+  [["s1", 8.8], ["s2", 10.0], ["s3", 14.4]].forEach(([id, at]) => {
+    const s = reset < at ? 0 : pop($(id), t, at);
+    const c = $(id).querySelector("circle"); const cx = +c.getAttribute("cx"), cy = +c.getAttribute("cy");
+    $(id).setAttribute("transform", `translate(${cx} ${cy}) scale(${s}) translate(${-cx} ${-cy})`);
+  });
+
+  // ---- pointer and clicks ----
+  const [x, y] = pointer(t);
+  const pressed = CLICKS.some((c) => between(t, c - 0.04, c + 0.1));
+  $("cursor").style.transform = `translate(${x - 2}px, ${y - 2}px) scale(${pressed ? 0.86 : 1})`;
+  $("cursor").style.opacity = reset < 4.9 ? 0 : clamp(prog(t, 4.9, 5.1));
+  const deny = d && d.getElementById("confirm-deny").getBoundingClientRect();
+  const frame = $("barframe").getBoundingClientRect();
+  CLICKS.concat([12.85]).forEach((c, i) => {
+    const r = ripples[i]; const p = prog(t, c, c + 0.5);
+    const on = reset >= c && p < 1;
+    let rx = x, ry = y;
+    if (c === 12.85) {
+      if (!deny || !deny.width) { r.style.opacity = 0; return; }
+      rx = frame.left + (deny.left + deny.width / 2) * 1.25; ry = frame.top + (deny.top + deny.height / 2) * 1.25;
+    } else { [rx, ry] = pointer(c); }
+    r.style.left = rx + "px"; r.style.top = ry + "px";
+    r.style.opacity = on ? 1 - p : 0; r.style.transform = `scale(${0.4 + 0.9 * ease(p)})`;
+  });
+
+  // ---- step rail ----
+  const phase = t < 4.4 ? 1 : t < 11.3 ? 2 : t < 13.0 ? 3 : 4;
+  for (let i = 1; i <= 4; i++) {
+    const el = $("st" + i);
+    el.classList.toggle("on", i === phase);
+    el.classList.toggle("done", i < phase || (i === 4 && t >= 15.0));
+  }
+};
+
+window.ready = new Promise((resolve) => {
+  const f = $("barframe");
+  const go = async () => {
+    bar = f.contentDocument;
+    await Promise.all([document.fonts.ready, bar.fonts.ready]);
+    await Promise.all([...document.images, ...bar.images].map((i) => i.decode().catch(() => {})));
+    window.seek(0); resolve();
+  };
+  // The iframe starts on about:blank. Wait until bar.html itself has loaded.
+  const loaded = () => f.contentDocument && f.contentDocument.getElementById("prompt-form") && f.contentDocument.readyState === "complete";
+  if (loaded()) go(); else f.addEventListener("load", function onLoad() { if (loaded()) { f.removeEventListener("load", onLoad); go(); } });
+});
+// Preview in a normal browser: ?t=10.5 shows one frame, no query plays the loop.
+window.ready.then(() => {
+  const qt = new URLSearchParams(location.search).get("t");
+  if (qt !== null) return window.seek(+qt);
+  if (navigator.webdriver) return;
+  const start = performance.now();
+  const tick = () => { window.seek(((performance.now() - start) / 1000) % DURATION); requestAnimationFrame(tick); };
+  tick();
+});
+</script>
+</body>
+</html>

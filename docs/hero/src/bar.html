@@ -1,0 +1,54 @@
+<!doctype html>
+<!-- Gliderun command bar, using the live app stylesheets and icons.
+     Markup mirrors apps/desktop/ui/index.html. The hero scene drives its state. -->
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="/apps/desktop/ui/theme.css">
+  <link rel="stylesheet" href="/apps/desktop/ui/styles.css">
+  <style>
+    /* Stable keyframe-free states: the scene sets every value per frame. */
+    * { animation: none !important; transition: none !important; }
+    #mic-btn { box-shadow: 0 0 0 var(--ring, 0px) var(--accent); }
+    button.pressed { filter: brightness(.9); transform: scale(.96); }
+    #prompt-input { caret-color: var(--accent); }
+    /* Room for the window shadow, so the iframe edge never clips it. */
+    body { padding: 48px; }
+    main { box-shadow: 0 18px 40px #06132b40, 0 3px 10px #06132b26; }
+  </style>
+</head>
+<body>
+  <main>
+    <form id="prompt-form">
+      <img class="brand" src="/apps/desktop/ui/icons/app.svg" width="38" height="38" alt="Gliderun">
+      <div class="entry">
+        <input id="prompt-input" aria-label="Command" placeholder="Ask Gliderun…" autocomplete="off">
+        <div class="meta">
+          <span id="status-dot"></span><span id="status-text">Ready</span>
+          <span id="mode">Confirm</span><span id="provider">Ollama</span>
+        </div>
+      </div>
+      <button class="icon" id="collapse-btn" type="button"></button>
+      <button class="icon" id="settings-btn" type="button"></button>
+      <button class="icon" id="mic-btn" type="button" aria-pressed="true"></button>
+      <button class="icon hidden" id="stop-btn" type="button"></button>
+      <button class="icon" id="run-btn" type="button"></button>
+    </form>
+    <section id="confirm-bar" class="hidden">
+      <div id="confirm-text"></div>
+      <div class="confirm-actions">
+        <button id="confirm-allow" type="button">Allow</button>
+        <button id="confirm-allow-all" type="button">Allow All</button>
+        <button id="confirm-deny" type="button">Cancel</button>
+      </div>
+    </section>
+    <section id="reply-bar" class="hidden">
+      <div class="result">
+        <div id="reply-text"></div>
+        <button id="new-chat-btn" type="button">New chat</button>
+        <button class="icon" id="reply-close" type="button"></button>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

@@ -8,3 +8,5 @@ docs/demo/gliderun-launch-demo.*
 docs/demo/gliderun-human-e2e.*
 .DS_Store
 *.log
+docs/hero/src/node_modules
+docs/hero/stills/

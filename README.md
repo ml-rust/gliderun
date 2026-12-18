@@ -4,118 +4,118 @@
 
 <h1 align="center">Gliderun</h1>
 
-<p align="center"><strong>Give your desktop a command bar.</strong><br>
-Press <kbd>Ctrl</kbd> + <kbd>Space</kbd>, say or type a task, and see what happens next.</p>
+<h3 align="center">Tell your computer what to do. It asks before anything risky.</h3>
+
+<p align="center">An open-source desktop AI agent for macOS, Windows and Linux.<br>Speak or type a task. Run it on any model, including fully local ones.</p>
 
 <p align="center">
-  <strong><a href="https://github.com/ml-rust/gliderun/releases">Download Gliderun</a></strong> ·
-  <a href="#supported-providers">Supported providers</a> ·
-  <a href="#first-run">First run</a> ·
-  <a href="docs/setup.md">Configuration</a> ·
-  <a href="docs/demo/desktop.mp4">Watch the 15-second tour</a>
+  <a href="https://github.com/ml-rust/gliderun/releases/latest"><img src="https://img.shields.io/github/v/release/ml-rust/gliderun?label=release" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/ml-rust/gliderun" alt="Apache 2.0 license"></a>
+  <a href="https://github.com/ml-rust/gliderun/stargazers"><img src="https://img.shields.io/github/stars/ml-rust/gliderun?style=social" alt="GitHub stars"></a>
 </p>
 
-![Gliderun previewing the command “scroll down” with the offline demo provider and the microphone off](docs/design/command-bar.svg)
+<p align="center">
+  <a href="#download"><strong>Download</strong></a> ·
+  <a href="docs/demo/README.md">Screenshots</a> ·
+  <a href="docs/alternatives.md">Compare</a> ·
+  <a href="docs/development.md">Docs</a>
+</p>
 
-Gliderun is an open-source desktop agent for macOS, Windows and Linux. It runs familiar commands like `scroll down` locally. For a request like “Find the export button in this window,” a model can use the screen and accessibility tree to plan the next action.
+https://github.com/user-attachments/assets/2bf316ed-3bbe-4b55-a356-66065d04f7fb
 
-**You choose how far it goes.** Preview the first turn, let safe actions run, or give the agent more control. The floating bar keeps the current mode visible while it works.
-
-## Architecture
-
-| Tier | Engine | Latency | Role |
-| --- | --- | --- | --- |
-| **Tier 0** | Rule engine + `LabelMatchPolicy` | `<1ms` | Instant local commands (`scroll`, `press`, `label`) without a model |
-| **Tier 1** | System 1 local / JEPA + `qppocr` + `analyze_scene` | `<100us` | Fast local scene analysis and OCR grounding |
-| **Tier 2** | System 2 streaming vision planner | Model-bound | Multi-step planning over screen + accessibility tree |
+Looking for an open-source alternative to OpenAI Skydive? [See how Gliderun, Freefall, Opensky and DeskDive compare](docs/alternatives.md).
 
 ## Download
 
-Open [Gliderun Releases](https://github.com/ml-rust/gliderun/releases) and choose a version. Under **Assets**, look for the installer for your computer.
+| [macOS ↓](https://github.com/ml-rust/gliderun/releases/download/v0.3.2/Gliderun_0.3.2_aarch64.dmg) | [Windows ↓](https://github.com/ml-rust/gliderun/releases/download/v0.3.2/Gliderun_0.3.2_x64-setup.exe) | [Linux ↓](https://github.com/ml-rust/gliderun/releases/download/v0.3.2/Gliderun_0.3.2_amd64.AppImage) |
+| :---: | :---: | :---: |
+| Apple silicon · DMG | x64 · EXE | x64 · AppImage |
 
-| Platform | File | How to install |
-| --- | --- | --- |
-| macOS | `.dmg` | Open the disk image and drag Gliderun into Applications. |
-| Windows | `.exe` or `.msi` | Run one installer and follow the prompts. |
-| Linux | `.AppImage` or `.deb` | Make the AppImage executable and open it, or install the Debian package with your software manager. |
+These links download **v0.3.2**. [Latest release and other packages](https://github.com/ml-rust/gliderun/releases/latest) · [Build from source](docs/development.md#build-from-source)
 
-If a release lists only source code archives, check another version for a desktop installer.
+## Get started
 
-## Supported providers
+1. **Open the bar** with <kbd>Ctrl</kbd> + <kbd>Space</kbd>.
+2. **Run the setup checklist.** Open **Settings → General → Setup checklist**. It checks permissions and installs local components with one click each. Then pick a model in **Connection**.
+3. **Ask for something.** Try: “Find three hotels near the conference venue and save them in a note. Don’t book anything.” Gliderun starts in **Confirm** mode, so it pauses before any risky step.
 
-Choose a model in **Settings → Connection**. You can switch providers without changing how you give commands.
+No model yet? Select **Demo** in **Connection** to try scripted plans offline.
 
-| Provider | What you need |
-| --- | --- |
-| **Demo** | Nothing to set up. Try scripted plans offline. |
-| **OpenAI Codex** | An existing sign-in through the Codex CLI. |
-| **OpenAI** | An OpenAI API key. |
-| **Anthropic Claude** | An Anthropic API key. |
-| **Google Gemini** | A Gemini or Google API key. |
-| **OpenRouter** | An OpenRouter API key. |
-| **Ollama** | A running Ollama server and a local model. |
-| **Blazr** | A running Blazr server. |
+## It asks before anything risky
 
-**Already running your own model?** Gliderun also supports [custom endpoints](docs/development.md#custom-endpoints) that speak the OpenAI, Gemini or Anthropic API. See [provider setup](docs/setup.md#model-providers) for credentials and local server addresses.
-
-### Voice and spoken replies
-
-Choose transcription separately in **Settings → Voice**. For example, you can pair local Whisper transcription with Claude for planning.
-
-| **Highlight** | **Details** |
-| --- | --- |
-| **Local OCR** | 1-click `gliderun ocr install` (6.2 MB pure-Rust PP-OCRv6 Tiny) |
-| **Pointer & UI** | `Action::Drag` for UI controls, sliders, and window resizing |
-| **Realtime Live WS** | Streaming `gemini-live` and `openai-realtime` voice sessions |
-| **Desktop Presence** | Movable orb, toggleable HUD, configurable TTS, System Tray, and Start at login |
-| **Credential Security** | OS Keyring storage (Keychain / DPAPI / Secret Service) with `0600` fallback |
-
-| Voice option | How it works |
-| --- | --- |
-| **Whisper HTTP** | Transcribes audio on your computer through a local Whisper server. |
-| **Gemini Voice** | Sends audio to Google for transcription using your Gemini credentials. |
-| **Read replies aloud** | Uses your device’s speech synthesis where available. |
-
-Prefer typing? Commands like `scroll down`, `press ctrl+t` and `label Hello` work without a model or microphone. [Set up voice commands](docs/setup.md#voice).
-
-## First run
-
-Launch Gliderun. You can try the first command without an account or API key.
-
-1. **Open the bar** with <kbd>Ctrl</kbd> + <kbd>Space</kbd> if it’s hidden. Gliderun requests microphone access by default. You can decline and type.
-2. **Try a command.** Choose **demo** and **Preview** in Settings, type `press ctrl+t` and press <kbd>Enter</kbd>. Expand **Activity** to inspect the planned shortcut.
-3. **Connect a model** under **Settings → Connection** for open-ended tasks. Choose a transcription engine under **Voice** if you want to speak.
-
-The **mic switch** stays on or off when you collapse the bar. The waveform appears when Gliderun detects speech. Use **Stop** during a run, or press <kbd>Esc</kbd> while the bar has focus.
-
-<details>
-<summary>Watch Preview, compact mode and Settings in action</summary>
-
-![Gliderun previewing a shortcut and switching themes in Settings](docs/demo/desktop.gif)
-
-[View all desktop screenshots](docs/demo/README.md)
-
-</details>
-
-## Choose how actions run
+Choose how much Gliderun can do on its own in **Settings → Execution**.
 
 | Mode | What happens |
 | --- | --- |
-| **Preview** · default | Plans the first turn without sending desktop input. |
-| **Confirm** | Executes safe actions and stops when an action requires approval. |
-| **Live** | Also executes actions that would require approval in Confirm. |
+| **Preview** · CLI default | Plans the first step without sending clicks or keystrokes. |
+| **Confirm** · desktop default | Runs safe actions and pauses when approval is required. |
+| **Live** | Approves ordinary requests automatically. Actions flagged for strict confirmation still need your approval. |
 
-Blocked actions stay blocked in every mode. Preview controls execution. A remote model can still receive screen context, and a cloud transcription engine receives audio. To try Gliderun without sharing either, turn the mic off and type a command in Demo with Preview selected.
+Blocked actions stay blocked in every mode. Press **Stop**, or <kbd>Esc</kbd> while the bar has focus, to end a run.
 
-## Go further
+Gliderun also watches for screen changes during a run:
 
-| I want to… | Start here |
+- **Window switch:** discards queued actions.
+- **Repeated clicks on an unchanged screen:** interrupts the run.
+- **You take over the pointer:** cancels the run.
+- **Unexpected sensitive buttons:** require approval even in Live mode. A [hotel-site test](crates/gliderun-core/src/runner.rs) checks that Gliderun stops before clicking “Share my contacts”.
+
+[Inspect an execution trace offline](docs/alternatives.md#inspect-a-run-offline)
+
+## Talk the way you talk
+
+Pause halfway through a request. Gliderun keeps what you said and waits for the rest. **Smart Turn v3** detects when you have not finished.
+
+Install these three in **Settings → General → Setup checklist** for fully local voice:
+
+- **Silero VAD:** detects speech.
+- **Smart Turn v3:** detects the end of a request.
+- **Local Whisper:** transcribes on your device.
+
+The downloads need an internet connection. Then choose local Whisper in **Settings → Voice** and turn on the microphone. For hands-free use, choose **Wake word only** and say “Hey Gliderun” or “Computer.”
+
+[Voice setup](docs/setup.md#voice) · [Permissions and diagnostics](docs/setup.md#diagnostics)
+
+## Use any model
+
+Switch models in **Settings → Connection**. Your voice config and approval rules stay the same. Gliderun remembers the model you chose for each provider.
+
+| If you want to… | Choose |
 | --- | --- |
-| Set up local or hosted models | [Providers and credentials](docs/setup.md#model-providers) |
-| Set up voice commands | [Voice setup](docs/setup.md#voice) |
-| Check permissions or troubleshoot a run | [Diagnostics](docs/setup.md#diagnostics) |
-| Explore the current interface | [Desktop tour and screenshots](docs/demo/README.md) |
+| Keep speech and planning on your machine | Local Whisper with a local **Ollama** or **Blazr** server |
+| Use an existing CLI sign-in | **OpenAI Codex** |
+| Connect with an API key | **OpenAI**, **Claude**, **Gemini** or **OpenRouter** |
+| Use your own server | [OpenAI, Gemini or Anthropic compatible endpoints](docs/development.md#custom-endpoints) |
+| Try scripted plans offline | **Demo** |
 
-[Developer guide and CLI](docs/development.md)
+What leaves your machine depends on the provider:
 
-Gliderun uses [axp-cu](https://github.com/ml-rust/axp-cu) for native desktop access. Released under [Apache 2.0](LICENSE).
+- **Local Whisper:** audio stays on your device.
+- **Hosted planner:** receives the transcript and screen context.
+- **Cloud transcription:** sends audio to the selected service.
+
+## Built on AXP
+
+Gliderun controls the desktop through [AXP-CU](https://github.com/ml-rust/axp-cu), part of the [Agent Execution Protocol](https://github.com/ml-rust/axp). It reads the screen two ways:
+
+- **Vision and optional local OCR:** read what is drawn, such as a price on a map.
+- **Accessibility tree:** finds controls such as a date field and fills them directly.
+
+The [AXP-Bench study](https://github.com/ml-rust/axp-bench/blob/main/BENCHMARK_REPORT.md) compared this hybrid control with vision alone, on the same model and Ubuntu VM:
+
+| | Vision only | Hybrid (AXP-CU v0.9.0) |
+| --- | ---: | ---: |
+| Tasks completed, of 20 | 4 | **13** |
+| Mean agent time per task | 145.1 s | **95.3 s** |
+| Host-to-agent traffic per task | 8.38 MB | **235 KB** |
+
+The study measured AXP-CU v0.9.0. Gliderun uses AXP-CU 0.15 and has no end-to-end score in that study.
+
+## Developers
+
+- [Developer guide and CLI](docs/development.md)
+- [AXP and MCP server](crates/gliderun-core/src/dev_server.rs)
+- [Contribute](CONTRIBUTING.md)
+- [Report a security issue](SECURITY.md)
+
+Licensed under [Apache 2.0](LICENSE).
