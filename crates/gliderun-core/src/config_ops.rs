@@ -360,9 +360,16 @@ pub async fn install_model_by_kind(
     }
 }
 
-fn codex_models_from_cache() -> Option<Vec<String>> {
-    let home = std::env::var_os("CODEX_HOME")
+fn codex_models_from_cache(codex_home: Option<&str>) -> Option<Vec<String>> {
+    let home = codex_home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("CODEX_HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
         .or_else(|| {
             std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
@@ -428,7 +435,8 @@ pub async fn fetch_provider_models_with_api(
         }
     };
     if is_codex && endpoint.is_none_or(|s| s.trim().is_empty()) {
-        return Ok(codex_models_from_cache().unwrap_or_else(|| {
+        let codex_home = entry.and_then(|e| e.codex_home.as_deref());
+        return Ok(codex_models_from_cache(codex_home).unwrap_or_else(|| {
             vec![
                 "gpt-5.4".to_string(),
                 "gpt-5.3-codex".to_string(),

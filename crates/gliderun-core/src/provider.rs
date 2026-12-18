@@ -782,39 +782,43 @@ impl Planner for OpenAiCompatiblePlanner {
                 )));
             }
 
-            let mut sse_buf = String::new();
+            let mut sse_buf = SseLineBuffer::new();
             let mut parser = StreamingActionParser::new();
             let mut all_actions = Vec::new();
             let mut raw_text = String::new();
+            let mut handle_openai_line = |line: &str| {
+                let line = line.trim();
+                let Some(data) = line.strip_prefix("data:") else {
+                    return;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    return;
+                }
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
+                    && let Some(delta) = val
+                        .pointer("/choices/0/delta/content")
+                        .and_then(|v| v.as_str())
+                {
+                    raw_text.push_str(delta);
+                    for act in parser.push(delta) {
+                        on_action(act.clone());
+                        all_actions.push(act);
+                    }
+                }
+            };
 
             while let Some(chunk) = resp
                 .chunk()
                 .await
                 .map_err(|err| GlideError::Provider(format!("stream read failed: {err}")))?
             {
-                sse_buf.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(pos) = sse_buf.find('\n') {
-                    let line = sse_buf[..pos].trim().to_string();
-                    sse_buf.drain(..=pos);
-                    let Some(data) = line.strip_prefix("data:") else {
-                        continue;
-                    };
-                    let data = data.trim();
-                    if data.is_empty() || data == "[DONE]" {
-                        continue;
-                    }
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
-                        && let Some(delta) = val
-                            .pointer("/choices/0/delta/content")
-                            .and_then(|v| v.as_str())
-                    {
-                        raw_text.push_str(delta);
-                        for act in parser.push(delta) {
-                            on_action(act.clone());
-                            all_actions.push(act);
-                        }
-                    }
+                for line in sse_buf.push(&chunk) {
+                    handle_openai_line(&line);
                 }
+            }
+            if let Some(line) = sse_buf.finish() {
+                handle_openai_line(&line);
             }
 
             if all_actions.is_empty() && !raw_text.trim().is_empty() {
@@ -1066,6 +1070,7 @@ impl Planner for GeminiPlanner {
             if resp.status() == reqwest::StatusCode::BAD_REQUEST
                 && thinking != ThinkingLevel::Default
             {
+                mark_gemini_thinking_unsupported(&base_url, &model_str);
                 let mut fallback = body;
                 if let Some(gen_cfg) = fallback
                     .get_mut("generationConfig")
@@ -1093,45 +1098,45 @@ impl Planner for GeminiPlanner {
                 )));
             }
 
-            let mut sse_buf = String::new();
+            let mut sse_buf = SseLineBuffer::new();
             let mut parser = StreamingActionParser::new();
             let mut all_actions = Vec::new();
             let mut raw_text = String::new();
+            let mut handle_gemini_line = |line: &str| {
+                let line = line.trim();
+                let Some(data) = line.strip_prefix("data:") else {
+                    return;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    return;
+                }
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                    let delta = extract_gemini_non_thought_text(&val);
+                    if !delta.is_empty() {
+                        raw_text.push_str(&delta);
+                        for mut act in parser.push(&delta) {
+                            if let (Some(w), Some(h)) = screen_dims {
+                                rescale_normalized_actions(std::slice::from_mut(&mut act), w, h);
+                            }
+                            on_action(act.clone());
+                            all_actions.push(act);
+                        }
+                    }
+                }
+            };
 
             while let Some(chunk) = resp
                 .chunk()
                 .await
                 .map_err(|err| GlideError::Provider(format!("stream read failed: {err}")))?
             {
-                sse_buf.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(pos) = sse_buf.find('\n') {
-                    let line = sse_buf[..pos].trim().to_string();
-                    sse_buf.drain(..=pos);
-                    let Some(data) = line.strip_prefix("data:") else {
-                        continue;
-                    };
-                    let data = data.trim();
-                    if data.is_empty() || data == "[DONE]" {
-                        continue;
-                    }
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
-                        let delta = extract_gemini_non_thought_text(&val);
-                        if !delta.is_empty() {
-                            raw_text.push_str(&delta);
-                            for mut act in parser.push(&delta) {
-                                if let (Some(w), Some(h)) = screen_dims {
-                                    rescale_normalized_actions(
-                                        std::slice::from_mut(&mut act),
-                                        w,
-                                        h,
-                                    );
-                                }
-                                on_action(act.clone());
-                                all_actions.push(act);
-                            }
-                        }
-                    }
+                for line in sse_buf.push(&chunk) {
+                    handle_gemini_line(&line);
                 }
+            }
+            if let Some(line) = sse_buf.finish() {
+                handle_gemini_line(&line);
             }
 
             if all_actions.is_empty() && !raw_text.trim().is_empty() {
@@ -1398,7 +1403,7 @@ impl Planner for AnthropicPlanner {
                 resp
             };
 
-            let mut line_buf = String::new();
+            let mut line_buf = SseLineBuffer::new();
             let mut parser = StreamingActionParser::new();
             let mut all_actions = Vec::new();
             let mut raw_text = String::new();
@@ -1408,11 +1413,8 @@ impl Planner for AnthropicPlanner {
                 .await
                 .map_err(|err| GlideError::Provider(format!("Anthropic stream error: {err}")))?
             {
-                line_buf.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(pos) = line_buf.find('\n') {
-                    let line = line_buf[..pos].trim_end_matches('\r').to_string();
-                    line_buf.drain(..=pos);
-                    if let Some(delta) = parse_anthropic_sse_line(&line)? {
+                for line in line_buf.push(&chunk) {
+                    if let Some(delta) = parse_anthropic_sse_line(line.trim_end_matches('\r'))? {
                         raw_text.push_str(&delta);
                         for act in parser.push(&delta) {
                             on_action(act.clone());
@@ -1421,8 +1423,9 @@ impl Planner for AnthropicPlanner {
                     }
                 }
             }
-            if !line_buf.trim().is_empty()
-                && let Some(delta) = parse_anthropic_sse_line(line_buf.trim())?
+            if let Some(line) = line_buf.finish()
+                && !line.trim().is_empty()
+                && let Some(delta) = parse_anthropic_sse_line(line.trim())?
             {
                 raw_text.push_str(&delta);
                 for act in parser.push(&delta) {
@@ -1522,7 +1525,7 @@ Every action MUST be a single valid JSON object tagged with `"kind"` (one per li
 - hotkey: {"kind":"hotkey","keys":[string,...]}
 - scroll: {"kind":"scroll","x":int,"y":int,"clicks":int}
 - a11y_invoke: {"kind":"a11y_invoke","node_id":string}
-- a11y_set_value: {"kind":"a11y_set_value","node_id":string,"value":string}
+- a11y_set_value: {"kind":"a11y_set_value","node_id":string,"text":string}
 - open_target: {"kind":"open_target","target":string}
 - label: {"kind":"label","text":string}
 - capture: {"kind":"capture"}
@@ -1541,6 +1544,39 @@ fn strip_anthropic_extensions(payload: &mut serde_json::Value) {
             "system".to_string(),
             serde_json::json!(PLANNER_SYSTEM_PROMPT),
         );
+    }
+}
+
+/// Buffers raw SSE byte chunks until `\n` before decoding UTF-8 so multi-byte
+/// characters split across HTTP chunks are not corrupted.
+struct SseLineBuffer {
+    buf: Vec<u8>,
+}
+
+impl SseLineBuffer {
+    fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(chunk);
+        let mut lines = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(&self.buf[..pos]).into_owned();
+            self.buf.drain(..=pos);
+            lines.push(line);
+        }
+        lines
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if self.buf.is_empty() {
+            None
+        } else {
+            let line = String::from_utf8_lossy(&self.buf).into_owned();
+            self.buf.clear();
+            Some(line)
+        }
     }
 }
 
@@ -3026,5 +3062,39 @@ mod tests {
         );
         assert_eq!(ollama_body["keep_alive"], "15m");
         assert!(ollama_body.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn anthropic_schema_reference_uses_text_for_a11y_set_value() {
+        assert!(
+            ANTHROPIC_SCHEMA_REFERENCE
+                .contains(r#"{"kind":"a11y_set_value","node_id":string,"text":string}"#),
+            "ANTHROPIC_SCHEMA_REFERENCE must use \"text\" for a11y_set_value"
+        );
+        assert!(
+            !ANTHROPIC_SCHEMA_REFERENCE.contains(r#""node_id":string,"value":string"#),
+            "ANTHROPIC_SCHEMA_REFERENCE must not use \"value\" for a11y_set_value"
+        );
+    }
+
+    #[test]
+    fn sse_line_buffer_preserves_multibyte_utf8_across_chunks() {
+        let mut buf = SseLineBuffer::new();
+        let line1 = "data: {\"text\":\"héllo 🚀\"}\n";
+        let line2 = "data: {\"text\":\"world\"}";
+        let mut payload = Vec::new();
+        payload.extend_from_slice(line1.as_bytes());
+        payload.extend_from_slice(line2.as_bytes());
+
+        // Split right in the middle of the 4-byte rocket emoji '🚀'
+        let split_idx = line1.find('🚀').unwrap() + 2;
+        assert!(buf.push(&payload[..split_idx]).is_empty());
+
+        let lines = buf.push(&payload[split_idx..]);
+        assert_eq!(lines, vec![line1.trim_end_matches('\n')]);
+
+        let tail = buf.finish();
+        assert_eq!(tail.as_deref(), Some(line2));
+        assert!(buf.finish().is_none());
     }
 }

@@ -393,6 +393,7 @@ pub struct VoiceCapturePipeline {
     output_state: VoiceOutputState,
     last_tts_text: Option<String>,
     last_stop_check_at: Option<Instant>,
+    smart_turn_enabled: bool,
     predictor: Arc<dyn TurnEndPredictor>,
     trace_bus: Option<TraceBus>,
 }
@@ -447,9 +448,21 @@ impl VoiceCapturePipeline {
             output_state: VoiceOutputState::Silent,
             last_tts_text: None,
             last_stop_check_at: None,
+            smart_turn_enabled: true,
             predictor,
             trace_bus,
         }
+    }
+
+    /// Enables or disables SmartTurn end-of-turn prediction on `SpeechEnd`.
+    /// When `false`, turns finalize immediately on VAD `SpeechEnd`.
+    pub fn set_smart_turn_enabled(&mut self, enabled: bool) {
+        self.smart_turn_enabled = enabled;
+    }
+
+    /// Returns whether SmartTurn end-of-turn prediction is enabled.
+    pub fn smart_turn_enabled(&self) -> bool {
+        self.smart_turn_enabled
     }
 
     /// Returns `true` when Silero `StreamingVadGate` is loaded and active.
@@ -769,12 +782,18 @@ impl VoiceCapturePipeline {
         if self.state != PipelineCaptureState::WaitingMore {
             return None;
         }
+        if self.is_tts_locked_at(now) {
+            self.raw_ring.clear();
+            self.waiting_preroll.clear();
+            self.waiting_started_at = None;
+            self.state = PipelineCaptureState::Idle;
+            return None;
+        }
         let started = self.waiting_started_at?;
         let waited_ms = now.saturating_duration_since(started).as_millis() as u64;
         if waited_ms < SMART_TURN_MAX_WAIT_MS {
             return None;
         }
-
         self.emit_voice_event(
             "smart_turn",
             "timeout_complete",
@@ -911,6 +930,20 @@ impl VoiceCapturePipeline {
         }
 
         let (turn_pcm, asr_pcm) = preprocess_voxr_enhance(&raw_turn);
+        if !self.smart_turn_enabled {
+            self.raw_ring.clear();
+            self.waiting_preroll.clear();
+            self.waiting_started_at = None;
+            self.state = PipelineCaptureState::Idle;
+            return if asr_pcm.is_empty() {
+                None
+            } else {
+                Some(VoiceTurnAction::Transcribe {
+                    pcm_16k: asr_pcm,
+                    mode: VoiceListenMode::Full,
+                })
+            };
+        }
         let st_started = Instant::now();
         let (prediction, warning) = self.predictor.predict_turn_end(&turn_pcm);
         let st_latency_ms = st_started.elapsed().as_millis() as u64;
@@ -1434,5 +1467,125 @@ mod tests {
                 "missing VoiceEvent stage={stage}"
             );
         }
+    }
+
+    #[test]
+    fn poll_timeout_at_respects_tts_cooldown_and_stop_command_only() {
+        let predictor = Arc::new(ScriptedPredictor::new(vec![(
+            Some(SmartTurnPrediction {
+                complete: false,
+                probability: 0.2,
+            }),
+            None,
+        )]));
+        let mut pipe = VoiceCapturePipeline::with_predictor(None, predictor, None);
+        let t0 = Instant::now();
+        let seg = vec![0.1f32; 1600];
+        pipe.handle_vad_event_at(
+            PipelineVadEvent::SpeechStart {
+                audio: seg.clone(),
+                prob: 0.9,
+            },
+            t0,
+        );
+        assert!(
+            pipe.handle_vad_event_at(
+                PipelineVadEvent::SpeechEnd {
+                    audio: seg.clone(),
+                    start_sample: 0,
+                    end_sample: 1600,
+                },
+                t0 + Duration::from_millis(100),
+            )
+            .is_none()
+        );
+
+        // During TTS cooldown, poll_timeout_at clears waiting state and returns None.
+        pipe.set_output_finished_at(t0 + Duration::from_millis(150));
+        assert!(
+            pipe.poll_timeout_at(t0 + Duration::from_millis(200))
+                .is_none()
+        );
+        assert_eq!(pipe.state, PipelineCaptureState::Idle);
+
+        // Now test StopCommandOnly mode on timeout.
+        let predictor2 = Arc::new(ScriptedPredictor::new(vec![(
+            Some(SmartTurnPrediction {
+                complete: false,
+                probability: 0.2,
+            }),
+            None,
+        )]));
+        let mut pipe2 = VoiceCapturePipeline::with_predictor(None, predictor2, None);
+        pipe2.handle_vad_event_at(
+            PipelineVadEvent::SpeechStart {
+                audio: seg.clone(),
+                prob: 0.9,
+            },
+            t0,
+        );
+        pipe2.raw_ring.push(&seg);
+        assert!(
+            pipe2
+                .handle_vad_event_at(
+                    PipelineVadEvent::SpeechEnd {
+                        audio: seg.clone(),
+                        start_sample: 0,
+                        end_sample: 1600,
+                    },
+                    t0 + Duration::from_millis(100),
+                )
+                .is_none()
+        );
+        pipe2.set_listen_mode(VoiceListenMode::StopCommandOnly);
+        let action = pipe2.poll_timeout_at(t0 + Duration::from_millis(2_000));
+        assert!(matches!(
+            action,
+            Some(VoiceTurnAction::Transcribe {
+                mode: VoiceListenMode::StopCommandOnly,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn set_smart_turn_enabled_false_skips_prediction_and_finalizes_immediately() {
+        let predictor = Arc::new(ScriptedPredictor::new(vec![(
+            Some(SmartTurnPrediction {
+                complete: false,
+                probability: 0.1,
+            }),
+            None,
+        )]));
+        let mut pipe = VoiceCapturePipeline::with_predictor(None, predictor, None);
+        assert!(pipe.smart_turn_enabled());
+        pipe.set_smart_turn_enabled(false);
+        assert!(!pipe.smart_turn_enabled());
+
+        let t0 = Instant::now();
+        let seg = vec![0.2f32; 1600];
+        pipe.handle_vad_event_at(
+            PipelineVadEvent::SpeechStart {
+                audio: seg.clone(),
+                prob: 0.9,
+            },
+            t0,
+        );
+        pipe.raw_ring.push(&seg);
+        let action = pipe.handle_vad_event_at(
+            PipelineVadEvent::SpeechEnd {
+                audio: seg.clone(),
+                start_sample: 0,
+                end_sample: 1600,
+            },
+            t0 + Duration::from_millis(100),
+        );
+        assert!(matches!(
+            action,
+            Some(VoiceTurnAction::Transcribe {
+                mode: VoiceListenMode::Full,
+                ..
+            })
+        ));
     }
 }

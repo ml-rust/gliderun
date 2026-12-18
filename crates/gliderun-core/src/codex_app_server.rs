@@ -61,6 +61,7 @@ pub enum ActorCmd {
         image_data_url: Option<String>,
         delta_tx: mpsc::UnboundedSender<GlideResult<String>>,
         ack_tx: oneshot::Sender<GlideResult<(String, String)>>,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
     CancelTurn {
         thread_id: String,
@@ -129,8 +130,22 @@ impl CodexAppServerHandle {
         mpsc::UnboundedReceiver<GlideResult<String>>,
         TurnCancelGuard,
     )> {
+        struct PendingCancelGuard {
+            cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            armed: bool,
+        }
+        impl Drop for PendingCancelGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.cancelled
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+
         let (delta_tx, delta_rx) = mpsc::unbounded_channel();
         let (ack_tx, ack_rx) = oneshot::channel();
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.cmd_tx
             .send(ActorCmd::PlanTurn {
                 model,
@@ -138,13 +153,19 @@ impl CodexAppServerHandle {
                 image_data_url,
                 delta_tx,
                 ack_tx,
+                cancelled: cancelled.clone(),
             })
             .await
             .map_err(|_| GlideError::Provider("codex app-server actor closed".into()))?;
 
+        let mut pending_guard = PendingCancelGuard {
+            cancelled,
+            armed: true,
+        };
         let (thread_id, turn_id) = ack_rx
             .await
             .map_err(|_| GlideError::Provider("codex app-server actor dropped ack".into()))??;
+        pending_guard.armed = false;
 
         let guard = TurnCancelGuard::new(self.cmd_tx.clone(), thread_id, turn_id);
         Ok((delta_rx, guard))
@@ -193,6 +214,7 @@ struct ActorState {
     cached_thread_id: Option<String>,
     pending_rpc: HashMap<u64, oneshot::Sender<GlideResult<Value>>>,
     active_turns: HashMap<(String, String), mpsc::UnboundedSender<GlideResult<String>>>,
+    pending_turn_tx: Option<(String, mpsc::UnboundedSender<GlideResult<String>>)>,
 }
 
 impl ActorState {
@@ -204,6 +226,7 @@ impl ActorState {
             cached_thread_id: None,
             pending_rpc: HashMap::new(),
             active_turns: HashMap::new(),
+            pending_turn_tx: None,
         }
     }
 
@@ -217,6 +240,9 @@ impl ActorState {
         self.proc = None;
         self.cached_thread_id = None;
         for (_, tx) in self.pending_rpc.drain() {
+            let _ = tx.send(Err(GlideError::Provider(reason.to_string())));
+        }
+        if let Some((_, tx)) = self.pending_turn_tx.take() {
             let _ = tx.send(Err(GlideError::Provider(reason.to_string())));
         }
         for (_, tx) in self.active_turns.drain() {
@@ -261,7 +287,15 @@ impl ActorState {
 
         match self.spawn_and_handshake(&full_args).await {
             Ok(()) => Ok(()),
-            Err(_) => {
+            Err(err) => {
+                let msg = err.to_string().to_ascii_lowercase();
+                let is_flag_error = msg.contains("--disable")
+                    || msg.contains("unexpected argument")
+                    || msg.contains("unrecognized")
+                    || msg.contains("unknown flag");
+                if !is_flag_error {
+                    return Err(err);
+                }
                 // Fallback to bare `codex app-server --listen stdio://` for older CLI versions.
                 let bare_args = vec![
                     "app-server".to_string(),
@@ -295,6 +329,24 @@ impl ActorState {
             .stdout
             .take()
             .ok_or_else(|| GlideError::Provider("codex app-server missing stdout".into()))?;
+        let stderr_buf: std::sync::Arc<std::sync::Mutex<String>> =
+            std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let buf = std::sync::Arc::clone(&stderr_buf);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if let Ok(mut guard) = buf.lock()
+                        && guard.len() < 4096
+                    {
+                        if !guard.is_empty() {
+                            guard.push('\n');
+                        }
+                        guard.push_str(&line);
+                    }
+                }
+            });
+        }
 
         self.proc = Some(ActiveProcess {
             child,
@@ -328,10 +380,19 @@ impl ActorState {
             let line = match self.read_next_line().await {
                 Ok(Some(l)) => l,
                 Ok(None) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    let detail = stderr_buf
+                        .lock()
+                        .ok()
+                        .map(|g| g.trim().to_string())
+                        .unwrap_or_default();
                     self.clear_process("codex app-server exited during initialize");
-                    return Err(GlideError::Provider(
-                        "codex app-server exited during initialize".into(),
-                    ));
+                    let msg = if detail.is_empty() {
+                        "codex app-server exited during initialize".to_string()
+                    } else {
+                        format!("codex app-server exited during initialize: {detail}")
+                    };
+                    return Err(GlideError::Provider(msg));
                 }
                 Err(e) => {
                     self.clear_process("initialize read failed");
@@ -478,16 +539,28 @@ impl ActorState {
             params["model"] = json!(model);
         }
 
-        let res = self.rpc_call("turn/start", params).await?;
+        self.pending_turn_tx = Some((thread_id.clone(), delta_tx));
+        let res = match self.rpc_call("turn/start", params).await {
+            Ok(res) => res,
+            Err(err) => {
+                self.pending_turn_tx = None;
+                return Err(err);
+            }
+        };
         let turn_id = res
             .pointer("/turn/id")
             .and_then(Value::as_str)
             .or_else(|| res.get("turnId").and_then(Value::as_str))
-            .ok_or_else(|| GlideError::Provider("turn/start missing turn.id".into()))?
+            .ok_or_else(|| {
+                self.pending_turn_tx = None;
+                GlideError::Provider("turn/start missing turn.id".into())
+            })?
             .to_string();
 
-        self.active_turns
-            .insert((thread_id.clone(), turn_id.clone()), delta_tx);
+        if let Some((_, tx)) = self.pending_turn_tx.take() {
+            self.active_turns
+                .insert((thread_id.clone(), turn_id.clone()), tx);
+        }
         Ok((thread_id, turn_id))
     }
 
@@ -535,22 +608,68 @@ impl ActorState {
                     .to_string();
 
                 if notif_method == "item/agentMessage/delta" {
-                    if let Some(delta) = params.get("delta").and_then(Value::as_str)
-                        && let Some(tx) = self.active_turns.get(&(thread_id, turn_id))
-                    {
-                        let _ = tx.send(Ok(delta.to_string()));
+                    if let Some(delta) = params.get("delta").and_then(Value::as_str) {
+                        let tx = self
+                            .active_turns
+                            .get(&(thread_id.clone(), turn_id))
+                            .or_else(|| {
+                                self.pending_turn_tx
+                                    .as_ref()
+                                    .filter(|(tid, _)| tid == &thread_id)
+                                    .map(|(_, tx)| tx)
+                            });
+                        if let Some(tx) = tx {
+                            let _ = tx.send(Ok(delta.to_string()));
+                        }
                     }
                 } else if notif_method == "turn/completed" {
-                    self.active_turns.remove(&(thread_id, turn_id));
-                } else if (notif_method == "error" || notif_method == "turn/failed")
-                    && let Some(tx) = self.active_turns.remove(&(thread_id, turn_id))
+                    let tx = self
+                        .active_turns
+                        .remove(&(thread_id.clone(), turn_id))
+                        .or_else(|| {
+                            self.pending_turn_tx
+                                .take_if(|(tid, _)| tid == &thread_id)
+                                .map(|(_, tx)| tx)
+                        });
+                    if let Some(tx) = tx {
+                        let status = params
+                            .pointer("/turn/status")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if status == "failed" || status == "interrupted" {
+                            let msg = params
+                                .pointer("/turn/error/message")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(status);
+                            let _ = tx.send(Err(GlideError::Provider(format!(
+                                "codex turn {status}: {msg}"
+                            ))));
+                        }
+                    }
+                } else if notif_method == "turn/failed"
+                    || (notif_method == "error"
+                        && !params
+                            .get("willRetry")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false))
                 {
-                    let msg = params
-                        .pointer("/error/message")
-                        .and_then(Value::as_str)
-                        .or_else(|| params.get("message").and_then(Value::as_str))
-                        .unwrap_or("codex turn failed");
-                    let _ = tx.send(Err(GlideError::Provider(msg.to_string())));
+                    let tx = self
+                        .active_turns
+                        .remove(&(thread_id.clone(), turn_id))
+                        .or_else(|| {
+                            self.pending_turn_tx
+                                .take_if(|(tid, _)| tid == &thread_id)
+                                .map(|(_, tx)| tx)
+                        });
+                    if let Some(tx) = tx {
+                        let msg = params
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .or_else(|| params.get("message").and_then(Value::as_str))
+                            .unwrap_or("codex turn failed");
+                        let _ = tx.send(Err(GlideError::Provider(msg.to_string())));
+                    }
                 }
             }
             (None, None) => {}
@@ -559,6 +678,13 @@ impl ActorState {
 }
 
 fn build_server_request_reply(id: &Value, method: &str) -> Value {
+    if method == "applyPatchApproval" || method == "execCommandApproval" {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "decision": "denied" }
+        });
+    }
     let lower = method.to_ascii_lowercase();
     if lower.contains("approval") {
         json!({
@@ -618,11 +744,16 @@ fn build_command(binary: &Path, args: &[String], cwd: &Path, codex_home: Option<
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
 
     if let Some(home) = codex_home {
         cmd.env("CODEX_HOME", home);
+    }
+    if let Some(key) = crate::config::resolve_secret("OPENAI_API_KEY")
+        && !key.trim().is_empty()
+    {
+        cmd.env("OPENAI_API_KEY", key);
     }
     cmd
 }
@@ -643,8 +774,24 @@ async fn run_actor(config: CodexAppServerConfig, mut cmd_rx: mpsc::Receiver<Acto
             tokio::select! {
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        Some(ActorCmd::PlanTurn { model, user_prompt, image_data_url, delta_tx, ack_tx }) => {
+                        Some(ActorCmd::PlanTurn { model, user_prompt, image_data_url, delta_tx, ack_tx, cancelled }) => {
                             let res = state.handle_plan_turn(model, user_prompt, image_data_url, delta_tx).await;
+                            if let Ok((thread_id, turn_id)) = &res
+                                && cancelled.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                state.active_turns.remove(&(thread_id.clone(), turn_id.clone()));
+                                let id = state.alloc_id();
+                                let req = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "method": "turn/interrupt",
+                                    "params": {
+                                        "threadId": thread_id,
+                                        "turnId": turn_id,
+                                    }
+                                });
+                                let _ = state.send_json(&req).await;
+                            }
                             let _ = ack_tx.send(res);
                         }
                         Some(ActorCmd::CancelTurn { thread_id, turn_id }) => {
@@ -691,11 +838,32 @@ async fn run_actor(config: CodexAppServerConfig, mut cmd_rx: mpsc::Receiver<Acto
                     image_data_url,
                     delta_tx,
                     ack_tx,
+                    cancelled,
                 }) => {
-                    let res = state
-                        .handle_plan_turn(model, user_prompt, image_data_url, delta_tx)
-                        .await;
-                    let _ = ack_tx.send(res);
+                    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = ack_tx.send(Err(GlideError::Cancelled));
+                    } else {
+                        let res = state
+                            .handle_plan_turn(model, user_prompt, image_data_url, delta_tx)
+                            .await;
+                        if let Ok((tid, turn_id)) = &res
+                            && cancelled.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            state.active_turns.remove(&(tid.clone(), turn_id.clone()));
+                            let id = state.alloc_id();
+                            let req = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "method": "turn/interrupt",
+                                "params": {
+                                    "threadId": tid,
+                                    "turnId": turn_id,
+                                }
+                            });
+                            let _ = state.send_json(&req).await;
+                        }
+                        let _ = ack_tx.send(res);
+                    }
                 }
                 Some(ActorCmd::CancelTurn { .. }) => {}
                 Some(ActorCmd::ResetSession) => {
@@ -814,7 +982,7 @@ for raw in sys.stdin:
         let id = json!(42);
         assert_eq!(
             build_server_request_reply(&id, "execCommandApproval")["result"]["decision"],
-            "decline"
+            "denied"
         );
         assert_eq!(
             build_server_request_reply(&id, "requestUserInput")["result"]["answers"],
