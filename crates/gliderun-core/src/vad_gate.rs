@@ -450,8 +450,8 @@ impl VoicePreGate {
                 return pcm16_le.to_vec();
             };
             let chunk_samples = gate.chunk_samples().max(1);
-            for pair in pcm16_le.chunks_exact(2) {
-                let sample = i16::from_le_bytes([pair[0], pair[1]]);
+            for pair in pcm16_le.as_chunks::<2>().0 {
+                let sample = i16::from_le_bytes(*pair);
                 self.pending.push(f32::from(sample) / 32768.0);
             }
             let full_chunks = self.pending.len() / chunk_samples;
@@ -505,8 +505,8 @@ impl VoicePreGate {
             };
             let chunk_samples = gate.chunk_samples().max(1);
             let mut samples = Vec::with_capacity(pcm_bytes.len() / 2);
-            for pair in pcm_bytes.chunks_exact(2) {
-                let sample = i16::from_le_bytes([pair[0], pair[1]]);
+            for pair in pcm_bytes.as_chunks::<2>().0 {
+                let sample = i16::from_le_bytes(*pair);
                 samples.push(f32::from(sample) / 32768.0);
             }
 

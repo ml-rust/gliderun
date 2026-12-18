@@ -827,8 +827,8 @@ pub fn transcribe_local_wav_bytes(
             .or_else(crate::whisper_install::default_whisper_models_dir)?;
 
         let mut samples = Vec::with_capacity(pcm_bytes.len() / 2);
-        for pair in pcm_bytes.chunks_exact(2) {
-            let sample = i16::from_le_bytes([pair[0], pair[1]]);
+        for pair in pcm_bytes.as_chunks::<2>().0 {
+            let sample = i16::from_le_bytes(*pair);
             samples.push(f32::from(sample) / 32768.0);
         }
 

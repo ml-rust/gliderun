@@ -377,9 +377,14 @@ impl ActorState {
 
         // Wait for initialize response
         loop {
-            let line = match self.read_next_line().await {
-                Ok(Some(l)) => l,
-                Ok(None) => {
+            let line = match tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                self.read_next_line(),
+            )
+            .await
+            {
+                Ok(Ok(Some(l))) => l,
+                Ok(Ok(None)) => {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     let detail = stderr_buf
                         .lock()
@@ -394,9 +399,15 @@ impl ActorState {
                     };
                     return Err(GlideError::Provider(msg));
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     self.clear_process("initialize read failed");
                     return Err(e);
+                }
+                Err(_) => {
+                    self.clear_process("initialize timed out after 15s");
+                    return Err(GlideError::Provider(
+                        "codex app-server initialize timed out after 15s".into(),
+                    ));
                 }
             };
             if let Ok(frame) = serde_json::from_str::<Value>(&line) {
@@ -451,21 +462,30 @@ impl ActorState {
             if let Ok(res) = rx.try_recv() {
                 return res;
             }
-            match self.read_next_line().await {
-                Ok(Some(line)) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(15), self.read_next_line())
+                .await
+            {
+                Ok(Ok(Some(line))) => {
                     if let Ok(frame) = serde_json::from_str::<Value>(&line) {
                         self.handle_incoming_frame(frame).await;
                     }
                 }
-                Ok(None) => {
+                Ok(Ok(None)) => {
                     self.clear_process("codex app-server exited unexpectedly");
                     return Err(GlideError::Provider(
                         "codex app-server exited unexpectedly".into(),
                     ));
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     self.clear_process("codex app-server read error");
                     return Err(e);
+                }
+                Err(_) => {
+                    self.pending_rpc.remove(&id);
+                    self.clear_process("codex app-server rpc_call timed out after 15s");
+                    return Err(GlideError::Provider(format!(
+                        "codex app-server {method} timed out after 15s"
+                    )));
                 }
             }
         }

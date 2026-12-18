@@ -393,6 +393,7 @@ let browserSpeakSeq = 0;
 function speakWithBrowser(text, speed) {
   if (!window.speechSynthesis) {
     voiceOutputState = "silent";
+    syncVoiceOutputState("silent");
     return;
   }
   const mySeq = ++browserSpeakSeq;
@@ -985,18 +986,12 @@ settingsBtn.addEventListener("click", async () => {
 let audioCtx = null;
 let micStream = null;
 let micProcessor = null;
-let pcmChunks = [];
-let preRollChunks = [];
-let preRollSamples = 0;
-let onsetChunks = [];
-let onsetMs = 0;
+let voiceTimeoutInterval = null;
 let livePcmBuf = [];
 let livePcmSamples = 0;
 let liveSessionActive = false;
 let listeningEnabled = false;
 let speechActive = false;
-let silenceMs = 0;
-let speechMs = 0;
 let activeRunId = 0;
 let runFailedRenderedForId = 0;
 let pendingRunOverride = null;
@@ -1014,84 +1009,28 @@ const VAD_NOISE_FLOOR_INIT = 0.008;
 const VAD_NOISE_ALPHA = 0.08;
 const VAD_MIN_SPEECH_RMS = 0.014;
 const VAD_NOISE_MULTIPLIER = 2.4;
-const VAD_ONSET_MS = 120;
-const VAD_MIN_VOICED_MS = 220;
-const VAD_PRE_ROLL_MS = 300;
-const VAD_SHORT_SPEECH_MAX_MS = 1200;
-const VAD_SILENCE_SHORT_MS = 750;
-const VAD_SILENCE_LONG_MS = 1150;
 let noiseFloor = VAD_NOISE_FLOOR_INIT;
-
-function pushPreRoll(samples, sampleRate) {
-  const maxSamples = Math.round((sampleRate * VAD_PRE_ROLL_MS) / 1000);
-  preRollChunks.push(samples);
-  preRollSamples += samples.length;
-  while (preRollChunks.length > 1 && preRollSamples - preRollChunks[0].length >= maxSamples) {
-    preRollSamples -= preRollChunks.shift().length;
-  }
-  if (preRollSamples > maxSamples && preRollChunks.length > 0) {
-    const excess = preRollSamples - maxSamples;
-    if (excess < preRollChunks[0].length) {
-      preRollChunks[0] = preRollChunks[0].subarray(excess);
-      preRollSamples -= excess;
-    }
-  }
-}
 
 function resetVadState({ resetNoiseFloor = false } = {}) {
   speechActive = false;
-  silenceMs = 0;
-  speechMs = 0;
-  onsetMs = 0;
-  onsetChunks = [];
-  pcmChunks = [];
-  preRollChunks = [];
-  preRollSamples = 0;
   if (resetNoiseFloor) {
     noiseFloor = VAD_NOISE_FLOOR_INIT;
   }
 }
 
-function encodeWav16k(chunks, sampleRate) {
-  let total = 0;
-  for (const c of chunks) total += c.length;
-  const merged = new Float32Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    merged.set(c, offset);
-    offset += c.length;
+function resampleTo16k(samples, srcRate) {
+  if (!srcRate || srcRate === 16000) return samples;
+  const ratio = srcRate / 16000;
+  const outLen = Math.max(1, Math.floor(samples.length / ratio));
+  const resampled = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const srcIdx = i * ratio;
+    const idx0 = Math.floor(srcIdx);
+    const idx1 = Math.min(idx0 + 1, samples.length - 1);
+    const frac = srcIdx - idx0;
+    resampled[i] = samples[idx0] * (1 - frac) + samples[idx1] * frac;
   }
-  const buffer = new ArrayBuffer(44 + merged.length * 2);
-  const view = new DataView(buffer);
-  const writeStr = (off, s) => {
-    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
-  };
-  writeStr(0, "RIFF");
-  view.setUint32(4, 36 + merged.length * 2, true);
-  writeStr(8, "WAVE");
-  writeStr(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, "data");
-  view.setUint32(40, merged.length * 2, true);
-  let idx = 44;
-  for (let i = 0; i < merged.length; i++) {
-    const s = Math.max(-1, Math.min(1, merged[i]));
-    view.setInt16(idx, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-    idx += 2;
-  }
-  const bytes = new Uint8Array(buffer);
-  let bin = "";
-  const CHUNK = 0x8000;
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
-  }
-  return btoa(bin);
+  return resampled;
 }
 
 function encodePcm16B64(chunks, totalSamples) {
@@ -1137,45 +1076,6 @@ async function disableListening() {
   if (context) await context.close();
 }
 
-async function flushUtterance(chunks, sampleRate, speechStartedAtMs = Date.now()) {
-  if (!invoke || !chunks.length || sttInFlight) return;
-  const wavBase64 = encodeWav16k(chunks, sampleRate);
-  sttInFlight = true;
-  conversationState = "transcribing";
-
-  let transcribedText = null;
-  const stateAtStart = executionState;
-
-  try {
-    if (speechStartedAtMs < lastTtsEndedAtMs || speechStartedAtMs < lastRunEndedAtMs) {
-      return;
-    }
-    if ((stateAtStart === "awaiting_ask_user" || stateAtStart === "awaiting_confirm") && speechStartedAtMs < modalShownAtMs) {
-      return;
-    }
-    const text = await invoke("transcribe_audio_bytes", {
-      wavBase64,
-      voiceEngine: localStorage.getItem("gliderun.engine") || null,
-      modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
-      language: localStorage.getItem("gliderun.language") || null,
-      addressingMode: localStorage.getItem("gliderun.addressingMode") || null,
-    });
-    const trimmed = (text || "").trim();
-    if (trimmed) transcribedText = trimmed;
-  } catch (err) {
-    if (stateAtStart === "idle") {
-      const msg = String(err || "");
-      if (!/run cancelled|cancelled by user/i.test(msg)) {
-        showReply(`Voice error: ${msg}`);
-      }
-    }
-  } finally {
-    sttInFlight = false;
-    conversationState = listeningEnabled ? "listening" : "idle";
-  }
-
-  await dispatchVoiceTranscript(transcribedText);
-}
 
 async function dispatchVoiceTranscript(transcribedText) {
   if (!transcribedText) return;
@@ -1263,9 +1163,6 @@ async function enableListening() {
       showReply("Microphone disconnected. Check your input device and try again.");
     };
 
-    let speechStartedAtMs = 0;
-    let voicedMs = 0;
-    let maxPeakRmsRatio = 0;
     let pcm16StreamBuf = [];
     let pcm16StreamSamples = 0;
 
@@ -1284,6 +1181,13 @@ async function enableListening() {
       );
     };
 
+    const surfaceVoiceSttError = (err) => {
+      const msg = String(err || "").trim();
+      if (!msg) return;
+      if (/run cancelled|cancelled by user|no speech|empty audio|silence/i.test(msg)) return;
+      showReply(`Voice error: ${msg}`);
+    };
+
     const handleVoiceTurnAction = (action) => {
       if (!action || action.kind === "none") return;
       const wavBase64 = action.wav_base64 || action.wavBase64;
@@ -1294,6 +1198,7 @@ async function enableListening() {
           voiceEngine: "axp-voice",
           modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
           language: localStorage.getItem("gliderun.language") || null,
+          skipVad: true,
         })
           .then((transcript) => {
             if (isStrictStopCommand(transcript)) {
@@ -1313,7 +1218,7 @@ async function enableListening() {
               }).catch(() => {});
             }
           })
-          .catch(() => {});
+          .catch(surfaceVoiceSttError);
         return;
       }
       if (action.kind === "transcribe") {
@@ -1326,13 +1231,14 @@ async function enableListening() {
           modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
           language: localStorage.getItem("gliderun.language") || null,
           addressingMode: localStorage.getItem("gliderun.addressingMode") || null,
+          skipVad: true,
         })
           .then(async (text) => {
             const cleaned = String(text || "").trim();
             if (!cleaned) return;
             await dispatchVoiceTranscript(cleaned);
           })
-          .catch(() => {})
+          .catch(surfaceVoiceSttError)
           .finally(() => {
             sttInFlight = false;
             conversationState = listeningEnabled ? "listening" : "idle";
@@ -1359,10 +1265,13 @@ async function enableListening() {
       if (!listeningEnabled || ttsSpeaking) return;
       const samples = new Float32Array(ev.inputBuffer.getChannelData(0));
 
+      const srcRate = audioCtx?.sampleRate || 16000;
+
       if (liveSessionActive) {
         if (running) return;
-        livePcmBuf.push(samples);
-        livePcmSamples += samples.length;
+        const liveSamples = srcRate !== 16000 ? resampleTo16k(samples, srcRate) : samples;
+        livePcmBuf.push(liveSamples);
+        livePcmSamples += liveSamples.length;
         if (livePcmSamples >= 3200) {
           const pcm16B64 = encodePcm16B64(livePcmBuf, livePcmSamples);
           livePcmBuf = [];
@@ -1372,19 +1281,9 @@ async function enableListening() {
         return;
       }
 
-      const srcRate = audioCtx?.sampleRate || 16000;
-      const ratio = srcRate / 16000;
-      const outLen = Math.max(1, Math.floor(samples.length / ratio));
-      const resampled = new Float32Array(outLen);
-      for (let i = 0; i < outLen; i++) {
-        const srcIdx = i * ratio;
-        const idx0 = Math.floor(srcIdx);
-        const idx1 = Math.min(idx0 + 1, samples.length - 1);
-        const frac = srcIdx - idx0;
-        resampled[i] = samples[idx0] * (1 - frac) + samples[idx1] * frac;
-      }
+      const resampled = srcRate !== 16000 ? resampleTo16k(samples, srcRate) : samples;
       pcm16StreamBuf.push(resampled);
-      pcm16StreamSamples += outLen;
+      pcm16StreamSamples += resampled.length;
       if (pcm16StreamSamples >= 1600) {
         const pcm16Base64 = encodePcm16B64(pcm16StreamBuf, pcm16StreamSamples);
         pcm16StreamBuf = [];

@@ -1,4 +1,4 @@
-//! Tauri v2 desktop shell embedding `gliderun-core` (`axp-cu` 0.13) in-process.
+//! Tauri v2 desktop shell embedding `gliderun-core` (`axp-cu` 0.15) in-process.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2183,17 +2183,23 @@ async fn transcribe_wav_bytes_inner(
     model_dir: Option<&str>,
     language: Option<&str>,
     wav_bytes: Vec<u8>,
+    skip_vad: bool,
 ) -> Result<Option<String>, String> {
-    let vad_arc = Arc::clone(&vad_gate.0);
-    let trimmed_wav = tokio::task::spawn_blocking(move || {
-        let mut gate = vad_arc.blocking_lock();
-        gate.extract_speech_wav(&wav_bytes)
-    })
-    .await
-    .map_err(|err| format!("VAD task failed: {err}"))?;
+    let speech_wav = if skip_vad {
+        wav_bytes
+    } else {
+        let vad_arc = Arc::clone(&vad_gate.0);
+        let trimmed_wav = tokio::task::spawn_blocking(move || {
+            let mut gate = vad_arc.blocking_lock();
+            gate.extract_speech_wav(&wav_bytes)
+        })
+        .await
+        .map_err(|err| format!("VAD task failed: {err}"))?;
 
-    let Some(speech_wav) = trimmed_wav else {
-        return Ok(None);
+        let Some(speech_wav) = trimmed_wav else {
+            return Ok(None);
+        };
+        speech_wav
     };
 
     let use_local_axp_voice = match voice_engine.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2301,6 +2307,7 @@ fn apply_addressing_mode(text: String, addressing_mode: Option<&str>) -> Option<
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn transcribe_audio_bytes(
     warm: State<'_, WarmRegistries>,
     vad_gate: State<'_, SharedVadGate>,
@@ -2309,6 +2316,7 @@ async fn transcribe_audio_bytes(
     model_dir: Option<String>,
     language: Option<String>,
     addressing_mode: Option<String>,
+    skip_vad: Option<bool>,
 ) -> Result<Option<String>, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(wav_base64.trim())
@@ -2320,6 +2328,7 @@ async fn transcribe_audio_bytes(
         model_dir.as_deref(),
         language.as_deref(),
         bytes,
+        skip_vad.unwrap_or(false),
     )
     .await?
     else {
@@ -2358,6 +2367,7 @@ async fn run_audio_bytes(
         model_dir.as_deref(),
         language.as_deref(),
         bytes,
+        false,
     )
     .await?
     else {
@@ -3282,7 +3292,10 @@ pub fn run() {
                     let _ = app.emit_to("main", "gliderun://toggle-collapse", ());
                 }
                 "pill-settings" => {
-                    open_settings_inner(app);
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        open_settings_inner(&app_handle);
+                    });
                 }
                 "pill-quit" => {
                     app.exit(0);

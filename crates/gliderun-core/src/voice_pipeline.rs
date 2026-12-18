@@ -940,7 +940,7 @@ impl VoiceCapturePipeline {
             } else {
                 Some(VoiceTurnAction::Transcribe {
                     pcm_16k: asr_pcm,
-                    mode: VoiceListenMode::Full,
+                    mode: self.listen_mode,
                 })
             };
         }
@@ -1584,6 +1584,40 @@ mod tests {
             action,
             Some(VoiceTurnAction::Transcribe {
                 mode: VoiceListenMode::Full,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn smart_turn_disabled_preserves_confirm_only_listen_mode() {
+        let predictor = Arc::new(ScriptedPredictor::new(vec![]));
+        let mut pipe = VoiceCapturePipeline::with_predictor(None, predictor, None);
+        pipe.set_smart_turn_enabled(false);
+        pipe.set_listen_mode(VoiceListenMode::ConfirmOnly);
+
+        let t0 = Instant::now();
+        let seg = vec![0.2f32; 1600];
+        pipe.handle_vad_event_at(
+            PipelineVadEvent::SpeechStart {
+                audio: seg.clone(),
+                prob: 0.9,
+            },
+            t0,
+        );
+        pipe.raw_ring.push(&seg);
+        let action = pipe.handle_vad_event_at(
+            PipelineVadEvent::SpeechEnd {
+                audio: seg.clone(),
+                start_sample: 0,
+                end_sample: 1600,
+            },
+            t0 + Duration::from_millis(100),
+        );
+        assert!(matches!(
+            action,
+            Some(VoiceTurnAction::Transcribe {
+                mode: VoiceListenMode::ConfirmOnly,
                 ..
             })
         ));

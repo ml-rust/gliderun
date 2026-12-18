@@ -308,6 +308,9 @@ dialog.modal form {
   gap: 12px;
   margin: 4px 0 16px;
 }
+#smart-turn-card .setup-row-actions {
+  margin: 0;
+}
 .setup-row-actions select {
   flex: 1 1 260px;
   min-width: 0;

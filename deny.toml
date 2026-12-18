@@ -1,6 +1,12 @@
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    # Transitive zbus 5.19 unmaintained advisories (zvariant, zbus_names, zvariant_derive)
+    # pulled via axp-cu-linux / ashpd / xcap; no upstream fix yet.
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
+]
 
 [licenses]
 version = 2

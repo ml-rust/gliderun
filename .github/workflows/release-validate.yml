@@ -69,6 +69,20 @@ jobs:
             exit 1
           fi
 
+          DESKTOP_CARGO_VER=$(awk -F'"' '/^version =/{print $2; exit}' apps/desktop/src-tauri/Cargo.toml)
+          echo "apps/desktop/src-tauri/Cargo.toml version: $DESKTOP_CARGO_VER"
+          if [[ "$DESKTOP_CARGO_VER" != "$TAG_BASE" ]]; then
+            echo "::error::Version mismatch: apps/desktop/src-tauri/Cargo.toml is '$DESKTOP_CARGO_VER', expected '$TAG_BASE'"
+            exit 1
+          fi
+
+          DESKTOP_PKG_VER=$(jq -r '.version' apps/desktop/package.json)
+          echo "apps/desktop/package.json version: $DESKTOP_PKG_VER"
+          if [[ "$DESKTOP_PKG_VER" != "$TAG_BASE" ]]; then
+            echo "::error::Version mismatch: apps/desktop/package.json is '$DESKTOP_PKG_VER', expected '$TAG_BASE'"
+            exit 1
+          fi
+
           if [[ "$TAG_VERSION" == *-* ]]; then
             echo "is_full_release=false" >> "$GITHUB_OUTPUT"
           else
