@@ -172,10 +172,107 @@ if (showActivityPill) {
   };
 }
 
+let loadedRuntimeConfig = null;
+const system1EnabledEl = byId("system1-enabled");
+const system1ActThresholdEl = byId("system1-act-threshold");
+const system1MarginThresholdEl = byId("system1-margin-threshold");
+const cdpEnabledEl = byId("cdp-enabled");
+const cdpPortEl = byId("cdp-port");
+const cdpMaxNodesEl = byId("cdp-max-nodes");
+const privacyMaskSecureEl = byId("privacy-mask-secure");
+const privacyFailClosedEl = byId("privacy-fail-closed");
+const saveRuntimeConfigBtn = byId("save-runtime-config");
+const runtimeConfigStatusEl = byId("runtime-config-status");
+
+function applyRuntimeConfigToUi(cfg) {
+  if (!cfg) return;
+  loadedRuntimeConfig = cfg;
+  if (cfg.execution?.speed) {
+    if (actionSpeedEl) actionSpeedEl.value = cfg.execution.speed;
+    save("actionSpeed", cfg.execution.speed);
+  }
+  if (cfg.system1) {
+    if (system1EnabledEl) system1EnabledEl.checked = Boolean(cfg.system1.enabled);
+    if (system1ActThresholdEl && cfg.system1.act_threshold != null) {
+      system1ActThresholdEl.value = String(cfg.system1.act_threshold);
+    }
+    if (system1MarginThresholdEl && cfg.system1.margin_threshold != null) {
+      system1MarginThresholdEl.value = String(cfg.system1.margin_threshold);
+    }
+  }
+  if (cfg.cdp) {
+    if (cdpEnabledEl) cdpEnabledEl.checked = Boolean(cfg.cdp.enabled);
+    if (cdpPortEl && cfg.cdp.port != null) cdpPortEl.value = String(cfg.cdp.port);
+    if (cdpMaxNodesEl && cfg.cdp.max_nodes != null) cdpMaxNodesEl.value = String(cfg.cdp.max_nodes);
+  }
+  if (cfg.privacy) {
+    if (privacyMaskSecureEl) privacyMaskSecureEl.checked = Boolean(cfg.privacy.mask_secure_fields);
+    if (privacyFailClosedEl) privacyFailClosedEl.checked = Boolean(cfg.privacy.fail_closed_remote_frames);
+  }
+}
+
+async function saveRuntimeConfig() {
+  if (!invoke || !loadedRuntimeConfig) return;
+  const parseFiniteNumber = (el, fallback) => {
+    if (!el) return fallback;
+    const raw = String(el.value ?? "").trim();
+    if (raw === "") return fallback;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : fallback;
+  };
+  const config = {
+    ...loadedRuntimeConfig,
+    system1: {
+      ...loadedRuntimeConfig.system1,
+      enabled: system1EnabledEl ? system1EnabledEl.checked : loadedRuntimeConfig.system1?.enabled,
+      act_threshold: parseFiniteNumber(system1ActThresholdEl, loadedRuntimeConfig.system1?.act_threshold),
+      margin_threshold: parseFiniteNumber(system1MarginThresholdEl, loadedRuntimeConfig.system1?.margin_threshold),
+    },
+    execution: {
+      ...loadedRuntimeConfig.execution,
+      speed: actionSpeedEl ? actionSpeedEl.value : loadedRuntimeConfig.execution?.speed,
+    },
+    cdp: {
+      ...loadedRuntimeConfig.cdp,
+      enabled: cdpEnabledEl ? cdpEnabledEl.checked : loadedRuntimeConfig.cdp?.enabled,
+      port: parseFiniteNumber(cdpPortEl, loadedRuntimeConfig.cdp?.port),
+      max_nodes: parseFiniteNumber(cdpMaxNodesEl, loadedRuntimeConfig.cdp?.max_nodes),
+    },
+    privacy: {
+      ...loadedRuntimeConfig.privacy,
+      mask_secure_fields: privacyMaskSecureEl ? privacyMaskSecureEl.checked : loadedRuntimeConfig.privacy?.mask_secure_fields,
+      fail_closed_remote_frames: privacyFailClosedEl ? privacyFailClosedEl.checked : loadedRuntimeConfig.privacy?.fail_closed_remote_frames,
+    },
+  };
+  if (saveRuntimeConfigBtn) saveRuntimeConfigBtn.disabled = true;
+  if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = "Saving…";
+  try {
+    const saved = await invoke("save_runtime_config", { config });
+    applyRuntimeConfigToUi(saved || config);
+    if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = "Saved";
+  } catch (err) {
+    if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = window.formatUserError(err, "Could not save runtime config.");
+  } finally {
+    if (saveRuntimeConfigBtn) saveRuntimeConfigBtn.disabled = false;
+  }
+}
+
 const actionSpeedEl = byId("action-speed");
 if (actionSpeedEl) {
   actionSpeedEl.value = get("actionSpeed") || "balanced";
-  actionSpeedEl.onchange = () => save("actionSpeed", actionSpeedEl.value);
+  actionSpeedEl.onchange = () => {
+    save("actionSpeed", actionSpeedEl.value);
+    if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
+  };
+}
+
+if (invoke) {
+  invoke("get_runtime_config").then(applyRuntimeConfigToUi).catch((err) => {
+    if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = window.formatUserError(err, "Could not load runtime config.");
+  });
+}
+if (saveRuntimeConfigBtn) {
+  saveRuntimeConfigBtn.onclick = saveRuntimeConfig;
 }
 
 const trustPresetEl = byId("trust-preset");

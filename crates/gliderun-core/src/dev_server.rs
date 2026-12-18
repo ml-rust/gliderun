@@ -1371,6 +1371,12 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "type": "object",
                 "properties": {
                     "action": { "type": "object" },
+                    "actions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 16,
+                        "items": { "type": "object" }
+                    },
                     "clear": { "type": "boolean" }
                 },
                 "additionalProperties": true
@@ -1378,10 +1384,42 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 let args = args.clone();
                 Box::pin(async move {
+                    const MAX_ANNOTATE_LINE_BYTES: usize = 64 * 1024;
+                    let mut obj = match args {
+                        Value::Object(map) => map,
+                        _ => serde_json::Map::new(),
+                    };
+                    if let Some(actions_val) = obj.get("actions") {
+                        let actions: Vec<Action> = serde_json::from_value(actions_val.clone())
+                            .map_err(|e| {
+                                axp_invalid_params(format!("invalid annotate actions: {e}"))
+                            })?;
+                        if actions.is_empty() || actions.len() > 16 {
+                            return Err(axp_invalid_params(
+                                "annotate actions must contain between 1 and 16 items",
+                            ));
+                        }
+                        if actions.iter().any(|a| {
+                            !matches!(a, Action::Annotate { .. } | Action::ClearAnnotations)
+                        }) {
+                            return Err(axp_invalid_params(
+                                "annotate actions may only contain annotate or clear_annotations",
+                            ));
+                        }
+                    }
                     let port: u16 = std::env::var("GLIDERUN_UI_PORT")
                         .ok()
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(47891);
+                    obj.insert("kind".to_string(), Value::String("annotation".to_string()));
+                    let check_line = serde_json::to_string(&Value::Object(obj.clone()))
+                        .map_err(|e| axp_exec_err(format!("failed to serialize annotation: {e}")))?;
+                    if check_line.len() + 1 > MAX_ANNOTATE_LINE_BYTES {
+                        return Err(axp_invalid_params(format!(
+                            "annotation payload exceeds {} bytes",
+                            MAX_ANNOTATE_LINE_BYTES
+                        )));
+                    }
                     let token_path = std::env::temp_dir().join("gliderun-ui-bridge.token");
                     let Ok(token) = std::fs::read_to_string(&token_path) else {
                         return json_out(&json!({
@@ -1396,6 +1434,15 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                             "reason": "desktop_overlay_not_running",
                         }));
                     }
+                    obj.insert("token".to_string(), Value::String(token));
+                    let line = serde_json::to_string(&Value::Object(obj))
+                        .map_err(|e| axp_exec_err(format!("failed to serialize annotation: {e}")))?;
+                    if line.len() + 1 > MAX_ANNOTATE_LINE_BYTES {
+                        return Err(axp_invalid_params(format!(
+                            "annotation payload exceeds {} bytes",
+                            MAX_ANNOTATE_LINE_BYTES
+                        )));
+                    }
                     let addr = SocketAddr::from(([127, 0, 0, 1], port));
                     let connect = std::net::TcpStream::connect_timeout(
                         &addr,
@@ -1408,14 +1455,6 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         }));
                     };
                     let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
-                    let mut obj = match args {
-                        Value::Object(map) => map,
-                        _ => serde_json::Map::new(),
-                    };
-                    obj.insert("kind".to_string(), Value::String("annotation".to_string()));
-                    obj.insert("token".to_string(), Value::String(token));
-                    let line = serde_json::to_string(&Value::Object(obj))
-                        .map_err(|e| axp_exec_err(format!("failed to serialize annotation: {e}")))?;
                     use std::io::Write as _;
                     if stream.write_all(format!("{line}\n").as_bytes()).is_err() {
                         return json_out(&json!({
@@ -3871,6 +3910,95 @@ mod tests {
         assert!(
             failed,
             "expected confirm mode rejected under max_mode=DryRun, got {val}"
+        );
+    }
+
+    async fn call_annotate_for_test(params: Value) -> Value {
+        let config = DevServerConfig::default();
+        let (app_state, _state, token) = build_dev_app_state(&config)
+            .await
+            .expect("build_dev_app_state");
+        let (session_id, cap_token) = open_test_session(&app_state, &token).await;
+
+        let resp = dispatch(
+            &app_state,
+            JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(302)),
+                method: "job.start".to_string(),
+                params: json!({
+                    "session_id": session_id,
+                    "cap_token": cap_token,
+                    "kind": "capability",
+                    "name": "gliderun.annotate",
+                    "params": params,
+                    "wait_ms": 5000
+                }),
+            },
+        )
+        .await;
+        serde_json::to_value(&resp).expect("serialize")
+    }
+
+    fn annotate_failed(val: &Value) -> bool {
+        val.get("error").is_some_and(|e| !e.is_null())
+            || val["result"]["status"]["status"].as_str() == Some("failed")
+    }
+
+    #[tokio::test]
+    async fn annotate_batch_accepts_one_to_sixteen_annotations() {
+        let actions: Vec<Value> = (0..16)
+            .map(
+                |i| json!({ "kind": "annotate", "shape": "circle", "x": i, "y": i, "label": "ok" }),
+            )
+            .collect();
+        let val = call_annotate_for_test(json!({ "actions": actions })).await;
+        assert!(
+            !annotate_failed(&val),
+            "expected 16 annotations to be accepted, got {val}"
+        );
+    }
+
+    #[tokio::test]
+    async fn annotate_batch_rejects_over_sixteen() {
+        let actions: Vec<Value> = (0..17)
+            .map(
+                |i| json!({ "kind": "annotate", "shape": "circle", "x": i, "y": i, "label": "no" }),
+            )
+            .collect();
+        let val = call_annotate_for_test(json!({ "actions": actions })).await;
+        assert!(
+            annotate_failed(&val),
+            "expected >16 annotations to be rejected, got {val}"
+        );
+    }
+
+    #[tokio::test]
+    async fn annotate_batch_rejects_non_annotation_action() {
+        let val = call_annotate_for_test(json!({
+            "actions": [
+                { "kind": "click", "x": 10, "y": 20 }
+            ]
+        }))
+        .await;
+        assert!(
+            annotate_failed(&val),
+            "expected Action::Click in annotate batch to be rejected, got {val}"
+        );
+    }
+
+    #[tokio::test]
+    async fn annotate_rejects_payload_over_64_kib() {
+        let huge_label = "x".repeat(65 * 1024);
+        let val = call_annotate_for_test(json!({
+            "actions": [
+                { "kind": "annotate", "shape": "circle", "x": 0, "y": 0, "label": huge_label }
+            ]
+        }))
+        .await;
+        assert!(
+            annotate_failed(&val),
+            "expected >64 KiB annotation payload to be rejected, got {val}"
         );
     }
 }

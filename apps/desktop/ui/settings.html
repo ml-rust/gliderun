@@ -253,6 +253,29 @@
           <span id="trust-policy-status"></span>
         </div>
       </div>
+      <h2>Runtime, Fast-Path &amp; Privacy</h2>
+      <div class="group provider-form">
+        <label class="checkbox-row"><input type="checkbox" id="system1-enabled"><span>Enable System-1 fast path</span></label>
+        <label><b>System-1 act threshold</b>
+          <input type="number" id="system1-act-threshold" min="0.50" max="0.99" step="0.01">
+        </label>
+        <label><b>System-1 margin threshold</b>
+          <input type="number" id="system1-margin-threshold" min="0.01" max="0.50" step="0.01">
+        </label>
+        <label class="checkbox-row"><input type="checkbox" id="cdp-enabled"><span>Enable CDP browser control</span></label>
+        <label><b>CDP port</b>
+          <input type="number" id="cdp-port" min="1" max="65535" step="1">
+        </label>
+        <label><b>CDP max nodes</b>
+          <input type="number" id="cdp-max-nodes" min="10" max="200" step="1">
+        </label>
+        <label class="checkbox-row"><input type="checkbox" id="privacy-mask-secure"><span>Mask secure fields in screenshots</span></label>
+        <label class="checkbox-row"><input type="checkbox" id="privacy-fail-closed"><span>Fail closed on remote frames</span></label>
+        <div class="form-actions">
+          <button type="button" id="save-runtime-config" class="primary-btn">Save Runtime Config</button>
+          <span id="runtime-config-status"></span>
+        </div>
+      </div>
     </section>
     <section id="access" hidden>
       <h1>Permissions</h1>

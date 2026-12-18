@@ -3111,6 +3111,22 @@ async fn run_audio_bytes(
 struct CachedTrustPolicy(std::sync::RwLock<gliderun_core::TrustPolicy>);
 
 #[tauri::command]
+async fn get_runtime_config() -> Result<gliderun_core::RuntimeConfig, String> {
+    gliderun_core::load_runtime_config(None)
+        .map(|o| o.unwrap_or_default())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_runtime_config(
+    config: gliderun_core::RuntimeConfig,
+) -> Result<gliderun_core::RuntimeConfig, String> {
+    gliderun_core::save_runtime_config(&config, None)
+        .map(|_| config)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_trust_policy(
     cached: State<'_, CachedTrustPolicy>,
 ) -> Result<gliderun_core::TrustPolicy, String> {
@@ -4354,6 +4370,8 @@ pub fn run() {
             run_audio,
             run_audio_bytes,
             transcribe_audio_bytes,
+            get_runtime_config,
+            save_runtime_config,
             get_trust_policy,
             save_trust_policy,
             get_conversation_history,
@@ -4532,7 +4550,7 @@ fn spawn_loopback_ui_bridge(app: tauri::AppHandle) {
         .unwrap_or(47891);
     std::thread::spawn(move || {
         use std::io::{BufRead, BufReader, Read};
-        const MAX_LINE_BYTES: usize = 16 * 1024;
+        const MAX_LINE_BYTES: usize = 64 * 1024;
         let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
             return;
         };
@@ -4586,6 +4604,35 @@ fn spawn_loopback_ui_bridge(app: tauri::AppHandle) {
                             if payload.get("kind").and_then(|v| v.as_str()) == Some("annotation") {
                                 if payload.get("clear").and_then(|v| v.as_bool()) == Some(true) {
                                     clear_annotations_inner(&app);
+                                    continue;
+                                }
+                                if let Some(actions_val) = payload.get("actions") {
+                                    if let Ok(actions) =
+                                        serde_json::from_value::<Vec<Action>>(actions_val.clone())
+                                        && (1..=16).contains(&actions.len())
+                                        && actions.iter().all(|a| {
+                                            matches!(
+                                                a,
+                                                Action::Annotate { .. } | Action::ClearAnnotations
+                                            )
+                                        })
+                                    {
+                                        for action in &actions {
+                                            match action {
+                                                Action::ClearAnnotations => {
+                                                    clear_annotations_inner(&app);
+                                                }
+                                                Action::Annotate { .. } => {
+                                                    tauri::async_runtime::block_on(
+                                                        emit_annotation_for_action(
+                                                            &app, None, action,
+                                                        ),
+                                                    );
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
                                     continue;
                                 }
                                 let action_val = payload

@@ -976,7 +976,7 @@ form.addEventListener("submit", async (event) => {
       provider: runProviderValue,
       useDemoBackend,
       inputSource,
-      actionSpeed: localStorage.getItem("gliderun.actionSpeed") || null,
+      actionSpeed: null,
     });
     if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
   } catch (err) {
