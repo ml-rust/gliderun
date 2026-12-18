@@ -436,6 +436,42 @@ try {
     const hasCancelled = Array.isArray(sess?.turns) && sess.turns.some((t) => t.outcome === "cancelled");
     assert(hasCancelled, `expected cancelled turn in session, got ${JSON.stringify(sess)}`);
   });
+
+  // 11. Ask-User Timeout & Session Reset
+  await runScenario("11. Ask-User Timeout & Session Reset", async () => {
+    let runErr = null;
+    try {
+      await callTool("gliderun.run", {
+        prompt: "ask user with short timeout",
+        backend: "demo",
+        mode: "dry_run",
+        provider: "dev-scripted",
+        use_session: true,
+        ask_user_timeout_ms: 150,
+        scripted: {
+          turns: [[{ kind: "ask_user", question: "Timeout test?" }]],
+        },
+      });
+    } catch (err) {
+      runErr = err;
+    }
+    assert(runErr !== null, "expected timed-out ask_user run to cancel");
+    const trace = await readState("gliderun://trace");
+    const events = Array.isArray(trace?.events) ? trace.events : [];
+    const hasTimeout = events.some(
+      (e) => e?.event === "run_finished" && e?.reason === "ask_user_timeout"
+    );
+    assert(
+      hasTimeout,
+      `expected run_finished reason=ask_user_timeout in trace, got ${JSON.stringify(events.slice(-4))}`
+    );
+
+    const resetRes = await callTool("gliderun.session_reset", {});
+    assert(resetRes !== undefined, "expected gliderun.session_reset to succeed");
+    const sessAfter = await readState("gliderun://session");
+    const turnsAfter = Array.isArray(sessAfter?.turns) ? sessAfter.turns.length : 0;
+    assert(turnsAfter === 0, `expected 0 turns after session_reset, got ${turnsAfter}`);
+  });
 } finally {
   if (proc) {
     try {

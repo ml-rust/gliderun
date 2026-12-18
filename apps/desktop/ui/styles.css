@@ -28,7 +28,8 @@ main:focus-within { border-color: color-mix(in srgb, var(--accent) 42%, var(--li
 .meta { gap: 5px; margin-top: 2px; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .meta > :not(:first-child)::before { margin-right: 5px; }
 #status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--good); flex: none; }
-#status-text { flex: 0 1 auto; min-width: 0; max-width: 165px; overflow: hidden; text-overflow: ellipsis; }
+#status-text { flex: 1 1 auto; min-width: 60px; max-width: none; overflow: hidden; text-overflow: ellipsis; }
+#status-text.has-turns { flex: 0 1 auto; min-width: 0; max-width: 165px; }
 #provider { flex: 0 1 auto; min-width: 44px; max-width: 96px; overflow: hidden; text-overflow: ellipsis; }
 #mode { flex-shrink: 0; font-weight: 600; color: var(--accent); }
 #mode::before { content: "·"; color: var(--muted); }

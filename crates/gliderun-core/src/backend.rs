@@ -133,14 +133,17 @@ impl DesktopBackend {
                     returncode: 0,
                 });
             }
-            if let Some((launched, focus_hint)) = try_launch_app_by_name(trimmed)? {
+            if let Some((launched, focus_hints)) = try_launch_app_by_name(trimmed)? {
                 // Poll axp-cu 0.15 WindowManager up to ~2.4s to bring the newly launched window to the foreground.
-                for _ in 0..20 {
+                'poll: for _ in 0..20 {
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                    if self.focus_window(trimmed).await.is_ok()
-                        || self.focus_window(&focus_hint).await.is_ok()
-                    {
-                        break;
+                    if self.focus_window(trimmed).await.is_ok() {
+                        break 'poll;
+                    }
+                    for hint in &focus_hints {
+                        if self.focus_window(hint).await.is_ok() {
+                            break 'poll;
+                        }
                     }
                 }
                 return Ok(ExecResult {
@@ -183,7 +186,7 @@ pub fn resolve_windows_app_alias(target: &str) -> Option<(&'static str, &'static
 
 /// Attempts to launch an installed desktop application by display name (e.g. `"Notes"`,
 /// `"Google Chrome"`, `"Calculator"`) using native OS app metadata rather than hardcoded lists.
-fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
+fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, Vec<String>)>> {
     if name.starts_with('-') || name.chars().any(|c| c.is_control() || c == '\0') {
         return Err(CuError::InvalidInput(format!(
             "invalid application name: `{name}`"
@@ -201,7 +204,7 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
         if matches!(status, Ok(s) if s.success()) {
             return Ok(Some((
                 format!("launched app `{name}` via open -a"),
-                name.to_string(),
+                vec![name.to_string()],
             )));
         }
         Ok(None)
@@ -222,7 +225,7 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
                 .and_then(|s| s.to_str())
                 .unwrap_or(&cmd)
                 .to_string();
-            return Ok(Some((format!("launched app `{name}` ({cmd})"), hint)));
+            return Ok(Some((format!("launched app `{name}` ({cmd})"), vec![hint])));
         }
 
         // Single-token executable directly on PATH (e.g. "mousepad", "firefox").
@@ -238,7 +241,7 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
                 .map_err(|err| CuError::Backend(format!("failed to launch `{name}`: {err}")))?;
             return Ok(Some((
                 format!("launched executable `{name}`"),
-                name.to_string(),
+                vec![name.to_string()],
             )));
         }
         Ok(None)
@@ -246,22 +249,23 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
         validate_windows_app_name(name)?;
 
         if let Some((exe_or_uri, focus_hints)) = resolve_windows_app_alias(name) {
-            let focus_hint = focus_hints.first().copied().unwrap_or(name).to_string();
+            let hints: Vec<String> = focus_hints.iter().map(|s| (*s).to_string()).collect();
             if exe_or_uri == "ms-settings:" {
                 std::process::Command::new("cmd")
                     .args(["/C", "start", "", "ms-settings:"])
+                    .creation_flags(CREATE_NO_WINDOW)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .spawn()
                     .map_err(|err| CuError::Backend(format!("failed to launch `{name}`: {err}")))?;
-                return Ok(Some((
-                    format!("launched `{name}` via ms-settings:"),
-                    focus_hint,
-                )));
+                return Ok(Some((format!("launched `{name}` via ms-settings:"), hints)));
             }
             std::process::Command::new(exe_or_uri)
                 .stdin(std::process::Stdio::null())
@@ -271,10 +275,7 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
                 .map_err(|err| {
                     CuError::Backend(format!("failed to launch `{exe_or_uri}`: {err}"))
                 })?;
-            return Ok(Some((
-                format!("launched `{name}` ({exe_or_uri})"),
-                focus_hint,
-            )));
+            return Ok(Some((format!("launched `{name}` ({exe_or_uri})"), hints)));
         }
 
         let mut dirs = Vec::new();
@@ -319,7 +320,7 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
                 .to_string();
             return Ok(Some((
                 format!("launched app `{name}` ({})", lnk_path.display()),
-                hint,
+                vec![hint],
             )));
         }
 
@@ -351,7 +352,7 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
                 .map_err(|err| CuError::Backend(format!("failed to launch `{name}`: {err}")))?;
             return Ok(Some((
                 format!("launched executable `{name}`"),
-                name.to_string(),
+                vec![name.to_string()],
             )));
         }
 
@@ -391,7 +392,7 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, String)>> {
                     })?;
                     return Ok(Some((
                         format!("launched app `{name}` ({})", exe_path.display()),
-                        name.to_string(),
+                        vec![name.to_string()],
                     )));
                 }
             }

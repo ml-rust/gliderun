@@ -134,10 +134,12 @@ function updateSubtitle(extra = activity) {
       sessionTurnsLabel.setAttribute("role", "button");
       sessionTurnsLabel.setAttribute("tabindex", "0");
       sessionTurnsLabel.classList.remove("hidden");
+      statusText?.classList.add("has-turns");
     } else {
       sessionTurnsLabel.textContent = "";
       sessionTurnsLabel.removeAttribute("title");
       sessionTurnsLabel.classList.add("hidden");
+      statusText?.classList.remove("has-turns");
     }
   }
   statusText.textContent = extra || (speechActive ? "Speech detected" : "Ready");
@@ -1124,15 +1126,19 @@ async function dispatchVoiceTranscript(transcribedText, { wakeWordAddressed = fa
   if (isProbableTtsEcho(transcribedText)) return;
   const norm = transcribedText
     .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
     .replace(/[.,!?;:]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+  const commandNorm = wakeWordAddressed
+    ? norm.replace(/^(?:hey\s+gliderun|gliderun|hey\s+glide|glide|hey\s+computer|computer)\s+/, "").trim()
+    : norm;
 
   if (executionState === "awaiting_ask_user") {
-    if (["stop", "cancel", "abort", "never mind"].includes(norm)) {
+    if (["stop", "cancel", "abort", "never mind"].includes(commandNorm)) {
       pendingUtterance = null;
       await sendAskUserReply("cancel", null);
-    } else if (["resume", "i fixed it", "continue"].includes(norm)) {
+    } else if (["resume", "i fixed it", "continue"].includes(commandNorm)) {
       await sendAskUserReply("resume", null);
     } else {
       if (input) input.value = transcribedText;
@@ -1142,11 +1148,11 @@ async function dispatchVoiceTranscript(transcribedText, { wakeWordAddressed = fa
   }
 
   if (executionState === "awaiting_confirm") {
-    if (["yes", "allow", "approve", "go ahead", "ok"].includes(norm)) {
+    if (["yes", "allow", "approve", "go ahead", "ok"].includes(commandNorm)) {
       await sendConfirmDecision("approve");
-    } else if (["allow all", "always allow"].includes(norm) && confirmAllowAll && !confirmAllowAll.hidden) {
+    } else if (["allow all", "always allow"].includes(commandNorm) && confirmAllowAll && !confirmAllowAll.hidden) {
       await sendConfirmDecision("approve_all");
-    } else if (["no", "cancel", "stop", "deny"].includes(norm)) {
+    } else if (["no", "cancel", "stop", "deny"].includes(commandNorm)) {
       await sendConfirmDecision("deny");
     }
     return;
@@ -1162,7 +1168,7 @@ async function dispatchVoiceTranscript(transcribedText, { wakeWordAddressed = fa
       }).catch(() => {});
       return;
     }
-    if (sessionTurns > 0 && isNewChatCommand(norm)) {
+    if (sessionTurns > 0 && isNewChatCommand(commandNorm)) {
       invoke?.("record_voice_trace", {
         stage: "intent",
         outcome: "self_command",

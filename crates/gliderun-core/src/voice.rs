@@ -537,12 +537,10 @@ pub fn sanitize_transcript(raw: &str) -> Option<String> {
 fn normalize_for_phrase_match(raw: &str) -> String {
     let replaced: String = raw
         .chars()
-        .map(|c| {
-            if matches!(c, '.' | ',' | '!' | '?' | ';' | ':') {
-                ' '
-            } else {
-                c
-            }
+        .map(|c| match c {
+            '.' | ',' | '!' | '?' | ';' | ':' => ' ',
+            '\u{2018}' | '\u{2019}' => '\'',
+            _ => c,
         })
         .collect();
     replaced

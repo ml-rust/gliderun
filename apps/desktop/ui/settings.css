@@ -312,6 +312,11 @@ dialog.modal form {
 #smart-turn-card .setup-row-actions {
   margin: 0;
 }
+#local-voice-models > .row > .setup-row-actions {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 #local-voice-models > .row > div:first-child .setup-row-actions {
   margin-top: 6px;
 }

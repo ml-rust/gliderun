@@ -1827,20 +1827,22 @@ fn reset_session(
         Err(poisoned) => poisoned.into_inner().reset(),
     };
     desktop.planners_snapshot().reset_all_sessions();
-    let _new_path = session_trace.rotate("user_new_chat");
-    let _ = app.emit("gliderun://trace-rotated", ());
-    let timestamp_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    record_live_trace_event(
-        &app,
-        gliderun_core::TraceEvent::SessionEvent {
-            kind: "reset".to_string(),
-            reason: "user_new_chat".to_string(),
-            timestamp_ms,
-        },
-    );
+    if session_trace.has_non_session_events() {
+        let _new_path = session_trace.rotate("user_new_chat");
+        let _ = app.emit("gliderun://trace-rotated", ());
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        record_live_trace_event(
+            &app,
+            gliderun_core::TraceEvent::SessionEvent {
+                kind: "reset".to_string(),
+                reason: "user_new_chat".to_string(),
+                timestamp_ms,
+            },
+        );
+    }
     reply
 }
 
@@ -2296,7 +2298,12 @@ async fn transcribe_wav_bytes_inner(
         res?.text
     };
 
-    if gliderun_core::voice::is_whisper_hallucination(&raw) {
+    let clean = gliderun_core::voice::sanitize_transcript(&raw);
+    let is_hallucination = gliderun_core::voice::is_whisper_hallucination(&raw)
+        || clean
+            .as_deref()
+            .is_some_and(gliderun_core::voice::is_whisper_hallucination);
+    if is_hallucination {
         if let Some(app_handle) = app {
             let timestamp_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2316,7 +2323,7 @@ async fn transcribe_wav_bytes_inner(
         return Ok(None);
     }
 
-    Ok(gliderun_core::voice::sanitize_transcript(&raw))
+    Ok(clean)
 }
 
 const VOICE_WAKE_WORDS: &[&str] = &[
@@ -2518,6 +2525,16 @@ struct SessionTraceState {
 }
 
 impl SessionTraceState {
+    fn has_non_session_events(&self) -> bool {
+        let events_guard = match self.events.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        events_guard
+            .iter()
+            .any(|ev| !matches!(ev, gliderun_core::TraceEvent::SessionEvent { .. }))
+    }
+
     fn rotate(&self, reason: &str) -> std::path::PathBuf {
         let _write_guard = match self.write_lock.lock() {
             Ok(g) => g,

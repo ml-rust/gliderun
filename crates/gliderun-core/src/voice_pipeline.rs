@@ -866,6 +866,7 @@ impl VoiceCapturePipeline {
             self.waiting_preroll.clear();
             self.waiting_started_at = None;
             self.state = PipelineCaptureState::Idle;
+            self.reset_turn_metrics();
             return None;
         }
         let started = self.waiting_started_at?;
@@ -998,6 +999,7 @@ impl VoiceCapturePipeline {
             self.waiting_preroll.clear();
             self.waiting_started_at = None;
             self.state = PipelineCaptureState::Idle;
+            self.reset_turn_metrics();
 
             if clip.is_empty() {
                 return None;
@@ -1029,6 +1031,7 @@ impl VoiceCapturePipeline {
             self.raw_ring.clear();
             self.waiting_started_at = None;
             self.state = PipelineCaptureState::Idle;
+            self.reset_turn_metrics();
             return None;
         }
 
@@ -1704,6 +1707,68 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn stop_command_only_resets_turn_metrics_before_short_low_prob_burst_in_full_mode() {
+        let predictor = Arc::new(ScriptedPredictor::new(vec![(
+            Some(SmartTurnPrediction {
+                complete: true,
+                probability: 0.9,
+            }),
+            None,
+        )]));
+        let mut pipe = VoiceCapturePipeline::with_predictor(None, predictor, None);
+        pipe.set_smart_turn_enabled(false);
+        let t0 = Instant::now();
+
+        // High-prob speech during StopCommandOnly must not leak peak_vad_prob into Full mode.
+        pipe.set_listen_mode(VoiceListenMode::StopCommandOnly);
+        let loud_seg = vec![0.1f32; 1600];
+        pipe.handle_vad_event_at(
+            PipelineVadEvent::SpeechStart {
+                audio: loud_seg.clone(),
+                prob: 0.95,
+            },
+            t0,
+        );
+        pipe.raw_ring.push(&loud_seg);
+        let stop_action = pipe.handle_vad_event_at(
+            PipelineVadEvent::SpeechEnd {
+                audio: loud_seg,
+                start_sample: 0,
+                end_sample: 1600,
+            },
+            t0 + Duration::from_millis(100),
+        );
+        assert!(matches!(
+            stop_action,
+            Some(VoiceTurnAction::CheckStopCommand { .. })
+        ));
+
+        // Switch back to Full mode and feed a short (~760ms) low-prob (0.587) burst.
+        pipe.set_listen_mode(VoiceListenMode::Full);
+        let short_seg = vec![0.05f32; 12_160]; // 760ms @ 16kHz
+        pipe.handle_vad_event_at(
+            PipelineVadEvent::SpeechStart {
+                audio: short_seg.clone(),
+                prob: 0.587,
+            },
+            t0 + Duration::from_millis(2_000),
+        );
+        pipe.raw_ring.push(&short_seg);
+        let action = pipe.handle_vad_event_at(
+            PipelineVadEvent::SpeechEnd {
+                audio: short_seg,
+                start_sample: 0,
+                end_sample: 12_160,
+            },
+            t0 + Duration::from_millis(2_760),
+        );
+        assert!(
+            action.is_none(),
+            "short low-prob burst in Full mode must be dropped by should_drop_short_burst()"
+        );
     }
 
     #[test]

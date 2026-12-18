@@ -2010,6 +2010,38 @@ impl GlideRunner {
         }
     }
 
+    fn monitor_bounds_in_coord_space(
+        mon: &axp_cu::MonitorInfo,
+        coord_space: axp_cu::InputCoordSpace,
+    ) -> (i32, i32, i32, i32) {
+        match coord_space {
+            axp_cu::InputCoordSpace::PhysicalPixels => {
+                if mon.geometry.physical_width > 0 && mon.geometry.physical_height > 0 {
+                    (
+                        mon.geometry.physical_origin_x,
+                        mon.geometry.physical_origin_y,
+                        mon.geometry.physical_width as i32,
+                        mon.geometry.physical_height as i32,
+                    )
+                } else {
+                    let scale = f64::from(mon.geometry.scale_factor.max(0.1));
+                    (
+                        (f64::from(mon.geometry.origin_x) * scale).round() as i32,
+                        (f64::from(mon.geometry.origin_y) * scale).round() as i32,
+                        (f64::from(mon.geometry.width_pt) * scale).round() as i32,
+                        (f64::from(mon.geometry.height_pt) * scale).round() as i32,
+                    )
+                }
+            }
+            axp_cu::InputCoordSpace::LogicalPoints => (
+                mon.geometry.origin_x,
+                mon.geometry.origin_y,
+                mon.geometry.width_pt as i32,
+                mon.geometry.height_pt as i32,
+            ),
+        }
+    }
+
     async fn resolve_active_monitor_id(&self) -> Option<String> {
         if let Some(id) = self.config.monitor_id.as_ref() {
             return Some(id.clone());
@@ -2020,23 +2052,7 @@ impl GlideRunner {
         let cx = bounds.x + (bounds.width / 2) as i32;
         let cy = bounds.y + (bounds.height / 2) as i32;
         for mon in &monitors {
-            let (mx, my, mw, mh) = match active_win.coord_space {
-                axp_cu::InputCoordSpace::PhysicalPixels => {
-                    let scale = f64::from(mon.geometry.scale_factor.max(0.1));
-                    (
-                        (f64::from(mon.geometry.origin_x) * scale).round() as i32,
-                        (f64::from(mon.geometry.origin_y) * scale).round() as i32,
-                        (f64::from(mon.geometry.width_pt) * scale).round() as i32,
-                        (f64::from(mon.geometry.height_pt) * scale).round() as i32,
-                    )
-                }
-                axp_cu::InputCoordSpace::LogicalPoints => (
-                    mon.geometry.origin_x,
-                    mon.geometry.origin_y,
-                    mon.geometry.width_pt as i32,
-                    mon.geometry.height_pt as i32,
-                ),
-            };
+            let (mx, my, mw, mh) = Self::monitor_bounds_in_coord_space(mon, active_win.coord_space);
             if cx >= mx && cx < mx + mw && cy >= my && cy < my + mh {
                 if mon.is_primary {
                     return None;
@@ -2411,12 +2427,16 @@ impl GlideRunner {
             }
         }
 
+        let scoped_capture = MonitorScopedCapture {
+            inner: &self.backend,
+            monitor_id: safety_input.monitor_id,
+        };
         let needs_pre_frame =
             !safety_input.skip_settle && is_live_os && action_needs_pre_frame(&action);
         let pre_frame = if needs_pre_frame {
             match safety_input.reused_pre_frame {
                 Some(frame) => Some(frame),
-                None => self.backend.capture_raw().await.ok().flatten(),
+                None => scoped_capture.capture_raw().await.ok().flatten(),
             }
         } else {
             None
@@ -2426,10 +2446,6 @@ impl GlideRunner {
             post_action_check_for(&action, safety_input.display.map(|d| d.input_space))
         } else {
             None
-        };
-        let scoped_capture = MonitorScopedCapture {
-            inner: &self.backend,
-            monitor_id: safety_input.monitor_id,
         };
         let probe = ProbeTarget::new()
             .with_screen(&scoped_capture)
@@ -5164,5 +5180,47 @@ mod tests {
         assert_eq!(outcome.done_summary.as_deref(), Some("recovered on turn 2"));
         assert_eq!(outcome.turns, 2);
         assert!(!outcome.steps[0].executed);
+    }
+
+    #[test]
+    fn mixed_dpi_physical_bounds_uses_physical_origin_when_available() {
+        let geom = axp_cu::DisplayGeometry {
+            origin_x: 1920,
+            origin_y: 0,
+            width_pt: 1280,
+            height_pt: 720,
+            scale_factor: 1.5,
+            physical_origin_x: 1920,
+            physical_origin_y: 0,
+            physical_width: 1920,
+            physical_height: 1080,
+            ..Default::default()
+        };
+
+        let mon = axp_cu::MonitorInfo {
+            id: "mon-2".to_string(),
+            name: "Secondary".to_string(),
+            is_primary: false,
+            geometry: geom,
+        };
+
+        assert_eq!(
+            GlideRunner::monitor_bounds_in_coord_space(
+                &mon,
+                axp_cu::InputCoordSpace::PhysicalPixels,
+            ),
+            (1920, 0, 1920, 1080)
+        );
+
+        let mut fallback_mon = mon;
+        fallback_mon.geometry.physical_width = 0;
+        fallback_mon.geometry.physical_height = 0;
+        assert_eq!(
+            GlideRunner::monitor_bounds_in_coord_space(
+                &fallback_mon,
+                axp_cu::InputCoordSpace::PhysicalPixels,
+            ),
+            (2880, 0, 1920, 1080)
+        );
     }
 }
