@@ -19,6 +19,7 @@ use crate::config::CdpConfig;
 use crate::safety::{fence_untrusted_text, sanitize_untrusted_text};
 
 const MAX_HTTP_TIMEOUT_MS: u64 = 250;
+const MAX_RPC_TIMEOUT_MS: u64 = 2000;
 const MAX_URL_CHARS: usize = 256;
 const MAX_ROLE_CHARS: usize = 48;
 const MAX_LABEL_CHARS: usize = 160;
@@ -41,16 +42,18 @@ pub struct CdpExtraction {
     pub url_sanitized: String,
     pub url_fenced: String,
     pub candidates: Vec<ActionCandidate>,
+    pub secure_rects: Vec<Rect>,
     pub raw_node_count: usize,
     pub fenced_summary: String,
+    sanitized_summary_cache: String,
 }
 
 impl CdpExtraction {
     /// Returns sanitized, non-fenced CDP summary lines suitable for appending into
     /// `Observation::a11y_json` before `provider.rs` applies `fence_untrusted_text`.
     #[must_use]
-    pub(crate) fn sanitized_summary(&self) -> String {
-        format_sanitized_summary(&self.url_sanitized, &self.candidates, self.raw_node_count)
+    pub(crate) fn sanitized_summary(&self) -> &str {
+        &self.sanitized_summary_cache
     }
 }
 
@@ -117,6 +120,16 @@ struct DomPayload {
     chrome_inset_y: Option<f64>,
     #[serde(default)]
     nodes: Vec<RawDomNode>,
+    #[serde(default)]
+    secure_rects: Vec<RawSecureRect>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawSecureRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -455,6 +468,69 @@ fn is_editable_role(role: &str) -> bool {
     )
 }
 
+fn map_secure_rects_to_px(
+    dom: &DomPayload,
+    layout: LayoutMetrics,
+    root_web_area: Option<&A11yNode>,
+    display: Option<&DisplayGeometry>,
+) -> Vec<Rect> {
+    if dom.secure_rects.is_empty() {
+        return Vec::new();
+    }
+    let (origin_px_x, origin_px_y, display_scale) =
+        compute_web_origin_px(root_web_area, dom, display);
+    let zoom = if layout.viewport_scale.is_finite() && layout.viewport_scale > 0.0 {
+        layout.viewport_scale
+    } else {
+        1.0
+    };
+    let offset_x = if layout.offset_x.is_finite() {
+        layout.offset_x
+    } else {
+        0.0
+    };
+    let offset_y = if layout.offset_y.is_finite() {
+        layout.offset_y
+    } else {
+        0.0
+    };
+
+    let mut out = Vec::with_capacity(dom.secure_rects.len());
+    for rect in &dom.secure_rects {
+        if !rect.x.is_finite() || !rect.y.is_finite() || !rect.w.is_finite() || !rect.h.is_finite()
+        {
+            continue;
+        }
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            continue;
+        }
+        let css_x = (rect.x - offset_x) * zoom;
+        let css_y = (rect.y - offset_y) * zoom;
+        let css_w = rect.w * zoom;
+        let css_h = rect.h * zoom;
+        let phys_x = origin_px_x + css_x * display_scale;
+        let phys_y = origin_px_y + css_y * display_scale;
+        let phys_w = css_w * display_scale;
+        let phys_h = css_h * display_scale;
+        if !phys_x.is_finite()
+            || !phys_y.is_finite()
+            || !phys_w.is_finite()
+            || !phys_h.is_finite()
+            || phys_w <= 0.0
+            || phys_h <= 0.0
+        {
+            continue;
+        }
+        out.push(Rect {
+            x: phys_x.round() as i32,
+            y: phys_y.round() as i32,
+            width: phys_w.round().max(1.0) as u32,
+            height: phys_h.round().max(1.0) as u32,
+        });
+    }
+    out
+}
+
 fn map_dom_nodes_to_candidates(
     dom: &DomPayload,
     layout: LayoutMetrics,
@@ -605,8 +681,10 @@ fn build_extract_js(max_nodes: usize) -> String {
   const maxNodes = {max_nodes};
   const selector = 'a[href],button,input:not([type="hidden"]),textarea,select,summary,[role="button"],[role="link"],[role="textbox"],[role="searchbox"],[role="checkbox"],[role="radio"],[role="combobox"],[role="tab"],[role="menuitem"],[role="switch"],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
   const nonTextInputs = new Set(['button','submit','reset','checkbox','radio','file','image','range','color']);
+  const secureAutocompletes = new Set(['current-password','new-password','one-time-code','cc-csc','cc-number','cc-exp']);
   const els = document.querySelectorAll(selector);
   const nodes = [];
+  const secureRects = [];
   let rawCount = 0;
   for (let i = 0; i < els.length; i++) {{
     const el = els[i];
@@ -616,10 +694,15 @@ fn build_extract_js(max_nodes: usize) -> String {
     if (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) continue;
     const cs = window.getComputedStyle(el);
     if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0)) continue;
-    rawCount++;
-    if (nodes.length >= maxNodes) continue;
     const tag = (el.tagName || '').toLowerCase();
     const inputType = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';
+    const autocomplete = String(el.getAttribute('autocomplete') || '').trim().toLowerCase();
+    const isSecure = inputType === 'password' || secureAutocompletes.has(autocomplete);
+    if (isSecure) {{
+      secureRects.push({{ x: r.left, y: r.top, w: r.width, h: r.height }});
+    }}
+    rawCount++;
+    if (nodes.length >= maxNodes) continue;
     let role = (el.getAttribute('role') || '').trim().toLowerCase();
     if (!role) {{
       if (tag === 'a') role = 'link';
@@ -636,7 +719,9 @@ fn build_extract_js(max_nodes: usize) -> String {
       }}
     }}
     const editable = tag === 'textarea' || el.isContentEditable || role === 'textbox' || role === 'searchbox' || role === 'combobox' || (tag === 'input' && !nonTextInputs.has(inputType));
-    const rawLabel = el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '';
+    const rawLabel = isSecure
+      ? (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '')
+      : (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '');
     const label = String(rawLabel).replace(/\s+/g, ' ').trim().slice(0, 160);
     nodes.push({{ role, label, x: r.left, y: r.top, w: r.width, h: r.height, editable }});
   }}
@@ -650,7 +735,8 @@ fn build_extract_js(max_nodes: usize) -> String {
     screenY: Number(window.screenY || 0),
     chromeInsetX: outerW > innerW ? (outerW - innerW) / 2 : 0,
     chromeInsetY: outerH > innerH ? outerH - innerH : 0,
-    nodes
+    nodes,
+    secureRects
   }};
 }})()"#
     )
@@ -752,12 +838,13 @@ pub async fn try_extract_cdp_candidates(
     let target = select_matching_target(&targets, &win.title)?;
     let ws_url = validate_loopback_ws_url(&target.web_socket_debugger_url)?;
 
-    let rpc_timeout = Duration::from_millis(config.rpc_timeout_ms);
+    let rpc_timeout = Duration::from_millis(config.rpc_timeout_ms.clamp(1, MAX_RPC_TIMEOUT_MS));
     let (layout, dom) = fetch_dom_over_ws(ws_url, config.max_nodes, rpc_timeout).await?;
 
     let root_web_area = raw_a11y.and_then(|snap| select_root_web_area(snap, win.bounds.as_ref()));
     let candidates =
         map_dom_nodes_to_candidates(&dom, layout, root_web_area, display, config.max_nodes);
+    let secure_rects = map_secure_rects_to_px(&dom, layout, root_web_area, display);
     let raw_node_count = dom.raw_count.max(dom.nodes.len());
 
     let stripped_url = strip_url_secrets(&target.url);
@@ -770,8 +857,10 @@ pub async fn try_extract_cdp_candidates(
         url_sanitized,
         url_fenced,
         candidates,
+        secure_rects,
         raw_node_count,
         fenced_summary,
+        sanitized_summary_cache: sanitized_summary,
     })
 }
 
@@ -1223,6 +1312,7 @@ mod tests {
                 h: 40.0,
                 editable: false,
             }],
+            secure_rects: vec![],
         };
         let layout_1x = LayoutMetrics {
             offset_x: 0.0,

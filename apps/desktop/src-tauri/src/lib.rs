@@ -1393,6 +1393,12 @@ async fn start_live_session(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_hash: Option<u64> = None;
         let mut last_seq: Option<u64> = None;
+        let live_privacy = gliderun_core::load_runtime_config(None)
+            .ok()
+            .flatten()
+            .map(|c| c.privacy)
+            .unwrap_or_default();
+        let is_native_os = backend_frames.is_native_os();
         loop {
             ticker.tick().await;
             if let Some(hub) = &live_hub {
@@ -1403,7 +1409,39 @@ async fn start_live_session(
                     {
                         continue;
                     }
-                    let raw = stream_frame.frame.as_ref().clone();
+                    let (focused_res, a11y_res) = tokio::join!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_millis(150),
+                            gliderun_core::A11yReader::focused_node(backend_frames.as_ref())
+                        ),
+                        tokio::time::timeout(
+                            std::time::Duration::from_millis(250),
+                            gliderun_core::A11yReader::read_a11y(backend_frames.as_ref())
+                        )
+                    );
+                    let focused = focused_res.ok().and_then(Result::ok).flatten();
+                    let raw_a11y = a11y_res.ok().and_then(Result::ok);
+                    if is_native_os && live_privacy.fail_closed_remote_frames && raw_a11y.is_none()
+                    {
+                        continue;
+                    }
+                    let mut raw = stream_frame.frame.as_ref().clone();
+                    if live_privacy.mask_secure_fields {
+                        let rects = gliderun_core::collect_secure_rects_px(
+                            focused.as_ref(),
+                            raw_a11y.as_ref(),
+                            &[],
+                            raw.display.as_ref(),
+                            Some((raw.width, raw.height)),
+                        );
+                        if !rects.is_empty() {
+                            gliderun_core::mask_raw_frame_rects(
+                                &mut raw,
+                                &rects,
+                                live_privacy.mask_padding_px,
+                            );
+                        }
+                    }
                     let Ok(Ok(shot)) = tokio::task::spawn_blocking(move || {
                         gliderun_core::encode_resized_jpeg(&raw, 1280, 75)
                     })
@@ -1428,12 +1466,43 @@ async fn start_live_session(
                 if st.raw_capture_supported {
                     continue;
                 }
-            } else if let Ok(Some(raw)) =
+            } else if let Ok(Some(mut raw)) =
                 gliderun_core::ScreenCapture::capture_raw(backend_frames.as_ref()).await
             {
                 let hash = gliderun_core::hash_frame(&raw.bytes);
                 if last_hash == Some(hash) {
                     continue;
+                }
+                let (focused_res, a11y_res) = tokio::join!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(150),
+                        gliderun_core::A11yReader::focused_node(backend_frames.as_ref())
+                    ),
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        gliderun_core::A11yReader::read_a11y(backend_frames.as_ref())
+                    )
+                );
+                let focused = focused_res.ok().and_then(Result::ok).flatten();
+                let raw_a11y = a11y_res.ok().and_then(Result::ok);
+                if is_native_os && live_privacy.fail_closed_remote_frames && raw_a11y.is_none() {
+                    continue;
+                }
+                if live_privacy.mask_secure_fields {
+                    let rects = gliderun_core::collect_secure_rects_px(
+                        focused.as_ref(),
+                        raw_a11y.as_ref(),
+                        &[],
+                        raw.display.as_ref(),
+                        Some((raw.width, raw.height)),
+                    );
+                    if !rects.is_empty() {
+                        gliderun_core::mask_raw_frame_rects(
+                            &mut raw,
+                            &rects,
+                            live_privacy.mask_padding_px,
+                        );
+                    }
                 }
                 let Ok(Ok(shot)) = tokio::task::spawn_blocking(move || {
                     gliderun_core::encode_resized_jpeg(&raw, 1280, 75)
@@ -1466,6 +1535,30 @@ async fn start_live_session(
             let hash = fnv1a_hash(&shot.bytes);
             if last_hash == Some(hash) {
                 continue;
+            }
+            if is_native_os
+                && (live_privacy.mask_secure_fields || live_privacy.fail_closed_remote_frames)
+            {
+                let (focused_res, a11y_res) = tokio::join!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(150),
+                        gliderun_core::A11yReader::focused_node(backend_frames.as_ref())
+                    ),
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        gliderun_core::A11yReader::read_a11y(backend_frames.as_ref())
+                    )
+                );
+                let focused = focused_res.ok().and_then(Result::ok).flatten();
+                let raw_a11y = a11y_res.ok().and_then(Result::ok);
+                if live_privacy.fail_closed_remote_frames && raw_a11y.is_none() {
+                    continue;
+                }
+                if live_privacy.mask_secure_fields
+                    && gliderun_core::has_any_secure_field(focused.as_ref(), raw_a11y.as_ref(), &[])
+                {
+                    continue;
+                }
             }
             last_hash = Some(hash);
             if session_frames
@@ -2586,6 +2679,7 @@ async fn run_prompt_inner(
             system1: runtime_cfg.system1,
             action_speed: action_speed.unwrap_or(runtime_cfg.execution.speed),
             cdp: runtime_cfg.cdp,
+            privacy: runtime_cfg.privacy,
             ..Default::default()
         },
         trust_policy: Some(

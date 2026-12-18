@@ -1,0 +1,497 @@
+//! Secure-field detection, frame pixel masking, a11y redaction, and remote-provider classification.
+
+use axp_cu::{A11yNode, A11ySnapshot, DisplayGeometry, PixelFormat, RawFrame, Rect};
+
+use crate::config::{ProviderApi, ProvidersConfig};
+use crate::provider::ProviderSpec;
+
+const SECURE_ROLES: &[&str] = &[
+    "password",
+    "passwordtext",
+    "password-text",
+    "securetextfield",
+    "axsecuretextfield",
+    "secret",
+];
+
+const EDITABLE_ROLES: &[&str] = &["textfield", "textbox", "edit", "combobox"];
+
+const SENSITIVE_NAME_TOKENS: &[&str] = &[
+    "password",
+    "passcode",
+    "passphrase",
+    "pin",
+    "secret",
+    "api key",
+    "apikey",
+    "access token",
+    "cvv",
+    "cvc",
+    "ssn",
+    "otp",
+    "2fa",
+    "seed phrase",
+    "recovery key",
+];
+
+fn is_word_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+}
+
+fn contains_word_boundary_token(haystack_lower: &str, token: &str) -> bool {
+    let hb = haystack_lower.as_bytes();
+    let tb = token.as_bytes();
+    if tb.is_empty() || tb.len() > hb.len() {
+        return false;
+    }
+    let mut start = 0;
+    while start + tb.len() <= hb.len() {
+        if let Some(rel) = haystack_lower[start..].find(token) {
+            let idx = start + rel;
+            let end = idx + tb.len();
+            let left_ok = idx == 0 || !is_word_char(hb[idx - 1]);
+            let right_ok = end == hb.len() || !is_word_char(hb[end]);
+            if left_ok && right_ok {
+                return true;
+            }
+            start = idx + 1;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `role` or `name` (never `text`) indicates a secure input field.
+#[must_use]
+pub fn is_secure_role_or_name(role: &str, name: &str, editable: bool) -> bool {
+    let role_lower = role.trim().to_ascii_lowercase();
+    if SECURE_ROLES.contains(&role_lower.as_str()) {
+        return true;
+    }
+    let is_editable = editable || EDITABLE_ROLES.contains(&role_lower.as_str());
+    if !is_editable {
+        return false;
+    }
+    let name_lower = name.trim().to_ascii_lowercase();
+    if name_lower.is_empty() {
+        return false;
+    }
+    SENSITIVE_NAME_TOKENS
+        .iter()
+        .any(|tok| contains_word_boundary_token(&name_lower, tok))
+}
+
+/// Returns `true` when `node` represents a secure input field.
+#[must_use]
+pub fn is_secure_a11y_node(node: &A11yNode) -> bool {
+    is_secure_role_or_name(&node.role, &node.name, node.editable)
+}
+
+/// Returns `true` when any secure field is present in `focused`, `raw_a11y`, or `cdp_secure_rects`.
+#[must_use]
+pub fn has_any_secure_field(
+    focused: Option<&A11yNode>,
+    raw_a11y: Option<&A11ySnapshot>,
+    cdp_secure_rects: &[Rect],
+) -> bool {
+    if !cdp_secure_rects.is_empty() {
+        return true;
+    }
+    if focused.is_some_and(is_secure_a11y_node) {
+        return true;
+    }
+    if let Some(snap) = raw_a11y
+        && snap.nodes.iter().any(is_secure_a11y_node)
+    {
+        return true;
+    }
+    false
+}
+
+fn valid_rect(r: Rect) -> Option<Rect> {
+    if r.width > 0 && r.height > 0 {
+        Some(r)
+    } else {
+        None
+    }
+}
+
+fn node_rect(node: &A11yNode) -> Option<Rect> {
+    if node.w > 0 && node.h > 0 {
+        Some(Rect {
+            x: node.x,
+            y: node.y,
+            width: node.w as u32,
+            height: node.h as u32,
+        })
+    } else {
+        None
+    }
+}
+
+fn scale_logical_rect_to_px(
+    r: Rect,
+    display: Option<&DisplayGeometry>,
+    frame_dims: Option<(u32, u32)>,
+) -> Option<Rect> {
+    if r.width == 0 || r.height == 0 {
+        return None;
+    }
+    let _ = frame_dims;
+    let scale: f64 = match display {
+        Some(d) if d.input_space == axp_cu::InputCoordSpace::LogicalPoints => {
+            let s = f64::from(d.scale_factor);
+            if s.is_finite() && s > 0.0 { s } else { 1.0 }
+        }
+        _ => 1.0,
+    };
+    let x = ((r.x as f64) * scale).round() as i32;
+    let y = ((r.y as f64) * scale).round() as i32;
+    let width = ((r.width as f64) * scale).round().max(1.0) as u32;
+    let height = ((r.height as f64) * scale).round().max(1.0) as u32;
+    Some(Rect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// Collects pixel-space bounding rects of all secure fields across a11y and CDP sources.
+#[must_use]
+pub fn collect_secure_rects_px(
+    focused: Option<&A11yNode>,
+    raw_a11y: Option<&A11ySnapshot>,
+    cdp_secure_rects: &[Rect],
+    display: Option<&DisplayGeometry>,
+    frame_dims: Option<(u32, u32)>,
+) -> Vec<Rect> {
+    let mut out = Vec::new();
+    if let Some(node) = focused
+        && is_secure_a11y_node(node)
+        && let Some(r) = node_rect(node)
+        && let Some(px) = scale_logical_rect_to_px(r, display, frame_dims)
+    {
+        out.push(px);
+    }
+    if let Some(snap) = raw_a11y {
+        for node in &snap.nodes {
+            if is_secure_a11y_node(node)
+                && let Some(r) = node_rect(node)
+                && let Some(px) = scale_logical_rect_to_px(r, display, frame_dims)
+            {
+                out.push(px);
+            }
+        }
+    }
+    for &r in cdp_secure_rects {
+        if let Some(px) = valid_rect(r) {
+            out.push(px);
+        }
+    }
+    out
+}
+
+/// Masks `rects_px` (expanded by `padding_px`) in-place on `frame` with solid dark pixels.
+///
+/// Supports `Rgba8`, `Bgra8`, and `Rgb8` with saturating bounds checks and zero panics on
+/// truncated buffers. Returns the number of rects applied.
+pub fn mask_raw_frame_rects(frame: &mut RawFrame, rects_px: &[Rect], padding_px: u32) -> usize {
+    if rects_px.is_empty() || frame.width == 0 || frame.height == 0 {
+        return 0;
+    }
+    let bpp: usize = match frame.format {
+        PixelFormat::Rgba8 | PixelFormat::Bgra8 => 4,
+        PixelFormat::Rgb8 => 3,
+    };
+    let row_stride = (frame.width as usize).saturating_mul(bpp);
+    let buf_len = frame.bytes.len();
+    let pad = padding_px as i64;
+    let fw = frame.width as i64;
+    let fh = frame.height as i64;
+    let mut masked = 0usize;
+
+    for r in rects_px {
+        if r.width == 0 || r.height == 0 {
+            continue;
+        }
+        let x0 = ((r.x as i64).saturating_sub(pad)).clamp(0, fw) as usize;
+        let y0 = ((r.y as i64).saturating_sub(pad)).clamp(0, fh) as usize;
+        let x1 = ((r.x as i64)
+            .saturating_add(r.width as i64)
+            .saturating_add(pad))
+        .clamp(0, fw) as usize;
+        let y1 = ((r.y as i64)
+            .saturating_add(r.height as i64)
+            .saturating_add(pad))
+        .clamp(0, fh) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        for y in y0..y1 {
+            let row_start = y.saturating_mul(row_stride);
+            let px_start = row_start.saturating_add(x0.saturating_mul(bpp));
+            let px_end = row_start.saturating_add(x1.saturating_mul(bpp));
+            if px_start >= buf_len {
+                break;
+            }
+            let clamped_end = px_end.min(buf_len);
+            if bpp == 4 {
+                let mut i = px_start;
+                while i + 4 <= clamped_end {
+                    frame.bytes[i] = 0;
+                    frame.bytes[i + 1] = 0;
+                    frame.bytes[i + 2] = 0;
+                    frame.bytes[i + 3] = 255;
+                    i += 4;
+                }
+            } else {
+                frame.bytes[px_start..clamped_end].fill(0);
+            }
+        }
+        masked += 1;
+    }
+    masked
+}
+
+/// Replaces `node.text` with `"[REDACTED]"` on all secure nodes in `snap`.
+/// Returns the number of redacted nodes.
+pub fn redact_secure_a11y_snapshot(snap: &mut A11ySnapshot) -> usize {
+    let mut count = 0usize;
+    for node in &mut snap.nodes {
+        if is_secure_a11y_node(node) && node.text != "[REDACTED]" {
+            node.text = "[REDACTED]".to_string();
+            count += 1;
+        }
+    }
+    count
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some(end) = after_bracket.find(']') else {
+            return false;
+        };
+        let inner = &after_bracket[..end];
+        let trailing = &after_bracket[end + 1..];
+        if !trailing.is_empty() && !trailing.starts_with(':') {
+            return false;
+        }
+        inner
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn canonical_provider_id(raw: &str) -> &str {
+    match raw {
+        "local" => "ollama",
+        "fake" => "demo",
+        other => other,
+    }
+}
+
+/// Returns `true` when frames sent to `spec` may leave the local machine.
+#[must_use]
+pub fn is_remote_provider(spec: &ProviderSpec, providers_cfg: Option<&ProvidersConfig>) -> bool {
+    let raw_lower = spec.provider.trim().to_ascii_lowercase();
+    let canonical = canonical_provider_id(&raw_lower);
+
+    if let Some(cfg) = providers_cfg {
+        let matched = cfg
+            .providers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&raw_lower))
+            .or_else(|| {
+                cfg.providers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(canonical))
+            });
+        if let Some((_, entry)) = matched {
+            if matches!(entry.api, ProviderApi::Codex) {
+                return true;
+            }
+            return !is_loopback_url(&entry.endpoint_url);
+        }
+    }
+
+    match canonical {
+        "demo" | "dev-scripted" => false,
+        "ollama" => match std::env::var("OLLAMA_HOST") {
+            Ok(val) if !val.trim().is_empty() => !is_loopback_host_or_url(&val),
+            _ => false,
+        },
+        "blazr" => match std::env::var("BLAZR_HOST") {
+            Ok(val) if !val.trim().is_empty() => !is_loopback_host_or_url(&val),
+            _ => false,
+        },
+        _ => true,
+    }
+}
+
+fn is_loopback_host_or_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        is_loopback_url(trimmed)
+    } else {
+        is_loopback_url(&format!("http://{trimmed}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CustomProviderEntry;
+
+    fn node(role: &str, name: &str, text: &str, editable: bool, bounds: Rect) -> A11yNode {
+        A11yNode {
+            role: role.into(),
+            name: name.into(),
+            text: text.into(),
+            x: bounds.x,
+            y: bounds.y,
+            w: bounds.width as i32,
+            h: bounds.height as i32,
+            editable,
+            focused: false,
+        }
+    }
+
+    #[test]
+    fn secure_role_and_word_boundary_matching() {
+        assert!(is_secure_role_or_name("password", "", false));
+        assert!(is_secure_role_or_name("AXSecureTextField", "", false));
+        assert!(is_secure_role_or_name("textbox", "Enter API key", true));
+        assert!(is_secure_role_or_name("edit", "2FA code", false));
+        assert!(is_secure_role_or_name("textfield", "PIN", false));
+        assert!(is_secure_role_or_name("textfield", "Recovery key", false));
+        // Non-false-positives.
+        assert!(!is_secure_role_or_name("textbox", "Pinned notes", true));
+        assert!(!is_secure_role_or_name("textbox", "Spinner", true));
+        assert!(!is_secure_role_or_name("textbox", "Hotspot", true));
+        assert!(!is_secure_role_or_name("label", "password", false));
+    }
+
+    #[test]
+    fn mask_raw_frame_rects_rgba_bgra_rgb_and_truncated() {
+        let rect = Rect {
+            x: 1,
+            y: 1,
+            width: 2,
+            height: 2,
+        };
+        for fmt in [PixelFormat::Rgba8, PixelFormat::Bgra8, PixelFormat::Rgb8] {
+            let bpp = if matches!(fmt, PixelFormat::Rgb8) {
+                3
+            } else {
+                4
+            };
+            let mut frame = RawFrame {
+                width: 4,
+                height: 4,
+                format: fmt,
+                bytes: vec![200; 4 * 4 * bpp],
+                display: None,
+            };
+            assert_eq!(mask_raw_frame_rects(&mut frame, &[rect], 0), 1);
+            let idx = (4 + 1) * bpp;
+            assert_eq!(frame.bytes[idx], 0);
+            assert_eq!(frame.bytes[idx + 1], 0);
+            assert_eq!(frame.bytes[idx + 2], 0);
+            if bpp == 4 {
+                assert_eq!(frame.bytes[idx + 3], 255);
+            }
+            // Outside pixel unchanged.
+            assert_eq!(frame.bytes[0], 200);
+        }
+
+        // Truncated buffer must not panic.
+        let mut truncated = RawFrame {
+            width: 100,
+            height: 100,
+            format: PixelFormat::Rgba8,
+            bytes: vec![123; 10],
+            display: None,
+        };
+        assert_eq!(mask_raw_frame_rects(&mut truncated, &[rect], 8), 1);
+    }
+
+    #[test]
+    fn redact_secure_a11y_snapshot_redacts_only_secure_nodes() {
+        let b = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 30,
+        };
+        let mut snap = A11ySnapshot {
+            nodes: vec![
+                node("password", "Password", "hunter2", true, b),
+                node("textbox", "Pinned notes", "password in note text", true, b),
+            ],
+            truncated: false,
+        };
+        let count = redact_secure_a11y_snapshot(&mut snap);
+        assert_eq!(count, 1);
+        assert_eq!(snap.nodes[0].text, "[REDACTED]");
+        assert_eq!(snap.nodes[1].text, "password in note text");
+    }
+
+    #[test]
+    fn is_remote_provider_checks_overrides_and_defaults() {
+        let demo = ProviderSpec {
+            provider: "demo".into(),
+            model: None,
+        };
+        let fake = ProviderSpec {
+            provider: "fake".into(),
+            model: None,
+        };
+        let cloud = ProviderSpec {
+            provider: "openai".into(),
+            model: None,
+        };
+        assert!(!is_remote_provider(&demo, None));
+        assert!(!is_remote_provider(&fake, None));
+        assert!(is_remote_provider(&cloud, None));
+
+        let mut cfg = ProvidersConfig::default();
+        cfg.providers.insert(
+            "local".into(),
+            CustomProviderEntry {
+                api: ProviderApi::OpenaiCompatible,
+                endpoint_url: "https://remote.example.com/v1".into(),
+                default_model: "m".into(),
+                api_key_env: None,
+                thinking: None,
+                binary_path: None,
+                codex_home: None,
+            },
+        );
+        let local = ProviderSpec {
+            provider: "local".into(),
+            model: None,
+        };
+        assert!(is_remote_provider(&local, Some(&cfg)));
+        assert!(is_loopback_url("http://127.0.0.1:11434/v1"));
+        assert!(is_loopback_url("http://[::1]:11434/v1"));
+        assert!(!is_loopback_url("http://localhost.evil.com/v1"));
+        assert!(!is_loopback_url("http://user@127.0.0.1:11434/v1"));
+    }
+}

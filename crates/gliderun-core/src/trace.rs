@@ -117,6 +117,14 @@ pub enum TraceEvent {
         actions_executed: usize,
         timestamp_ms: u64,
     },
+    /// Secure input fields were masked or a frame was held before remote transmission.
+    SecureFieldMasked {
+        turn: usize,
+        masked_rects: usize,
+        held_frame: bool,
+        reason: String,
+        timestamp_ms: u64,
+    },
 }
 
 /// Non-blocking broadcast bus for [`TraceEvent`] observers.
@@ -222,7 +230,8 @@ fn event_timestamp_ms(ev: &TraceEvent) -> u64 {
         | TraceEvent::SessionEvent { timestamp_ms, .. }
         | TraceEvent::VoiceEvent { timestamp_ms, .. }
         | TraceEvent::DriftDetected { timestamp_ms, .. }
-        | TraceEvent::StalePlanAborted { timestamp_ms, .. } => *timestamp_ms,
+        | TraceEvent::StalePlanAborted { timestamp_ms, .. }
+        | TraceEvent::SecureFieldMasked { timestamp_ms, .. } => *timestamp_ms,
     }
 }
 
@@ -411,6 +420,19 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
                     fmt_rel(*timestamp_ms)
                 );
             }
+            TraceEvent::SecureFieldMasked {
+                turn,
+                masked_rects,
+                held_frame,
+                reason,
+                timestamp_ms,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "[{}] turn={turn} secure_field_masked rects={masked_rects} held={held_frame}: {reason}",
+                    fmt_rel(*timestamp_ms)
+                );
+            }
         }
     }
     out
@@ -582,7 +604,8 @@ mod tests {
                 | TraceEvent::PhaseChanged { .. }
                 | TraceEvent::UserDecision { .. }
                 | TraceEvent::DriftDetected { .. }
-                | TraceEvent::StalePlanAborted { .. } => {}
+                | TraceEvent::StalePlanAborted { .. }
+                | TraceEvent::SecureFieldMasked { .. } => {}
             }
         }
 
@@ -630,6 +653,29 @@ mod tests {
 
         let _ = std::fs::remove_file(&jsonl_path);
         let _ = std::fs::remove_file(&txt_path);
+    }
+
+    #[test]
+    fn secure_field_masked_round_trips_json() {
+        let ev = TraceEvent::SecureFieldMasked {
+            turn: 2,
+            masked_rects: 3,
+            held_frame: true,
+            reason: "a11y_unavailable".into(),
+            timestamp_ms: 12345,
+        };
+        let json = serde_json::to_string(&ev).expect("serialize");
+        let back: TraceEvent = serde_json::from_str(&json).expect("deserialize");
+        assert!(matches!(
+            back,
+            TraceEvent::SecureFieldMasked {
+                turn: 2,
+                masked_rects: 3,
+                held_frame: true,
+                timestamp_ms: 12345,
+                ..
+            }
+        ));
     }
 
     #[test]

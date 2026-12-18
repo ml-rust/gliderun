@@ -171,6 +171,16 @@ pub struct RunConfig {
     /// Optional CDP bridge settings.
     #[serde(default)]
     pub cdp: CdpConfig,
+    /// Privacy and secure-field masking settings.
+    #[serde(default)]
+    pub privacy: crate::config::PrivacyConfig,
+}
+
+struct FallbackFrame {
+    bytes: Vec<u8>,
+    mime_type: String,
+    width: Option<u32>,
+    height: Option<u32>,
 }
 
 fn default_ask_user_timeout_ms() -> Option<u64> {
@@ -197,6 +207,7 @@ impl Default for RunConfig {
             system1: System1Config::default(),
             action_speed: ActionSpeed::default(),
             cdp: CdpConfig::default(),
+            privacy: crate::config::PrivacyConfig::default(),
         }
     }
 }
@@ -1159,13 +1170,17 @@ impl GlideRunner {
                 last_mutation_at = Some(Instant::now());
             }
             let observe_started_at = Instant::now();
+            let providers_cfg_once = crate::config::load_providers_config(None).ok().flatten();
             let (
                 mut observation,
                 a11y_count,
-                frame_hash,
                 raw_a11y,
                 compact_a11y,
-                raw_frame,
+                mut raw_frame,
+                fallback_frame,
+                focused_node,
+                a11y_tree_ok,
+                mut active_win,
                 resolved_monitor_id,
             ) = tokio::select! {
                 biased;
@@ -1175,7 +1190,180 @@ impl GlideRunner {
                 }
                 res = self.observe(turn, &history, last_frame_hash, last_mutation_at) => res,
             };
+
+            let turn_display = raw_frame.as_ref().and_then(|r| r.display);
+            let display_for_a11y = turn_display
+                .as_ref()
+                .filter(|d| d.input_space == axp_cu::InputCoordSpace::LogicalPoints);
+            let mut candidates = compact_a11y
+                .as_ref()
+                .map(|snap| candidates_from_a11y(snap, display_for_a11y))
+                .unwrap_or_default();
+
+            let mut cursor_st = None;
+            if raw_frame.is_some() || !candidates.is_empty() || self.config.cdp.enabled {
+                let (active_win_res, cursor_res) =
+                    tokio::join!(self.backend.active_window(), self.backend.cursor_state());
+                if active_win.is_none() {
+                    active_win = active_win_res.ok().flatten();
+                }
+                cursor_st = cursor_res.ok().flatten();
+            }
+
+            // Run CDP extraction BEFORE masking, OCR, and JPEG encoding so password rects are included.
+            let mut cdp_secure_rects: Vec<axp_cu::Rect> = Vec::new();
+            if self.config.cdp.enabled
+                && let Some(win) = active_win.as_ref()
+                && let Some(cdp) = crate::cdp::try_extract_cdp_candidates(
+                    &self.config.cdp,
+                    win,
+                    raw_a11y.as_ref(),
+                    turn_display.as_ref(),
+                )
+                .await
+            {
+                let summary = cdp.sanitized_summary().to_string();
+                cdp_secure_rects = cdp.secure_rects;
+                candidates.extend(cdp.candidates);
+                if !summary.is_empty() {
+                    match observation.a11y_json.as_mut() {
+                        Some(existing) if !existing.is_empty() => {
+                            existing.push('\n');
+                            existing.push_str(&summary);
+                        }
+                        _ => {
+                            observation.a11y_json = Some(summary);
+                        }
+                    }
+                }
+            }
+
+            // Determine if any configured provider may send frames remotely.
+            let primary_remote =
+                crate::secure_mask::is_remote_provider(&self.provider, providers_cfg_once.as_ref());
+            let fallback_remote = self.config.fallback_provider.as_ref().is_some_and(|s| {
+                crate::secure_mask::is_remote_provider(s, providers_cfg_once.as_ref())
+            });
+            let system1_remote = self.config.system1_provider.as_deref().is_some_and(|p| {
+                ProviderSpec::parse(p)
+                    .map(|s| {
+                        crate::secure_mask::is_remote_provider(&s, providers_cfg_once.as_ref())
+                    })
+                    .unwrap_or(true)
+            });
+            let any_remote = primary_remote || fallback_remote || system1_remote;
+            let is_native_os = self.backend.is_native_os();
+
+            let raw_dims = raw_frame
+                .as_ref()
+                .map(|r| (r.width, r.height))
+                .or_else(|| fallback_frame.as_ref().and_then(|f| f.width.zip(f.height)));
+            let secure_rects_px = if self.config.privacy.mask_secure_fields {
+                crate::secure_mask::collect_secure_rects_px(
+                    focused_node.as_ref(),
+                    raw_a11y.as_ref(),
+                    &cdp_secure_rects,
+                    turn_display.as_ref(),
+                    raw_dims,
+                )
+            } else {
+                Vec::new()
+            };
+            let any_secure_field = self.config.privacy.mask_secure_fields
+                && crate::secure_mask::has_any_secure_field(
+                    focused_node.as_ref(),
+                    raw_a11y.as_ref(),
+                    &cdp_secure_rects,
+                );
+
+            let mut held_frame = false;
+            if any_remote
+                && is_native_os
+                && self.config.privacy.fail_closed_remote_frames
+                && !a11y_tree_ok
+            {
+                held_frame = true;
+                self.emit_trace(TraceEvent::SecureFieldMasked {
+                    turn,
+                    masked_rects: 0,
+                    held_frame: true,
+                    reason: "a11y_unavailable_fail_closed".into(),
+                    timestamp_ms: now_timestamp_ms(),
+                });
+            } else if any_remote
+                && is_native_os
+                && raw_frame.is_none()
+                && fallback_frame.is_some()
+                && any_secure_field
+            {
+                held_frame = true;
+                self.emit_trace(TraceEvent::SecureFieldMasked {
+                    turn,
+                    masked_rects: secure_rects_px.len(),
+                    held_frame: true,
+                    reason: "fallback_frame_secure_field".into(),
+                    timestamp_ms: now_timestamp_ms(),
+                });
+            } else if let Some(raw) = raw_frame.as_mut()
+                && !secure_rects_px.is_empty()
+            {
+                let masked_count = crate::secure_mask::mask_raw_frame_rects(
+                    raw,
+                    &secure_rects_px,
+                    self.config.privacy.mask_padding_px,
+                );
+                if masked_count > 0 {
+                    self.emit_trace(TraceEvent::SecureFieldMasked {
+                        turn,
+                        masked_rects: masked_count,
+                        held_frame: false,
+                        reason: "masked_raw_frame".into(),
+                        timestamp_ms: now_timestamp_ms(),
+                    });
+                }
+            }
+
+            // Encode JPEG AFTER masking (and only when not held).
+            let mut frame_hash = None;
+            if !held_frame {
+                if let Some(raw) = raw_frame.as_ref() {
+                    let raw_clone = raw.clone();
+                    if let Ok(Ok(encoded)) = tokio::task::spawn_blocking(move || {
+                        axp_cu::encode_resized_jpeg(&raw_clone, 1280, 75)
+                    })
+                    .await
+                        && !encoded.bytes.is_empty()
+                    {
+                        let h_val = fnv1a_hash(&encoded.bytes);
+                        frame_hash = Some(h_val);
+                        if last_frame_hash == Some(h_val) && !history.is_empty() {
+                            observation.screen_unchanged = true;
+                        }
+                        let (mw, mh) = CoordTransform::new(raw.display, (raw.width, raw.height))
+                            .model_screen_dims();
+                        observation.screen_width = Some(mw);
+                        observation.screen_height = Some(mh);
+                        observation.screen_mime = Some(encoded.mime_type);
+                        observation.screen_base64 =
+                            Some(base64::engine::general_purpose::STANDARD.encode(&encoded.bytes));
+                    }
+                } else if let Some(fb) = fallback_frame.as_ref()
+                    && !fb.bytes.is_empty()
+                {
+                    let h_val = fnv1a_hash(&fb.bytes);
+                    frame_hash = Some(h_val);
+                    if last_frame_hash == Some(h_val) && !history.is_empty() {
+                        observation.screen_unchanged = true;
+                    }
+                    observation.screen_width = fb.width;
+                    observation.screen_height = fb.height;
+                    observation.screen_mime = Some(fb.mime_type.clone());
+                    observation.screen_base64 =
+                        Some(base64::engine::general_purpose::STANDARD.encode(&fb.bytes));
+                }
+            }
             last_frame_hash = frame_hash;
+
             let wm = run_state.render_prompt_window(last_structural_hash);
             if !wm.is_empty() {
                 observation.working_memory = Some(wm);
@@ -1194,16 +1382,9 @@ impl GlideRunner {
                 timestamp_ms: now_timestamp_ms(),
             });
 
-            // Build ActionCandidates from a11y + optional pure-Rust local OCR (axp-cu 0.15).
-            let turn_display = raw_frame.as_ref().and_then(|r| r.display);
-            let display_for_a11y = turn_display
-                .as_ref()
-                .filter(|d| d.input_space == axp_cu::InputCoordSpace::LogicalPoints);
-            let mut candidates = compact_a11y
-                .as_ref()
-                .map(|snap| candidates_from_a11y(snap, display_for_a11y))
-                .unwrap_or_default();
-            if let (Some(ocr), Some(raw)) = (&ocr_engine, raw_frame.as_ref())
+            // Build ActionCandidates from a11y + optional pure-Rust local OCR (axp-cu 0.15) on masked frame.
+            if !held_frame
+                && let (Some(ocr), Some(raw)) = (&ocr_engine, raw_frame.as_ref())
                 && let Ok(merged) =
                     extract_and_merge_ocr(ocr.as_ref(), raw, candidates.clone(), 0.5).await
             {
@@ -1215,40 +1396,6 @@ impl GlideRunner {
             }
             if !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide) {
                 let _ = self.ensure_non_gliderun_focus(&prompt_lower).await;
-            }
-
-            // Universal <100us UI scene compartmentalization (ForegroundModal / Primary / Chrome / Peripheral).
-            let mut active_win: Option<WindowInfo> = None;
-            let mut cursor_st = None;
-            if raw_frame.is_some() || !candidates.is_empty() || self.config.cdp.enabled {
-                let (active_win_res, cursor_res) =
-                    tokio::join!(self.backend.active_window(), self.backend.cursor_state());
-                active_win = active_win_res.ok().flatten();
-                cursor_st = cursor_res.ok().flatten();
-            }
-            if self.config.cdp.enabled
-                && let Some(win) = active_win.as_ref()
-                && let Some(cdp) = crate::cdp::try_extract_cdp_candidates(
-                    &self.config.cdp,
-                    win,
-                    raw_a11y.as_ref(),
-                    turn_display.as_ref(),
-                )
-                .await
-            {
-                let summary = cdp.sanitized_summary();
-                candidates.extend(cdp.candidates);
-                if !summary.is_empty() {
-                    match observation.a11y_json.as_mut() {
-                        Some(existing) if !existing.is_empty() => {
-                            existing.push('\n');
-                            existing.push_str(&summary);
-                        }
-                        _ => {
-                            observation.a11y_json = Some(summary);
-                        }
-                    }
-                }
             }
             let mut foreground_modal_bounds = None;
             let mut modal_text_context = String::new();
@@ -2778,171 +2925,158 @@ impl GlideRunner {
         &self,
         turn: usize,
         history: &[String],
-        prev_frame_hash: Option<u64>,
+        _prev_frame_hash: Option<u64>,
         min_frame_at: Option<Instant>,
     ) -> (
         Observation,
         usize,
-        Option<u64>,
         Option<A11ySnapshot>,
         Option<CompactA11ySnapshot>,
         Option<RawFrame>,
+        Option<FallbackFrame>,
+        Option<axp_cu::A11yNode>,
+        bool,
+        Option<WindowInfo>,
         Option<String>,
     ) {
         let mut a11y_json = None;
         let mut a11y_count = 0;
         let mut raw_a11y_out = None;
         let mut compact_a11y = None;
+        let mut a11y_read_ok = false;
+        let need_a11y = self.config.observe_a11y || self.config.privacy.mask_secure_fields;
         let resolved_monitor_id = self.resolve_active_monitor_id().await;
         let monitor_id = resolved_monitor_id.as_deref();
-        let (raw_a11y_res, prefetched_raw) = if self.config.observe_a11y
-            && self.config.observe_screen
-            && !(self.config.a11y_first && turn == 1)
-        {
-            let (a11y_res, raw_res) = match monitor_id {
-                Some(id) => {
-                    tokio::join!(self.backend.read_a11y(), self.guarded_capture_raw(Some(id)))
-                }
-                None => {
-                    let warm_raw = self
-                        .screen_hub
-                        .as_ref()
-                        .and_then(|hub| match min_frame_at {
-                            Some(t) => hub.latest_since(t),
-                            None => hub.latest_fresh(500),
-                        })
-                        .and_then(|state| state.frame)
-                        .map(|f| f.frame.as_ref().clone());
-                    if let Some(raw) = warm_raw {
-                        let a11y_res = self.backend.read_a11y().await;
-                        (a11y_res, Ok(Some(raw)))
-                    } else {
-                        tokio::join!(self.backend.read_a11y(), self.guarded_capture_raw(None))
+        let (raw_a11y_res, prefetched_raw) =
+            if need_a11y && self.config.observe_screen && !(self.config.a11y_first && turn == 1) {
+                let (a11y_res, raw_res) = match monitor_id {
+                    Some(id) => {
+                        tokio::join!(self.backend.read_a11y(), self.guarded_capture_raw(Some(id)))
                     }
-                }
-            };
-            (Some(a11y_res), Some(raw_res))
-        } else {
-            let a11y_res = if self.config.observe_a11y {
-                Some(self.backend.read_a11y().await)
+                    None => {
+                        let warm_raw = self
+                            .screen_hub
+                            .as_ref()
+                            .and_then(|hub| match min_frame_at {
+                                Some(t) => hub.latest_since(t),
+                                None => hub.latest_fresh(500),
+                            })
+                            .and_then(|state| state.frame)
+                            .map(|f| f.frame.as_ref().clone());
+                        if let Some(raw) = warm_raw {
+                            let a11y_res = self.backend.read_a11y().await;
+                            (a11y_res, Ok(Some(raw)))
+                        } else {
+                            tokio::join!(self.backend.read_a11y(), self.guarded_capture_raw(None))
+                        }
+                    }
+                };
+                (Some(a11y_res), Some(raw_res))
             } else {
-                None
+                let a11y_res = if need_a11y {
+                    Some(self.backend.read_a11y().await)
+                } else {
+                    None
+                };
+                (a11y_res, None)
             };
-            (a11y_res, None)
+        let (focused_node, active_win) = if self.config.privacy.mask_secure_fields {
+            let (f_res, w_res) =
+                tokio::join!(self.backend.focused_node(), self.backend.active_window());
+            (f_res.ok().flatten(), w_res.ok().flatten())
+        } else {
+            (None, None)
         };
-        if let Some(Ok(raw_a11y)) = raw_a11y_res {
-            let compact = compact_a11y_snapshot(
-                &raw_a11y,
-                A11yFilter {
-                    interactive_only: true,
-                    drop_empty_labels: true,
-                    max_text_len: 120,
-                    max_nodes: Some(self.config.max_a11y_nodes),
-                },
-            );
-            a11y_count = compact.nodes.len();
-            if a11y_count > 0
-                && let Ok(serialized) = serde_json::to_string(&compact)
-            {
-                a11y_json = Some(serialized);
+        if let Some(Ok(mut raw_a11y)) = raw_a11y_res {
+            a11y_read_ok = true;
+            if self.config.privacy.mask_secure_fields {
+                let _ = crate::secure_mask::redact_secure_a11y_snapshot(&mut raw_a11y);
+            }
+            if self.config.observe_a11y {
+                let compact = compact_a11y_snapshot(
+                    &raw_a11y,
+                    A11yFilter {
+                        interactive_only: true,
+                        drop_empty_labels: true,
+                        max_text_len: 120,
+                        max_nodes: Some(self.config.max_a11y_nodes),
+                    },
+                );
+                a11y_count = compact.nodes.len();
+                if a11y_count > 0
+                    && let Ok(serialized) = serde_json::to_string(&compact)
+                {
+                    a11y_json = Some(serialized);
+                }
+                compact_a11y = Some(compact);
             }
             raw_a11y_out = Some(raw_a11y);
-            compact_a11y = Some(compact);
         }
+        let a11y_tree_ok = a11y_read_ok || !self.backend.is_native_os();
 
         let skip_vision = self.config.a11y_first && turn == 1 && a11y_count > 0;
-        let mut screen_width = None;
-        let mut screen_height = None;
-        let mut screen_mime = None;
-        let mut screen_base64 = None;
-        let mut frame_hash = None;
-        let mut screen_unchanged = false;
         let mut raw_frame: Option<RawFrame> = None;
+        let mut fallback_frame: Option<FallbackFrame> = None;
         if self.config.observe_screen && !skip_vision {
             let raw_res = match prefetched_raw {
                 Some(res) => res,
                 None => self.guarded_capture_raw(monitor_id).await,
             };
             if let Ok(Some(raw)) = raw_res {
-                if let Ok((raw, encode_res)) = tokio::task::spawn_blocking(move || {
-                    let jpeg = axp_cu::encode_resized_jpeg(&raw, 1280, 75);
-                    (raw, jpeg)
-                })
-                .await
-                {
-                    if let Ok(encoded) = encode_res
-                        && !encoded.bytes.is_empty()
-                    {
-                        let h_val = fnv1a_hash(&encoded.bytes);
-                        frame_hash = Some(h_val);
-                        if prev_frame_hash == Some(h_val) && !history.is_empty() {
-                            screen_unchanged = true;
-                        }
-                        let (mw, mh) = CoordTransform::new(raw.display, (raw.width, raw.height))
-                            .model_screen_dims();
-                        screen_width = Some(mw);
-                        screen_height = Some(mh);
-                        screen_mime = Some(encoded.mime_type);
-                        screen_base64 =
-                            Some(base64::engine::general_purpose::STANDARD.encode(&encoded.bytes));
-                    }
-                    raw_frame = Some(raw);
-                }
+                raw_frame = Some(raw);
             } else if monitor_id.is_none()
                 && let Ok(encoded) = axp_cu::capture_jpeg(self.backend.as_ref(), 1280, 75).await
                 && !encoded.bytes.is_empty()
             {
-                let h_val = fnv1a_hash(&encoded.bytes);
-                frame_hash = Some(h_val);
-                if prev_frame_hash == Some(h_val) && !history.is_empty() {
-                    screen_unchanged = true;
-                }
-                screen_width = Some(encoded.source_width);
-                screen_height = Some(encoded.source_height);
-                screen_mime = Some(encoded.mime_type);
-                screen_base64 =
-                    Some(base64::engine::general_purpose::STANDARD.encode(&encoded.bytes));
+                fallback_frame = Some(FallbackFrame {
+                    bytes: encoded.bytes,
+                    mime_type: encoded.mime_type,
+                    width: Some(encoded.source_width),
+                    height: Some(encoded.source_height),
+                });
             } else if let Ok(shot) = match monitor_id {
                 Some(id) => self.backend.capture_monitor(id).await,
                 None => self.backend.capture_screen().await,
             } && !shot.bytes.is_empty()
             {
-                let h_val = fnv1a_hash(&shot.bytes);
-                frame_hash = Some(h_val);
-                if prev_frame_hash == Some(h_val) && !history.is_empty() {
-                    screen_unchanged = true;
-                }
-                if let (Some(w), Some(h)) = (shot.width, shot.height) {
-                    screen_width = Some(w);
-                    screen_height = Some(h);
-                } else if let Some((w, h)) = image_dimensions(&shot.bytes) {
-                    screen_width = Some(w);
-                    screen_height = Some(h);
-                }
-                screen_mime = Some(shot.mime_type);
-                screen_base64 = Some(base64::engine::general_purpose::STANDARD.encode(&shot.bytes));
+                let (w, h) = match (shot.width, shot.height) {
+                    (Some(w), Some(h)) => (Some(w), Some(h)),
+                    _ => match image_dimensions(&shot.bytes) {
+                        Some((w, h)) => (Some(w), Some(h)),
+                        None => (None, None),
+                    },
+                };
+                fallback_frame = Some(FallbackFrame {
+                    bytes: shot.bytes,
+                    mime_type: shot.mime_type,
+                    width: w,
+                    height: h,
+                });
             }
         }
 
         (
             Observation {
                 turn,
-                screen_width,
-                screen_height,
-                screen_mime,
-                screen_base64,
+                screen_width: None,
+                screen_height: None,
+                screen_mime: None,
+                screen_base64: None,
                 a11y_json,
                 scene_lines: None,
                 modal_detected: false,
                 history: history.to_vec(),
-                screen_unchanged,
+                screen_unchanged: false,
                 working_memory: None,
             },
             a11y_count,
-            frame_hash,
             raw_a11y_out,
             compact_a11y,
             raw_frame,
+            fallback_frame,
+            focused_node,
+            a11y_tree_ok,
+            active_win,
             resolved_monitor_id,
         )
     }

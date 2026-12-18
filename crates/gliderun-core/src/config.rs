@@ -618,6 +618,25 @@ impl Default for CdpConfig {
     }
 }
 
+/// Privacy and secure-field masking configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacyConfig {
+    pub mask_secure_fields: bool,
+    pub fail_closed_remote_frames: bool,
+    pub mask_padding_px: u32,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            mask_secure_fields: true,
+            fail_closed_remote_frames: true,
+            mask_padding_px: 8,
+        }
+    }
+}
+
 /// Top-level runtime configuration (`~/.config/gliderun/config.toml`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -625,6 +644,7 @@ pub struct RuntimeConfig {
     pub system1: System1Config,
     pub execution: ExecutionConfig,
     pub cdp: CdpConfig,
+    pub privacy: PrivacyConfig,
 }
 
 impl RuntimeConfig {
@@ -665,6 +685,11 @@ impl RuntimeConfig {
         if self.cdp.rpc_timeout_ms == 0 {
             return Err(GlideError::InvalidInput(
                 "cdp.rpc_timeout_ms must be greater than 0".into(),
+            ));
+        }
+        if self.privacy.mask_padding_px > 64 {
+            return Err(GlideError::InvalidInput(
+                "privacy.mask_padding_px must be <= 64".into(),
             ));
         }
         Ok(())
