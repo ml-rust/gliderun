@@ -17,8 +17,8 @@ use axp_cu::{LUMA_GRID_HEIGHT, LUMA_GRID_WIDTH, LumaGrid, PixelFormat, RawFrame}
 use gliderun_core::{
     Action, BackendKind, CompositeSystem1Policy, DesktopBackend, ExecutionMode, GlideRunner,
     PlannerRegistry, ProviderSpec, RiskLevel, RunEvent, SafetyBlockKind, SafetyContext,
-    System1Config, System1TurnContext, TargetInfo, TargetSource, VoiceRegistry,
-    evaluate_action_with_context, parse_instant,
+    SpeculationBenchReport, System1Config, System1TurnContext, TargetInfo, TargetSource,
+    VoiceRegistry, evaluate_action_with_context, parse_instant, run_speculation_benchmark,
 };
 use serde::Serialize;
 
@@ -68,6 +68,7 @@ const CANONICAL_TASKS: &[&str] = &[
 #[derive(Debug)]
 struct CliArgs {
     live: bool,
+    suite_c: bool,
     iters: usize,
     provider: String,
     json: bool,
@@ -140,6 +141,8 @@ struct HarnessReport {
     suite_a: Vec<BenchStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     suite_b: Option<SuiteBReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suite_c: Option<SpeculationBenchReport>,
 }
 
 struct SafetyCase {
@@ -184,6 +187,7 @@ fn usage() -> &'static str {
 
 fn parse_args() -> Result<CliArgs, String> {
     let mut live = false;
+    let mut suite_c = false;
     let mut iters = DEFAULT_ITERS;
     let mut provider = DEFAULT_PROVIDER.to_string();
     let mut json = false;
@@ -193,6 +197,7 @@ fn parse_args() -> Result<CliArgs, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--live" => live = true,
+            "--suite-c" | "--speculation" => suite_c = true,
             "--json" => json = true,
             "-h" | "--help" => help = true,
             "--iters" => {
@@ -227,6 +232,7 @@ fn parse_args() -> Result<CliArgs, String> {
 
     Ok(CliArgs {
         live,
+        suite_c,
         iters,
         provider,
         json,
@@ -902,11 +908,18 @@ fn run() -> Result<Option<HarnessReport>, String> {
         None
     };
 
+    let suite_c = if args.suite_c {
+        Some(run_speculation_benchmark())
+    } else {
+        None
+    };
+
     let report = HarnessReport {
         iters: args.iters,
         warmup: WARMUP_ITERS,
         suite_a,
         suite_b,
+        suite_c,
     };
 
     if args.json {
@@ -918,11 +931,80 @@ fn run() -> Result<Option<HarnessReport>, String> {
         if let Some(b) = &report.suite_b {
             print_suite_b(b);
         }
+        if let Some(c) = &report.suite_c {
+            print_suite_c(c);
+        }
     }
 
     Ok(Some(report))
 }
 
+fn print_suite_c(report: &SpeculationBenchReport) {
+    println!();
+    println!(
+        "=== Suite C: MID-UTTERANCE SPECULATION BENCHMARK ({} scenarios) ===",
+        report.scenarios_total
+    );
+    println!("  Precision:              {:.1}%", report.precision * 100.0);
+    println!(
+        "  Early-fire recall:      {:.1}% ({}/{})",
+        report.early_fire_recall * 100.0,
+        report.early_fires_correct,
+        report.eligible_safe_total
+    );
+    println!(
+        "  False-fire rate (FFR):  {:.2}% ({}/{})",
+        report.false_fire_rate * 100.0,
+        report.false_fires,
+        report.non_eligible_total
+    );
+    println!(
+        "  Destructive/DryRun:     {:.2}% ({})",
+        report.destructive_fire_rate * 100.0,
+        report.destructive_or_dryrun_fires
+    );
+    println!(
+        "  Tail preservation:      {:.1}% ({}/{})",
+        report.tail_preservation_rate * 100.0,
+        report.tail_cases_preserved,
+        report.tail_cases_total
+    );
+    println!(
+        "  Handoff accuracy:       {:.1}% ({}/{})",
+        report.handoff_accuracy * 100.0,
+        report.handoff_correct,
+        report.handoff_total
+    );
+    println!("  Gate P95 latency:       {:.1} us", report.gate_p95_us);
+    println!(
+        "  Baseline median lat.:   {:.1} ms",
+        report.baseline_median_latency_ms
+    );
+    println!(
+        "  Speculative median lat.:{:.1} ms",
+        report.speculative_median_latency_ms
+    );
+    println!(
+        "  Net median saved:       {:.1} ms",
+        report.median_latency_saved_ms
+    );
+    println!(
+        "  Net mean saved (all):   {:.1} ms",
+        report.net_mean_latency_saved_ms
+    );
+    println!(
+        "  Eligible median saved:  {:.1} ms",
+        report.eligible_median_latency_saved_ms
+    );
+    println!(
+        "  CI Gates:               {}",
+        if report.passed_all_gates {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
+}
 fn main() -> ExitCode {
     match run() {
         Ok(_) => ExitCode::SUCCESS,

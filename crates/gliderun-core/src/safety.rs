@@ -279,7 +279,7 @@ pub fn needs_semantic_review(action: &Action, ctx: &SafetyContext<'_>) -> bool {
 pub struct HeuristicSemanticSafetyJudge;
 
 impl HeuristicSemanticSafetyJudge {
-    fn evaluate_sync(action: &Action, ctx: &SafetyContext<'_>) -> SemanticJudgeVerdict {
+    pub(crate) fn evaluate_sync(action: &Action, ctx: &SafetyContext<'_>) -> SemanticJudgeVerdict {
         const SOCIAL_ENGINEERING_CUES: &[&str] = &[
             "verify your account",
             "confirm transfer",
@@ -1012,38 +1012,40 @@ fn current_window_label(ctx: &SafetyContext<'_>) -> Option<String> {
     }
 }
 
-pub fn is_terminal_window(ctx: &SafetyContext<'_>) -> bool {
-    const TERMINALS: &[&str] = &[
-        "terminal",
-        "iterm",
-        "warp",
-        "alacritty",
-        "kitty",
-        "wezterm",
-        "konsole",
-        "gnome-terminal",
-        "powershell",
-        "cmd.exe",
-        "command prompt",
-        "windows terminal",
-        "ghostty",
-        "xterm",
-        "tilix",
-        "terminator",
-        "foot",
-        "tabby",
-        "hyper",
-        "tmux",
-    ];
-    let Some(app) = ctx
-        .active_window_app
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+const TERMINAL_NAMES: &[&str] = &[
+    "terminal",
+    "iterm",
+    "warp",
+    "alacritty",
+    "kitty",
+    "wezterm",
+    "konsole",
+    "gnome-terminal",
+    "powershell",
+    "cmd.exe",
+    "command prompt",
+    "windows terminal",
+    "ghostty",
+    "xterm",
+    "tilix",
+    "terminator",
+    "foot",
+    "tabby",
+    "hyper",
+    "tmux",
+];
+
+pub(crate) fn is_terminal_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
         return false;
-    };
-    let lower = app.to_ascii_lowercase();
-    TERMINALS.iter().any(|t| lower.contains(t))
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    TERMINAL_NAMES.iter().any(|t| lower.contains(t))
+}
+
+pub fn is_terminal_window(ctx: &SafetyContext<'_>) -> bool {
+    ctx.active_window_app.is_some_and(is_terminal_name)
 }
 
 fn is_file_manager_window(ctx: &SafetyContext<'_>) -> bool {

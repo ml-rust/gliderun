@@ -596,7 +596,7 @@ fn candidate_center(c: &ActionCandidate) -> Option<(f32, f32)> {
     }
 }
 
-fn is_suppressed_by_risk_guard(
+pub(crate) fn is_suppressed_by_risk_guard(
     candidate: &ActionCandidate,
     all_candidates: &[ActionCandidate],
     ctx: &System1TurnContext,

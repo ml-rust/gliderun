@@ -35,6 +35,7 @@ pub mod screen_hub;
 pub mod secure_mask;
 pub mod session;
 pub mod smart_turn_install;
+pub mod speculation;
 pub mod state;
 pub mod supervisor;
 pub mod system1;
@@ -114,6 +115,11 @@ pub use smart_turn_install::{
     SharedSmartTurn, SmartTurnPrediction, SmartTurnStatus, default_smart_turn_dir,
     default_smart_turn_path, has_smart_turn_model, install_smart_turn, resolve_smart_turn_path,
     smart_turn_status,
+};
+pub use speculation::{
+    CONSUMED_PREFIX_TTL, ConsumedPrefixLedger, DEFAULT_SAFE_GUI_APPS, IncrementalSpeculator,
+    SpeculationBenchReport, SpeculationContext, SpeculationDecision, SpeculationSafety,
+    SpeculationSource, TailReconciliation, reconcile_final_utterance, run_speculation_benchmark,
 };
 pub use state::{
     CoachDirective, DeadEnd, JournalEntry, RecoveryLevel, RunPhase, RunState, StepOutcomeKind,
