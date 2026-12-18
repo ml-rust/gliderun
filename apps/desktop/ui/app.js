@@ -564,7 +564,7 @@ if (activityExportBtn) {
       const exportedPath = res?.path ?? String(res);
       appendActivityMsg("meta", `Exported log: ${exportedPath}`);
     } catch (err) {
-      appendActivityMsg("meta", `Export failed: ${err}`);
+      appendActivityMsg("meta", `Export failed: ${window.formatUserError(err, "Could not export session log.")}`);
     }
   });
 }
@@ -942,8 +942,9 @@ form.addEventListener("submit", async (event) => {
   } catch (err) {
     if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
     if (runFailedRenderedForId === runId) return;
-    const msg = String(err || "");
-    if (!/run cancelled|cancelled by user/i.test(msg)) {
+    const rawMsg = String(err || "");
+    if (!/run cancelled|cancelled by user/i.test(rawMsg)) {
+      const msg = window.formatUserError(err, "The run stopped unexpectedly.");
       if (isActivityEnabled()) appendActivityMsg("meta", `Stopped: ${msg}`);
       else showReply(`Stopped: ${msg}`);
     }
@@ -1069,7 +1070,7 @@ async function disableListening() {
     voiceTimeoutInterval = null;
   }
   micProcessor?.disconnect();
-  micStream?.getTracks().forEach(track => track.stop());
+  micStream?.getTracks?.().forEach(track => track.stop());
   const context = audioCtx;
   micProcessor = micStream = audioCtx = null;
   updateSubtitle();
@@ -1185,7 +1186,7 @@ async function enableListening() {
       const msg = String(err || "").trim();
       if (!msg) return;
       if (/run cancelled|cancelled by user|no speech|empty audio|silence/i.test(msg)) return;
-      showReply(`Voice error: ${msg}`);
+      showReply(`Voice error: ${window.formatUserError(err, "Could not transcribe audio.")}`);
     };
 
     const handleVoiceTurnAction = (action) => {
@@ -1327,7 +1328,7 @@ async function enableListening() {
   } catch (err) {
     await disableListening();
     if (!onboardingCard || onboardingCard.classList.contains("hidden")) {
-      showReply("Microphone off. Check microphone access in system settings and try again. " + (err?.message || String(err)));
+      showReply(window.formatUserError(err, "Microphone off. Check microphone access in system settings and try again."));
     }
   } finally {
     micPending = false;

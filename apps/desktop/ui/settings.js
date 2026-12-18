@@ -82,7 +82,7 @@ async function refreshSmartTurnCard() {
     }
     btn.disabled = false;
   } catch (err) {
-    statusEl.textContent = String(err);
+    statusEl.textContent = window.formatUserError(err, "Installation failed.");
   }
 }
 
@@ -107,7 +107,7 @@ async function runInstallSmartTurn() {
       btn.disabled = false;
       btn.textContent = "Install Smart Turn v3 (~31 MB)";
     }
-    if (statusEl) statusEl.textContent = String(err);
+    if (statusEl) statusEl.textContent = window.formatUserError(err, "Could not install Smart Turn.");
   }
 }
 
@@ -135,7 +135,7 @@ async function runInstallVad(btn, statusEl) {
       btn.disabled = false;
       btn.textContent = "Install Silero VAD (1.2 MB)";
     }
-    if (statusEl) statusEl.textContent = String(err);
+    if (statusEl) statusEl.textContent = window.formatUserError(err, "Could not install Silero VAD.");
   }
 }
 
@@ -159,7 +159,7 @@ async function runInstallWhisper(btn, statusEl) {
       btn.disabled = false;
       btn.textContent = "Install Local Whisper";
     }
-    if (statusEl) statusEl.textContent = String(err);
+    if (statusEl) statusEl.textContent = window.formatUserError(err, "Could not install Local Whisper.");
   }
 }
 
@@ -238,7 +238,7 @@ if (saveTrustPolicyBtn) {
           : "Saved";
       }
     } catch (err) {
-      if (trustPolicyStatusEl) trustPolicyStatusEl.textContent = String(err);
+      if (trustPolicyStatusEl) trustPolicyStatusEl.textContent = window.formatUserError(err, "Could not save trust policy.");
     } finally {
       saveTrustPolicyBtn.disabled = false;
     }
@@ -599,7 +599,7 @@ async function load() {
             btn.disabled = false;
             btn.textContent = "Install Local OCR (6.2 MB)";
             const small = r.querySelector("small");
-            if (small) small.textContent = String(err);
+            if (small) small.textContent = window.formatUserError(err, "Could not install Local OCR.");
           }
         };
         r.append(btn);
@@ -695,7 +695,7 @@ async function load() {
           btn.disabled = false;
           btn.textContent = "Install OCR";
           const small = ocrRow.querySelector("small");
-          if (small) small.textContent = String(err);
+          if (small) small.textContent = window.formatUserError(err, "Could not install OCR.");
         }
       };
       ocrRow.append(btn);
@@ -805,7 +805,7 @@ async function load() {
       }
     }
   } catch (err) {
-    const msg = String(err);
+    const msg = window.formatUserError(err, "Setup check failed.");
     byId("report").textContent = msg;
     byId("health").textContent = "Retry checks";
     byId("current-provider").textContent = "Unavailable";
@@ -832,7 +832,7 @@ byId("test-provider").onclick = async () => {
     const ms = await invoke("test_provider", { provider: spec });
     status.textContent = `OK (${ms} ms)`;
   } catch (err) {
-    status.textContent = String(err);
+    status.textContent = window.formatUserError(err, "Provider test failed.");
   }
 };
 
@@ -863,7 +863,7 @@ if (fetchModelsBtn) {
       if (status) {
         status.textContent = isCli
           ? "CLI provider uses its own configured model"
-          : String(err);
+          : window.formatUserError(err, "Could not fetch models.");
       }
     } finally {
       fetchModelsBtn.disabled = false;
@@ -1080,7 +1080,7 @@ if (providerModalForm) {
       providerModal.close();
       await load();
     } catch (err) {
-      setModalTestResult(String(err), "err");
+      setModalTestResult(window.formatUserError(err, "Provider action failed."), "err");
     } finally {
       setModalBusy(false);
     }
@@ -1104,7 +1104,7 @@ if (mTestBtn) {
       modalStatusBanner.className = "modal-banner ok";
       await load();
     } catch (err) {
-      setModalTestResult(String(err), "err");
+      setModalTestResult(window.formatUserError(err, "Provider test failed."), "err");
       if (saved) await load().catch(() => {});
     } finally {
       setModalBusy(false);
@@ -1124,7 +1124,7 @@ if (mDeleteBtn) {
       providerModal.close();
       await load();
     } catch (err) {
-      setModalTestResult(String(err), "err");
+      setModalTestResult(window.formatUserError(err, "Provider action failed."), "err");
     } finally {
       setModalBusy(false);
     }
@@ -1143,7 +1143,7 @@ if (mDisableBtn) {
       providerModal.close();
       await load();
     } catch (err) {
-      setModalTestResult(String(err), "err");
+      setModalTestResult(window.formatUserError(err, "Provider action failed."), "err");
     } finally {
       setModalBusy(false);
     }
@@ -1181,7 +1181,7 @@ if (mFetchModels) {
           : "No models returned by endpoint";
       }
     } catch (err) {
-      if (mFetchStatus) mFetchStatus.textContent = String(err);
+      if (mFetchStatus) mFetchStatus.textContent = window.formatUserError(err, "Could not fetch models.");
     } finally {
       mFetchModels.disabled = false;
     }
@@ -1220,7 +1220,7 @@ if (voiceProviderForm) {
       status.textContent = "Saved";
       await load();
     } catch (err) {
-      status.textContent = String(err);
+      status.textContent = window.formatUserError(err, "Could not save settings.");
     }
   };
 }
@@ -1450,7 +1450,7 @@ async function runUpdateCheck({ silent = false } = {}) {
       if (updateNotes) updateNotes.classList.add("hidden");
       if (installUpdateBtn) installUpdateBtn.classList.add("hidden");
       if (openReleasesLink) openReleasesLink.classList.add("hidden");
-      if (updateProgress) updateProgress.textContent = String(err);
+      if (updateProgress) updateProgress.textContent = window.formatUserError(err, "Could not check for updates.");
     }
   } finally {
     if (!silent && checkUpdateBtn) {
@@ -1485,7 +1485,7 @@ if (installUpdateBtn) {
       installUpdateBtn.disabled = false;
       installUpdateBtn.textContent = "Download & Install";
       if (checkUpdateBtn) checkUpdateBtn.disabled = false;
-      if (updateProgress) updateProgress.textContent = String(err);
+      if (updateProgress) updateProgress.textContent = window.formatUserError(err, "Update failed.");
     }
   };
 }
@@ -1595,7 +1595,7 @@ async function loadSelectedLog() {
     logsViewer.textContent = content || "(empty log)";
   } catch (err) {
     if (seq !== logsLoadSeq) return;
-    logsViewer.textContent = `Failed to load log: ${err}`;
+    logsViewer.textContent = `Failed to load log: ${window.formatUserError(err, "Could not load session log.")}`;
   }
 }
 
@@ -1678,7 +1678,7 @@ async function refreshLogsList() {
       logsStatus.textContent = `${cachedLogs.length} session${cachedLogs.length === 1 ? "" : "s"}`;
     }
   } catch (err) {
-    if (logsStatus) logsStatus.textContent = `Failed to list logs: ${err}`;
+    if (logsStatus) logsStatus.textContent = `Failed to list logs: ${window.formatUserError(err, "Could not list session logs.")}`;
   }
 }
 
@@ -1700,7 +1700,7 @@ logsCopyBtn?.addEventListener("click", async () => {
       logsCopyBtn.textContent = "Copy";
     }, 1500);
   } catch (err) {
-    if (logsStatus) logsStatus.textContent = `Copy failed: ${err}`;
+    if (logsStatus) logsStatus.textContent = `Copy failed: ${window.formatUserError(err, "Could not copy log.")}`;
   }
 });
 
@@ -1730,7 +1730,7 @@ logsSaveBtn?.addEventListener("click", async () => {
     });
     if (logsStatus) logsStatus.textContent = `Saved to ${destPath}`;
   } catch (err) {
-    if (logsStatus) logsStatus.textContent = `Save failed: ${err}`;
+    if (logsStatus) logsStatus.textContent = `Save failed: ${window.formatUserError(err, "Could not save log.")}`;
   }
 });
 
@@ -1741,7 +1741,7 @@ logsDeleteBtn?.addEventListener("click", async () => {
     selectedLogId = null;
     await refreshLogsList();
   } catch (err) {
-    if (logsStatus) logsStatus.textContent = `Delete failed: ${err}`;
+    if (logsStatus) logsStatus.textContent = `Delete failed: ${window.formatUserError(err, "Could not delete log.")}`;
   }
 });
 
@@ -1766,7 +1766,7 @@ logsExportAllBtn?.addEventListener("click", async () => {
     });
     if (logsStatus) logsStatus.textContent = `Exported all sessions to ${destPath}`;
   } catch (err) {
-    if (logsStatus) logsStatus.textContent = `Export failed: ${err}`;
+    if (logsStatus) logsStatus.textContent = `Export failed: ${window.formatUserError(err, "Could not export logs.")}`;
   }
 });
 
@@ -1785,7 +1785,7 @@ logsClearAllBtn?.addEventListener("click", async () => {
     selectedLogId = null;
     await refreshLogsList();
   } catch (err) {
-    if (logsStatus) logsStatus.textContent = `Clear failed: ${err}`;
+    if (logsStatus) logsStatus.textContent = `Clear failed: ${window.formatUserError(err, "Could not clear logs.")}`;
   }
 });
 
