@@ -44,7 +44,7 @@ pub use axp_cu::reactive::OcrEngine;
 pub use axp_cu::{
     A11yEvent, A11yEventKind, A11yEventSubscription, A11yFilter, A11yReader, BoxFuture,
     InputInjector, MonitorInfo, ScreenCapture, WindowManager, capture_jpeg, compact_a11y_snapshot,
-    open_target,
+    encode_resized_jpeg, hash_frame, open_target,
 };
 pub use backend::{BackendKind, DesktopBackend};
 pub use config::{

@@ -51,6 +51,68 @@ if (whisperModelSelect) {
   whisperModelSelect.onchange = () => save("whisperModel", whisperModelSelect.value);
 }
 
+let installingSmartTurn = false;
+
+async function refreshSmartTurnCard() {
+  const btn = byId("install-smart-turn-btn");
+  const statusEl = byId("smart-turn-status");
+  const toggleEl = byId("smart-turn-enabled");
+  if (!btn || !statusEl || !invoke) return;
+  try {
+    const st = await invoke("smart_turn_status", {});
+    if (st && st.installed) {
+      btn.textContent = "Reinstall Smart Turn v3";
+      statusEl.textContent = "Installed ✓";
+      if (toggleEl) {
+        const stored = get("smartTurnEnabled");
+        toggleEl.checked = stored === null || stored === undefined ? true : stored !== "false";
+        toggleEl.disabled = false;
+        toggleEl.onchange = () => save("smartTurnEnabled", toggleEl.checked ? "true" : "false");
+      }
+    } else {
+      btn.textContent = "Install Smart Turn v3 (~31 MB)";
+      statusEl.textContent = "Not installed (optional)";
+      if (toggleEl) {
+        toggleEl.checked = false;
+        toggleEl.disabled = true;
+      }
+    }
+    btn.disabled = false;
+  } catch (err) {
+    statusEl.textContent = String(err);
+  }
+}
+
+async function runInstallSmartTurn() {
+  const btn = byId("install-smart-turn-btn");
+  const statusEl = byId("smart-turn-status");
+  if (installingSmartTurn || !invoke) return;
+  installingSmartTurn = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Downloading…";
+  }
+  if (statusEl) statusEl.textContent = "Downloading Smart Turn v3 (~31 MB)…";
+  try {
+    await invoke("install_smart_turn", {});
+    installingSmartTurn = false;
+    save("smartTurnEnabled", "true");
+    await refreshSmartTurnCard();
+  } catch (err) {
+    installingSmartTurn = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Install Smart Turn v3 (~31 MB)";
+    }
+    if (statusEl) statusEl.textContent = String(err);
+  }
+}
+
+if (byId("install-smart-turn-btn")) {
+  byId("install-smart-turn-btn").onclick = runInstallSmartTurn;
+  refreshSmartTurnCard();
+}
+
 async function runInstallVad(btn, statusEl) {
   if (installingVad || !invoke) return;
   installingVad = true;
@@ -1252,6 +1314,74 @@ function formatBytesMb(bytes) {
   return (bytes / (1024 * 1024)).toFixed(1);
 }
 
+function appendInlineMarkdown(parent, text) {
+  const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parent.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+    }
+    const token = match[0];
+    if (token.startsWith("**") && token.endsWith("**")) {
+      const strong = document.createElement("strong");
+      strong.textContent = token.slice(2, -2);
+      parent.appendChild(strong);
+    } else if (token.startsWith("`") && token.endsWith("`")) {
+      const code = document.createElement("code");
+      code.textContent = token.slice(1, -1);
+      parent.appendChild(code);
+    }
+    lastIndex = tokenRe.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    parent.appendChild(document.createTextNode(text.slice(lastIndex)));
+  }
+}
+
+function renderMarkdownToElement(container, markdown) {
+  container.textContent = "";
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  let listEl = null;
+  const flushList = () => {
+    if (listEl) {
+      container.appendChild(listEl);
+      listEl = null;
+    }
+  };
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushList();
+      continue;
+    }
+    if (line.startsWith("#### ")) {
+      flushList();
+      const h4 = document.createElement("h4");
+      appendInlineMarkdown(h4, line.slice(5).trim());
+      container.appendChild(h4);
+    } else if (line.startsWith("### ")) {
+      flushList();
+      const h3 = document.createElement("h3");
+      appendInlineMarkdown(h3, line.slice(4).trim());
+      container.appendChild(h3);
+    } else if (line.startsWith("- ") || line.startsWith("* ")) {
+      if (!listEl) {
+        listEl = document.createElement("ul");
+      }
+      const li = document.createElement("li");
+      appendInlineMarkdown(li, line.slice(2).trim());
+      listEl.appendChild(li);
+    } else {
+      flushList();
+      const p = document.createElement("p");
+      appendInlineMarkdown(p, line);
+      container.appendChild(p);
+    }
+  }
+  flushList();
+}
+
 function renderUpdateState(info, { silent = false } = {}) {
   if (!updateBanner || !updateTitle) return;
   updateBanner.classList.remove("hidden");
@@ -1265,7 +1395,7 @@ function renderUpdateState(info, { silent = false } = {}) {
     if (updateNotes) {
       const rawNotes = (info.notes || "").trim();
       if (rawNotes) {
-        updateNotes.textContent = rawNotes.length > 280 ? rawNotes.slice(0, 277) + "…" : rawNotes;
+        renderMarkdownToElement(updateNotes, rawNotes);
         updateNotes.classList.remove("hidden");
       } else {
         updateNotes.textContent = "";

@@ -127,7 +127,7 @@ function updateSubtitle(extra = activity) {
       !extra &&
       sessionTurns > 0
     ) {
-      sessionTurnsLabel.textContent = sessionTurns === 1 ? "1 turn" : `${sessionTurns} turns`;
+      sessionTurnsLabel.textContent = sessionTurns === 1 ? "1 message" : `${sessionTurns} messages`;
       sessionTurnsLabel.classList.remove("hidden");
     } else {
       sessionTurnsLabel.textContent = "";
@@ -230,10 +230,12 @@ function startVoiceCooldown() {
   }
   clearTimeout(voiceCooldownTimer);
   voiceOutputState = "cooldown";
+  syncVoiceOutputState("cooldown");
   voiceCooldownTimer = setTimeout(() => {
     voiceCooldownTimer = null;
     if (voiceOutputState === "cooldown") {
       voiceOutputState = "silent";
+      syncVoiceOutputState("silent");
       updateSubtitle();
     }
   }, 750);
@@ -251,6 +253,7 @@ function stopSpeaking() {
     liveAudioWatchdog = null;
   }
   voiceOutputState = "silent";
+  syncVoiceOutputState("silent");
   window.speechSynthesis?.cancel();
   if (activeReplyAudio) {
     activeReplyAudio.onended = null;
@@ -424,6 +427,11 @@ function speakWithBrowser(text, speed) {
   }
 }
 
+function syncVoiceOutputState(state, text = null) {
+  if (!invoke) return;
+  invoke("set_voice_output_state", { state, text }).catch(() => {});
+}
+
 async function speak(text) {
   const enabled =
     localStorage.getItem("gliderun.speak") === "1" ||
@@ -432,6 +440,7 @@ async function speak(text) {
 
   stopSpeaking();
   voiceOutputState = "priming";
+  syncVoiceOutputState("speaking", text);
   resetVadState({ resetNoiseFloor: false });
   recordSpokenReply(text);
   const seq = ++speakSeq;
@@ -564,6 +573,17 @@ function setExecutionState(nextState, label = "", runOverride = null) {
   const wasActive = running;
   const isActive = nextState !== "idle";
   executionState = nextState;
+  if (invoke) {
+    const listenMode =
+      nextState === "running"
+        ? "stop_command_only"
+        : nextState === "awaiting_confirm"
+          ? "confirm_only"
+          : nextState === "awaiting_ask_user"
+            ? "ask_user_reply"
+            : "full";
+    invoke("set_voice_listen_mode", { mode: listenMode }).catch(() => {});
+  }
   if (isActive && !wasActive) {
     activeRunId += 1;
     stopSpeaking();
@@ -1226,6 +1246,9 @@ async function enableListening() {
     const src = audioCtx.createMediaStreamSource(micStream);
     micProcessor = audioCtx.createScriptProcessor(1024, 1, 1);
     resetVadState({ resetNoiseFloor: true });
+    if (invoke) {
+      invoke("prewarm_voice").catch(() => {});
+    }
     pendingUtterance = null;
     livePcmBuf = [];
     livePcmSamples = 0;
@@ -1238,12 +1261,95 @@ async function enableListening() {
     let voicedMs = 0;
     let maxPeakRmsRatio = 0;
 
+    let lastStopCheckAtMs = 0;
+    let runningStopChunks = [];
+    let runningStopSamples = 0;
+
     micProcessor.onaudioprocess = (ev) => {
       const ttsSpeaking =
         voiceOutputState !== "silent" ||
         Boolean(window.speechSynthesis?.speaking) ||
         Boolean(activeReplyAudio && !activeReplyAudio.paused);
-      if (!listeningEnabled || ttsSpeaking || executionState === "running") return;
+      if (!listeningEnabled || ttsSpeaking) return;
+      if (executionState === "running") {
+        const sampleRate = audioCtx?.sampleRate || 16000;
+        const maxStopSamples = Math.ceil(sampleRate * 2);
+        const minStopSamples = Math.ceil(sampleRate * 0.25);
+        const samples = new Float32Array(ev.inputBuffer.getChannelData(0));
+        let sumSq = 0;
+        for (let i = 0; i < samples.length; i++) sumSq += samples[i] * samples[i];
+        const rms = Math.sqrt(sumSq / samples.length);
+        const voiced = rms > Math.max(VAD_MIN_SPEECH_RMS, noiseFloor * VAD_NOISE_MULTIPLIER);
+
+        if (voiced) {
+          runningStopChunks.push(samples);
+          runningStopSamples += samples.length;
+          while (runningStopSamples > maxStopSamples && runningStopChunks.length > 0) {
+            const excess = runningStopSamples - maxStopSamples;
+            const head = runningStopChunks[0];
+            if (head.length <= excess) {
+              runningStopChunks.shift();
+              runningStopSamples -= head.length;
+            } else {
+              runningStopChunks[0] = head.subarray(excess);
+              runningStopSamples -= excess;
+            }
+          }
+        }
+
+        const shouldFlush =
+          (!voiced && runningStopSamples >= minStopSamples) ||
+          runningStopSamples >= maxStopSamples;
+
+        if (!voiced && runningStopSamples < minStopSamples) {
+          runningStopChunks = [];
+          runningStopSamples = 0;
+          return;
+        }
+
+        if (!shouldFlush) {
+          return;
+        }
+
+        const now = Date.now();
+        if (now - lastStopCheckAtMs < 1500) {
+          if (!voiced) {
+            runningStopChunks = [];
+            runningStopSamples = 0;
+          }
+          return;
+        }
+
+        lastStopCheckAtMs = now;
+        const chunksToSend = runningStopChunks;
+        const samplesToSend = runningStopSamples;
+        runningStopChunks = [];
+        runningStopSamples = 0;
+
+        const pcm16B64 = encodePcm16B64(chunksToSend, samplesToSend);
+        invoke("transcribe_audio_bytes", { wavBase64: pcm16B64, language: null })
+          .then((transcript) => {
+            const norm = String(transcript || "").trim().toLowerCase();
+            if (/^(stop|cancel|pause|abort|halt)[.!?\s]*$/.test(norm)) {
+              invoke("record_voice_trace", {
+                stage: "voice_command",
+                outcome: "stop_matched",
+                detail: norm,
+                latencyMs: null,
+              }).catch(() => {});
+              invoke("stop_run").catch(() => {});
+            } else if (norm) {
+              invoke("record_voice_trace", {
+                stage: "running_guard",
+                outcome: "dropped",
+                detail: "non_stop_during_run",
+                latencyMs: null,
+              }).catch(() => {});
+            }
+          })
+          .catch(() => {});
+        return;
+      }
       const samples = new Float32Array(ev.inputBuffer.getChannelData(0));
 
       if (liveSessionActive) {
@@ -1392,32 +1498,40 @@ collapseBtn.addEventListener("click", () => setCollapsed(true));
 
 let orbDragStart = null;
 let orbDragged = false;
+let suppressOrbClick = false;
 
-orbBtn.addEventListener("pointerdown", (event) => {
+function startOrbPointerTracking(event) {
   if (event.button !== 0) return;
+  if (!document.body.classList.contains("compact")) return;
   orbDragStart = { x: event.screenX, y: event.screenY };
   orbDragged = false;
-  orbBtn.setPointerCapture?.(event.pointerId);
+  suppressOrbClick = false;
+}
+
+const compactMainEl = document.querySelector("main");
+orbBtn.addEventListener("pointerdown", startOrbPointerTracking);
+compactMainEl?.addEventListener("pointerdown", (event) => {
+  if (event.target === orbBtn || orbBtn.contains(event.target)) return;
+  startOrbPointerTracking(event);
+});
+orbBtn.addEventListener("dragstart", (event) => event.preventDefault());
+compactMainEl?.addEventListener("dragstart", (event) => {
+  if (document.body.classList.contains("compact")) event.preventDefault();
 });
 
-orbBtn.addEventListener("pointermove", (event) => {
+window.addEventListener("pointermove", (event) => {
   if (!orbDragStart || orbDragged) return;
   const dx = event.screenX - orbDragStart.x;
   const dy = event.screenY - orbDragStart.y;
   if (Math.hypot(dx, dy) > 5) {
     orbDragged = true;
+    suppressOrbClick = true;
     orbDragStart = null;
-    if (orbBtn.hasPointerCapture?.(event.pointerId)) {
-      orbBtn.releasePointerCapture(event.pointerId);
-    }
     getCurrentWindow?.()?.startDragging?.().catch(() => {});
   }
 });
 
-orbBtn.addEventListener("pointerup", (event) => {
-  if (orbBtn.hasPointerCapture?.(event.pointerId)) {
-    orbBtn.releasePointerCapture(event.pointerId);
-  }
+window.addEventListener("pointerup", () => {
   if (orbDragStart && !orbDragged) {
     setCollapsed(false);
   }
@@ -1425,17 +1539,17 @@ orbBtn.addEventListener("pointerup", (event) => {
   orbDragged = false;
 });
 
-orbBtn.addEventListener("pointercancel", () => {
-  orbDragStart = null;
-  orbDragged = false;
-});
-
-orbBtn.addEventListener("lostpointercapture", () => {
+window.addEventListener("pointercancel", () => {
   orbDragStart = null;
   orbDragged = false;
 });
 
 orbBtn.addEventListener("click", (event) => {
+  if (suppressOrbClick) {
+    suppressOrbClick = false;
+    event.preventDefault();
+    return;
+  }
   if (event.detail === 0) setCollapsed(false);
 });
 

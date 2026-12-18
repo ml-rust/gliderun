@@ -47,6 +47,7 @@ button:hover { color: var(--ink); }
 #stop-btn { --icon: url(icons/stop.svg); background: #d53750; }
 #orb-btn { display: none; }
 #orb-btn img { border-radius: 50%; display: block; }
+.compact main, .compact #orb-btn, .compact #orb-btn img { -webkit-user-drag: none; user-select: none; }
 #orb-btn:hover { background-color: transparent; }
 .compact { padding: 20px; }
 .compact main { width: 56px; height: 56px; margin: 0 auto; border-radius: 50%; display: grid; place-items: center; }

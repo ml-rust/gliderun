@@ -66,7 +66,8 @@
 
       .hud-stack {
         position: fixed;
-        top: 12px;
+        bottom: 0;
+        top: auto;
         left: 50%;
         transform: translateX(-50%);
         display: flex;
@@ -75,6 +76,14 @@
         gap: 6px;
         max-width: calc(100vw - 24px);
         pointer-events: none;
+      }
+      .hud-stack.above {
+        bottom: 0;
+        top: auto;
+      }
+      .hud-stack.below {
+        top: 0;
+        bottom: auto;
       }
 
       .hud-chip {

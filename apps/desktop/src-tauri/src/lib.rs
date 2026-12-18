@@ -60,6 +60,10 @@ struct LiveSessionState(Arc<tokio::sync::Mutex<Option<ActiveLiveHandle>>>);
 
 struct SharedVadGate(Arc<tokio::sync::Mutex<gliderun_core::VoicePreGate>>);
 
+struct SharedSmartTurnState(gliderun_core::SharedSmartTurn);
+
+struct SharedVoicePipeline(Arc<tokio::sync::Mutex<gliderun_core::VoiceCapturePipeline>>);
+
 struct SharedBackend(Option<Arc<DesktopBackend>>);
 
 type CachedOcrSlot = Arc<std::sync::RwLock<Option<Option<Arc<dyn gliderun_core::OcrEngine>>>>>;
@@ -142,22 +146,7 @@ struct HudOverlayPayload {
     status: String,
     caption: String,
     clear: bool,
-}
-
-fn action_hud_verb(action: &Action) -> &'static str {
-    match action {
-        Action::Click { .. } | Action::A11yInvoke { .. } => "Clicking…",
-        Action::Drag { .. } => "Dragging…",
-        Action::TypeText { .. } => "Editing…",
-        Action::A11ySetValue { .. } => "Typing…",
-
-        Action::Hotkey { .. } => "Running shortcut…",
-        Action::OpenTarget { .. } => "Opening…",
-        Action::Scroll { .. } => "Scrolling…",
-        Action::Label { .. } => "Labeling…",
-        Action::Capture => "Capturing…",
-        Action::Done { .. } | Action::AskUser { .. } => "Done",
-    }
+    anchor: String,
 }
 
 fn ensure_settings_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
@@ -240,17 +229,23 @@ fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String
     Ok(win)
 }
 
-fn destroy_overlay_window(app: &tauri::AppHandle) {
-    if let Some(ready) = app.try_state::<OverlayReady>() {
-        ready.0.store(false, Ordering::Relaxed);
-    }
+fn hide_overlay_window(app: &tauri::AppHandle) {
     if let Some(pending) = app.try_state::<PendingOverlayPayload>()
         && let Ok(mut guard) = pending.0.lock()
     {
         *guard = None;
     }
     if let Some(win) = app.get_webview_window("overlay") {
-        let _ = win.destroy();
+        let _ = app.emit_to(
+            "overlay",
+            "gliderun://overlay",
+            OverlayPayload {
+                text: String::new(),
+                clear: true,
+                click: false,
+            },
+        );
+        let _ = win.hide();
     }
 }
 
@@ -304,12 +299,17 @@ fn ensure_hud_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
                         .get("caption")
                         .and_then(|v| v.as_str())
                         .unwrap_or_default();
-                    if let (Ok(s_js), Ok(c_js)) = (
+                    let anchor = val
+                        .get("anchor")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if let (Ok(s_js), Ok(c_js), Ok(a_js)) = (
                         serde_json::to_string(status),
                         serde_json::to_string(caption),
+                        serde_json::to_string(anchor),
                     ) {
                         let _ = window.eval(format!(
-                            "if (typeof showHud === 'function') showHud({s_js}, {c_js});"
+                            "if (typeof showHud === 'function') showHud({s_js}, {c_js}, {a_js});"
                         ));
                     }
                 }
@@ -339,6 +339,28 @@ fn destroy_hud_window(app: &tauri::AppHandle) {
     }
 }
 
+fn hide_hud_window(app: &tauri::AppHandle) {
+    if let Some(pending) = app.try_state::<PendingHudPayload>()
+        && let Ok(mut guard) = pending.0.lock()
+    {
+        *guard = None;
+    }
+    if let Some(win) = app.get_webview_window("hud") {
+        let _ = app.emit_to(
+            "hud",
+            "gliderun://overlay",
+            HudOverlayPayload {
+                kind: "hud",
+                status: String::new(),
+                caption: String::new(),
+                clear: true,
+                anchor: "above".to_string(),
+            },
+        );
+        let _ = win.hide();
+    }
+}
+
 #[tauri::command]
 fn set_hud_captions_enabled(app: tauri::AppHandle, enabled: bool) {
     if let Some(state) = app.try_state::<HudCaptionsEnabled>() {
@@ -349,25 +371,8 @@ fn set_hud_captions_enabled(app: tauri::AppHandle, enabled: bool) {
     }
 }
 
-fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: impl Into<String>) {
-    if let Some(ep) = app.try_state::<HudEpoch>() {
-        ep.0.fetch_add(1, Ordering::Relaxed);
-    }
-    let captions_enabled = app
-        .try_state::<HudCaptionsEnabled>()
-        .is_none_or(|s| s.0.load(Ordering::Relaxed));
-    if !captions_enabled {
-        return;
-    }
-    let is_collapsed = app
-        .try_state::<PillCollapsed>()
-        .is_some_and(|s| s.0.load(Ordering::Relaxed));
-    if !is_collapsed {
-        return;
-    }
-    let Ok(hud) = ensure_hud_window(app) else {
-        return;
-    };
+fn position_hud_window(app: &tauri::AppHandle, hud: &WebviewWindow) -> &'static str {
+    let mut anchor = "above";
     if let Some(main) = app.get_webview_window("main")
         && let (Ok(orb_pos), Ok(orb_size)) = (main.outer_position(), main.outer_size())
     {
@@ -389,31 +394,66 @@ fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: 
             .filter(|s| s.height > 0)
             .map_or_else(|| (168.0 * scale).round() as i32, |s| s.height as i32);
         let gap = (8.0 * scale).round() as i32;
+        let compact_pad = (20.0 * scale).round() as i32;
         let raw_x = orb_pos.x + (orb_size.width as i32 - ov_w) / 2;
         let above_threshold = (178.0 * scale).round() as i32;
-        let (x, y) = if let Some(m) = monitor {
+        let (x, y, chosen_anchor) = if let Some(m) = monitor {
             let mon_x = m.position().x;
             let mon_y = m.position().y;
             let mon_w = m.size().width as i32;
             let mon_h = m.size().height as i32;
-            let raw_y = if orb_pos.y - mon_y >= above_threshold {
-                orb_pos.y - ov_h - gap
+            let is_above = orb_pos.y - mon_y >= above_threshold;
+            let raw_y = if is_above {
+                orb_pos.y + compact_pad - ov_h - gap
             } else {
-                orb_pos.y + orb_size.height as i32 + gap
+                orb_pos.y + orb_size.height as i32 - compact_pad + gap
             };
             let max_x = (mon_x + mon_w - ov_w).max(mon_x);
             let max_y = (mon_y + mon_h - ov_h).max(mon_y);
-            (raw_x.clamp(mon_x, max_x), raw_y.clamp(mon_y, max_y))
+            (
+                raw_x.clamp(mon_x, max_x),
+                raw_y.clamp(mon_y, max_y),
+                if is_above { "above" } else { "below" },
+            )
         } else {
-            let raw_y = if orb_pos.y >= above_threshold {
-                orb_pos.y - ov_h - gap
+            let is_above = orb_pos.y >= above_threshold;
+            let raw_y = if is_above {
+                orb_pos.y + compact_pad - ov_h - gap
             } else {
-                orb_pos.y + orb_size.height as i32 + gap
+                orb_pos.y + orb_size.height as i32 - compact_pad + gap
             };
-            (raw_x.max(0), raw_y.max(0))
+            (
+                raw_x.max(0),
+                raw_y.max(0),
+                if is_above { "above" } else { "below" },
+            )
         };
+        anchor = chosen_anchor;
         let _ = hud.set_position(Position::Physical(PhysicalPosition::new(x, y)));
     }
+    anchor
+}
+
+fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: impl Into<String>) {
+    if let Some(ep) = app.try_state::<HudEpoch>() {
+        ep.0.fetch_add(1, Ordering::Relaxed);
+    }
+    let captions_enabled = app
+        .try_state::<HudCaptionsEnabled>()
+        .is_none_or(|s| s.0.load(Ordering::Relaxed));
+    if !captions_enabled {
+        return;
+    }
+    let is_collapsed = app
+        .try_state::<PillCollapsed>()
+        .is_some_and(|s| s.0.load(Ordering::Relaxed));
+    if !is_collapsed {
+        return;
+    }
+    let Ok(hud) = ensure_hud_window(app) else {
+        return;
+    };
+    let anchor = position_hud_window(app, &hud);
     if hud.show().is_ok() {
         let _ = hud.set_ignore_cursor_events(true);
     }
@@ -422,6 +462,7 @@ fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: 
         status: status.into(),
         caption: caption.into(),
         clear: false,
+        anchor: anchor.to_string(),
     };
     let is_ready = app
         .try_state::<HudReady>()
@@ -491,7 +532,7 @@ fn record_live_turn(
 }
 
 fn clear_hud_overlay(app: &tauri::AppHandle) {
-    destroy_hud_window(app);
+    hide_hud_window(app);
 }
 
 fn emit_overlay(app: &tauri::AppHandle, text: String, pos: Option<(i32, i32)>) {
@@ -544,14 +585,14 @@ fn emit_overlay(app: &tauri::AppHandle, text: String, pos: Option<(i32, i32)>) {
             if let Some(state) = app_handle.try_state::<OverlayEpoch>()
                 && state.0.load(Ordering::Relaxed) == epoch
             {
-                destroy_overlay_window(&app_handle);
+                hide_overlay_window(&app_handle);
             }
         });
     }
 }
 
 fn hide_overlay(app: &tauri::AppHandle) {
-    destroy_overlay_window(app);
+    hide_overlay_window(app);
 }
 
 #[tauri::command]
@@ -831,6 +872,7 @@ async fn start_live_session(
     app: tauri::AppHandle,
     supervisor: State<'_, SharedTaskSupervisor>,
     warm: State<'_, WarmRegistries>,
+    shared_backend: State<'_, SharedBackend>,
     live_state: State<'_, LiveSessionState>,
     vad_gate: State<'_, SharedVadGate>,
     provider: Option<String>,
@@ -859,12 +901,18 @@ async fn start_live_session(
         .filter(|s| !s.is_empty())
         .unwrap_or("gemini-live");
     let live_provider = warm.live.resolve(provider_id).map_err(|e| e.to_string())?;
-    let backend_kind = if use_demo_backend {
-        BackendKind::Demo
+    let backend = if !use_demo_backend
+        && let Some(cached) = &shared_backend.0
+    {
+        Arc::clone(cached)
     } else {
-        BackendKind::Auto
+        let backend_kind = if use_demo_backend {
+            BackendKind::Demo
+        } else {
+            BackendKind::Auto
+        };
+        Arc::new(DesktopBackend::resolve(backend_kind).map_err(|e| e.to_string())?)
     };
-    let backend = Arc::new(DesktopBackend::resolve(backend_kind).map_err(|e| e.to_string())?);
     let resolved_model = model_override
         .as_deref()
         .map(str::trim)
@@ -912,30 +960,38 @@ async fn start_live_session(
         let mut last_hash: Option<u64> = None;
         loop {
             ticker.tick().await;
-            let captured =
-                match gliderun_core::capture_jpeg(backend_frames.as_ref(), 1280, 75).await {
-                    Ok(shot) => Some((shot.mime_type, shot.bytes)),
-                    Err(_) => {
-                        match gliderun_core::ScreenCapture::capture_screen(backend_frames.as_ref())
-                            .await
-                        {
-                            Ok(shot) => Some((shot.mime_type, shot.bytes)),
-                            Err(_) => None,
-                        }
-                    }
+            if let Ok(Some(raw)) =
+                gliderun_core::ScreenCapture::capture_raw(backend_frames.as_ref()).await
+            {
+                let hash = gliderun_core::hash_frame(&raw.bytes);
+                if last_hash == Some(hash) {
+                    continue;
+                }
+                let Ok(shot) = gliderun_core::encode_resized_jpeg(&raw, 1280, 75) else {
+                    continue;
                 };
-            let Some((mime, bytes)) = captured else {
-                continue;
-            };
-            if bytes.is_empty() {
+                if shot.bytes.is_empty() {
+                    continue;
+                }
+                last_hash = Some(hash);
+                if session_frames.send_frame(&shot.mime_type, &shot.bytes).await.is_err() {
+                    break;
+                }
                 continue;
             }
-            let hash = fnv1a_hash(&bytes);
+            let Ok(shot) = gliderun_core::ScreenCapture::capture_screen(backend_frames.as_ref()).await
+            else {
+                continue;
+            };
+            if shot.bytes.is_empty() {
+                continue;
+            }
+            let hash = fnv1a_hash(&shot.bytes);
             if last_hash == Some(hash) {
                 continue;
             }
             last_hash = Some(hash);
-            if session_frames.send_frame(&mime, &bytes).await.is_err() {
+            if session_frames.send_frame(&shot.mime_type, &shot.bytes).await.is_err() {
                 break;
             }
         }
@@ -1138,7 +1194,7 @@ async fn start_live_session(
                             );
                             continue;
                         }
-                        emit_hud_overlay(&app, action_hud_verb(&action), desc.clone());
+                        emit_hud_overlay(&app, "Working…", "");
                         let exec_t0 = std::time::Instant::now();
                         let (executed, _output) = if mode == ExecutionMode::DryRun {
                             (false, "preview only".to_string())
@@ -2364,6 +2420,163 @@ struct SessionTraceState {
     events: Arc<std::sync::Mutex<std::collections::VecDeque<gliderun_core::TraceEvent>>>,
     jsonl_path: std::path::PathBuf,
     pub write_lock: Arc<std::sync::Mutex<()>>,
+    trace_bus: gliderun_core::TraceBus,
+}
+
+fn pcm_f32_to_wav_base64(samples: &[f32]) -> String {
+    use base64::Engine as _;
+    let data_len = (samples.len() * 2) as u32;
+    let riff_len = 36u32.saturating_add(data_len);
+    let mut wav = Vec::with_capacity(44 + samples.len() * 2);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_len.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&16_000u32.to_le_bytes());
+    wav.extend_from_slice(&32_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for &s in samples {
+        let clamped = s.clamp(-1.0, 1.0);
+        let q = (clamped * 32767.0).round() as i16;
+        wav.extend_from_slice(&q.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(&wav)
+}
+
+fn voice_turn_action_to_json(action: Option<gliderun_core::VoiceTurnAction>) -> serde_json::Value {
+    match action {
+        None => serde_json::json!({ "kind": "none" }),
+        Some(gliderun_core::VoiceTurnAction::CheckStopCommand { pcm_16k }) => serde_json::json!({
+            "kind": "check_stop",
+            "wav_base64": pcm_f32_to_wav_base64(&pcm_16k),
+        }),
+        Some(gliderun_core::VoiceTurnAction::Transcribe { pcm_16k, mode }) => {
+            let mode_str = match mode {
+                gliderun_core::VoiceListenMode::Full => "full",
+                gliderun_core::VoiceListenMode::StopCommandOnly => "stop_command_only",
+                gliderun_core::VoiceListenMode::ConfirmOnly => "confirm_only",
+                gliderun_core::VoiceListenMode::AskUserReply => "ask_user_reply",
+            };
+            serde_json::json!({
+                "kind": "transcribe",
+                "wav_base64": pcm_f32_to_wav_base64(&pcm_16k),
+                "mode": mode_str,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+fn smart_turn_status() -> gliderun_core::SmartTurnStatus {
+    gliderun_core::smart_turn_status()
+}
+
+#[tauri::command]
+async fn install_smart_turn(
+    smart_turn: State<'_, SharedSmartTurnState>,
+) -> Result<gliderun_core::SmartTurnStatus, String> {
+    gliderun_core::install_smart_turn(None)
+        .await
+        .map_err(|e| e.to_string())?;
+    smart_turn.0.invalidate();
+    Ok(gliderun_core::smart_turn_status())
+}
+
+#[tauri::command]
+fn prewarm_voice(warm: State<'_, WarmRegistries>, smart_turn: State<'_, SharedSmartTurnState>) {
+    let voice = warm.voice_snapshot();
+    let st = smart_turn.0.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = voice;
+        let _ = st.get_or_load();
+    });
+}
+
+#[tauri::command]
+async fn push_voice_pcm(
+    req: tauri::ipc::Request<'_>,
+    pipeline: State<'_, SharedVoicePipeline>,
+) -> Result<serde_json::Value, String> {
+    let bytes: Vec<u8> = match req.body() {
+        tauri::ipc::InvokeBody::Raw(raw) => raw.clone(),
+        tauri::ipc::InvokeBody::Json(val) => serde_json::from_value(val.clone())
+            .map_err(|e| format!("invalid voice pcm payload: {e}"))?,
+    };
+    let mut guard = pipeline.0.lock().await;
+    let actions = guard.push_pcm_i16_le(&bytes);
+    Ok(voice_turn_action_to_json(actions.into_iter().next()))
+}
+
+#[tauri::command]
+async fn poll_voice_turn_timeout(
+    pipeline: State<'_, SharedVoicePipeline>,
+) -> Result<serde_json::Value, String> {
+    let mut guard = pipeline.0.lock().await;
+    let action = guard.poll_timeout_at(std::time::Instant::now());
+    Ok(voice_turn_action_to_json(action))
+}
+
+#[tauri::command]
+async fn set_voice_output_state(
+    state: String,
+    text: Option<String>,
+    pipeline: State<'_, SharedVoicePipeline>,
+) -> Result<(), String> {
+    let mut guard = pipeline.0.lock().await;
+    match state.trim().to_ascii_lowercase().as_str() {
+        "speaking" => guard.set_output_speaking(text),
+        "cooldown" => guard.set_output_finished(),
+        "silent" => guard.set_output_silent(),
+        other => return Err(format!("unknown voice output state: {other}")),
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_voice_listen_mode(
+    mode: String,
+    pipeline: State<'_, SharedVoicePipeline>,
+) -> Result<(), String> {
+    let parsed = match mode.trim().to_ascii_lowercase().as_str() {
+        "full" => gliderun_core::VoiceListenMode::Full,
+        "stop_command_only" => gliderun_core::VoiceListenMode::StopCommandOnly,
+        "confirm_only" => gliderun_core::VoiceListenMode::ConfirmOnly,
+        "ask_user_reply" => gliderun_core::VoiceListenMode::AskUserReply,
+        other => return Err(format!("unknown voice listen mode: {other}")),
+    };
+    let mut guard = pipeline.0.lock().await;
+    guard.set_listen_mode(parsed);
+    Ok(())
+}
+
+#[tauri::command]
+fn record_voice_trace(
+    app: tauri::AppHandle,
+    stage: String,
+    outcome: String,
+    detail: Option<String>,
+    latency_ms: Option<u64>,
+) {
+    let timestamp_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    record_live_trace_event(
+        &app,
+        gliderun_core::TraceEvent::VoiceEvent {
+            stage,
+            outcome,
+            detail,
+            latency_ms,
+            timestamp_ms,
+        },
+    );
 }
 
 #[tauri::command]
@@ -2884,12 +3097,25 @@ pub fn run() {
         let _ = std::fs::create_dir_all(parent);
     }
 
+    let app_trace_bus = gliderun_core::TraceBus::default();
+    let shared_smart_turn = gliderun_core::SharedSmartTurn::new();
+    let voice_pipeline = gliderun_core::VoiceCapturePipeline::new(
+        None,
+        shared_smart_turn.clone(),
+        Some(app_trace_bus.clone()),
+    );
+
     let builder = tauri::Builder::default()
         .manage(SessionTraceState {
             events: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             jsonl_path: session_jsonl_path,
             write_lock: Arc::new(std::sync::Mutex::new(())),
+            trace_bus: app_trace_bus.clone(),
         })
+        .manage(SharedSmartTurnState(shared_smart_turn))
+        .manage(SharedVoicePipeline(Arc::new(tokio::sync::Mutex::new(
+            voice_pipeline,
+        ))))
         .manage(CachedTrustPolicy(std::sync::RwLock::new(
             gliderun_core::TrustPolicy::load_default(),
         )))
@@ -3027,7 +3253,6 @@ pub fn run() {
                                 gliderun_core::WorkerEvent::StepSummary {
                                     verb, summary, ..
                                 } => {
-                                    emit_hud_overlay(&app_events, verb, summary.clone());
                                     if verb.eq_ignore_ascii_case("label") {
                                         emit_overlay(&app_events, summary.clone(), None);
                                     }
@@ -3050,7 +3275,7 @@ pub fn run() {
                                             if let Some(state) = app_h.try_state::<HudEpoch>()
                                                 && state.0.load(Ordering::Relaxed) == epoch
                                             {
-                                                destroy_hud_window(&app_h);
+                                                hide_hud_window(&app_h);
                                             }
                                         });
                                     }
@@ -3079,9 +3304,65 @@ pub fn run() {
                     }
                 }
             });
+            if let Some(session_trace) = app.try_state::<SessionTraceState>() {
+                let st = session_trace.inner().clone();
+                let mut rx = st.trace_bus.subscribe();
+                let app_h = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(ev) => {
+                                if let Ok(mut guard) = st.events.lock() {
+                                    if guard.len() >= 2000 {
+                                        guard.pop_front();
+                                    }
+                                    guard.push_back(ev.clone());
+                                }
+                                if let Ok(line) = serde_json::to_string(&ev)
+                                    && let Ok(_write_guard) = st.write_lock.lock()
+                                    && let Ok(mut file) = std::fs::OpenOptions::new()
+                                        .create(true)
+                                        .append(true)
+                                        .open(&st.jsonl_path)
+                                {
+                                    use std::io::Write as _;
+                                    let _ = writeln!(file, "{line}");
+                                }
+                                let _ = app_h.emit("gliderun://trace-event", &ev);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                });
+            }
+            if gliderun_core::install_ocr_dir()
+                .ok()
+                .is_some_and(|dir| dir.join("det.onnx").exists())
+                && let Some(warm_state) = app.try_state::<WarmRegistries>()
+            {
+                let ocr_slot = Arc::clone(&warm_state.ocr);
+                tauri::async_runtime::spawn(async move {
+                    let loaded = tokio::task::spawn_blocking(gliderun_core::load_default_ocr_engine)
+                        .await
+                        .ok()
+                        .flatten();
+                    let mut guard = ocr_slot.write().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(loaded);
+                    }
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "main"
+                && let tauri::WindowEvent::Moved(_) = event
+                && let Some(hud) = window.app_handle().get_webview_window("hud")
+                && hud.is_visible().unwrap_or(false)
+            {
+                let _ = position_hud_window(window.app_handle(), &hud);
+            }
             if window.label() == "main"
                 && let tauri::WindowEvent::Focused(false) = event
             {
@@ -3147,6 +3428,14 @@ pub fn run() {
             install_ocr_models,
             install_vad_model,
             install_whisper_models,
+            smart_turn_status,
+            install_smart_turn,
+            prewarm_voice,
+            push_voice_pcm,
+            poll_voice_turn_timeout,
+            set_voice_output_state,
+            set_voice_listen_mode,
+            record_voice_trace,
             get_autostart,
             set_autostart,
             get_hide_from_capture,

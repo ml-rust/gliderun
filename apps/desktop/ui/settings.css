@@ -338,8 +338,36 @@ a.secondary-btn {
 .update-notes {
   margin: 0;
   font-size: 12px;
+  line-height: 1.45;
   color: var(--muted);
-  white-space: pre-line;
+  max-height: 160px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.update-notes h3,
+.update-notes h4 {
+  margin: 6px 0 3px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.update-notes p {
+  margin: 4px 0;
+}
+.update-notes ul {
+  margin: 4px 0;
+  padding-left: 16px;
+}
+.update-notes li {
+  margin: 2px 0;
+}
+.update-notes code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-soft, rgba(127, 127, 127, 0.14));
+  color: var(--text);
 }
 .update-actions {
   display: flex;

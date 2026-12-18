@@ -154,6 +154,16 @@
         <button type="button" id="install-vad-btn" class="primary-btn">Install Silero VAD (1.2 MB)</button>
         <span id="vad-install-status"></span>
       </div>
+      <div class="group" id="smart-turn-card">
+        <div class="setup-row-actions">
+          <button type="button" id="install-smart-turn-btn" class="primary-btn">Install Smart Turn v3 (~31 MB)</button>
+          <span id="smart-turn-status"></span>
+        </div>
+        <label class="toggle-row" for="smart-turn-enabled">
+          <span><b>Enable Smart Turn end-of-turn detection</b></span>
+          <input type="checkbox" id="smart-turn-enabled" checked>
+        </label>
+      </div>
       <h2><label for="voice-language">Speech language</label></h2>
       <input id="voice-language" type="text" list="voice-language-list" placeholder="Automatic (or any BCP-47 code, e.g. en, ms, ja)">
       <datalist id="voice-language-list">

@@ -1,5 +1,6 @@
 const listen = window.__TAURI__?.event?.listen;
 const hud = document.getElementById("hud");
+const hudStack = document.getElementById("hud-stack");
 const hudText = document.getElementById("hud-text");
 const hudChip = document.getElementById("hud-chip");
 const hudCaption = document.getElementById("hud-caption");
@@ -20,7 +21,24 @@ function clearHud() {
   hudCaption.classList.add("hidden");
 }
 
-function showHud(status, caption) {
+function isActiveHudStatus(status) {
+  const s = (status || "").trim().toLowerCase();
+  return (
+    s.startsWith("listening") ||
+    s.startsWith("thinking") ||
+    s.startsWith("working") ||
+    s.startsWith("confirm") ||
+    s.startsWith("waiting") ||
+    s.startsWith("replying")
+  );
+}
+
+function showHud(status, caption, anchor) {
+  if (hudStack) {
+    const isBelow = anchor === "below";
+    hudStack.classList.toggle("below", isBelow);
+    hudStack.classList.toggle("above", !isBelow);
+  }
   if (!hudCaptionsEnabled()) {
     clearHud();
     return;
@@ -46,7 +64,9 @@ function showHud(status, caption) {
     hudCaption.classList.add("hidden");
   }
   clearTimeout(hudHideTimer);
-  hudHideTimer = setTimeout(clearHud, 6000);
+  if (!isActiveHudStatus(cleanStatus)) {
+    hudHideTimer = setTimeout(clearHud, 6000);
+  }
 }
 
 function showMessage(text, click) {
@@ -71,7 +91,7 @@ if (listen) {
         clearHud();
         return;
       }
-      showHud(payload.status || "", payload.caption || "");
+      showHud(payload.status || "", payload.caption || "", payload.anchor || "above");
       return;
     }
     if (payload.clear) {
