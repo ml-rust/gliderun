@@ -5,6 +5,12 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-18
+
+### Fixed
+- **Immediate Crash When Opening Microphone:** Fixed a startup crash that closed the desktop app immediately when clicking the microphone button to start voice recording.
+- **Unicode & Audio Stability Hardening:** Fixed an edge-case crash when typing international characters alongside web links, and hardened microphone device handling and audio playback against empty or malformed audio streams.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added
