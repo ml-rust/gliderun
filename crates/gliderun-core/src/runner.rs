@@ -2947,6 +2947,25 @@ impl GlideRunner {
         let need_a11y = self.config.observe_a11y || self.config.privacy.mask_secure_fields;
         let resolved_monitor_id = self.resolve_active_monitor_id().await;
         let monitor_id = resolved_monitor_id.as_deref();
+        let mut used_warm_a11y = false;
+        let try_warm_a11y = || -> Option<axp_cu::A11ySnapshot> {
+            if monitor_id.is_some() || turn != 1 {
+                return None;
+            }
+            let hub = self.screen_hub.as_ref()?;
+            let warm = hub.latest();
+            if !warm.raw_capture_supported || warm.frame_seq == 0 {
+                return None;
+            }
+            let snap =
+                hub.latest_a11y_fresh(2500, warm.frame_seq, warm.active_window_id.as_deref())?;
+            let age_ms = snap.captured_at.elapsed().as_millis() as u64;
+            self.emit_trace(TraceEvent::SpeculativePrefetchHit {
+                timestamp_ms: now_timestamp_ms(),
+                age_ms,
+            });
+            Some(snap.raw_a11y)
+        };
         let (raw_a11y_res, prefetched_raw) =
             if need_a11y && self.config.observe_screen && !(self.config.a11y_first && turn == 1) {
                 let (a11y_res, raw_res) = match monitor_id {
@@ -2964,8 +2983,16 @@ impl GlideRunner {
                             .and_then(|state| state.frame)
                             .map(|f| f.frame.as_ref().clone());
                         if let Some(raw) = warm_raw {
-                            let a11y_res = self.backend.read_a11y().await;
+                            let a11y_res = if let Some(cached) = try_warm_a11y() {
+                                used_warm_a11y = true;
+                                Ok(cached)
+                            } else {
+                                self.backend.read_a11y().await
+                            };
                             (a11y_res, Ok(Some(raw)))
+                        } else if let Some(cached) = try_warm_a11y() {
+                            used_warm_a11y = true;
+                            (Ok(cached), self.guarded_capture_raw(None).await)
                         } else {
                             tokio::join!(self.backend.read_a11y(), self.guarded_capture_raw(None))
                         }
@@ -2974,7 +3001,12 @@ impl GlideRunner {
                 (Some(a11y_res), Some(raw_res))
             } else {
                 let a11y_res = if need_a11y {
-                    Some(self.backend.read_a11y().await)
+                    if let Some(cached) = try_warm_a11y() {
+                        used_warm_a11y = true;
+                        Some(Ok(cached))
+                    } else {
+                        Some(self.backend.read_a11y().await)
+                    }
                 } else {
                     None
                 };
@@ -2983,8 +3015,10 @@ impl GlideRunner {
         let (focused_node, active_win) = if self.config.privacy.mask_secure_fields {
             let raw_ok = raw_a11y_res.as_ref().and_then(|r| r.as_ref().ok());
             let from_a11y = raw_ok.and_then(|s| s.focused_node().cloned());
-            let need_focused_rpc =
-                from_a11y.is_none() && (!cfg!(target_os = "linux") || raw_ok.is_none());
+            // Privacy guard: on warm A11y cache hit, always query focused_node() so a newly
+            // focused password field triggers fail-closed masking.
+            let need_focused_rpc = used_warm_a11y
+                || (from_a11y.is_none() && (!cfg!(target_os = "linux") || raw_ok.is_none()));
             if need_focused_rpc {
                 let (f_res, w_res) =
                     tokio::join!(self.backend.focused_node(), self.backend.active_window());

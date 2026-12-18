@@ -75,6 +75,14 @@ pub enum VoiceTurnAction {
     /// Trailing <= 2.0s clip captured while a run is active; run local-only STT and check
     /// [`is_strict_stop_command`].
     CheckStopCommand { pcm_16k: Vec<f32> },
+    /// Speech onset detected in `Full` listen mode outside TTS echo lock.
+    SpeechOnset,
+    /// Non-destructive mid-utterance audio snapshot for speculative partial STT.
+    PartialAudio {
+        pcm_16k: Arc<[f32]>,
+        elapsed_ms: u64,
+        seq: u64,
+    },
 }
 
 /// VAD event consumed by [`VoiceCapturePipeline`].
@@ -405,6 +413,14 @@ pub struct VoiceCapturePipeline {
     last_st_prob: Option<f32>,
     had_speech_cancel: bool,
     used_energy_fallback: bool,
+    speculation_onset_enabled: bool,
+    speculation_partial_enabled: bool,
+    partial_interval_ms: u64,
+    last_onset_emitted_at: Option<Instant>,
+    speech_started_at: Option<Instant>,
+    last_partial_emitted_at: Option<Instant>,
+    partial_seq: u64,
+    partials_this_turn: u8,
 }
 
 impl VoiceCapturePipeline {
@@ -465,7 +481,30 @@ impl VoiceCapturePipeline {
             last_st_prob: None,
             had_speech_cancel: false,
             used_energy_fallback: false,
+            speculation_onset_enabled: false,
+            speculation_partial_enabled: false,
+            partial_interval_ms: 320,
+            last_onset_emitted_at: None,
+            speech_started_at: None,
+            last_partial_emitted_at: None,
+            partial_seq: 0,
+            partials_this_turn: 0,
         }
+    }
+
+    /// Enables or disables `VoiceTurnAction::SpeechOnset` emission (default `false`).
+    pub fn set_speculation_onset_enabled(&mut self, enabled: bool) {
+        self.speculation_onset_enabled = enabled;
+    }
+
+    /// Enables or disables `VoiceTurnAction::PartialAudio` emission (default `false`).
+    pub fn set_speculation_partial_enabled(&mut self, enabled: bool) {
+        self.speculation_partial_enabled = enabled;
+    }
+
+    /// Sets the minimum interval between consecutive `PartialAudio` snapshots in milliseconds.
+    pub fn set_partial_interval_ms(&mut self, interval_ms: u64) {
+        self.partial_interval_ms = interval_ms;
     }
 
     fn reset_turn_metrics(&mut self) {
@@ -474,6 +513,9 @@ impl VoiceCapturePipeline {
         self.last_st_prob = None;
         self.had_speech_cancel = false;
         self.used_energy_fallback = false;
+        self.speech_started_at = None;
+        self.last_partial_emitted_at = None;
+        self.partials_this_turn = 0;
     }
 
     fn voiced_ms(&self) -> u64 {
@@ -772,6 +814,17 @@ impl VoiceCapturePipeline {
             }
         }
 
+        // Same-batch suppression: never emit PartialAudio alongside a terminal turn action.
+        let has_terminal = actions.iter().any(|a| {
+            matches!(
+                a,
+                VoiceTurnAction::Transcribe { .. } | VoiceTurnAction::CheckStopCommand { .. }
+            )
+        });
+        if has_terminal {
+            actions.retain(|a| !matches!(a, VoiceTurnAction::PartialAudio { .. }));
+        }
+
         actions
     }
 
@@ -909,6 +962,28 @@ impl VoiceCapturePipeline {
             PipelineVadEvent::Silence { .. } => None,
             PipelineVadEvent::SpeechChunk { prob } => {
                 self.peak_vad_prob = self.peak_vad_prob.max(prob);
+                if self.speculation_partial_enabled
+                    && self.listen_mode == VoiceListenMode::Full
+                    && !self.is_tts_locked_at(now)
+                    && self.partials_this_turn < 4
+                    && let Some(started_at) = self.speech_started_at
+                {
+                    let elapsed_ms = now.saturating_duration_since(started_at).as_millis() as u64;
+                    let interval_ok = self.last_partial_emitted_at.is_none_or(|prev| {
+                        now.saturating_duration_since(prev)
+                            >= Duration::from_millis(self.partial_interval_ms)
+                    });
+                    if elapsed_ms >= 480 && interval_ok && !self.raw_ring.is_empty() {
+                        self.last_partial_emitted_at = Some(now);
+                        self.partials_this_turn = self.partials_this_turn.saturating_add(1);
+                        self.partial_seq = self.partial_seq.saturating_add(1);
+                        return Some(VoiceTurnAction::PartialAudio {
+                            pcm_16k: Arc::from(self.raw_ring.to_vec()),
+                            elapsed_ms,
+                            seq: self.partial_seq,
+                        });
+                    }
+                }
                 None
             }
             PipelineVadEvent::SpeechStart { prob, .. } => {
@@ -925,6 +1000,9 @@ impl VoiceCapturePipeline {
                     self.peak_vad_prob = 0.0;
                     self.last_st_prob = None;
                     self.had_speech_cancel = false;
+                    self.speech_started_at = Some(now);
+                    self.last_partial_emitted_at = None;
+                    self.partials_this_turn = 0;
                     if !self.idle_preroll.is_empty() {
                         let preroll: Vec<f32> = self.idle_preroll.drain(..).collect();
                         self.raw_ring.push(&preroll);
@@ -942,6 +1020,17 @@ impl VoiceCapturePipeline {
                     Some(format!("prob={prob:.3}")),
                     None,
                 );
+                if self.speculation_onset_enabled
+                    && !resumed
+                    && self.listen_mode == VoiceListenMode::Full
+                    && !self.is_tts_locked_at(now)
+                    && self.last_onset_emitted_at.is_none_or(|prev| {
+                        now.saturating_duration_since(prev) >= Duration::from_millis(500)
+                    })
+                {
+                    self.last_onset_emitted_at = Some(now);
+                    return Some(VoiceTurnAction::SpeechOnset);
+                }
                 None
             }
             PipelineVadEvent::SpeechCancel { duration_samples } => {
@@ -1997,5 +2086,117 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn speculation_onset_and_throttled_partial_audio_reset_on_utterance_end() {
+        let mut pipe = VoiceCapturePipeline::with_predictor(
+            None,
+            Arc::new(ScriptedPredictor::new(vec![])),
+            None,
+        );
+        pipe.set_speculation_onset_enabled(true);
+        pipe.set_speculation_partial_enabled(true);
+        pipe.set_partial_interval_ms(320);
+
+        let t0 = Instant::now();
+        let seg = vec![0.1_f32; 8000];
+
+        // First SpeechStart emits SpeechOnset.
+        assert_eq!(
+            pipe.process_vad_event_with_raw_at(
+                PipelineVadEvent::SpeechStart {
+                    prob: 0.9,
+                    audio: vec![],
+                },
+                &seg,
+                t0,
+            ),
+            Some(VoiceTurnAction::SpeechOnset)
+        );
+
+        // Before 480ms, no PartialAudio is emitted.
+        assert_eq!(
+            pipe.process_vad_event_with_raw_at(
+                PipelineVadEvent::SpeechChunk { prob: 0.9 },
+                &seg,
+                t0 + Duration::from_millis(300),
+            ),
+            None
+        );
+
+        // At 500ms, first PartialAudio is emitted.
+        let p1 = pipe.process_vad_event_with_raw_at(
+            PipelineVadEvent::SpeechChunk { prob: 0.9 },
+            &seg,
+            t0 + Duration::from_millis(500),
+        );
+        assert!(matches!(
+            p1,
+            Some(VoiceTurnAction::PartialAudio {
+                elapsed_ms: 500,
+                seq: 1,
+                ..
+            })
+        ));
+
+        // Throttled inside 320ms interval.
+        assert_eq!(
+            pipe.process_vad_event_with_raw_at(
+                PipelineVadEvent::SpeechChunk { prob: 0.9 },
+                &seg,
+                t0 + Duration::from_millis(700),
+            ),
+            None
+        );
+
+        // Emits second PartialAudio after interval passes.
+        let p2 = pipe.process_vad_event_with_raw_at(
+            PipelineVadEvent::SpeechChunk { prob: 0.9 },
+            &seg,
+            t0 + Duration::from_millis(850),
+        );
+        assert!(matches!(
+            p2,
+            Some(VoiceTurnAction::PartialAudio {
+                elapsed_ms: 850,
+                seq: 2,
+                ..
+            })
+        ));
+
+        // Utterance end emits Transcribe and resets per-turn partial state.
+        let end = pipe.process_vad_event_with_raw_at(
+            PipelineVadEvent::SpeechEnd {
+                audio: seg.clone(),
+                start_sample: 0,
+                end_sample: 8000,
+            },
+            &[],
+            t0 + Duration::from_millis(1200),
+        );
+        assert!(matches!(end, Some(VoiceTurnAction::Transcribe { .. })));
+
+        // Non-Full listen mode suppresses SpeechOnset and PartialAudio.
+        pipe.set_listen_mode(VoiceListenMode::StopCommandOnly);
+        assert_eq!(
+            pipe.process_vad_event_with_raw_at(
+                PipelineVadEvent::SpeechStart {
+                    prob: 0.9,
+                    audio: vec![],
+                },
+                &seg,
+                t0 + Duration::from_millis(2000),
+            ),
+            None
+        );
+        assert_eq!(
+            pipe.process_vad_event_with_raw_at(
+                PipelineVadEvent::SpeechChunk { prob: 0.9 },
+                &seg,
+                t0 + Duration::from_millis(2600),
+            ),
+            None
+        );
     }
 }

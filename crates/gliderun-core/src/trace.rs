@@ -125,6 +125,14 @@ pub enum TraceEvent {
         reason: String,
         timestamp_ms: u64,
     },
+    /// Speculative speech-onset A11y snapshot was reused in `observe()`.
+    SpeculativePrefetchHit { timestamp_ms: u64, age_ms: u64 },
+    /// A speculative mid-utterance action diverged from the final utterance.
+    SpeculationFalseFire {
+        timestamp_ms: u64,
+        consumed_prefix: String,
+        final_text: String,
+    },
 }
 
 /// Non-blocking broadcast bus for [`TraceEvent`] observers.
@@ -231,7 +239,9 @@ fn event_timestamp_ms(ev: &TraceEvent) -> u64 {
         | TraceEvent::VoiceEvent { timestamp_ms, .. }
         | TraceEvent::DriftDetected { timestamp_ms, .. }
         | TraceEvent::StalePlanAborted { timestamp_ms, .. }
-        | TraceEvent::SecureFieldMasked { timestamp_ms, .. } => *timestamp_ms,
+        | TraceEvent::SecureFieldMasked { timestamp_ms, .. }
+        | TraceEvent::SpeculativePrefetchHit { timestamp_ms, .. }
+        | TraceEvent::SpeculationFalseFire { timestamp_ms, .. } => *timestamp_ms,
     }
 }
 
@@ -433,6 +443,27 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
                     fmt_rel(*timestamp_ms)
                 );
             }
+            TraceEvent::SpeculativePrefetchHit {
+                timestamp_ms,
+                age_ms,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "[{}] speculative_prefetch_hit age_ms={age_ms}",
+                    fmt_rel(*timestamp_ms)
+                );
+            }
+            TraceEvent::SpeculationFalseFire {
+                timestamp_ms,
+                consumed_prefix,
+                final_text,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "[{}] speculation_false_fire consumed={consumed_prefix:?} final={final_text:?}",
+                    fmt_rel(*timestamp_ms)
+                );
+            }
         }
     }
     out
@@ -605,7 +636,9 @@ mod tests {
                 | TraceEvent::UserDecision { .. }
                 | TraceEvent::DriftDetected { .. }
                 | TraceEvent::StalePlanAborted { .. }
-                | TraceEvent::SecureFieldMasked { .. } => {}
+                | TraceEvent::SecureFieldMasked { .. }
+                | TraceEvent::SpeculativePrefetchHit { .. }
+                | TraceEvent::SpeculationFalseFire { .. } => {}
             }
         }
 

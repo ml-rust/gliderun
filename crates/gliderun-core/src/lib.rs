@@ -60,10 +60,10 @@ pub use cdp::{
 };
 pub use config::{
     ActionSpeed, CdpConfig, CustomProviderEntry, CustomVoiceConfig, ExecutionConfig, PrivacyConfig,
-    ProviderApi, ProvidersConfig, RuntimeConfig, System1Config, default_config_path,
-    default_credentials_path, default_runtime_config_path, load_credentials_map,
-    load_providers_config, load_runtime_config, sample_providers_toml, save_credential,
-    save_providers_config, save_runtime_config,
+    ProviderApi, ProvidersConfig, RuntimeConfig, SpeculationConfig, System1Config,
+    default_config_path, default_credentials_path, default_runtime_config_path,
+    load_credentials_map, load_providers_config, load_runtime_config, sample_providers_toml,
+    save_credential, save_providers_config, save_runtime_config,
 };
 pub use doctor::{
     CheckStatus, DoctorCheck, DoctorReport, run_doctor, run_doctor_async_with_registry,
@@ -103,7 +103,7 @@ pub use safety::{
     is_open_redirect_url, load_trust_policy, needs_semantic_review, normalize_host,
     normalize_trusted_host, sanitize_untrusted_text, save_trust_policy,
 };
-pub use screen_hub::{HubCadence, WarmFrameState, WarmScreenHub};
+pub use screen_hub::{HubCadence, WarmA11ySnapshot, WarmFrameState, WarmScreenHub};
 pub use secure_mask::{
     collect_secure_rects_px, has_any_secure_field, is_remote_provider, is_secure_a11y_node,
     is_secure_role_or_name, mask_raw_frame_rects, redact_secure_a11y_snapshot,

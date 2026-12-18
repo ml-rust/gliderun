@@ -11,11 +11,26 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use axp_cu::{LumaGrid, ScreenCapture, StreamFrame, hash_frame};
+use axp_cu::reactive::ActionCandidate;
+use axp_cu::{
+    A11yFilter, A11yReader, A11ySnapshot, LumaGrid, ScreenCapture, StreamFrame,
+    compact_a11y_snapshot, hash_frame,
+};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::backend::DesktopBackend;
+
+/// Cached, redacted accessibility snapshot bound to a specific `(frame_seq, active_window_id)`.
+#[derive(Debug, Clone)]
+pub struct WarmA11ySnapshot {
+    pub raw_a11y: A11ySnapshot,
+    pub candidates: Vec<ActionCandidate>,
+    pub captured_at: Instant,
+    pub bound_frame_seq: u64,
+    pub bound_window_id: Option<String>,
+    pub active_window_title: String,
+}
 
 /// Default poll interval when no run is actively observing the screen.
 pub const IDLE_INTERVAL_MS: u64 = 1000;
@@ -83,6 +98,9 @@ impl Default for HubIntervals {
 
 struct HubInner {
     state: RwLock<WarmFrameState>,
+    a11y: RwLock<Option<WarmA11ySnapshot>>,
+    a11y_prefetch_in_flight: AtomicBool,
+    a11y_last_prefetch_at: RwLock<Option<Instant>>,
     cadence: AtomicU8,
     stopped: AtomicBool,
     notify: Notify,
@@ -91,6 +109,7 @@ struct HubInner {
 
 /// Shared adaptive frame-polling hub backed by `Arc<DesktopBackend>`.
 pub struct WarmScreenHub {
+    backend: Arc<DesktopBackend>,
     inner: Arc<HubInner>,
     task: RwLock<Option<JoinHandle<()>>>,
 }
@@ -123,16 +142,21 @@ impl WarmScreenHub {
         let (change_tx, _) = tokio::sync::watch::channel(0u64);
         let inner = Arc::new(HubInner {
             state: RwLock::new(WarmFrameState::default()),
+            a11y: RwLock::new(None),
+            a11y_prefetch_in_flight: AtomicBool::new(false),
+            a11y_last_prefetch_at: RwLock::new(None),
             cadence: AtomicU8::new(HubCadence::Idle as u8),
             stopped: AtomicBool::new(false),
             notify: Notify::new(),
             change_tx,
         });
         let loop_inner = Arc::clone(&inner);
+        let loop_backend = Arc::clone(&backend);
         let handle = tokio::spawn(async move {
-            poll_loop(backend, loop_inner, intervals).await;
+            poll_loop(loop_backend, loop_inner, intervals).await;
         });
         Self {
+            backend,
             inner,
             task: RwLock::new(Some(handle)),
         }
@@ -188,6 +212,122 @@ impl WarmScreenHub {
             && frame.captured_at >= since
         {
             Some(guard.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Triggers a single-flight, non-blocking speculative A11y prefetch bound to the
+    /// current raw frame and active window. No-ops on non-raw backends (`frame_seq == 0`).
+    pub fn trigger_a11y_prefetch(&self) {
+        let snap = self.latest();
+        if !snap.raw_capture_supported || snap.frame.is_none() || snap.frame_seq == 0 {
+            return;
+        }
+        {
+            let last = self
+                .inner
+                .a11y_last_prefetch_at
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ts) = *last
+                && ts.elapsed() < Duration::from_millis(500)
+            {
+                return;
+            }
+        }
+        if self
+            .inner
+            .a11y_prefetch_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        *self
+            .inner
+            .a11y_last_prefetch_at
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+
+        let backend = Arc::clone(&self.backend);
+        let inner = Arc::clone(&self.inner);
+        let bound_frame_seq = snap.frame_seq;
+        let display_for_a11y = snap.frame.as_ref().and_then(|f| f.frame.display);
+
+        tokio::spawn(async move {
+            struct ResetGuard(Arc<HubInner>);
+            impl Drop for ResetGuard {
+                fn drop(&mut self) {
+                    self.0
+                        .a11y_prefetch_in_flight
+                        .store(false, Ordering::Release);
+                }
+            }
+            let _guard = ResetGuard(Arc::clone(&inner));
+
+            let active_win = backend.active_window().await.ok().flatten();
+            let bound_window_id = active_win.as_ref().and_then(|w| w.window_id.clone());
+            let active_window_title = active_win
+                .as_ref()
+                .map(|w| w.title.clone())
+                .unwrap_or_default();
+
+            let Ok(mut raw_a11y) = backend.read_a11y().await else {
+                return;
+            };
+            let _ = crate::secure_mask::redact_secure_a11y_snapshot(&mut raw_a11y);
+
+            let compact = compact_a11y_snapshot(
+                &raw_a11y,
+                A11yFilter {
+                    interactive_only: true,
+                    drop_empty_labels: true,
+                    max_text_len: 120,
+                    max_nodes: None,
+                },
+            );
+            let candidates =
+                axp_cu::reactive::candidates_from_a11y(&compact, display_for_a11y.as_ref());
+
+            // Re-verify frame_seq and active_window_id did not drift mid-read.
+            let current = inner.state.read().unwrap_or_else(|e| e.into_inner());
+            if current.frame_seq != bound_frame_seq || current.active_window_id != bound_window_id {
+                return;
+            }
+            drop(current);
+
+            let mut a11y_guard = inner.a11y.write().unwrap_or_else(|e| e.into_inner());
+            *a11y_guard = Some(WarmA11ySnapshot {
+                raw_a11y,
+                candidates,
+                captured_at: Instant::now(),
+                bound_frame_seq,
+                bound_window_id,
+                active_window_title,
+            });
+        });
+    }
+
+    /// Returns the cached [`WarmA11ySnapshot`] only if `expected_frame_seq > 0`,
+    /// both `frame_seq` and `active_window_id` match, and it is within `max_age_ms`.
+    #[must_use]
+    pub fn latest_a11y_fresh(
+        &self,
+        max_age_ms: u64,
+        expected_frame_seq: u64,
+        expected_window_id: Option<&str>,
+    ) -> Option<WarmA11ySnapshot> {
+        if expected_frame_seq == 0 {
+            return None;
+        }
+        let guard = self.inner.a11y.read().unwrap_or_else(|e| e.into_inner());
+        let snap = guard.as_ref()?;
+        if snap.bound_frame_seq == expected_frame_seq
+            && snap.bound_window_id.as_deref() == expected_window_id
+            && snap.captured_at.elapsed() <= Duration::from_millis(max_age_ms)
+        {
+            Some(snap.clone())
         } else {
             None
         }
@@ -266,6 +406,7 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
                         changed
                     };
                     if notify_change {
+                        *inner.a11y.write().unwrap_or_else(|e| e.into_inner()) = None;
                         inner.change_tx.send_modify(|v| *v = v.wrapping_add(1));
                     }
                 }
@@ -282,6 +423,7 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
                     changed
                 };
                 if notify_change {
+                    *inner.a11y.write().unwrap_or_else(|e| e.into_inner()) = None;
                     inner.change_tx.send_modify(|v| *v = v.wrapping_add(1));
                 }
             }
@@ -617,5 +759,54 @@ mod tests {
             "raw_calls must stop incrementing after hub.stop()"
         );
         drop(hub);
+    }
+
+    #[tokio::test]
+    async fn latest_a11y_fresh_enforces_frame_seq_window_and_age_guards() {
+        let mock = Arc::new(ScriptedBackend::new(10, false));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&mock) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let hub = WarmScreenHub::start_with_intervals(backend, 50, 50, ACTIVE_FALLBACK_INTERVAL_MS);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let snap = hub.latest();
+        // frame_seq == 0 guard (Wayland / non-raw backends) always returns None.
+        assert!(
+            hub.latest_a11y_fresh(2500, 0, snap.active_window_id.as_deref())
+                .is_none()
+        );
+
+        // Populate a warm snapshot bound to the current frame_seq and window_id.
+        if snap.frame_seq > 0 {
+            let win_id = snap.active_window_id.clone();
+            {
+                let mut guard = hub.inner.a11y.write().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(WarmA11ySnapshot {
+                    raw_a11y: A11ySnapshot {
+                        truncated: false,
+                        nodes: Vec::new(),
+                    },
+                    candidates: Vec::new(),
+                    captured_at: Instant::now(),
+                    bound_frame_seq: snap.frame_seq,
+                    bound_window_id: win_id.clone(),
+                    active_window_title: "Test".into(),
+                });
+            }
+            assert!(
+                hub.latest_a11y_fresh(2500, snap.frame_seq, win_id.as_deref())
+                    .is_some()
+            );
+            assert!(
+                hub.latest_a11y_fresh(2500, snap.frame_seq + 1, win_id.as_deref())
+                    .is_none()
+            );
+            assert!(
+                hub.latest_a11y_fresh(2500, snap.frame_seq, Some("other-window"))
+                    .is_none()
+            );
+        }
+        hub.stop();
     }
 }

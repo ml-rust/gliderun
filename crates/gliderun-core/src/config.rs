@@ -637,6 +637,29 @@ impl Default for PrivacyConfig {
     }
 }
 
+/// Mid-utterance speculation and speech-onset prefetch configuration (`[speculation]` in `config.toml`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpeculationConfig {
+    pub prefetch_on_speech_onset: bool,
+    pub mid_utterance_enabled: bool,
+    pub partial_interval_ms: u64,
+    pub stability_debounce_ms: u64,
+    pub min_margin: f32,
+}
+
+impl Default for SpeculationConfig {
+    fn default() -> Self {
+        Self {
+            prefetch_on_speech_onset: true,
+            mid_utterance_enabled: true,
+            partial_interval_ms: 320,
+            stability_debounce_ms: 180,
+            min_margin: 0.22,
+        }
+    }
+}
+
 /// Top-level runtime configuration (`~/.config/gliderun/config.toml`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -645,6 +668,7 @@ pub struct RuntimeConfig {
     pub execution: ExecutionConfig,
     pub cdp: CdpConfig,
     pub privacy: PrivacyConfig,
+    pub speculation: SpeculationConfig,
 }
 
 impl RuntimeConfig {
@@ -690,6 +714,23 @@ impl RuntimeConfig {
         if self.privacy.mask_padding_px > 64 {
             return Err(GlideError::InvalidInput(
                 "privacy.mask_padding_px must be <= 64".into(),
+            ));
+        }
+        if !(160..=1000).contains(&self.speculation.partial_interval_ms) {
+            return Err(GlideError::InvalidInput(
+                "speculation.partial_interval_ms must be in 160..=1000".into(),
+            ));
+        }
+        if self.speculation.stability_debounce_ms > 1000 {
+            return Err(GlideError::InvalidInput(
+                "speculation.stability_debounce_ms must be <= 1000".into(),
+            ));
+        }
+        if !self.speculation.min_margin.is_finite()
+            || !(0.05..=0.80).contains(&self.speculation.min_margin)
+        {
+            return Err(GlideError::InvalidInput(
+                "speculation.min_margin must be a finite number in 0.05..=0.80".into(),
             ));
         }
         Ok(())
@@ -1074,5 +1115,43 @@ codex_home = "/tmp/custom-codex-home"
         assert_eq!(loaded, cfg);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speculation_config_defaults_roundtrip_and_validation() {
+        let cfg = RuntimeConfig::from_toml("").expect("empty toml uses defaults");
+        assert_eq!(cfg.speculation, SpeculationConfig::default());
+        assert!(cfg.speculation.prefetch_on_speech_onset);
+        assert!(cfg.speculation.mid_utterance_enabled);
+        assert_eq!(cfg.speculation.partial_interval_ms, 320);
+        assert_eq!(cfg.speculation.stability_debounce_ms, 180);
+        assert!((cfg.speculation.min_margin - 0.22).abs() < f32::EPSILON);
+
+        let raw = r#"
+[speculation]
+prefetch_on_speech_onset = false
+mid_utterance_enabled = true
+partial_interval_ms = 250
+stability_debounce_ms = 120
+min_margin = 0.30
+"#;
+        let parsed = RuntimeConfig::from_toml(raw).expect("valid speculation toml");
+        assert!(!parsed.speculation.prefetch_on_speech_onset);
+        assert!(parsed.speculation.mid_utterance_enabled);
+        assert_eq!(parsed.speculation.partial_interval_ms, 250);
+        assert_eq!(parsed.speculation.stability_debounce_ms, 120);
+        assert!((parsed.speculation.min_margin - 0.30).abs() < f32::EPSILON);
+
+        let mut bad = RuntimeConfig::default();
+        bad.speculation.partial_interval_ms = 100;
+        assert!(bad.validate().is_err());
+
+        let mut bad = RuntimeConfig::default();
+        bad.speculation.stability_debounce_ms = 1500;
+        assert!(bad.validate().is_err());
+
+        let mut bad = RuntimeConfig::default();
+        bad.speculation.min_margin = 0.01;
+        assert!(bad.validate().is_err());
     }
 }

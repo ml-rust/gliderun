@@ -3413,6 +3413,16 @@ fn voice_turn_action_to_json(action: Option<gliderun_core::VoiceTurnAction>) -> 
                 "mode": mode_str,
             })
         }
+        Some(gliderun_core::VoiceTurnAction::SpeechOnset) => {
+            serde_json::json!({ "kind": "speech_onset" })
+        }
+        Some(gliderun_core::VoiceTurnAction::PartialAudio {
+            elapsed_ms, seq, ..
+        }) => serde_json::json!({
+            "kind": "partial_audio",
+            "elapsed_ms": elapsed_ms,
+            "seq": seq,
+        }),
     }
 }
 
