@@ -779,68 +779,6 @@ pub fn f32_samples_to_pcm16_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     wrap_pcm16_mono_wav(&pcm, sample_rate)
 }
 
-/// Returns the default local neural TTS models directory (`.../models/tts`).
-pub fn default_tts_models_dir() -> std::path::PathBuf {
-    #[cfg(windows)]
-    {
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            let trimmed = local_app_data.trim();
-            if !trimmed.is_empty() {
-                return std::path::PathBuf::from(trimmed)
-                    .join("gliderun")
-                    .join("models")
-                    .join("tts");
-            }
-        }
-        if let Ok(user_profile) = std::env::var("USERPROFILE") {
-            let trimmed = user_profile.trim();
-            if !trimmed.is_empty() {
-                return std::path::PathBuf::from(trimmed)
-                    .join(".local")
-                    .join("share")
-                    .join("gliderun")
-                    .join("models")
-                    .join("tts");
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                return std::path::PathBuf::from(trimmed).join(".local/share/gliderun/models/tts");
-            }
-        }
-    }
-    std::path::PathBuf::from("models/tts")
-}
-
-/// Resolves the local neural TTS model path from `GLIDERUN_TTS_MODEL_PATH` or
-/// [`default_tts_models_dir`] if it exists and is either a file or a non-empty directory.
-pub fn resolve_tts_model_path() -> Option<std::path::PathBuf> {
-    if let Ok(env_path) = std::env::var("GLIDERUN_TTS_MODEL_PATH") {
-        let trimmed = env_path.trim();
-        if !trimmed.is_empty() {
-            let p = std::path::PathBuf::from(trimmed);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-    }
-    let dir = default_tts_models_dir();
-    if dir.is_file() {
-        return Some(dir);
-    }
-    if dir.is_dir()
-        && let Ok(mut entries) = std::fs::read_dir(&dir)
-        && entries.next().is_some()
-    {
-        return Some(dir);
-    }
-    None
-}
-
 /// Loopback `whisper.cpp` HTTP server adapter (`http://127.0.0.1:8080/inference`).
 ///
 /// Refuses non-loopback endpoints so microphone audio never leaves the host.
@@ -1287,7 +1225,10 @@ impl VoiceProvider for AxpTtsProvider {
         Box::pin(async move {
             use axp_cu_plugin_voice::{TtsEngineKind, TtsSynthesizeOptions};
 
-            let model_path = crate::tts_install::resolve_tts_model_path().ok_or_else(|| {
+            let model_path = crate::tts_install::resolve_tts_model_path_for_engine(
+                opts.engine.as_deref(),
+            )
+            .ok_or_else(|| {
                 GlideError::Provider(format!(
                     "Set GLIDERUN_TTS_MODEL_PATH or place a Kokoro/VITS/VoxCPM2 model in {}",
                     crate::tts_install::default_tts_models_dir().display()
@@ -1413,12 +1354,13 @@ where
 {
     use axp_cu_plugin_voice::{TtsEngineKind, TtsSynthesizeOptions};
 
-    let model_path = crate::tts_install::resolve_tts_model_path().ok_or_else(|| {
-        GlideError::Provider(format!(
-            "Set GLIDERUN_TTS_MODEL_PATH or place a Kokoro/VITS/VoxCPM2 model in {}",
-            crate::tts_install::default_tts_models_dir().display()
-        ))
-    })?;
+    let model_path = crate::tts_install::resolve_tts_model_path_for_engine(opts.engine.as_deref())
+        .ok_or_else(|| {
+            GlideError::Provider(format!(
+                "Set GLIDERUN_TTS_MODEL_PATH or place a Kokoro/VITS/VoxCPM2 model in {}",
+                crate::tts_install::default_tts_models_dir().display()
+            ))
+        })?;
     let requested_engine = parse_tts_engine_kind(opts.engine.as_deref());
     let synth = axp_cu_plugin_voice::TtsSynthesizer::load(&model_path, requested_engine)
         .map_err(|e| GlideError::Provider(format!("axp-tts load failed: {e}")))?;
@@ -1852,7 +1794,7 @@ mod tests {
         let status = provider.status();
         assert_eq!(status.id, "axp-tts");
         assert!(status.supports_tts);
-        if resolve_tts_model_path().is_none() {
+        if crate::tts_install::resolve_tts_model_path().is_none() {
             assert!(!status.available);
             assert!(status.detail.contains("GLIDERUN_TTS_MODEL_PATH"));
         }

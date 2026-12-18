@@ -2958,8 +2958,12 @@ async fn install_tts_models(
     warm: State<'_, WarmRegistries>,
     model: Option<String>,
 ) -> Result<gliderun_core::TtsStatus, String> {
-    let kind = gliderun_core::TtsModelKind::from_str_loose(model.as_deref().unwrap_or("kokoro-82m"))
-        .unwrap_or(gliderun_core::TtsModelKind::Kokoro82m);
+    let kind = match model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => gliderun_core::TtsModelKind::from_id(raw).ok_or_else(|| {
+            format!("unknown TTS model '{raw}' (expected kokoro-82m, vits-en, or voxcpm2)")
+        })?,
+        None => gliderun_core::TtsModelKind::Kokoro82m,
+    };
     gliderun_core::install_tts_models(kind, None, |file, downloaded, total| {
         let pct = if let Some(t) = total.filter(|&t| t > 0) {
             ((downloaded as f64 / t as f64) * 100.0).min(100.0)

@@ -93,6 +93,18 @@ impl TtsModelKind {
                     "kokoro-v1_0.pth",
                     "https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/kokoro-v1_0.pth",
                 ),
+                (
+                    "voices/af_heart.pt",
+                    "https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/voices/af_heart.pt",
+                ),
+                (
+                    "g2p/tagger/tagger.safetensors",
+                    "https://huggingface.co/fs90/kokoro-g2p/resolve/main/tagger/tagger.safetensors",
+                ),
+                (
+                    "g2p/tagger/tagger.json",
+                    "https://huggingface.co/fs90/kokoro-g2p/resolve/main/tagger/tagger.json",
+                ),
             ],
             Self::VitsEn => &[
                 (
@@ -102,6 +114,10 @@ impl TtsModelKind {
                 (
                     "vocab.json",
                     "https://huggingface.co/facebook/mms-tts-eng/resolve/main/vocab.json",
+                ),
+                (
+                    "tokenizer_config.json",
+                    "https://huggingface.co/facebook/mms-tts-eng/resolve/main/tokenizer_config.json",
                 ),
                 (
                     "model.safetensors",
@@ -120,6 +136,10 @@ impl TtsModelKind {
                 (
                     "tokenizer.json",
                     "https://huggingface.co/openbmb/VoxCPM-0.5B/resolve/main/tokenizer.json",
+                ),
+                (
+                    "model.safetensors",
+                    "https://huggingface.co/openbmb/VoxCPM-0.5B/resolve/main/model.safetensors",
                 ),
             ],
         }
@@ -219,51 +239,103 @@ pub fn default_tts_models_dir() -> PathBuf {
     }
 }
 
-/// Structural check matching `axp-cu-plugin-voice` TTS model layout.
+fn has_valid_json_object(path: &Path) -> bool {
+    path.is_file()
+        && std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|val| val.is_object())
+}
+
+fn has_any_file_in_dir(dir: &Path) -> bool {
+    std::fs::read_dir(dir).ok().is_some_and(|mut entries| {
+        entries.any(|entry| entry.ok().is_some_and(|e| e.path().is_file()))
+    })
+}
+
+/// Detects the TTS engine layout at `path`, returning `"kokoro"`, `"vits"`, or `"voxcpm2"`.
 ///
-/// - If `path` is a file: extension must be `.gguf` or `.tcf`.
-/// - If `path` is a directory:
-///   - `config.json` is a valid JSON object, OR
-///   - (`audiovae.safetensors` or `audiovae.pth` is a file) AND (`tokenizer.json` is a file), OR
-///   - `vocab.json` is a file, OR
-///   - `g2p/tagger` is a directory.
-pub fn has_tts_model(path: &Path) -> bool {
+/// - File with `.gguf` or `.tcf` extension -> `Some("voxcpm2")`.
+/// - Kokoro dir: valid JSON object `config.json` + (`kokoro-v1_0.pth` or `model.safetensors`)
+///   + `g2p/tagger/tagger.safetensors` + `g2p/tagger/tagger.json` + at least one file in `voices/`.
+/// - VITS dir: valid JSON object `config.json` + `vocab.json` + `model.safetensors`.
+/// - VoxCPM2 dir: (`audiovae.safetensors` or `audiovae.pth`) + `tokenizer.json`
+///   + (`model.safetensors` or `pytorch_model.bin` or `model.safetensors.index.json`).
+pub fn detect_tts_model_engine(path: &Path) -> Option<&'static str> {
     if path.is_file() {
-        return path
+        let is_vox_file = path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("gguf") || ext.eq_ignore_ascii_case("tcf")
-            });
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf") || ext.eq_ignore_ascii_case("tcf"));
+        return is_vox_file.then_some("voxcpm2");
     }
     if !path.is_dir() {
-        return false;
+        return None;
     }
 
-    let config_path = path.join("config.json");
-    if config_path.is_file()
-        && let Ok(bytes) = std::fs::read(&config_path)
-        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        && val.is_object()
-    {
-        return true;
+    let has_config = has_valid_json_object(&path.join("config.json"));
+    let has_model_safetensors = path.join("model.safetensors").is_file();
+
+    let is_kokoro = has_config
+        && (path.join("kokoro-v1_0.pth").is_file() || has_model_safetensors)
+        && path.join("g2p/tagger/tagger.safetensors").is_file()
+        && path.join("g2p/tagger/tagger.json").is_file()
+        && has_any_file_in_dir(&path.join("voices"));
+    if is_kokoro {
+        return Some("kokoro");
+    }
+
+    let is_vits = has_config && path.join("vocab.json").is_file() && has_model_safetensors;
+    if is_vits {
+        return Some("vits");
     }
 
     let has_audiovae =
         path.join("audiovae.safetensors").is_file() || path.join("audiovae.pth").is_file();
-    if has_audiovae && path.join("tokenizer.json").is_file() {
-        return true;
+    let has_vox_weights = has_model_safetensors
+        || path.join("pytorch_model.bin").is_file()
+        || path.join("model.safetensors.index.json").is_file();
+    if has_audiovae && path.join("tokenizer.json").is_file() && has_vox_weights {
+        return Some("voxcpm2");
     }
 
-    if path.join("vocab.json").is_file() || path.join("g2p").join("tagger").is_dir() {
-        return true;
-    }
-
-    false
+    None
 }
 
-fn resolve_tts_model_in_root(root: &Path) -> Option<PathBuf> {
-    if has_tts_model(root) {
+/// Structural check matching `axp-cu-plugin-voice` TTS model layout.
+pub fn has_tts_model(path: &Path) -> bool {
+    detect_tts_model_engine(path).is_some()
+}
+
+fn normalize_engine_filter(engine: Option<&str>) -> Option<&'static str> {
+    let raw = engine?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "auto" => None,
+        "kokoro" | "kokoro-82m" | "kokoro82m" => Some("kokoro"),
+        "vits" | "vits-en" | "mms-tts-eng" | "mms" => Some("vits"),
+        "voxcpm" | "voxcpm2" | "voxcpm-2" | "voxcpm-0.5b" => Some("voxcpm2"),
+        _ => Some(""),
+    }
+}
+
+fn matches_engine(path: &Path, target_engine: Option<&str>) -> bool {
+    let Some(detected) = detect_tts_model_engine(path) else {
+        return false;
+    };
+    match target_engine {
+        None => true,
+        Some(expected) => detected == expected,
+    }
+}
+
+fn resolve_tts_model_in_root_for_engine(
+    root: &Path,
+    target_engine: Option<&str>,
+) -> Option<PathBuf> {
+    if matches_engine(root, target_engine) {
         return Some(root.to_path_buf());
     }
     if !root.is_dir() {
@@ -275,33 +347,41 @@ fn resolve_tts_model_in_root(root: &Path) -> Option<PathBuf> {
         TtsModelKind::VoxCpm2.subdir_name(),
     ] {
         let candidate = root.join(subdir);
-        if has_tts_model(&candidate) {
+        if matches_engine(&candidate, target_engine) {
             return Some(candidate);
         }
     }
     let entries = std::fs::read_dir(root).ok()?;
     for entry in entries.flatten() {
         let candidate = entry.path();
-        if has_tts_model(&candidate) {
+        if matches_engine(&candidate, target_engine) {
             return Some(candidate);
         }
     }
     None
 }
 
-/// Resolves a local neural TTS model path, checking `GLIDERUN_TTS_MODEL_PATH` first
-/// and then [`default_tts_models_dir`] (including known variant subdirectories).
-pub fn resolve_tts_model_path() -> Option<PathBuf> {
+/// Resolves a local neural TTS model path matching `engine` (normalizing `"voxcpm"` -> `"voxcpm2"`,
+/// `"auto"` / `None` -> any valid model), checking `GLIDERUN_TTS_MODEL_PATH` first and then
+/// [`default_tts_models_dir`] (including known variant subdirectories).
+pub fn resolve_tts_model_path_for_engine(engine: Option<&str>) -> Option<PathBuf> {
+    let normalized = normalize_engine_filter(engine);
     if let Ok(raw) = std::env::var(TTS_MODEL_ENV_VAR) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
-            if let Some(found) = resolve_tts_model_in_root(&p) {
+            if let Some(found) = resolve_tts_model_in_root_for_engine(&p, normalized) {
                 return Some(found);
             }
         }
     }
-    resolve_tts_model_in_root(&default_tts_models_dir())
+    resolve_tts_model_in_root_for_engine(&default_tts_models_dir(), normalized)
+}
+
+/// Resolves a local neural TTS model path, checking `GLIDERUN_TTS_MODEL_PATH` first
+/// and then [`default_tts_models_dir`] (including known variant subdirectories).
+pub fn resolve_tts_model_path() -> Option<PathBuf> {
+    resolve_tts_model_path_for_engine(None)
 }
 
 /// Returns current local neural TTS compilation and installation status.
@@ -368,6 +448,16 @@ where
     for (filename, url) in kind.download_files() {
         let final_path = target_dir.join(filename);
         let part_path = target_dir.join(format!("{filename}.part"));
+        if filename.contains('/')
+            && let Some(parent) = final_path.parent()
+        {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                GlideError::Provider(format!(
+                    "failed to create TTS model subdirectory `{}`: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
 
         let mut resp = client
             .get(*url)
@@ -476,38 +566,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn has_tts_model_accepts_valid_config_vocab_and_audiovae() {
-        let cfg_dir = temp_dir("cfg");
-        let _ = std::fs::write(cfg_dir.join("config.json"), br#"{"model":"kokoro"}"#);
-        assert!(has_tts_model(&cfg_dir));
-        let _ = std::fs::remove_dir_all(&cfg_dir);
+    fn write_complete_kokoro(dir: &Path) {
+        let _ = std::fs::create_dir_all(dir.join("g2p").join("tagger"));
+        let _ = std::fs::create_dir_all(dir.join("voices"));
+        let _ = std::fs::write(dir.join("config.json"), br#"{"model":"kokoro"}"#);
+        let _ = std::fs::write(dir.join("kokoro-v1_0.pth"), b"w");
+        let _ = std::fs::write(dir.join("g2p/tagger/tagger.safetensors"), b"t");
+        let _ = std::fs::write(dir.join("g2p/tagger/tagger.json"), b"{}");
+        let _ = std::fs::write(dir.join("voices/af_heart.pt"), b"v");
+    }
 
-        let vocab_dir = temp_dir("vocab");
-        let _ = std::fs::write(vocab_dir.join("vocab.json"), b"{}");
-        assert!(has_tts_model(&vocab_dir));
-        let _ = std::fs::remove_dir_all(&vocab_dir);
+    fn write_complete_vits(dir: &Path) {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(dir.join("config.json"), br#"{"model":"vits"}"#);
+        let _ = std::fs::write(dir.join("vocab.json"), b"{}");
+        let _ = std::fs::write(dir.join("model.safetensors"), b"w");
+    }
 
-        let vox_dir = temp_dir("vox");
-        let _ = std::fs::write(vox_dir.join("audiovae.safetensors"), b"x");
-        assert!(!has_tts_model(&vox_dir));
-        let _ = std::fs::write(vox_dir.join("tokenizer.json"), b"{}");
-        assert!(has_tts_model(&vox_dir));
-        let _ = std::fs::remove_dir_all(&vox_dir);
-
-        let g2p_dir = temp_dir("g2p");
-        let _ = std::fs::create_dir_all(g2p_dir.join("g2p").join("tagger"));
-        assert!(has_tts_model(&g2p_dir));
-        let _ = std::fs::remove_dir_all(&g2p_dir);
+    fn write_complete_voxcpm2(dir: &Path) {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(dir.join("audiovae.pth"), b"a");
+        let _ = std::fs::write(dir.join("tokenizer.json"), b"{}");
+        let _ = std::fs::write(dir.join("model.safetensors"), b"w");
     }
 
     #[test]
-    fn resolve_tts_model_in_root_finds_nested_variant() {
+    fn has_tts_model_requires_complete_layouts() {
+        let bare_cfg = temp_dir("bare-cfg");
+        let _ = std::fs::write(bare_cfg.join("config.json"), br#"{"model":"kokoro"}"#);
+        assert!(!has_tts_model(&bare_cfg));
+        assert_eq!(detect_tts_model_engine(&bare_cfg), None);
+        let _ = std::fs::remove_dir_all(&bare_cfg);
+
+        let kokoro_dir = temp_dir("kokoro-complete");
+        write_complete_kokoro(&kokoro_dir);
+        assert!(has_tts_model(&kokoro_dir));
+        assert_eq!(detect_tts_model_engine(&kokoro_dir), Some("kokoro"));
+        let _ = std::fs::remove_dir_all(&kokoro_dir);
+
+        let vits_dir = temp_dir("vits-complete");
+        write_complete_vits(&vits_dir);
+        assert!(has_tts_model(&vits_dir));
+        assert_eq!(detect_tts_model_engine(&vits_dir), Some("vits"));
+        let _ = std::fs::remove_dir_all(&vits_dir);
+
+        let vox_dir = temp_dir("vox-complete");
+        write_complete_voxcpm2(&vox_dir);
+        assert!(has_tts_model(&vox_dir));
+        assert_eq!(detect_tts_model_engine(&vox_dir), Some("voxcpm2"));
+        let _ = std::fs::remove_dir_all(&vox_dir);
+    }
+
+    #[test]
+    fn resolve_tts_model_in_root_selects_requested_engine() {
         let parent = temp_dir("nested");
         let kokoro = parent.join("kokoro-82m");
-        let _ = std::fs::create_dir_all(&kokoro);
-        let _ = std::fs::write(kokoro.join("config.json"), br#"{"ok":true}"#);
-        assert_eq!(resolve_tts_model_in_root(&parent), Some(kokoro));
+        let vits = parent.join("vits-en");
+        write_complete_kokoro(&kokoro);
+        write_complete_vits(&vits);
+        assert_eq!(
+            resolve_tts_model_in_root_for_engine(&parent, None),
+            Some(kokoro)
+        );
+        assert_eq!(
+            resolve_tts_model_in_root_for_engine(&parent, Some("vits")),
+            Some(vits)
+        );
+        assert_eq!(
+            resolve_tts_model_in_root_for_engine(&parent, Some("voxcpm2")),
+            None
+        );
         let _ = std::fs::remove_dir_all(&parent);
     }
 

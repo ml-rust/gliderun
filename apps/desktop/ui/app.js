@@ -497,7 +497,6 @@ async function speak(text) {
         if (seq !== speakSeq) return;
         if (streamedAny) {
           handedOff = true;
-          startVoiceCooldown();
           return;
         }
       } catch {
