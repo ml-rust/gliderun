@@ -67,7 +67,10 @@ async function refreshSmartTurnCard() {
         const stored = get("smartTurnEnabled");
         toggleEl.checked = stored === null || stored === undefined ? true : stored !== "false";
         toggleEl.disabled = false;
-        toggleEl.onchange = () => save("smartTurnEnabled", toggleEl.checked ? "true" : "false");
+        toggleEl.onchange = () => {
+          save("smartTurnEnabled", toggleEl.checked ? "true" : "false");
+          invoke("set_smart_turn_enabled", { enabled: toggleEl.checked }).catch(() => {});
+        };
       }
     } else {
       btn.textContent = "Install Smart Turn v3 (~31 MB)";

@@ -84,6 +84,12 @@ function showMessage(text, click) {
 }
 
 if (listen) {
+  listen("hud-anchor", (event) => {
+    const anchor = event.payload === "below" ? "below" : "above";
+    hudStack.classList.toggle("below", anchor === "below");
+    hudStack.classList.toggle("above", anchor !== "below");
+  });
+
   listen("gliderun://overlay", (event) => {
     const payload = event.payload || {};
     if (payload.kind === "hud") {

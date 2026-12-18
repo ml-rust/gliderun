@@ -306,7 +306,7 @@ dialog.modal form {
   align-items: center;
   flex-wrap: wrap;
   gap: 12px;
-  margin: -4px 0 16px;
+  margin: 4px 0 16px;
 }
 .setup-row-actions select {
   flex: 1 1 260px;
@@ -349,7 +349,7 @@ a.secondary-btn {
   margin: 6px 0 3px;
   font-size: 12px;
   font-weight: 600;
-  color: var(--text);
+  color: var(--ink);
 }
 .update-notes p {
   margin: 4px 0;
@@ -362,12 +362,12 @@ a.secondary-btn {
   margin: 2px 0;
 }
 .update-notes code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   padding: 1px 4px;
   border-radius: 4px;
-  background: var(--bg-soft, rgba(127, 127, 127, 0.14));
-  color: var(--text);
+  background: rgba(127, 127, 127, 0.14);
+  color: var(--ink);
 }
 .update-actions {
   display: flex;

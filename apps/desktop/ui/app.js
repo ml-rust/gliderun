@@ -235,10 +235,9 @@ function startVoiceCooldown() {
     voiceCooldownTimer = null;
     if (voiceOutputState === "cooldown") {
       voiceOutputState = "silent";
-      syncVoiceOutputState("silent");
       updateSubtitle();
     }
-  }, 750);
+  }, 1500);
 }
 
 function stopSpeaking() {
@@ -1126,6 +1125,10 @@ async function disableListening() {
     liveSessionActive = false;
     invoke("stop_live_session").catch(() => {});
   }
+  if (voiceTimeoutInterval) {
+    clearInterval(voiceTimeoutInterval);
+    voiceTimeoutInterval = null;
+  }
   micProcessor?.disconnect();
   micStream?.getTracks().forEach(track => track.stop());
   const context = audioCtx;
@@ -1171,10 +1174,13 @@ async function flushUtterance(chunks, sampleRate, speechStartedAtMs = Date.now()
     conversationState = listeningEnabled ? "listening" : "idle";
   }
 
+  await dispatchVoiceTranscript(transcribedText);
+}
+
+async function dispatchVoiceTranscript(transcribedText) {
   if (!transcribedText) return;
   if (isProbableTtsEcho(transcribedText)) return;
   const norm = transcribedText.toLowerCase().replace(/[.,!?]+$/g, "");
-
 
   if (executionState === "awaiting_ask_user") {
     if (["stop", "cancel", "abort", "never mind"].includes(norm)) {
@@ -1260,85 +1266,45 @@ async function enableListening() {
     let speechStartedAtMs = 0;
     let voicedMs = 0;
     let maxPeakRmsRatio = 0;
+    let pcm16StreamBuf = [];
+    let pcm16StreamSamples = 0;
 
-    let lastStopCheckAtMs = 0;
-    let runningStopChunks = [];
-    let runningStopSamples = 0;
+    const isStrictStopCommand = (text) => {
+      const norm = String(text || "")
+        .trim()
+        .toLowerCase()
+        .replace(/[.,!?]+$/g, "")
+        .trim();
+      return (
+        norm === "stop" ||
+        norm === "cancel" ||
+        norm === "stop now" ||
+        norm === "gliderun stop" ||
+        norm === "hey gliderun stop"
+      );
+    };
 
-    micProcessor.onaudioprocess = (ev) => {
-      const ttsSpeaking =
-        voiceOutputState !== "silent" ||
-        Boolean(window.speechSynthesis?.speaking) ||
-        Boolean(activeReplyAudio && !activeReplyAudio.paused);
-      if (!listeningEnabled || ttsSpeaking) return;
-      if (executionState === "running") {
-        const sampleRate = audioCtx?.sampleRate || 16000;
-        const maxStopSamples = Math.ceil(sampleRate * 2);
-        const minStopSamples = Math.ceil(sampleRate * 0.25);
-        const samples = new Float32Array(ev.inputBuffer.getChannelData(0));
-        let sumSq = 0;
-        for (let i = 0; i < samples.length; i++) sumSq += samples[i] * samples[i];
-        const rms = Math.sqrt(sumSq / samples.length);
-        const voiced = rms > Math.max(VAD_MIN_SPEECH_RMS, noiseFloor * VAD_NOISE_MULTIPLIER);
-
-        if (voiced) {
-          runningStopChunks.push(samples);
-          runningStopSamples += samples.length;
-          while (runningStopSamples > maxStopSamples && runningStopChunks.length > 0) {
-            const excess = runningStopSamples - maxStopSamples;
-            const head = runningStopChunks[0];
-            if (head.length <= excess) {
-              runningStopChunks.shift();
-              runningStopSamples -= head.length;
-            } else {
-              runningStopChunks[0] = head.subarray(excess);
-              runningStopSamples -= excess;
-            }
-          }
-        }
-
-        const shouldFlush =
-          (!voiced && runningStopSamples >= minStopSamples) ||
-          runningStopSamples >= maxStopSamples;
-
-        if (!voiced && runningStopSamples < minStopSamples) {
-          runningStopChunks = [];
-          runningStopSamples = 0;
-          return;
-        }
-
-        if (!shouldFlush) {
-          return;
-        }
-
-        const now = Date.now();
-        if (now - lastStopCheckAtMs < 1500) {
-          if (!voiced) {
-            runningStopChunks = [];
-            runningStopSamples = 0;
-          }
-          return;
-        }
-
-        lastStopCheckAtMs = now;
-        const chunksToSend = runningStopChunks;
-        const samplesToSend = runningStopSamples;
-        runningStopChunks = [];
-        runningStopSamples = 0;
-
-        const pcm16B64 = encodePcm16B64(chunksToSend, samplesToSend);
-        invoke("transcribe_audio_bytes", { wavBase64: pcm16B64, language: null })
+    const handleVoiceTurnAction = (action) => {
+      if (!action || action.kind === "none") return;
+      const wavBase64 = action.wav_base64 || action.wavBase64;
+      if (!wavBase64) return;
+      if (action.kind === "check_stop" || (action.kind === "transcribe" && action.mode === "stop_command_only")) {
+        invoke("transcribe_audio_bytes", {
+          wavBase64,
+          voiceEngine: "axp-voice",
+          modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
+          language: localStorage.getItem("gliderun.language") || null,
+        })
           .then((transcript) => {
-            const norm = String(transcript || "").trim().toLowerCase();
-            if (/^(stop|cancel|pause|abort|halt)[.!?\s]*$/.test(norm)) {
+            if (isStrictStopCommand(transcript)) {
               invoke("record_voice_trace", {
                 stage: "voice_command",
                 outcome: "stop_matched",
-                detail: norm,
+                detail: String(transcript || "").trim().toLowerCase(),
                 latencyMs: null,
               }).catch(() => {});
               invoke("stop_run").catch(() => {});
-            } else if (norm) {
+            } else if (transcript && String(transcript).trim()) {
               invoke("record_voice_trace", {
                 stage: "running_guard",
                 outcome: "dropped",
@@ -1350,6 +1316,47 @@ async function enableListening() {
           .catch(() => {});
         return;
       }
+      if (action.kind === "transcribe") {
+        if (sttInFlight) return;
+        sttInFlight = true;
+        conversationState = "transcribing";
+        invoke("transcribe_audio_bytes", {
+          wavBase64,
+          voiceEngine: localStorage.getItem("gliderun.engine") || null,
+          modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
+          language: localStorage.getItem("gliderun.language") || null,
+          addressingMode: localStorage.getItem("gliderun.addressingMode") || null,
+        })
+          .then(async (text) => {
+            const cleaned = String(text || "").trim();
+            if (!cleaned) return;
+            await dispatchVoiceTranscript(cleaned);
+          })
+          .catch(() => {})
+          .finally(() => {
+            sttInFlight = false;
+            conversationState = listeningEnabled ? "listening" : "idle";
+            updateSubtitle();
+          });
+      }
+    };
+
+    if (voiceTimeoutInterval) clearInterval(voiceTimeoutInterval);
+    voiceTimeoutInterval = setInterval(() => {
+      if (!listeningEnabled || !invoke || liveSessionActive) return;
+      invoke("poll_voice_turn_timeout")
+        .then((action) => {
+          if (action) handleVoiceTurnAction(action);
+        })
+        .catch(() => {});
+    }, 200);
+
+    micProcessor.onaudioprocess = (ev) => {
+      const ttsSpeaking =
+        voiceOutputState !== "silent" ||
+        Boolean(window.speechSynthesis?.speaking) ||
+        Boolean(activeReplyAudio && !activeReplyAudio.paused);
+      if (!listeningEnabled || ttsSpeaking) return;
       const samples = new Float32Array(ev.inputBuffer.getChannelData(0));
 
       if (liveSessionActive) {
@@ -1365,82 +1372,52 @@ async function enableListening() {
         return;
       }
 
+      const srcRate = audioCtx?.sampleRate || 16000;
+      const ratio = srcRate / 16000;
+      const outLen = Math.max(1, Math.floor(samples.length / ratio));
+      const resampled = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const srcIdx = i * ratio;
+        const idx0 = Math.floor(srcIdx);
+        const idx1 = Math.min(idx0 + 1, samples.length - 1);
+        const frac = srcIdx - idx0;
+        resampled[i] = samples[idx0] * (1 - frac) + samples[idx1] * frac;
+      }
+      pcm16StreamBuf.push(resampled);
+      pcm16StreamSamples += outLen;
+      if (pcm16StreamSamples >= 1600) {
+        const pcm16Base64 = encodePcm16B64(pcm16StreamBuf, pcm16StreamSamples);
+        pcm16StreamBuf = [];
+        pcm16StreamSamples = 0;
+        invoke("push_voice_pcm", {
+          pcm16Base64,
+          smartTurnEnabled: localStorage.getItem("gliderun.smartTurnEnabled") !== "false",
+        })
+          .then((actions) => {
+            if (Array.isArray(actions)) {
+              for (const action of actions) handleVoiceTurnAction(action);
+            }
+          })
+          .catch(() => {});
+      }
+
+      // Lightweight visual waveform feedback only — Rust VoiceCapturePipeline owns VAD, Smart Turn v3 & STT dispatch.
       let sumSq = 0;
-      let peak = 0;
       for (let i = 0; i < samples.length; i++) {
-        const s = samples[i];
-        sumSq += s * s;
-        const abs = s < 0 ? -s : s;
-        if (abs > peak) peak = abs;
+        sumSq += samples[i] * samples[i];
       }
       const rms = Math.sqrt(sumSq / samples.length);
-      const peakRmsRatio = rms > 1e-6 ? peak / rms : 0;
-      const sampleRate = audioCtx?.sampleRate || 16000;
-      const chunkMs = (samples.length / sampleRate) * 1000;
       const speechThreshold = Math.max(VAD_MIN_SPEECH_RMS, noiseFloor * VAD_NOISE_MULTIPLIER);
-
-      if (!speechActive) {
-        if (rms > speechThreshold) {
-          onsetMs += chunkMs;
-          onsetChunks.push(samples);
-          if (peakRmsRatio > maxPeakRmsRatio) maxPeakRmsRatio = peakRmsRatio;
-          if (onsetMs >= VAD_ONSET_MS) {
-            speechActive = true;
-            speechStartedAtMs = Date.now();
-            pcmChunks = [...preRollChunks, ...onsetChunks];
-            preRollChunks = [];
-            preRollSamples = 0;
-            speechMs = onsetChunks.length * chunkMs;
-            voicedMs = speechMs;
-            onsetChunks = [];
-            onsetMs = 0;
-            silenceMs = 0;
-            updateSubtitle();
-          }
-        } else {
-          maxPeakRmsRatio = 0;
-          if (onsetChunks.length > 0) {
-            for (const c of onsetChunks) pushPreRoll(c, sampleRate);
-            onsetChunks = [];
-            onsetMs = 0;
-          }
-          noiseFloor = Math.min(
-            VAD_NOISE_FLOOR_MAX,
-            Math.max(VAD_NOISE_FLOOR_MIN, noiseFloor * (1 - VAD_NOISE_ALPHA) + rms * VAD_NOISE_ALPHA)
-          );
-          pushPreRoll(samples, sampleRate);
-        }
-        return;
+      const nowSpeech = rms > speechThreshold;
+      if (!nowSpeech) {
+        noiseFloor = Math.min(
+          VAD_NOISE_FLOOR_MAX,
+          Math.max(VAD_NOISE_FLOOR_MIN, noiseFloor * (1 - VAD_NOISE_ALPHA) + rms * VAD_NOISE_ALPHA)
+        );
       }
-
-      pcmChunks.push(samples);
-      if (rms > speechThreshold) {
-        silenceMs = 0;
-        speechMs += chunkMs;
-        voicedMs += chunkMs;
-        if (peakRmsRatio > maxPeakRmsRatio) maxPeakRmsRatio = peakRmsRatio;
-      } else {
-        silenceMs += chunkMs;
-        const endSilenceMs =
-          speechMs >= VAD_SHORT_SPEECH_MAX_MS ? VAD_SILENCE_LONG_MS : VAD_SILENCE_SHORT_MS;
-        if (silenceMs >= endSilenceMs) {
-          const toSend = pcmChunks;
-          const isImpulse = maxPeakRmsRatio > 6.0 && voicedMs < 350;
-          const hasEnoughSpeech = voicedMs >= VAD_MIN_VOICED_MS;
-          pcmChunks = [];
-          speechActive = false;
-          silenceMs = 0;
-          speechMs = 0;
-          voicedMs = 0;
-          maxPeakRmsRatio = 0;
-          onsetMs = 0;
-          onsetChunks = [];
-          if (!isImpulse && hasEnoughSpeech) {
-            flushUtterance(toSend, sampleRate, speechStartedAtMs);
-          } else {
-            updateSubtitle();
-          }
-        }
+      if (nowSpeech !== speechActive) {
+        speechActive = nowSpeech;
+        updateSubtitle();
       }
     };
 

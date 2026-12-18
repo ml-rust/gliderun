@@ -388,10 +388,10 @@ fn position_hud_window(app: &tauri::AppHandle, hud: &WebviewWindow) -> &'static 
             .unwrap_or(1.0);
         let ov_size = hud.outer_size().ok();
         let ov_w = ov_size
-            .filter(|s| s.width > 0)
+            .filter(|s| s.width > 1)
             .map_or_else(|| (420.0 * scale).round() as i32, |s| s.width as i32);
         let ov_h = ov_size
-            .filter(|s| s.height > 0)
+            .filter(|s| s.height > 1)
             .map_or_else(|| (168.0 * scale).round() as i32, |s| s.height as i32);
         let gap = (8.0 * scale).round() as i32;
         let compact_pad = (20.0 * scale).round() as i32;
@@ -901,9 +901,7 @@ async fn start_live_session(
         .filter(|s| !s.is_empty())
         .unwrap_or("gemini-live");
     let live_provider = warm.live.resolve(provider_id).map_err(|e| e.to_string())?;
-    let backend = if !use_demo_backend
-        && let Some(cached) = &shared_backend.0
-    {
+    let backend = if !use_demo_backend && let Some(cached) = &shared_backend.0 {
         Arc::clone(cached)
     } else {
         let backend_kind = if use_demo_backend {
@@ -967,19 +965,28 @@ async fn start_live_session(
                 if last_hash == Some(hash) {
                     continue;
                 }
-                let Ok(shot) = gliderun_core::encode_resized_jpeg(&raw, 1280, 75) else {
+                let Ok(Ok(shot)) = tokio::task::spawn_blocking(move || {
+                    gliderun_core::encode_resized_jpeg(&raw, 1280, 75)
+                })
+                .await
+                else {
                     continue;
                 };
                 if shot.bytes.is_empty() {
                     continue;
                 }
                 last_hash = Some(hash);
-                if session_frames.send_frame(&shot.mime_type, &shot.bytes).await.is_err() {
+                if session_frames
+                    .send_frame(&shot.mime_type, &shot.bytes)
+                    .await
+                    .is_err()
+                {
                     break;
                 }
                 continue;
             }
-            let Ok(shot) = gliderun_core::ScreenCapture::capture_screen(backend_frames.as_ref()).await
+            let Ok(shot) =
+                gliderun_core::ScreenCapture::capture_screen(backend_frames.as_ref()).await
             else {
                 continue;
             };
@@ -991,7 +998,11 @@ async fn start_live_session(
                 continue;
             }
             last_hash = Some(hash);
-            if session_frames.send_frame(&shot.mime_type, &shot.bytes).await.is_err() {
+            if session_frames
+                .send_frame(&shot.mime_type, &shot.bytes)
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -1734,6 +1745,9 @@ async fn install_ocr_models(warm: State<'_, WarmRegistries>) -> Result<String, S
 #[tauri::command]
 async fn install_vad_model(
     vad_gate: State<'_, SharedVadGate>,
+    smart_turn: State<'_, SharedSmartTurnState>,
+    trace_state: State<'_, SessionTraceState>,
+    pipeline: State<'_, SharedVoicePipeline>,
     dir: Option<String>,
 ) -> Result<String, String> {
     let dir_opt = dir
@@ -1745,12 +1759,27 @@ async fn install_vad_model(
         .await
         .map_err(|err| err.to_string())?;
     let reload_path = path.clone();
+    let reload_path_pipe = path.clone();
     let new_gate = tokio::task::spawn_blocking(move || {
         gliderun_core::VoicePreGate::try_new(Some(&reload_path))
     })
     .await
     .map_err(|err| format!("failed to join VAD reload task: {err}"))?;
     *vad_gate.0.lock().await = new_gate;
+    let smart_turn_enabled = pipeline.0.lock().await.smart_turn_enabled();
+    let st_clone = smart_turn.0.clone();
+    let bus_clone = trace_state.trace_bus.clone();
+    let mut new_pipe = tokio::task::spawn_blocking(move || {
+        gliderun_core::VoiceCapturePipeline::new(
+            Some(reload_path_pipe.as_path()),
+            st_clone,
+            Some(bus_clone),
+        )
+    })
+    .await
+    .map_err(|err| format!("failed to join voice pipeline reload task: {err}"))?;
+    new_pipe.set_smart_turn_enabled(smart_turn_enabled);
+    *pipeline.0.lock().await = new_pipe;
     Ok(path.display().to_string())
 }
 
@@ -2485,6 +2514,7 @@ async fn install_smart_turn(
         .await
         .map_err(|e| e.to_string())?;
     smart_turn.0.invalidate();
+    gliderun_core::voice::clear_voice_caches();
     Ok(gliderun_core::smart_turn_status())
 }
 
@@ -2500,26 +2530,51 @@ fn prewarm_voice(warm: State<'_, WarmRegistries>, smart_turn: State<'_, SharedSm
 
 #[tauri::command]
 async fn push_voice_pcm(
-    req: tauri::ipc::Request<'_>,
+    pcm16_base64: String,
+    smart_turn_enabled: Option<bool>,
     pipeline: State<'_, SharedVoicePipeline>,
-) -> Result<serde_json::Value, String> {
-    let bytes: Vec<u8> = match req.body() {
-        tauri::ipc::InvokeBody::Raw(raw) => raw.clone(),
-        tauri::ipc::InvokeBody::Json(val) => serde_json::from_value(val.clone())
-            .map_err(|e| format!("invalid voice pcm payload: {e}"))?,
-    };
-    let mut guard = pipeline.0.lock().await;
-    let actions = guard.push_pcm_i16_le(&bytes);
-    Ok(voice_turn_action_to_json(actions.into_iter().next()))
+) -> Result<Vec<serde_json::Value>, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(pcm16_base64.trim())
+        .map_err(|e| format!("invalid voice pcm base64: {e}"))?;
+    let pipe = Arc::clone(&pipeline.0);
+    let actions = tokio::task::spawn_blocking(move || {
+        let mut guard = pipe.blocking_lock();
+        if let Some(enabled) = smart_turn_enabled {
+            guard.set_smart_turn_enabled(enabled);
+        }
+        guard.push_pcm_i16_le(&bytes)
+    })
+    .await
+    .map_err(|e| format!("voice pipeline task failed: {e}"))?;
+    Ok(actions
+        .into_iter()
+        .map(|a| voice_turn_action_to_json(Some(a)))
+        .collect())
 }
 
 #[tauri::command]
 async fn poll_voice_turn_timeout(
     pipeline: State<'_, SharedVoicePipeline>,
-) -> Result<serde_json::Value, String> {
+) -> Result<Option<serde_json::Value>, String> {
+    let pipe = Arc::clone(&pipeline.0);
+    let action = tokio::task::spawn_blocking(move || {
+        let mut guard = pipe.blocking_lock();
+        guard.poll_timeout_at(std::time::Instant::now())
+    })
+    .await
+    .map_err(|e| format!("voice timeout task failed: {e}"))?;
+    Ok(action.map(|a| voice_turn_action_to_json(Some(a))))
+}
+
+#[tauri::command]
+async fn set_smart_turn_enabled(
+    enabled: bool,
+    pipeline: State<'_, SharedVoicePipeline>,
+) -> Result<(), String> {
     let mut guard = pipeline.0.lock().await;
-    let action = guard.poll_timeout_at(std::time::Instant::now());
-    Ok(voice_turn_action_to_json(action))
+    guard.set_smart_turn_enabled(enabled);
+    Ok(())
 }
 
 #[tauri::command]
@@ -3343,10 +3398,11 @@ pub fn run() {
             {
                 let ocr_slot = Arc::clone(&warm_state.ocr);
                 tauri::async_runtime::spawn(async move {
-                    let loaded = tokio::task::spawn_blocking(gliderun_core::load_default_ocr_engine)
-                        .await
-                        .ok()
-                        .flatten();
+                    let loaded =
+                        tokio::task::spawn_blocking(gliderun_core::load_default_ocr_engine)
+                            .await
+                            .ok()
+                            .flatten();
                     let mut guard = ocr_slot.write().unwrap_or_else(|e| e.into_inner());
                     if guard.is_none() {
                         *guard = Some(loaded);
@@ -3361,7 +3417,8 @@ pub fn run() {
                 && let Some(hud) = window.app_handle().get_webview_window("hud")
                 && hud.is_visible().unwrap_or(false)
             {
-                let _ = position_hud_window(window.app_handle(), &hud);
+                let anchor = position_hud_window(window.app_handle(), &hud);
+                let _ = hud.emit("hud-anchor", anchor);
             }
             if window.label() == "main"
                 && let tauri::WindowEvent::Focused(false) = event
@@ -3433,6 +3490,7 @@ pub fn run() {
             prewarm_voice,
             push_voice_pcm,
             poll_voice_turn_timeout,
+            set_smart_turn_enabled,
             set_voice_output_state,
             set_voice_listen_mode,
             record_voice_trace,
