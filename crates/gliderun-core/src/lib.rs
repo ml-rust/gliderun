@@ -14,6 +14,7 @@ pub mod action;
 #[cfg(feature = "dev-server")]
 pub mod axp_stdio;
 pub mod backend;
+pub mod cdp;
 pub mod codex_app_server;
 pub mod config;
 pub mod config_ops;
@@ -51,6 +52,10 @@ pub use axp_cu::{
     compact_a11y_snapshot, encode_resized_jpeg, hash_frame, open_target,
 };
 pub use backend::{BackendKind, DesktopBackend};
+pub use cdp::{
+    CdpExtraction, is_chromium_browser_app, strip_url_secrets, try_extract_cdp_candidates,
+    validate_loopback_ws_url,
+};
 pub use config::{
     ActionSpeed, CdpConfig, CustomProviderEntry, CustomVoiceConfig, ExecutionConfig, ProviderApi,
     ProvidersConfig, RuntimeConfig, System1Config, default_config_path, default_credentials_path,

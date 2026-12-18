@@ -1219,13 +1219,40 @@ impl GlideRunner {
 
             // Universal <100us UI scene compartmentalization (ForegroundModal / Primary / Chrome / Peripheral).
             let mut active_win: Option<WindowInfo> = None;
+            let mut cursor_st = None;
+            if raw_frame.is_some() || !candidates.is_empty() || self.config.cdp.enabled {
+                let (active_win_res, cursor_res) =
+                    tokio::join!(self.backend.active_window(), self.backend.cursor_state());
+                active_win = active_win_res.ok().flatten();
+                cursor_st = cursor_res.ok().flatten();
+            }
+            if self.config.cdp.enabled
+                && let Some(win) = active_win.as_ref()
+                && let Some(cdp) = crate::cdp::try_extract_cdp_candidates(
+                    &self.config.cdp,
+                    win,
+                    raw_a11y.as_ref(),
+                    turn_display.as_ref(),
+                )
+                .await
+            {
+                let summary = cdp.sanitized_summary();
+                candidates.extend(cdp.candidates);
+                if !summary.is_empty() {
+                    match observation.a11y_json.as_mut() {
+                        Some(existing) if !existing.is_empty() => {
+                            existing.push('\n');
+                            existing.push_str(&summary);
+                        }
+                        _ => {
+                            observation.a11y_json = Some(summary);
+                        }
+                    }
+                }
+            }
             let mut foreground_modal_bounds = None;
             let mut modal_text_context = String::new();
             if raw_frame.is_some() || !candidates.is_empty() {
-                let (active_win_res, cursor_st) =
-                    tokio::join!(self.backend.active_window(), self.backend.cursor_state());
-                active_win = active_win_res.ok().flatten();
-                let cursor_st = cursor_st.ok().flatten();
                 let scene_input = SceneInput {
                     frame: raw_frame.as_ref(),
                     active_window: active_win.as_ref(),
