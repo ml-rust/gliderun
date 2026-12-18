@@ -1820,12 +1820,15 @@ fn reset_session(
     app: tauri::AppHandle,
     session: State<'_, SharedSession>,
     desktop: State<'_, WarmRegistries>,
+    session_trace: State<'_, SessionTraceState>,
 ) -> String {
     let reply = match session.lock() {
         Ok(mut guard) => guard.reset(),
         Err(poisoned) => poisoned.into_inner().reset(),
     };
     desktop.planners_snapshot().reset_all_sessions();
+    let _new_path = session_trace.rotate("user_new_chat");
+    let _ = app.emit("gliderun://trace-rotated", ());
     let timestamp_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1935,21 +1938,28 @@ fn spawn_session_trace_capture(
         loop {
             match trace_rx.recv().await {
                 Ok(ev) => {
-                    if let Ok(mut guard) = session_trace.events.lock() {
-                        if guard.len() >= 2000 {
-                            guard.pop_front();
+                    if let Ok(_write_guard) = session_trace.write_lock.lock() {
+                        let path = session_trace
+                            .jsonl_path
+                            .lock()
+                            .ok()
+                            .map(|g| g.clone());
+                        if let Ok(mut guard) = session_trace.events.lock() {
+                            if guard.len() >= 2000 {
+                                guard.pop_front();
+                            }
+                            guard.push_back(ev.clone());
                         }
-                        guard.push_back(ev.clone());
-                    }
-                    if let Ok(line) = serde_json::to_string(&ev)
-                        && let Ok(_write_guard) = session_trace.write_lock.lock()
-                        && let Ok(mut file) = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&session_trace.jsonl_path)
-                    {
-                        use std::io::Write as _;
-                        let _ = writeln!(file, "{line}");
+                        if let Some(path) = path
+                            && let Ok(line) = serde_json::to_string(&ev)
+                            && let Ok(mut file) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&path)
+                        {
+                            use std::io::Write as _;
+                            let _ = writeln!(file, "{line}");
+                        }
                     }
                     let _ = app.emit("gliderun://trace-event", &ev);
                 }
@@ -1962,19 +1972,26 @@ fn spawn_session_trace_capture(
 }
 
 fn record_live_trace_event(app: &tauri::AppHandle, ev: gliderun_core::TraceEvent) {
-    if let Some(session_trace) = app.try_state::<SessionTraceState>() {
+    if let Some(session_trace) = app.try_state::<SessionTraceState>()
+        && let Ok(_write_guard) = session_trace.write_lock.lock()
+    {
+        let path = session_trace
+            .jsonl_path
+            .lock()
+            .ok()
+            .map(|g| g.clone());
         if let Ok(mut guard) = session_trace.events.lock() {
             if guard.len() >= 2000 {
                 guard.pop_front();
             }
             guard.push_back(ev.clone());
         }
-        if let Ok(line) = serde_json::to_string(&ev)
-            && let Ok(_write_guard) = session_trace.write_lock.lock()
+        if let Some(path) = path
+            && let Ok(line) = serde_json::to_string(&ev)
             && let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&session_trace.jsonl_path)
+                .open(&path)
         {
             use std::io::Write as _;
             let _ = writeln!(file, "{line}");
@@ -2177,6 +2194,7 @@ async fn speak_reply(
 
 #[allow(clippy::too_many_arguments)]
 async fn transcribe_wav_bytes_inner(
+    app: Option<&tauri::AppHandle>,
     vad_gate: &SharedVadGate,
     voice_reg: Arc<VoiceRegistry>,
     voice_engine: Option<&str>,
@@ -2278,7 +2296,42 @@ async fn transcribe_wav_bytes_inner(
         res?.text
     };
 
+    if gliderun_core::voice::is_whisper_hallucination(&raw) {
+        if let Some(app_handle) = app {
+            let timestamp_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            record_live_trace_event(
+                app_handle,
+                gliderun_core::TraceEvent::VoiceEvent {
+                    stage: "stt".to_string(),
+                    outcome: "dropped_hallucination".to_string(),
+                    detail: Some(raw.trim().to_string()),
+                    latency_ms: None,
+                    timestamp_ms,
+                },
+            );
+        }
+        return Ok(None);
+    }
+
     Ok(gliderun_core::voice::sanitize_transcript(&raw))
+}
+
+const VOICE_WAKE_WORDS: &[&str] = &[
+    "hey gliderun",
+    "gliderun",
+    "hey glide",
+    "glide",
+    "hey computer",
+    "computer",
+];
+
+#[derive(Serialize)]
+struct TranscribedVoice {
+    text: String,
+    wake_word_addressed: bool,
 }
 
 fn apply_addressing_mode(text: String, addressing_mode: Option<&str>) -> Option<String> {
@@ -2292,23 +2345,13 @@ fn apply_addressing_mode(text: String, addressing_mode: Option<&str>) -> Option<
         "wake_word" | "wakeword" => gliderun_core::router::AddressingMode::WakeWord,
         _ => return Some(text),
     };
-    gliderun_core::router::filter_addressed_utterance(
-        &text,
-        mode,
-        &[
-            "hey gliderun",
-            "gliderun",
-            "hey glide",
-            "glide",
-            "hey computer",
-            "computer",
-        ],
-    )
+    gliderun_core::router::filter_addressed_utterance(&text, mode, VOICE_WAKE_WORDS)
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn transcribe_audio_bytes(
+    app: tauri::AppHandle,
     warm: State<'_, WarmRegistries>,
     vad_gate: State<'_, SharedVadGate>,
     wav_base64: String,
@@ -2317,11 +2360,12 @@ async fn transcribe_audio_bytes(
     language: Option<String>,
     addressing_mode: Option<String>,
     skip_vad: Option<bool>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<TranscribedVoice>, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(wav_base64.trim())
         .map_err(|err| format!("invalid base64 WAV: {err}"))?;
     let Some(clean) = transcribe_wav_bytes_inner(
+        Some(&app),
         &vad_gate,
         warm.voice_snapshot(),
         voice_engine.as_deref(),
@@ -2334,8 +2378,17 @@ async fn transcribe_audio_bytes(
     else {
         return Ok(None);
     };
-    Ok(apply_addressing_mode(clean, addressing_mode.as_deref()))
+    let (_, wake_word_addressed) =
+        gliderun_core::router::detect_and_strip_wake_word(&clean, VOICE_WAKE_WORDS);
+    let Some(text) = apply_addressing_mode(clean, addressing_mode.as_deref()) else {
+        return Ok(None);
+    };
+    Ok(Some(TranscribedVoice {
+        text,
+        wake_word_addressed,
+    }))
 }
+
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -2361,6 +2414,7 @@ async fn run_audio_bytes(
         .map_err(|err| format!("invalid base64 WAV: {err}"))?;
 
     let Some(clean) = transcribe_wav_bytes_inner(
+        Some(&app),
         &vad_gate,
         warm.voice_snapshot(),
         voice_engine.as_deref(),
@@ -2457,9 +2511,60 @@ fn get_conversation_history(
 #[derive(Clone)]
 struct SessionTraceState {
     events: Arc<std::sync::Mutex<std::collections::VecDeque<gliderun_core::TraceEvent>>>,
-    jsonl_path: std::path::PathBuf,
+    jsonl_path: Arc<std::sync::Mutex<std::path::PathBuf>>,
     pub write_lock: Arc<std::sync::Mutex<()>>,
+    rotation_seq: Arc<AtomicU64>,
     trace_bus: gliderun_core::TraceBus,
+}
+
+impl SessionTraceState {
+    fn rotate(&self, reason: &str) -> std::path::PathBuf {
+        let _write_guard = match self.write_lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut path_guard = match self.jsonl_path.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut events_guard = match self.events.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if !events_guard.is_empty() {
+            let closed_ev = gliderun_core::TraceEvent::SessionEvent {
+                kind: "closed".to_string(),
+                reason: reason.to_string(),
+                timestamp_ms,
+            };
+            if let Ok(line) = serde_json::to_string(&closed_ev)
+                && let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&*path_guard)
+            {
+                use std::io::Write as _;
+                let _ = writeln!(file, "{line}");
+            }
+        }
+        let seq = self.rotation_seq.fetch_add(1, Ordering::Relaxed);
+        let dir = path_guard
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(gliderun_core::default_traces_dir);
+        let new_path = dir.join(format!(
+            "trace-{timestamp_ms}-{}-{seq}.jsonl",
+            std::process::id()
+        ));
+        *path_guard = new_path.clone();
+        events_guard.clear();
+        new_path
+    }
 }
 
 fn pcm_f32_to_wav_base64(samples: &[f32]) -> String {
@@ -2659,13 +2764,19 @@ fn export_session_log(
         .filter(|s| !s.is_empty())
         .unwrap_or("jsonl")
         .to_ascii_lowercase();
-    let events: Vec<gliderun_core::TraceEvent> = trace_state
-        .events
-        .lock()
-        .map_err(|_| "session trace state lock poisoned".to_string())?
-        .iter()
-        .cloned()
-        .collect();
+    let events: Vec<gliderun_core::TraceEvent> = {
+        let _write_guard = trace_state
+            .write_lock
+            .lock()
+            .map_err(|_| "session trace state lock poisoned".to_string())?;
+        trace_state
+            .events
+            .lock()
+            .map_err(|_| "session trace state lock poisoned".to_string())?
+            .iter()
+            .cloned()
+            .collect()
+    };
     let event_count = events.len();
     let path = gliderun_core::export_session_log_to_file(&events, &fmt, None)
         .map_err(|e| e.to_string())?;
@@ -2681,13 +2792,25 @@ async fn show_pill_context_menu(
     app: tauri::AppHandle,
     window: WebviewWindow,
     collapsed: bool,
+    running: Option<bool>,
+    has_messages: Option<bool>,
 ) -> Result<(), String> {
     let toggle_label = if collapsed {
         "Expand Bar"
     } else {
         "Collapse to Orb"
     };
+    let new_chat = tauri::menu::MenuItem::with_id(
+        &app,
+        "pill-new-chat",
+        "New Chat",
+        !running.unwrap_or(false) && has_messages.unwrap_or(true),
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let menu = MenuBuilder::new(&app)
+        .item(&new_chat)
+        .separator()
         .text("pill-hide", "Hide to Tray")
         .text("pill-toggle-collapse", toggle_label)
         .text("pill-settings", "Settings")
@@ -2792,6 +2915,10 @@ fn resolve_session_events(
     id: &str,
 ) -> Result<Vec<gliderun_core::TraceEvent>, String> {
     if id == "__live__" {
+        let _write_guard = trace_state
+            .write_lock
+            .lock()
+            .map_err(|_| "session trace state lock poisoned".to_string())?;
         return trace_state
             .events
             .lock()
@@ -2818,14 +2945,11 @@ fn validate_trace_log_id(id: &str) -> Result<(), String> {
         return Err("invalid session log id".to_string());
     }
     let stem = &id["trace-".len()..id.len() - ".jsonl".len()];
-    let valid_stem = match stem.split_once('-') {
-        Some((ts, pid)) => {
-            !ts.is_empty()
-                && ts.bytes().all(|b| b.is_ascii_digit())
-                && !pid.is_empty()
-                && pid.bytes().all(|b| b.is_ascii_digit())
-        }
-        None => !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()),
+    let valid_stem = !stem.is_empty() && {
+        let mut parts = stem.split('-');
+        let count = parts.clone().count();
+        (1..=3).contains(&count)
+            && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
     };
     if !valid_stem {
         return Err("invalid session log id".to_string());
@@ -2871,18 +2995,30 @@ async fn list_session_logs(
     let session_trace = session_trace.inner().clone();
     tokio::task::spawn_blocking(move || {
         let mut logs = Vec::new();
-        let live_events: Vec<gliderun_core::TraceEvent> = session_trace
-            .events
-            .lock()
-            .map_err(|_| "session trace state lock poisoned".to_string())?
-            .iter()
-            .cloned()
-            .collect();
+        let (live_path, live_events) = {
+            let _write_guard = session_trace
+                .write_lock
+                .lock()
+                .map_err(|_| "session trace state lock poisoned".to_string())?;
+            let path = session_trace
+                .jsonl_path
+                .lock()
+                .map_err(|_| "session trace state lock poisoned".to_string())?
+                .clone();
+            let evs: Vec<gliderun_core::TraceEvent> = session_trace
+                .events
+                .lock()
+                .map_err(|_| "session trace state lock poisoned".to_string())?
+                .iter()
+                .cloned()
+                .collect();
+            (path, evs)
+        };
         let (live_ts, live_prompt, live_outcome) = summarize_trace_events(&live_events);
         logs.push(SessionLogSummary {
             id: "__live__".to_string(),
             filename: "Current Live Session".to_string(),
-            path: session_trace.jsonl_path.display().to_string(),
+            path: live_path.display().to_string(),
             started_at_ms: live_ts,
             event_count: live_events.len(),
             first_prompt: live_prompt,
@@ -2895,7 +3031,7 @@ async fn list_session_logs(
             let mut persisted = Vec::new();
             for entry in entries.flatten() {
                 let path = entry.path();
-                if !path.is_file() || path == session_trace.jsonl_path {
+                if !path.is_file() || path == live_path {
                     continue;
                 }
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -3003,6 +3139,22 @@ async fn export_all_session_logs_to_path(
             .filter(|s| !s.is_empty())
             .unwrap_or("jsonl")
             .to_ascii_lowercase();
+        let _write_guard = session_trace
+            .write_lock
+            .lock()
+            .map_err(|_| "session trace state lock poisoned".to_string())?;
+        let live_path = session_trace
+            .jsonl_path
+            .lock()
+            .map_err(|_| "session trace state lock poisoned".to_string())?
+            .clone();
+        let live_events: Vec<gliderun_core::TraceEvent> = session_trace
+            .events
+            .lock()
+            .map_err(|_| "session trace state lock poisoned".to_string())?
+            .iter()
+            .cloned()
+            .collect();
         let mut all_events = Vec::new();
         let dir = gliderun_core::default_traces_dir();
         if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -3018,17 +3170,12 @@ async fn export_all_session_logs_to_path(
                 .collect();
             files.sort();
             for f in files {
-                if f != session_trace.jsonl_path {
+                if f != live_path {
                     all_events.extend(read_trace_file_events(&f));
                 }
             }
         }
-        let guard = session_trace
-            .events
-            .lock()
-            .map_err(|_| "session trace state lock poisoned".to_string())?;
-        all_events.extend(guard.iter().cloned());
-        drop(guard);
+        all_events.extend(live_events);
         let event_count = all_events.len();
         let content = format_events_by_format(&all_events, &fmt);
         if let Some(parent) = path.parent()
@@ -3055,12 +3202,20 @@ async fn delete_session_log(
     let session_trace = session_trace.inner().clone();
     tokio::task::spawn_blocking(move || {
         if id == "__live__" {
+            let _write_guard = session_trace
+                .write_lock
+                .lock()
+                .map_err(|_| "session trace state lock poisoned".to_string())?;
+            let path_guard = session_trace
+                .jsonl_path
+                .lock()
+                .map_err(|_| "session trace state lock poisoned".to_string())?;
             session_trace
                 .events
                 .lock()
                 .map_err(|_| "session trace state lock poisoned".to_string())?
                 .clear();
-            if let Err(e) = std::fs::remove_file(&session_trace.jsonl_path)
+            if let Err(e) = std::fs::remove_file(&*path_guard)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
                 return Err(e.to_string());
@@ -3084,6 +3239,14 @@ async fn clear_all_session_logs(
 ) -> Result<(), String> {
     let session_trace = session_trace.inner().clone();
     tokio::task::spawn_blocking(move || {
+        let _write_guard = session_trace
+            .write_lock
+            .lock()
+            .map_err(|_| "session trace state lock poisoned".to_string())?;
+        let _path_guard = session_trace
+            .jsonl_path
+            .lock()
+            .map_err(|_| "session trace state lock poisoned".to_string())?;
         session_trace
             .events
             .lock()
@@ -3177,8 +3340,9 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(SessionTraceState {
             events: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
-            jsonl_path: session_jsonl_path,
+            jsonl_path: Arc::new(std::sync::Mutex::new(session_jsonl_path)),
             write_lock: Arc::new(std::sync::Mutex::new(())),
+            rotation_seq: Arc::new(AtomicU64::new(1)),
             trace_bus: app_trace_bus.clone(),
         })
         .manage(SharedSmartTurnState(shared_smart_turn))
@@ -3287,6 +3451,9 @@ pub fn run() {
                 let _ = main.set_content_protected(false);
             }
             app.on_menu_event(move |app, event| match event.id().as_ref() {
+                "pill-new-chat" => {
+                    let _ = app.emit("gliderun://menu-new-chat", ());
+                }
                 "pill-hide" => {
                     if let Some(main) = app.get_webview_window("main") {
                         let _ = main.hide();
@@ -3384,21 +3551,24 @@ pub fn run() {
                     loop {
                         match rx.recv().await {
                             Ok(ev) => {
-                                if let Ok(mut guard) = st.events.lock() {
-                                    if guard.len() >= 2000 {
-                                        guard.pop_front();
+                                if let Ok(_write_guard) = st.write_lock.lock() {
+                                    let path = st.jsonl_path.lock().ok().map(|g| g.clone());
+                                    if let Ok(mut guard) = st.events.lock() {
+                                        if guard.len() >= 2000 {
+                                            guard.pop_front();
+                                        }
+                                        guard.push_back(ev.clone());
                                     }
-                                    guard.push_back(ev.clone());
-                                }
-                                if let Ok(line) = serde_json::to_string(&ev)
-                                    && let Ok(_write_guard) = st.write_lock.lock()
-                                    && let Ok(mut file) = std::fs::OpenOptions::new()
-                                        .create(true)
-                                        .append(true)
-                                        .open(&st.jsonl_path)
-                                {
-                                    use std::io::Write as _;
-                                    let _ = writeln!(file, "{line}");
+                                    if let Some(path) = path
+                                        && let Ok(line) = serde_json::to_string(&ev)
+                                        && let Ok(mut file) = std::fs::OpenOptions::new()
+                                            .create(true)
+                                            .append(true)
+                                            .open(&path)
+                                    {
+                                        use std::io::Write as _;
+                                        let _ = writeln!(file, "{line}");
+                                    }
                                 }
                                 let _ = app_h.emit("gliderun://trace-event", &ev);
                             }
@@ -3722,6 +3892,8 @@ fn setup_tray(app: &tauri::App) {
         *guard = Some(collapse_item.clone());
     }
     let Ok(menu) = MenuBuilder::new(app)
+        .text("tray-new-chat", "New Chat")
+        .separator()
         .text("tray-toggle", "Show / Hide")
         .item(&collapse_item)
         .text("tray-settings", "Settings")
@@ -3740,6 +3912,9 @@ fn setup_tray(app: &tauri::App) {
         .show_menu_on_left_click(false)
         .tooltip("Gliderun")
         .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray-new-chat" => {
+                let _ = app.emit("gliderun://menu-new-chat", ());
+            }
             "tray-toggle" => {
                 if let Some(win) = app.get_webview_window("main") {
                     if win.is_visible().unwrap_or(false) {
@@ -3831,4 +4006,57 @@ fn setup_tray(app: &tauri::App) {
             }
         })
         .build(app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_trace_state_rotate_closes_old_file_and_clears_events() {
+        let dir = std::env::temp_dir().join(format!(
+            "gliderun-rotate-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp trace dir");
+        let initial_path = dir.join(format!("trace-1000-{}.jsonl", std::process::id()));
+
+        let state = SessionTraceState {
+            events: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+                gliderun_core::TraceEvent::SessionEvent {
+                    kind: "started".to_string(),
+                    reason: "test".to_string(),
+                    timestamp_ms: 1000,
+                },
+            ]))),
+            jsonl_path: Arc::new(std::sync::Mutex::new(initial_path.clone())),
+            write_lock: Arc::new(std::sync::Mutex::new(())),
+            rotation_seq: Arc::new(AtomicU64::new(1)),
+            trace_bus: gliderun_core::TraceBus::default(),
+        };
+
+        let rotated_path = state.rotate("user_new_chat");
+        assert_ne!(rotated_path, initial_path);
+        assert!(state.events.lock().expect("events lock").is_empty());
+        assert_eq!(*state.jsonl_path.lock().expect("path lock"), rotated_path);
+
+        let rotated_name = rotated_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("rotated filename");
+        assert!(
+            validate_trace_log_id(rotated_name).is_ok(),
+            "rotated filename {rotated_name} must be accepted by validate_trace_log_id"
+        );
+
+        let old_contents = std::fs::read_to_string(&initial_path).expect("read old trace file");
+        assert!(old_contents.contains("\"kind\":\"closed\""));
+        assert!(old_contents.contains("\"reason\":\"user_new_chat\""));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
