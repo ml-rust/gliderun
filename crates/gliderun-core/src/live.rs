@@ -4,8 +4,9 @@
 //! OpenAI Realtime, or local `voxr` + `blazr` WebSocket servers) without
 //! coupling `gliderun-core` to any single provider protocol.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -70,6 +71,11 @@ pub trait LiveSession: Send + Sync {
 
     /// Receives the next [`LiveEvent`] (`Ok(None)` once closed).
     fn next_event(&self) -> BoxFuture<'_, GlideResult<Option<LiveEvent>>>;
+
+    /// Interrupts the model's current turn without closing the session.
+    fn interrupt(&self) -> BoxFuture<'_, GlideResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// Closes the realtime session cleanly.
     fn close(&self) -> BoxFuture<'_, GlideResult<()>>;
@@ -415,6 +421,11 @@ impl LiveSession for GeminiLiveSession {
         })
     }
 
+    fn interrupt(&self) -> BoxFuture<'_, GlideResult<()>> {
+        // Gemini Live keeps automaticActivityDetection enabled; do not emit activityStart frames.
+        Box::pin(async { Ok(()) })
+    }
+
     fn close(&self) -> BoxFuture<'_, GlideResult<()>> {
         Box::pin(async move {
             let _ = self.tx.send(Message::Close(None));
@@ -567,6 +578,8 @@ impl LiveProvider for OpenAiRealtimeProvider {
             Ok(Box::new(OpenAiRealtimeSession {
                 tx,
                 read: Mutex::new(read),
+                frame_seq: AtomicU64::new(0),
+                sent_frame_ids: std::sync::Mutex::new(VecDeque::new()),
             }) as Box<dyn LiveSession>)
         })
     }
@@ -606,6 +619,8 @@ fn openai_session_update_payload(config: &LiveSessionConfig) -> Value {
 struct OpenAiRealtimeSession {
     tx: mpsc::UnboundedSender<Message>,
     read: Mutex<WsReadHalf>,
+    frame_seq: AtomicU64,
+    sent_frame_ids: std::sync::Mutex<VecDeque<String>>,
 }
 
 impl LiveSession for OpenAiRealtimeSession {
@@ -628,12 +643,37 @@ impl LiveSession for OpenAiRealtimeSession {
         image_bytes: &'a [u8],
     ) -> BoxFuture<'a, GlideResult<()>> {
         Box::pin(async move {
+            let seq = self.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let item_id = format!("frame-{seq}");
+            let evicted = {
+                let mut ids = self
+                    .sent_frame_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let old = if ids.len() >= 2 {
+                    ids.pop_front()
+                } else {
+                    None
+                };
+                ids.push_back(item_id.clone());
+                old
+            };
+            if let Some(old_id) = evicted {
+                send_json_msg(
+                    &self.tx,
+                    &json!({
+                        "type": "conversation.item.delete",
+                        "item_id": old_id
+                    }),
+                )?;
+            }
             let b64 = BASE64.encode(image_bytes);
             send_json_msg(
                 &self.tx,
                 &json!({
                     "type": "conversation.item.create",
                     "item": {
+                        "id": item_id,
                         "type": "message",
                         "role": "user",
                         "content": [{
@@ -642,9 +682,12 @@ impl LiveSession for OpenAiRealtimeSession {
                         }]
                     }
                 }),
-            )?;
-            send_json_msg(&self.tx, &json!({ "type": "response.create" }))
+            )
         })
+    }
+
+    fn interrupt(&self) -> BoxFuture<'_, GlideResult<()>> {
+        Box::pin(async move { send_json_msg(&self.tx, &json!({ "type": "response.cancel" })) })
     }
 
     fn send_text<'a>(&'a self, text: &'a str) -> BoxFuture<'a, GlideResult<()>> {
@@ -864,8 +907,12 @@ mod tests {
             assert!(frame_json["realtimeInput"]["video"]["data"].is_string());
 
             let audio_msg = ws.next().await.expect("audio").expect("msg");
-            let audio_json: Value =
-                serde_json::from_str(audio_msg.to_text().expect("text")).expect("json");
+            let audio_text = audio_msg.to_text().expect("text");
+            assert!(
+                !audio_text.contains("activityStart"),
+                "interrupt() must not emit activityStart: {audio_text}"
+            );
+            let audio_json: Value = serde_json::from_str(audio_text).expect("json");
             assert!(audio_json["realtimeInput"]["audio"]["data"].is_string());
 
             ws.send(Message::Text(
@@ -917,6 +964,7 @@ mod tests {
             .send_frame("image/jpeg", b"fake-jpeg")
             .await
             .expect("send_frame");
+        session.interrupt().await.expect("interrupt");
         session.send_audio(&[1, 2, 3, 4]).await.expect("send_audio");
 
         let ev1 = tokio::time::timeout(std::time::Duration::from_secs(5), session.next_event())
@@ -975,15 +1023,34 @@ mod tests {
                 "auto"
             );
 
-            let frame_msg = ws.next().await.expect("frame").expect("msg");
-            let frame_json: Value =
-                serde_json::from_str(frame_msg.to_text().expect("text")).expect("json");
-            assert_eq!(frame_json["type"], "conversation.item.create");
+            let frame1_msg = ws.next().await.expect("frame1").expect("msg");
+            let frame1_json: Value =
+                serde_json::from_str(frame1_msg.to_text().expect("text")).expect("json");
+            assert_eq!(frame1_json["type"], "conversation.item.create");
+            assert_eq!(frame1_json["item"]["id"], "frame-1");
 
-            let resp_create = ws.next().await.expect("resp_create").expect("msg");
-            let resp_json: Value =
-                serde_json::from_str(resp_create.to_text().expect("text")).expect("json");
-            assert_eq!(resp_json["type"], "response.create");
+            let frame2_msg = ws.next().await.expect("frame2").expect("msg");
+            let frame2_json: Value =
+                serde_json::from_str(frame2_msg.to_text().expect("text")).expect("json");
+            assert_eq!(frame2_json["type"], "conversation.item.create");
+            assert_eq!(frame2_json["item"]["id"], "frame-2");
+
+            let delete_msg = ws.next().await.expect("delete").expect("msg");
+            let delete_json: Value =
+                serde_json::from_str(delete_msg.to_text().expect("text")).expect("json");
+            assert_eq!(delete_json["type"], "conversation.item.delete");
+            assert_eq!(delete_json["item_id"], "frame-1");
+
+            let frame3_msg = ws.next().await.expect("frame3").expect("msg");
+            let frame3_json: Value =
+                serde_json::from_str(frame3_msg.to_text().expect("text")).expect("json");
+            assert_eq!(frame3_json["type"], "conversation.item.create");
+            assert_eq!(frame3_json["item"]["id"], "frame-3");
+
+            let cancel_msg = ws.next().await.expect("cancel").expect("msg");
+            let cancel_json: Value =
+                serde_json::from_str(cancel_msg.to_text().expect("text")).expect("json");
+            assert_eq!(cancel_json["type"], "response.cancel");
 
             let audio_msg = ws.next().await.expect("audio").expect("msg");
             let audio_json: Value =
@@ -1033,9 +1100,18 @@ mod tests {
             .expect("connect");
 
         session
-            .send_frame("image/jpeg", b"fake-jpeg")
+            .send_frame("image/jpeg", b"fake-jpeg-1")
             .await
-            .expect("send_frame");
+            .expect("send_frame 1");
+        session
+            .send_frame("image/jpeg", b"fake-jpeg-2")
+            .await
+            .expect("send_frame 2");
+        session
+            .send_frame("image/jpeg", b"fake-jpeg-3")
+            .await
+            .expect("send_frame 3");
+        session.interrupt().await.expect("interrupt");
         session.send_audio(&[5, 6, 7, 8]).await.expect("send_audio");
 
         let ev1 = tokio::time::timeout(std::time::Duration::from_secs(5), session.next_event())

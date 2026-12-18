@@ -340,6 +340,7 @@ async function playLiveAudio(ev, fallbackText = "") {
     const startAt = Math.max(ctx.currentTime, liveNextPlayTime);
     liveNextPlayTime = startAt + audioBuf.duration;
     voiceOutputState = "speaking";
+    syncVoiceOutputState("speaking", spokenText);
     startedSpeaking = true;
     if (liveAudioWatchdog) {
       clearTimeout(liveAudioWatchdog);
@@ -381,6 +382,7 @@ async function playLiveAudio(ev, fallbackText = "") {
     URL.revokeObjectURL(url);
   };
   voiceOutputState = "speaking";
+  syncVoiceOutputState("speaking", spokenText);
   startedSpeaking = true;
   audio.onended = () => {
     cleanup();
@@ -399,6 +401,7 @@ async function playLiveAudio(ev, fallbackText = "") {
   } finally {
     if (!startedSpeaking && voiceOutputState === "priming") {
       voiceOutputState = "silent";
+      syncVoiceOutputState("silent");
     }
   }
 }
@@ -845,6 +848,11 @@ if (listen) {
   listen("gliderun://menu-new-chat", () => {
     void startNewChat();
   });
+  listen("gliderun://barge-in", () => {
+    stopSpeaking();
+    liveReplyBuf = "";
+    liveActivityBubble = null;
+  });
   listen("gliderun://live-event", (event) => {
     const ev = event.payload;
     if (!ev) return;
@@ -968,6 +976,7 @@ form.addEventListener("submit", async (event) => {
       provider: runProviderValue,
       useDemoBackend,
       inputSource,
+      actionSpeed: localStorage.getItem("gliderun.actionSpeed") || null,
     });
     if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
   } catch (err) {
@@ -1344,17 +1353,12 @@ async function enableListening() {
     }, 200);
 
     micProcessor.onaudioprocess = (ev) => {
-      const ttsSpeaking =
-        voiceOutputState !== "silent" ||
-        Boolean(window.speechSynthesis?.speaking) ||
-        Boolean(activeReplyAudio && !activeReplyAudio.paused);
-      if (!listeningEnabled || ttsSpeaking) return;
+      if (!listeningEnabled) return;
       const samples = new Float32Array(ev.inputBuffer.getChannelData(0));
 
       const srcRate = audioCtx?.sampleRate || 16000;
 
       if (liveSessionActive) {
-        if (running) return;
         const liveSamples = srcRate !== 16000 ? resampleTo16k(samples, srcRate) : samples;
         livePcmBuf.push(liveSamples);
         livePcmSamples += liveSamples.length;
@@ -1366,6 +1370,12 @@ async function enableListening() {
         }
         return;
       }
+
+      const ttsSpeaking =
+        voiceOutputState !== "silent" ||
+        Boolean(window.speechSynthesis?.speaking) ||
+        Boolean(activeReplyAudio && !activeReplyAudio.paused);
+      if (ttsSpeaking) return;
 
       const resampled = srcRate !== 16000 ? resampleTo16k(samples, srcRate) : samples;
       pcm16StreamBuf.push(resampled);

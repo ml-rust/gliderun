@@ -86,6 +86,7 @@ struct HubInner {
     cadence: AtomicU8,
     stopped: AtomicBool,
     notify: Notify,
+    change_tx: tokio::sync::watch::Sender<u64>,
 }
 
 /// Shared adaptive frame-polling hub backed by `Arc<DesktopBackend>`.
@@ -119,11 +120,13 @@ impl WarmScreenHub {
             active_raw_ms,
             active_fallback_ms: active_fallback_ms.max(ACTIVE_FALLBACK_INTERVAL_MS),
         };
+        let (change_tx, _) = tokio::sync::watch::channel(0u64);
         let inner = Arc::new(HubInner {
             state: RwLock::new(WarmFrameState::default()),
             cadence: AtomicU8::new(HubCadence::Idle as u8),
             stopped: AtomicBool::new(false),
             notify: Notify::new(),
+            change_tx,
         });
         let loop_inner = Arc::clone(&inner);
         let handle = tokio::spawn(async move {
@@ -145,6 +148,13 @@ impl WarmScreenHub {
     #[must_use]
     pub fn cadence(&self) -> HubCadence {
         HubCadence::from_u8(self.inner.cadence.load(Ordering::Acquire))
+    }
+
+    /// Subscribes to monotonically increasing notifications emitted on
+    /// `frame_seq` or `active_window_id` changes.
+    #[must_use]
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.change_tx.subscribe()
     }
 
     /// Returns the latest warm frame state snapshot.
@@ -228,37 +238,52 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
                 if let Ok((raw, frame_hash, Ok(luma))) = processed {
                     let unchanged = last_hash == Some(frame_hash);
 
-                    let mut guard = inner.state.write().unwrap_or_else(|e| e.into_inner());
-                    guard.raw_capture_supported = true;
-                    guard.active_window_id = active_window_id;
-                    guard.last_verified_at = now;
+                    let notify_change = {
+                        let mut guard = inner.state.write().unwrap_or_else(|e| e.into_inner());
+                        let mut changed = guard.active_window_id != active_window_id;
+                        guard.raw_capture_supported = true;
+                        guard.active_window_id = active_window_id;
+                        guard.last_verified_at = now;
 
-                    if !unchanged || guard.frame.is_none() {
-                        let changed_from_prev = last_luma.as_ref().is_none_or(|prev| {
-                            prev.max_abs_diff(&luma) > axp_cu::DEFAULT_LUMA_THRESHOLD
-                        });
-                        let seq = guard.frame_seq.saturating_add(1);
-                        guard.frame_seq = seq;
-                        guard.frame = Some(StreamFrame {
-                            seq,
-                            frame: Arc::new(raw),
-                            frame_hash,
-                            luma: luma.clone(),
-                            captured_at: now,
-                            changed_from_prev,
-                        });
-                        last_hash = Some(frame_hash);
-                        last_luma = Some(luma);
+                        if !unchanged || guard.frame.is_none() {
+                            let changed_from_prev = last_luma.as_ref().is_none_or(|prev| {
+                                prev.max_abs_diff(&luma) > axp_cu::DEFAULT_LUMA_THRESHOLD
+                            });
+                            let seq = guard.frame_seq.saturating_add(1);
+                            guard.frame_seq = seq;
+                            guard.frame = Some(StreamFrame {
+                                seq,
+                                frame: Arc::new(raw),
+                                frame_hash,
+                                luma: luma.clone(),
+                                captured_at: now,
+                                changed_from_prev,
+                            });
+                            last_hash = Some(frame_hash);
+                            last_luma = Some(luma);
+                            changed = true;
+                        }
+                        changed
+                    };
+                    if notify_change {
+                        inner.change_tx.send_modify(|v| *v = v.wrapping_add(1));
                     }
                 }
             }
             Ok(None) => {
                 let now = Instant::now();
-                let mut guard = inner.state.write().unwrap_or_else(|e| e.into_inner());
-                guard.raw_capture_supported = false;
-                guard.frame = None;
-                guard.active_window_id = active_window_id;
-                guard.last_verified_at = now;
+                let notify_change = {
+                    let mut guard = inner.state.write().unwrap_or_else(|e| e.into_inner());
+                    let changed = guard.active_window_id != active_window_id;
+                    guard.raw_capture_supported = false;
+                    guard.frame = None;
+                    guard.active_window_id = active_window_id;
+                    guard.last_verified_at = now;
+                    changed
+                };
+                if notify_change {
+                    inner.change_tx.send_modify(|v| *v = v.wrapping_add(1));
+                }
             }
             Err(_) => {
                 // Intentionally do NOT update `last_verified_at` on backend errors.

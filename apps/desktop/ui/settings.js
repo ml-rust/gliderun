@@ -172,6 +172,12 @@ if (showActivityPill) {
   };
 }
 
+const actionSpeedEl = byId("action-speed");
+if (actionSpeedEl) {
+  actionSpeedEl.value = get("actionSpeed") || "balanced";
+  actionSpeedEl.onchange = () => save("actionSpeed", actionSpeedEl.value);
+}
+
 const trustPresetEl = byId("trust-preset");
 const trustHostsEl = byId("trust-hosts");
 const saveTrustPolicyBtn = byId("save-trust-policy");

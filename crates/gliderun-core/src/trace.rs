@@ -110,6 +110,13 @@ pub enum TraceEvent {
         reason: String,
         timestamp_ms: u64,
     },
+    /// In-flight plan aborted because external screen or window state changed before execution.
+    StalePlanAborted {
+        turn: usize,
+        reason: String,
+        actions_executed: usize,
+        timestamp_ms: u64,
+    },
 }
 
 /// Non-blocking broadcast bus for [`TraceEvent`] observers.
@@ -214,7 +221,8 @@ fn event_timestamp_ms(ev: &TraceEvent) -> u64 {
         | TraceEvent::UserDecision { timestamp_ms, .. }
         | TraceEvent::SessionEvent { timestamp_ms, .. }
         | TraceEvent::VoiceEvent { timestamp_ms, .. }
-        | TraceEvent::DriftDetected { timestamp_ms, .. } => *timestamp_ms,
+        | TraceEvent::DriftDetected { timestamp_ms, .. }
+        | TraceEvent::StalePlanAborted { timestamp_ms, .. } => *timestamp_ms,
     }
 }
 
@@ -391,6 +399,18 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
                     fmt_rel(*timestamp_ms)
                 );
             }
+            TraceEvent::StalePlanAborted {
+                turn,
+                reason,
+                actions_executed,
+                timestamp_ms,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "[{}] turn={turn} stale_plan_aborted actions={actions_executed}: {reason}",
+                    fmt_rel(*timestamp_ms)
+                );
+            }
         }
     }
     out
@@ -466,6 +486,21 @@ mod tests {
         assert_eq!(event_timestamp_ms(&parsed), 1500);
         let txt = format_trace_events_txt(&[parsed]);
         assert!(txt.contains("turn=2 drift_detected target=\"Save\": patch changed (0.42)"));
+    }
+
+    #[test]
+    fn stale_plan_aborted_formats_and_round_trips() {
+        let ev = TraceEvent::StalePlanAborted {
+            turn: 3,
+            reason: "active_window_changed".to_string(),
+            actions_executed: 1,
+            timestamp_ms: 2500,
+        };
+        let json = serde_json::to_string(&ev).expect("serialize");
+        let parsed: TraceEvent = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(event_timestamp_ms(&parsed), 2500);
+        let txt = format_trace_events_txt(&[parsed]);
+        assert!(txt.contains("turn=3 stale_plan_aborted actions=1: active_window_changed"));
     }
 
     #[tokio::test]
@@ -546,7 +581,8 @@ mod tests {
                 | TraceEvent::SupervisorDecision { .. }
                 | TraceEvent::PhaseChanged { .. }
                 | TraceEvent::UserDecision { .. }
-                | TraceEvent::DriftDetected { .. } => {}
+                | TraceEvent::DriftDetected { .. }
+                | TraceEvent::StalePlanAborted { .. } => {}
             }
         }
 

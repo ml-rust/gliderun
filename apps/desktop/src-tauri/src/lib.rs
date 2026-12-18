@@ -133,6 +133,8 @@ struct ActiveLiveHandle {
     session: Arc<dyn gliderun_core::LiveSession>,
     reader: tokio::task::JoinHandle<()>,
     frame_task: Option<tokio::task::JoinHandle<()>>,
+    generation_id: Arc<AtomicU64>,
+    active_cancel: Arc<std::sync::Mutex<Option<gliderun_core::CancelSignal>>>,
 }
 
 struct LiveSessionState(Arc<tokio::sync::Mutex<Option<ActiveLiveHandle>>>);
@@ -1378,9 +1380,16 @@ async fn start_live_session(
     if let Some(hub) = &live_hub {
         hub.set_cadence(gliderun_core::HubCadence::Active);
     }
+    let generation_id = Arc::new(AtomicU64::new(0));
+    let active_cancel: Arc<std::sync::Mutex<Option<gliderun_core::CancelSignal>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let reader_generation_id = Arc::clone(&generation_id);
+    let reader_active_cancel = Arc::clone(&active_cancel);
+
+    let frame_tick_ms = if live_hub.is_some() { 250 } else { 1000 };
     let frame_task = tokio::spawn(async move {
         let _cadence_guard = live_hub.as_ref().map(|h| HubCadenceGuard(Arc::clone(h)));
-        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1000));
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(frame_tick_ms));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_hash: Option<u64> = None;
         let mut last_seq: Option<u64> = None;
@@ -1519,6 +1528,11 @@ async fn start_live_session(
         loop {
             match session_clone.next_event().await {
                 Ok(Some(gliderun_core::LiveEvent::Actions { actions })) => {
+                    let batch_gen = reader_generation_id.load(Ordering::Acquire);
+                    let batch_cancel = gliderun_core::CancelSignal::new();
+                    if let Ok(mut slot) = reader_active_cancel.lock() {
+                        *slot = Some(batch_cancel.clone());
+                    }
                     let _desktop_lease_guard = if actions.is_empty() {
                         None
                     } else {
@@ -1545,6 +1559,11 @@ async fn start_live_session(
                     });
                     let mut approved = Vec::new();
                     for action in actions {
+                        if batch_cancel.is_cancelled()
+                            || reader_generation_id.load(Ordering::Acquire) != batch_gen
+                        {
+                            break;
+                        }
                         let target = gliderun_core::resolve_target_info(
                             &action,
                             raw_a11y.as_ref(),
@@ -1744,11 +1763,17 @@ async fn start_live_session(
                         }
                         approved.push(action);
                     }
-                    if !approved.is_empty() {
+                    if !approved.is_empty()
+                        && !batch_cancel.is_cancelled()
+                        && reader_generation_id.load(Ordering::Acquire) == batch_gen
+                    {
                         let _ = app.emit(
                             "gliderun://live-event",
                             &gliderun_core::LiveEvent::Actions { actions: approved },
                         );
+                    }
+                    if let Ok(mut slot) = reader_active_cancel.lock() {
+                        slot.take();
                     }
                 }
                 Ok(Some(ev)) => {
@@ -1844,6 +1869,8 @@ async fn start_live_session(
         session,
         reader,
         frame_task: Some(frame_task),
+        generation_id,
+        active_cancel,
     };
     let replaced = live_state.0.lock().await.replace(handle);
     if let Some(prev) = replaced {
@@ -1860,32 +1887,57 @@ async fn start_live_session(
 
 #[tauri::command]
 async fn send_live_audio(
+    app: tauri::AppHandle,
     live_state: State<'_, LiveSessionState>,
     vad_gate: State<'_, SharedVadGate>,
+    voice_pipeline: State<'_, SharedVoicePipeline>,
     pcm16_b64: String,
 ) -> Result<(), String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(pcm16_b64.trim())
         .map_err(|err| format!("invalid base64 PCM16: {err}"))?;
+    let tts_playing = {
+        let vp = voice_pipeline.0.lock().await;
+        matches!(vp.output_state(), gliderun_core::VoiceOutputState::Speaking)
+    };
     let gate_arc = Arc::clone(&vad_gate.0);
-    let filtered = tokio::task::spawn_blocking(move || {
+    let res = tokio::task::spawn_blocking(move || {
         let mut gate = gate_arc.blocking_lock();
-        gate.filter_live_pcm16(&bytes)
+        gate.filter_live_pcm16_with_barge_in(&bytes, tts_playing)
     })
     .await
     .map_err(|err| format!("vad filter task failed: {err}"))?;
-    if filtered.is_empty() {
-        return Ok(());
-    }
-    let session = {
+    let handle_refs = {
         let guard = live_state.0.lock().await;
-        guard.as_ref().map(|h| Arc::clone(&h.session))
+        guard.as_ref().map(|h| {
+            (
+                Arc::clone(&h.session),
+                Arc::clone(&h.generation_id),
+                Arc::clone(&h.active_cancel),
+            )
+        })
     };
-    let Some(session) = session else {
+    let Some((session, generation_id, active_cancel)) = handle_refs else {
         return Err("no active live session".to_string());
     };
+    if res.barge_in {
+        let new_gen = generation_id.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(slot) = active_cancel.lock()
+            && let Some(cancel) = slot.as_ref()
+        {
+            cancel.cancel();
+        }
+        let _ = app.emit(
+            "gliderun://barge-in",
+            serde_json::json!({ "generation": new_gen }),
+        );
+        let _ = session.interrupt().await;
+    }
+    if res.filtered_pcm16.is_empty() {
+        return Ok(());
+    }
     session
-        .send_audio(&filtered)
+        .send_audio(&res.filtered_pcm16)
         .await
         .map_err(|e| e.to_string())
 }
@@ -2495,6 +2547,7 @@ async fn run_prompt_inner(
     provider: String,
     use_demo_backend: bool,
     monitor_id: Option<String>,
+    action_speed: Option<gliderun_core::ActionSpeed>,
 ) -> Result<RunOutcome, String> {
     let _esc_guard = EscKillSwitchGuard::new(app.clone());
     let spec = ProviderSpec::parse(&provider).map_err(|err| err.to_string())?;
@@ -2531,7 +2584,7 @@ async fn run_prompt_inner(
         config: gliderun_core::RunConfig {
             monitor_id,
             system1: runtime_cfg.system1,
-            action_speed: runtime_cfg.execution.speed,
+            action_speed: action_speed.unwrap_or(runtime_cfg.execution.speed),
             cdp: runtime_cfg.cdp,
             ..Default::default()
         },
@@ -2574,6 +2627,7 @@ async fn run_prompt(
     use_demo_backend: bool,
     monitor_id: Option<String>,
     input_source: Option<gliderun_core::InputSource>,
+    action_speed: Option<gliderun_core::ActionSpeed>,
 ) -> Result<RunOutcome, String> {
     run_prompt_inner(
         &app,
@@ -2587,6 +2641,7 @@ async fn run_prompt(
         provider,
         use_demo_backend,
         monitor_id,
+        action_speed,
     )
     .await
 }
@@ -2607,6 +2662,7 @@ async fn run_audio(
     provider: String,
     use_demo_backend: bool,
     monitor_id: Option<String>,
+    action_speed: Option<gliderun_core::ActionSpeed>,
 ) -> Result<RunOutcome, String> {
     let model_dir = model_dir.and_then(|s| {
         let t = s.trim().to_string();
@@ -2652,6 +2708,7 @@ async fn run_audio(
         provider,
         use_demo_backend,
         monitor_id,
+        action_speed,
     )
     .await
 }
@@ -2907,6 +2964,7 @@ async fn run_audio_bytes(
     provider: String,
     use_demo_backend: bool,
     request_id: Option<u64>,
+    action_speed: Option<gliderun_core::ActionSpeed>,
 ) -> Result<Option<RunOutcome>, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(wav_base64.trim())
@@ -2950,6 +3008,7 @@ async fn run_audio_bytes(
         provider,
         use_demo_backend,
         None,
+        action_speed,
     )
     .await?;
     Ok(Some(outcome))

@@ -1039,6 +1039,7 @@ impl GlideRunner {
         let mut step_counter: usize = 0;
         let mut actions_since_ask: Option<usize> = None;
         let mut anti_ping_pong_used = false;
+        let mut consecutive_stale_aborts = 0u32;
         let mut guide_replans: usize = 0;
         const MAX_GUIDE_REPLANS: usize = 2;
         let prompt_lower = trimmed.to_ascii_lowercase();
@@ -1786,6 +1787,19 @@ impl GlideRunner {
                 let mut turn_changed_ratio: Option<f32> = None;
                 let mut last_post_frame = raw_frame.clone();
                 let mut takeover_rx = monitor.as_ref().map(UserTakeoverMonitor::subscribe);
+                let mut stale_aborted = false;
+                let mut hub_rx = self.screen_hub.as_ref().map(|h| h.subscribe());
+                let (mut watch_win_id, mut watch_frame_seq) = self
+                    .screen_hub
+                    .as_ref()
+                    .map(|h| {
+                        let st = h.latest();
+                        (st.active_window_id, st.frame_seq)
+                    })
+                    .unwrap_or((None, 0));
+                let mut watch_armed = self.screen_hub.is_some()
+                    && !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide)
+                    && consecutive_stale_aborts < 3;
                 let inner_res: GlideResult<()> = {
                     let exec_fut = async {
                         run_state.phase = RunPhase::Executing;
@@ -1795,14 +1809,56 @@ impl GlideRunner {
                             recovery_level: run_state.recovery_level,
                             timestamp_ms: now_timestamp_ms(),
                         });
-                        while let Some(action) = tokio::select! {
-                            biased;
-                            _ = self.cancel_signal.cancelled() => {
-                                let _ = self.backend.release_all_inputs().await;
-                                return Err(GlideError::Cancelled);
-                            }
-                            act = rx.recv() => act,
-                        } {
+                        loop {
+                            let action = tokio::select! {
+                                biased;
+                                _ = self.cancel_signal.cancelled() => {
+                                    let _ = self.backend.release_all_inputs().await;
+                                    return Err(GlideError::Cancelled);
+                                }
+                                changed = async {
+                                    match hub_rx.as_mut() {
+                                        Some(hrx) => hrx.changed().await,
+                                        None => std::future::pending().await,
+                                    }
+                                }, if watch_armed && hub_rx.is_some() => {
+                                    if changed.is_ok()
+                                        && let Some(hub) = self.screen_hub.as_ref()
+                                    {
+                                        let st = hub.latest();
+                                        let win_changed = st.active_window_id != watch_win_id;
+                                        let seq_advanced = st.frame_seq > watch_frame_seq;
+                                        if win_changed || seq_advanced {
+                                            let reason = if win_changed {
+                                                format!(
+                                                    "active_window_changed ({:?} -> {:?})",
+                                                    watch_win_id, st.active_window_id
+                                                )
+                                            } else {
+                                                format!(
+                                                    "frame_seq_advanced ({} -> {})",
+                                                    watch_frame_seq, st.frame_seq
+                                                )
+                                            };
+                                            stale_aborted = true;
+                                            consecutive_stale_aborts =
+                                                consecutive_stale_aborts.saturating_add(1);
+                                            self.emit_trace(TraceEvent::StalePlanAborted {
+                                                turn,
+                                                reason,
+                                                actions_executed: count,
+                                                timestamp_ms: now_timestamp_ms(),
+                                            });
+                                            break;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                act = rx.recv() => act,
+                            };
+                            let Some(action) = action else {
+                                break;
+                            };
                             if self.cancel_signal.is_cancelled() {
                                 let _ = self.backend.release_all_inputs().await;
                                 return Err(GlideError::Cancelled);
@@ -1958,6 +2014,9 @@ impl GlideRunner {
                                         ..
                                     }
                             ) && !rx.is_empty();
+                            // Disarm replan_watch across our own action + settle so self-inflicted
+                            // screen mutations never trigger a false StalePlanAborted.
+                            watch_armed = false;
                             let exec = self
                                 .run_step(
                                     turn,
@@ -2334,6 +2393,21 @@ impl GlideRunner {
                                     }
                                 }
                             }
+                            if step_executed {
+                                consecutive_stale_aborts = 0;
+                            }
+                            if let Some(hub) = self.screen_hub.as_ref() {
+                                let st = hub.latest();
+                                watch_win_id = st.active_window_id;
+                                watch_frame_seq = st.frame_seq;
+                                if let Some(hrx) = hub_rx.as_mut() {
+                                    hrx.mark_unchanged();
+                                }
+                                watch_armed = !matches!(
+                                    self.mode,
+                                    ExecutionMode::DryRun | ExecutionMode::Guide
+                                ) && consecutive_stale_aborts < 3;
+                            }
                         }
                         Ok::<(), GlideError>(())
                     };
@@ -2407,7 +2481,7 @@ impl GlideRunner {
                     count,
                 });
 
-                if count == 0 {
+                if count == 0 && !stale_aborted {
                     break;
                 }
             }
@@ -3128,7 +3202,7 @@ impl GlideRunner {
                 let opts = axp_cu::SettleOptions {
                     initial_delay_ms: 40,
                     poll_interval_ms: 60,
-                    max_wait_ms,
+                    max_wait_ms: settle_timeout_ms(self.config.action_speed, max_wait_ms),
                     stable_polls: 1,
                     ..axp_cu::SettleOptions::default()
                 };
@@ -3322,7 +3396,7 @@ impl GlideRunner {
                         *to_x,
                         *to_y,
                         Action::click_button(button),
-                        (*duration_ms).clamp(50, 3000),
+                        effective_drag_duration_ms(self.config.action_speed, *duration_ms),
                         12,
                     )
                     .await?;
@@ -3385,6 +3459,31 @@ impl GlideRunner {
             Action::AskUser { question } => Ok(question.clone()),
             Action::Done { summary } => Ok(summary.clone()),
         }
+    }
+}
+
+/// Scales frame-settle timeout according to the configured [`ActionSpeed`].
+#[must_use]
+pub fn settle_timeout_ms(speed: ActionSpeed, base_ms: u64) -> u64 {
+    match speed {
+        ActionSpeed::Deliberate => base_ms.saturating_mul(3) / 2,
+        ActionSpeed::Balanced => base_ms,
+        ActionSpeed::Fast => (base_ms / 2).max(50),
+    }
+}
+
+/// Resolves the drag duration for [`Action::Drag`], mapping the default `250ms`
+/// according to [`ActionSpeed`] while preserving explicit caller durations.
+#[must_use]
+pub fn effective_drag_duration_ms(speed: ActionSpeed, requested_ms: u32) -> u32 {
+    if requested_ms == 250 {
+        match speed {
+            ActionSpeed::Deliberate => 350,
+            ActionSpeed::Balanced => 200,
+            ActionSpeed::Fast => 90,
+        }
+    } else {
+        requested_ms.clamp(50, 3000)
     }
 }
 
@@ -6629,5 +6728,480 @@ mod tests {
         let _ = runner.run("look at screen").await.expect("run");
         let seq = events.lock().expect("events").clone();
         assert_eq!(seq, vec!["before", "after"]);
+    }
+
+    #[test]
+    fn action_speed_scales_settle_and_default_drag_duration() {
+        assert_eq!(settle_timeout_ms(ActionSpeed::Deliberate, 450), 675);
+        assert_eq!(settle_timeout_ms(ActionSpeed::Balanced, 450), 450);
+        assert_eq!(settle_timeout_ms(ActionSpeed::Fast, 450), 225);
+        assert_eq!(settle_timeout_ms(ActionSpeed::Fast, 60), 50);
+
+        assert_eq!(
+            effective_drag_duration_ms(ActionSpeed::Deliberate, 250),
+            350
+        );
+        assert_eq!(effective_drag_duration_ms(ActionSpeed::Balanced, 250), 200);
+        assert_eq!(effective_drag_duration_ms(ActionSpeed::Fast, 250), 90);
+        assert_eq!(effective_drag_duration_ms(ActionSpeed::Fast, 500), 500);
+        assert_eq!(effective_drag_duration_ms(ActionSpeed::Balanced, 10), 50);
+        assert_eq!(
+            effective_drag_duration_ms(ActionSpeed::Balanced, 5000),
+            3000
+        );
+    }
+
+    struct ReplanWatchMockBackend {
+        window_id: std::sync::atomic::AtomicU64,
+        frame_val: std::sync::atomic::AtomicU8,
+        mutate_on_click: bool,
+    }
+
+    impl ReplanWatchMockBackend {
+        fn new(mutate_on_click: bool) -> Self {
+            Self {
+                window_id: std::sync::atomic::AtomicU64::new(1),
+                frame_val: std::sync::atomic::AtomicU8::new(10),
+                mutate_on_click,
+            }
+        }
+    }
+
+    impl axp_cu::ScreenCapture for ReplanWatchMockBackend {
+        fn capture_screen(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::Screenshot>> {
+            Box::pin(async {
+                Ok(axp_cu::Screenshot {
+                    bytes: Vec::new(),
+                    mime_type: "image/jpeg".to_string(),
+                    width: Some(16),
+                    height: Some(16),
+                })
+            })
+        }
+
+        fn capture_raw(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<axp_cu::RawFrame>>> {
+            let v = self.frame_val.load(Ordering::SeqCst);
+            Box::pin(async move { Ok(Some(sized_solid_frame(16, 16, v))) })
+        }
+
+        fn active_window(
+            &self,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<axp_cu::WindowInfo>>> {
+            let id = self.window_id.load(Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(Some(axp_cu::WindowInfo {
+                    window_id: Some(id.to_string()),
+                    title: format!("win-{id}"),
+                    app_name: Some("test-app".into()),
+                    pid: None,
+                    bounds: None,
+                    coord_space: axp_cu::InputCoordSpace::PhysicalPixels,
+                    focused: true,
+                }))
+            })
+        }
+    }
+
+    impl axp_cu::InputInjector for ReplanWatchMockBackend {
+        fn click(
+            &self,
+            _x: i32,
+            _y: i32,
+            _button: axp_cu::ClickButton,
+            _double: bool,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            if self.mutate_on_click {
+                // Only mutate frame pixels here: changing active window mid-batch
+                // intentionally triggers SupervisorOutcome::FlushBatch in evaluate_step.
+                self.frame_val.fetch_add(40, Ordering::SeqCst);
+            }
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: "clicked".into(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn type_text(
+            &self,
+            _text: &str,
+            _press_enter: bool,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: "mock: type".to_string(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn hotkey(
+            &self,
+            _keys: &[String],
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: "mock: hotkey".to_string(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn scroll(
+            &self,
+            _x: i32,
+            _y: i32,
+            _clicks: i32,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: "mock: scroll".to_string(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::A11yReader for ReplanWatchMockBackend {
+        fn read_a11y(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::A11ySnapshot>> {
+            Box::pin(async {
+                Ok(axp_cu::A11ySnapshot {
+                    nodes: Vec::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::ShellExecutor for ReplanWatchMockBackend {
+        fn exec_shell(
+            &self,
+            _command: &str,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::Clipboard for ReplanWatchMockBackend {
+        fn read_clipboard(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<String>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn write_clipboard(&self, _text: &str) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl axp_cu::WindowManager for ReplanWatchMockBackend {
+        fn list_windows(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Vec<axp_cu::WindowInfo>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn focus_window<'a>(
+            &'a self,
+            _id_or_title: &'a str,
+        ) -> axp_cu::BoxFuture<'a, axp_cu::CuResult<axp_cu::WindowInfo>> {
+            Box::pin(async { Err(axp_cu::CuError::Unsupported("mock".into())) })
+        }
+    }
+
+    struct DelayedTurnPlanner {
+        idx: std::sync::atomic::AtomicUsize,
+        plans: Vec<(u64, Vec<Action>)>,
+    }
+
+    impl DelayedTurnPlanner {
+        fn new(plans: Vec<(u64, Vec<Action>)>) -> Self {
+            Self {
+                idx: std::sync::atomic::AtomicUsize::new(0),
+                plans,
+            }
+        }
+    }
+
+    impl crate::provider::Planner for DelayedTurnPlanner {
+        fn id(&self) -> &'static str {
+            "delayed"
+        }
+
+        fn default_model(&self) -> &str {
+            "test"
+        }
+
+        fn status(&self) -> ProviderStatus {
+            ProviderStatus {
+                id: "delayed".into(),
+                aliases: vec![],
+                default_model: "test".into(),
+                available: true,
+                source: "test".into(),
+                kind: "local".into(),
+            }
+        }
+
+        fn plan<'a>(
+            &'a self,
+            _model: &'a str,
+            _ctx: &'a crate::provider::PlanContext,
+        ) -> axp_cu::BoxFuture<'a, GlideResult<Vec<Action>>> {
+            let i = self.idx.fetch_add(1, Ordering::SeqCst);
+            let (delay_ms, actions) = self.plans.get(i).cloned().unwrap_or((0, Vec::new()));
+            Box::pin(async move {
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                Ok(actions)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn replan_watch_ignores_own_action_mutation() {
+        let backend_impl = Arc::new(ReplanWatchMockBackend::new(true));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&backend_impl) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let hub = Arc::new(WarmScreenHub::start_with_intervals(
+            Arc::clone(&backend),
+            10,
+            10,
+            axp_cu::DEFAULT_LUMA_THRESHOLD as u64,
+        ));
+        for _ in 0..20 {
+            if hub.latest().frame.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let mut planners = crate::provider::PlannerRegistry::new();
+        planners.register(Arc::new(ScriptedPlanner::new(vec![vec![
+            Action::Click {
+                x: 8,
+                y: 8,
+                button: "left".into(),
+                double: false,
+            },
+            Action::Done {
+                summary: "ok".into(),
+            },
+        ]])));
+        let trace_bus = TraceBus::new(64);
+        let mut rx = trace_bus.subscribe();
+        let runner = GlideRunner::from_shared_backend(
+            backend,
+            Arc::new(planners),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+            ProviderSpec::parse("scripted:test").expect("spec"),
+            ExecutionMode::Live,
+        )
+        .with_cached_ocr(None)
+        .with_screen_hub(Arc::clone(&hub))
+        .with_trace_bus(trace_bus)
+        .with_config(RunConfig {
+            max_turns: 2,
+            observe_screen: true,
+            observe_a11y: false,
+            record_trajectories: false,
+            ..RunConfig::default()
+        });
+        let outcome = runner.run("click button").await.expect("run");
+        hub.stop();
+        assert_eq!(outcome.done_summary.as_deref(), Some("ok"));
+        let mut stale_aborts = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, TraceEvent::StalePlanAborted { .. }) {
+                stale_aborts += 1;
+            }
+        }
+        assert_eq!(
+            stale_aborts, 0,
+            "own action must not trigger StalePlanAborted"
+        );
+    }
+
+    #[tokio::test]
+    async fn replan_watch_aborts_on_external_window_change_and_replans_when_count_zero() {
+        let backend_impl = Arc::new(ReplanWatchMockBackend::new(false));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&backend_impl) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let hub = Arc::new(WarmScreenHub::start_with_intervals(
+            Arc::clone(&backend),
+            10,
+            10,
+            10,
+        ));
+        for _ in 0..20 {
+            if hub.latest().frame.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let mut planners = crate::provider::PlannerRegistry::new();
+        planners.register(Arc::new(DelayedTurnPlanner::new(vec![
+            (
+                200,
+                vec![Action::Done {
+                    summary: "stale".into(),
+                }],
+            ),
+            (
+                0,
+                vec![Action::Done {
+                    summary: "replanned".into(),
+                }],
+            ),
+        ])));
+        let trace_bus = TraceBus::new(64);
+        let mut rx = trace_bus.subscribe();
+        let runner = GlideRunner::from_shared_backend(
+            backend,
+            Arc::new(planners),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+            ProviderSpec::parse("delayed:test").expect("spec"),
+            ExecutionMode::Live,
+        )
+        .with_cached_ocr(None)
+        .with_screen_hub(Arc::clone(&hub))
+        .with_trace_bus(trace_bus)
+        .with_config(RunConfig {
+            max_turns: 3,
+            observe_screen: true,
+            observe_a11y: false,
+            record_trajectories: false,
+            ..RunConfig::default()
+        });
+        let bg = Arc::clone(&backend_impl);
+        let flipper = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            bg.window_id.store(99, Ordering::SeqCst);
+        });
+        let outcome = runner.run("wait and act").await.expect("run");
+        let _ = flipper.await;
+        hub.stop();
+        assert_eq!(outcome.done_summary.as_deref(), Some("replanned"));
+        let mut saw_stale = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev,
+                TraceEvent::StalePlanAborted {
+                    turn: 1,
+                    actions_executed: 0,
+                    ..
+                }
+            ) {
+                saw_stale = true;
+            }
+        }
+        assert!(
+            saw_stale,
+            "expected StalePlanAborted on turn 1 with actions_executed=0"
+        );
+    }
+
+    #[tokio::test]
+    async fn replan_watch_caps_consecutive_stale_aborts() {
+        let backend_impl = Arc::new(ReplanWatchMockBackend::new(false));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&backend_impl) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let hub = Arc::new(WarmScreenHub::start_with_intervals(
+            Arc::clone(&backend),
+            10,
+            10,
+            10,
+        ));
+        for _ in 0..20 {
+            if hub.latest().frame.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let mut planners = crate::provider::PlannerRegistry::new();
+        planners.register(Arc::new(DelayedTurnPlanner::new(vec![
+            (
+                300,
+                vec![Action::Done {
+                    summary: "s1".into(),
+                }],
+            ),
+            (
+                300,
+                vec![Action::Done {
+                    summary: "s2".into(),
+                }],
+            ),
+            (
+                300,
+                vec![Action::Done {
+                    summary: "s3".into(),
+                }],
+            ),
+            (
+                80,
+                vec![Action::Done {
+                    summary: "completed_after_cap".into(),
+                }],
+            ),
+        ])));
+        let trace_bus = TraceBus::new(64);
+        let mut rx = trace_bus.subscribe();
+        let runner = GlideRunner::from_shared_backend(
+            backend,
+            Arc::new(planners),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+            ProviderSpec::parse("delayed:test").expect("spec"),
+            ExecutionMode::Live,
+        )
+        .with_cached_ocr(None)
+        .with_screen_hub(Arc::clone(&hub))
+        .with_trace_bus(trace_bus)
+        .with_config(RunConfig {
+            max_turns: 6,
+            observe_screen: true,
+            observe_a11y: false,
+            record_trajectories: false,
+            ..RunConfig::default()
+        });
+        let bg = Arc::clone(&backend_impl);
+        let stop_flip = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flip);
+        let flipper = tokio::spawn(async move {
+            while !stop_clone.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                bg.window_id.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let outcome = runner.run("cap test").await.expect("run");
+        stop_flip.store(true, Ordering::Relaxed);
+        let _ = flipper.await;
+        hub.stop();
+        assert_eq!(outcome.done_summary.as_deref(), Some("completed_after_cap"));
+        let mut stale_aborts = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, TraceEvent::StalePlanAborted { .. }) {
+                stale_aborts += 1;
+            }
+        }
+        assert_eq!(
+            stale_aborts, 3,
+            "expected exactly 3 consecutive stale aborts"
+        );
     }
 }

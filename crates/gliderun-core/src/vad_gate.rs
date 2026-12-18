@@ -246,6 +246,30 @@ fn encode_f32_to_pcm16_le(samples: &[f32], out: &mut Vec<u8>) {
     }
 }
 
+/// Result of live PCM16 VAD pre-gating with barge-in detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BargeInResult {
+    /// Speech-filtered 16 kHz mono PCM16 LE bytes ready to stream upstream.
+    pub filtered_pcm16: Vec<u8>,
+    /// `true` when sustained user speech crossed the barge-in threshold.
+    pub barge_in: bool,
+}
+
+fn pcm16_le_rms(pcm16_le: &[u8]) -> f32 {
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    for pair in pcm16_le.as_chunks::<2>().0 {
+        let s = f64::from(i16::from_le_bytes(*pair)) / 32768.0;
+        sum_sq += s * s;
+        count += 1;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum_sq / count as f64).sqrt() as f32
+    }
+}
+
 /// Streaming Silero VAD pre-gate for live PCM16 audio and buffered WAV speech checks.
 ///
 /// Acts as a transparent pass-through when `plugin-voice-vad` is disabled or no VAD model is present.
@@ -253,6 +277,8 @@ pub struct VoicePreGate {
     #[cfg(feature = "plugin-voice-vad")]
     gate: Option<axp_cu_plugin_voice::StreamingVadGate>,
     pending: Vec<f32>,
+    noise_floor_rms: f32,
+    barge_in_streak: u32,
 }
 
 impl VoicePreGate {
@@ -270,6 +296,8 @@ impl VoicePreGate {
             Self {
                 gate,
                 pending: Vec::new(),
+                noise_floor_rms: 0.005,
+                barge_in_streak: 0,
             }
         }
         #[cfg(not(feature = "plugin-voice-vad"))]
@@ -277,6 +305,8 @@ impl VoicePreGate {
             let _ = model_path;
             Self {
                 pending: Vec::new(),
+                noise_floor_rms: 0.005,
+                barge_in_streak: 0,
             }
         }
     }
@@ -431,12 +461,101 @@ impl VoicePreGate {
         }
     }
 
-    /// Clears buffered PCM remainder and resets the underlying VAD state.
+    /// Clears buffered PCM remainder, barge-in streak, and resets the underlying VAD state.
     pub fn reset(&mut self) {
         self.pending.clear();
+        self.barge_in_streak = 0;
         #[cfg(feature = "plugin-voice-vad")]
         if let Some(gate) = self.gate.as_mut() {
             let _ = gate.reset();
+        }
+    }
+
+    /// Filters a live 16 kHz mono PCM16 LE frame and detects sustained user barge-in.
+    ///
+    /// Applies elevated energy margins while `tts_playing` is `true` (`min_rms = 0.045`,
+    /// `noise_mult = 4.0`) vs. silent (`min_rms = 0.015`, `noise_mult = 2.5`) and requires
+    /// two consecutive speech frames before setting `barge_in = true`.
+    pub fn filter_live_pcm16_with_barge_in(
+        &mut self,
+        pcm16_le: &[u8],
+        tts_playing: bool,
+    ) -> BargeInResult {
+        let rms = pcm16_le_rms(pcm16_le);
+        let (min_rms, noise_mult) = if tts_playing {
+            (0.045f32, 4.0f32)
+        } else {
+            (0.015f32, 2.5f32)
+        };
+        let threshold = min_rms.max(self.noise_floor_rms * noise_mult);
+        let audio_speech = rms > 0.0 && rms >= threshold;
+        if !tts_playing && !audio_speech && rms > 0.0 {
+            self.noise_floor_rms = (self.noise_floor_rms * 0.9 + rms * 0.1).min(0.05);
+        }
+
+        let (filtered_pcm16, vad_speech) = {
+            #[cfg(feature = "plugin-voice-vad")]
+            {
+                if let Some(gate) = self.gate.as_mut() {
+                    let chunk_samples = gate.chunk_samples().max(1);
+                    for pair in pcm16_le.as_chunks::<2>().0 {
+                        let sample = i16::from_le_bytes(*pair);
+                        self.pending.push(f32::from(sample) / 32768.0);
+                    }
+                    let full_chunks = self.pending.len() / chunk_samples;
+                    if full_chunks == 0 {
+                        (Vec::new(), false)
+                    } else {
+                        let processed = full_chunks * chunk_samples;
+                        let mut out = Vec::with_capacity(processed * 2);
+                        let mut saw_speech = false;
+                        for chunk in self.pending[..processed].chunks_exact(chunk_samples) {
+                            match gate.process_chunk(chunk) {
+                                Ok(
+                                    axp_cu_plugin_voice::VadGateEvent::Silence { .. }
+                                    | axp_cu_plugin_voice::VadGateEvent::SpeechCancel { .. },
+                                ) => {}
+                                Ok(axp_cu_plugin_voice::VadGateEvent::SpeechStart {
+                                    audio,
+                                    ..
+                                }) => {
+                                    saw_speech = true;
+                                    encode_f32_to_pcm16_le(&audio, &mut out);
+                                }
+                                Ok(
+                                    axp_cu_plugin_voice::VadGateEvent::SpeechChunk { .. }
+                                    | axp_cu_plugin_voice::VadGateEvent::SpeechEnd { .. },
+                                ) => {
+                                    saw_speech = true;
+                                    encode_f32_to_pcm16_le(chunk, &mut out);
+                                }
+                                Err(_) => {
+                                    encode_f32_to_pcm16_le(chunk, &mut out);
+                                }
+                            }
+                        }
+                        self.pending.drain(..processed);
+                        (out, saw_speech)
+                    }
+                } else {
+                    (pcm16_le.to_vec(), true)
+                }
+            }
+            #[cfg(not(feature = "plugin-voice-vad"))]
+            {
+                (pcm16_le.to_vec(), true)
+            }
+        };
+
+        let detected = audio_speech && vad_speech;
+        if detected {
+            self.barge_in_streak = self.barge_in_streak.saturating_add(1);
+        } else {
+            self.barge_in_streak = 0;
+        }
+        BargeInResult {
+            filtered_pcm16,
+            barge_in: self.barge_in_streak >= 2,
         }
     }
 
@@ -444,49 +563,8 @@ impl VoicePreGate {
     ///
     /// Returns `pcm16_le.to_vec()` unchanged when inactive.
     pub fn filter_live_pcm16(&mut self, pcm16_le: &[u8]) -> Vec<u8> {
-        #[cfg(feature = "plugin-voice-vad")]
-        {
-            let Some(gate) = self.gate.as_mut() else {
-                return pcm16_le.to_vec();
-            };
-            let chunk_samples = gate.chunk_samples().max(1);
-            for pair in pcm16_le.as_chunks::<2>().0 {
-                let sample = i16::from_le_bytes(*pair);
-                self.pending.push(f32::from(sample) / 32768.0);
-            }
-            let full_chunks = self.pending.len() / chunk_samples;
-            if full_chunks == 0 {
-                return Vec::new();
-            }
-            let processed = full_chunks * chunk_samples;
-            let mut out = Vec::with_capacity(processed * 2);
-            for chunk in self.pending[..processed].chunks_exact(chunk_samples) {
-                match gate.process_chunk(chunk) {
-                    Ok(
-                        axp_cu_plugin_voice::VadGateEvent::Silence { .. }
-                        | axp_cu_plugin_voice::VadGateEvent::SpeechCancel { .. },
-                    ) => {}
-                    Ok(axp_cu_plugin_voice::VadGateEvent::SpeechStart { audio, .. }) => {
-                        encode_f32_to_pcm16_le(&audio, &mut out);
-                    }
-                    Ok(
-                        axp_cu_plugin_voice::VadGateEvent::SpeechChunk { .. }
-                        | axp_cu_plugin_voice::VadGateEvent::SpeechEnd { .. },
-                    ) => {
-                        encode_f32_to_pcm16_le(chunk, &mut out);
-                    }
-                    Err(_) => {
-                        encode_f32_to_pcm16_le(chunk, &mut out);
-                    }
-                }
-            }
-            self.pending.drain(..processed);
-            out
-        }
-        #[cfg(not(feature = "plugin-voice-vad"))]
-        {
-            pcm16_le.to_vec()
-        }
+        self.filter_live_pcm16_with_barge_in(pcm16_le, false)
+            .filtered_pcm16
     }
 
     /// Returns `true` if `wav_bytes` contains detected speech (or when inactive / non-16k-PCM16).
@@ -674,5 +752,69 @@ mod tests {
 
         assert!(VoicePreGate::decode_wav_to_16k_mono_f32(&make_wav(0, 16_000)).is_none());
         assert!(VoicePreGate::decode_wav_to_16k_mono_f32(&make_wav(1, 0)).is_none());
+    }
+
+    fn const_pcm16(amplitude: i16, samples: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(samples * 2);
+        for _ in 0..samples {
+            out.extend_from_slice(&amplitude.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn barge_in_rejects_tts_leakage() {
+        let missing = PathBuf::from("/nonexistent/gliderun-vad-missing.safetensors");
+        let mut gate = VoicePreGate::try_new(Some(&missing));
+        // ~0.03 RMS: above silent threshold (0.015) but below TTS threshold (0.045).
+        let leakage = const_pcm16(983, 160);
+        for _ in 0..5 {
+            assert!(
+                !gate
+                    .filter_live_pcm16_with_barge_in(&leakage, true)
+                    .barge_in
+            );
+        }
+    }
+
+    #[test]
+    fn barge_in_rejects_single_transient_spike() {
+        let missing = PathBuf::from("/nonexistent/gliderun-vad-missing.safetensors");
+        let mut gate = VoicePreGate::try_new(Some(&missing));
+        let spike = const_pcm16(8000, 160);
+        let quiet = const_pcm16(50, 160);
+        assert!(!gate.filter_live_pcm16_with_barge_in(&spike, true).barge_in);
+        assert!(!gate.filter_live_pcm16_with_barge_in(&quiet, true).barge_in);
+        assert!(!gate.filter_live_pcm16_with_barge_in(&spike, true).barge_in);
+    }
+
+    #[test]
+    fn barge_in_triggers_on_two_consecutive_loud_frames() {
+        let missing = PathBuf::from("/nonexistent/gliderun-vad-missing.safetensors");
+        let mut gate = VoicePreGate::try_new(Some(&missing));
+        // ~0.12 RMS: well above TTS threshold (0.045).
+        let loud = const_pcm16(4000, 160);
+        assert!(!gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
+        assert!(gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
+    }
+
+    #[test]
+    fn barge_in_uses_lower_threshold_when_silent() {
+        let missing = PathBuf::from("/nonexistent/gliderun-vad-missing.safetensors");
+        let mut gate = VoicePreGate::try_new(Some(&missing));
+        // ~0.025 RMS: triggers when silent (>= 0.015), ignored while TTS plays (< 0.045).
+        let soft = const_pcm16(820, 160);
+        assert!(!gate.filter_live_pcm16_with_barge_in(&soft, false).barge_in);
+        assert!(gate.filter_live_pcm16_with_barge_in(&soft, false).barge_in);
+    }
+
+    #[test]
+    fn barge_in_reset_clears_streak() {
+        let missing = PathBuf::from("/nonexistent/gliderun-vad-missing.safetensors");
+        let mut gate = VoicePreGate::try_new(Some(&missing));
+        let loud = const_pcm16(4000, 160);
+        assert!(!gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
+        gate.reset();
+        assert!(!gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
     }
 }
