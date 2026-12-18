@@ -8,62 +8,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.2.3] - 2026-12-18
 
 ### Added
-- **Dedicated Settings → Logs Tab:** Replaced the ad-hoc General export box with a first-class **Logs** tab featuring session list browsing, inline `Readable` (`[+0.0s]` relative timestamps) and `JSONL` viewer, 1-click **Copy**, native OS **Save As…** dialog (remembering last saved directory via `tauri-plugin-dialog`), **Export All…**, and per-session **Delete** + macOS-safe inline **Clear All → Confirm Clear?**.
-- **Explicit Run & Session Trace Boundaries:** Added `RunStarted`, `RunFinished` (`completed` / `cancelled` / `user_takeover` / `failed` / `aborted`), and `SessionRotated` (`new_chat` / `idle_timeout` / `manual_reset`) events across Core, Desktop, and Live sessions via RAII `RunTraceGuard` / `LiveRunTraceGuard`.
-- **Native Pill & Orb Context Menu:** Right-clicking the Pill or Orb now opens a native Gliderun-only menu (`Hide to Tray`, `Collapse to Orb / Expand Pill`, `Settings`, `Quit`), suppresses default browser menus (`Save as`, `Print`, `Back`, `Refresh`), and provides native `Cut / Copy / Paste / Select All` on text fields and `Copy` on selected text.
+- **Dedicated Settings → Logs Tab:** Browse recorded sessions in one place with an inline **Readable** and **JSONL** viewer, 1-click **Copy**, a native **Save As…** dialog (remembering your last saved folder), **Export All…**, and per-session **Delete** or **Clear All**.
+- **Clear Run & Session Markers in Logs:** Session logs now clearly mark when each run starts, how it ended (completed, cancelled, paused by user takeover, or failed), and why a conversation rotated (New chat, idle timeout, or manual reset).
+- **Native Pill & Orb Context Menu:** Right-clicking the command bar or floating orb now shows a clean Gliderun-only menu (**Hide to Tray**, **Collapse to Orb / Expand Pill**, **Settings**, **Quit**) with standard **Cut / Copy / Paste / Select All** on text fields instead of default browser menus.
 
 ### Fixed
-- **Windows Dual-Monitor Flicker & WebView2 Environment Parity:** Disabled WebView2 GPU compositing (`--disable-gpu-compositing`) across all Windows webview windows (`main`, `settings`, `hud`, `overlay`) so transparent always-on-top surfaces no longer trigger DWM Multi-Plane Overlay (MPO) flashes, and removed idle background `xcap::Window::all()` focus polling.
-- **Smooth Web Safety (`Balanced` / `Smooth`) & Hardened Spoof Detection:** Split `WebUrlOrigin::OpenTargetNavigation` from `EmbeddedTextInput`, allowing clean, zero-query HTTPS browsing (e.g. `play2048.co`) without `ConfirmStrict` nagging in `Balanced` and `Smooth` while blocking integer/hex/octal IPs, percent-encoded sensitive paths (`/auth`, `/sso`, `/login`, `/billing`, `/wallet`), and brand/subdomain spoofs; removed internal `(Jarvis)` label from Settings.
-- **Smooth Batched Execution & User Takeover:** Stabilized Turn-1 focus before observing, switched window-change detection from volatile `<title>` diffs to OS window identity, deferred `RepeatGuard` and skipped per-key 120ms settle polling on intra-batch hotkeys, disarmed cursor-drift takeover during LLM inference waits, wired `"Paused — you took control"` end-to-end, and removed noisy `click(x, y)` overlay bubbles on routine clicks.
-- **Voice Echo Suppression & Pill Stability:** Added `VoiceLock` (`RunningMuted` + 1500ms post-TTS cooldown + acoustic echo dedupe) to prevent YouTube/TTS ghost runs, fixed `main` staying always-on-top when switching from Settings to Chrome, and prevented `"Speech detected"` status truncation next to session turns.
+- **Windows Dual-Monitor Flicker:** Fixed screen flashing on Windows dual-monitor setups when the floating command bar is visible over other apps, and removed unnecessary idle background window polling.
+- **Smoother Web Safety & Stronger Spoof Protection:** Opening clean websites in **Balanced** and **Smooth** safety presets no longer triggers unnecessary confirmation prompts, while lookalike domain spoofs, private/encoded IP addresses, and sensitive sign-in or payment links still require explicit approval.
+- **Faster, Smoother Multi-Step Actions:** Fixed redundant pauses and premature resets during multi-key sequences, prevented false user-takeover pauses while waiting on an AI response, surfaced a clear **"Paused — you took control"** status when you do take over, and removed distracting coordinate popups on routine clicks.
+- **Voice Echo Suppression & Pill Stability:** Prevented speaker/YouTube audio from triggering unintended follow-up voice runs, kept the command bar on top when switching from Settings back to your browser, and fixed truncated **"Speech detected"** status text.
 
 ## [0.2.2] - 2026-12-17
 
 ### Added
-- **Bundled Orlo Typography:** Bundled `Orlo Sans` (`119 KB`) and `Orlo Mono` (`77 KB`) variable WOFF2 fonts (SIL OFL) across Pill, HUD, and Settings for crisp, consistent cross-OS typography on Windows, macOS, and Linux.
+- **Bundled Orlo Typography:** Added bundled **Orlo Sans** and **Orlo Mono** fonts across the command bar, HUD, and Settings for crisp, consistent text rendering across Windows, macOS, and Linux.
 
 ### Fixed
-- **Pill First-Open Clipping (`100vh` Deadlock):** Replaced `max-height: calc(100vh - 24px)` with `max-height: 654px` and `scrollHeight`-based `resizePill()` so the Pill never collapses or slices the status row on first open.
-- **Dedicated HUD vs. Click Overlay Windows & Tauri v2 ACL:** Split the top-center live HUD (`hud`, `420×168` with 4-line caption clamp) from the click/label indicator (`overlay`), added `"hud"` to `capabilities/default.json`, and wired `emit_overlay` for `Action::Label`.
-- **Offline Demo, Preview & Onboarding Flow:** Fixed **Try offline demo** to force `demo` provider without mutating user settings, rendered Preview (`dry_run`) step lists cleanly, removed competing dual onboarding windows, hid onboarding above Confirm/AskUser bars, and excluded optional add-ons from required Setup counts.
-- **Provider Sync, Gemini Models/Credentials & Anthropic Thinking:** Synced auto-selected providers between Pill and Settings, fixed Gemini `Fetch Models` URL normalization (`/v1beta/models`) and `api_override` routing, fixed Gemini **Clear saved key** clearing both `GEMINI_API_KEY` and `GOOGLE_API_KEY`, and wired `thinking` budgets on custom Anthropic planners.
-- **Voice, Live Audio & Settings Polish:** Defaulted mic OFF on first launch until enabled, expanded wake words (`"hey gliderun"`, `"hey glide"`, `"hey computer"`, `"computer"`), wired Live `reply_audio` playback with `AudioContext.resume()` and watchdog recovery, tailored Live safety block notices by risk level, raised hidden Pill on `Confirm`/`AskUser` and unfocused `Ctrl+Space`, and polished Provider modal `640×480` layout, scroll reset, Orb collapse focus ring, and `Open Releases Page`.
+- **Command Bar First-Open Sizing:** Fixed a layout bug that could collapse or clip the bottom status row of the command bar on first open.
+- **Dedicated Live HUD & Screen Labels:** Separated the top-center live status HUD from on-screen indicators so multi-line replies stay readable and on-screen labels draw reliably.
+- **Offline Demo, Preview & Setup Flow:** Fixed **Try offline demo** to run cleanly offline without changing your saved provider or mode, displayed planned step lists clearly in **Preview** mode, removed duplicate onboarding windows, and stopped optional add-ons from inflating required Setup steps.
+- **Provider Sync, Gemini Models & Anthropic Reasoning:** Kept the selected AI provider in sync between the command bar and Settings, fixed Gemini model discovery and saved-key clearing, and enabled reasoning budgets on custom Anthropic providers.
+- **Voice, Live Audio & Settings Polish:** Kept the microphone off by default on first launch until enabled, expanded wake words (`"Hey Gliderun"`, `"Hey Glide"`, `"Hey Computer"`, `"Computer"`), restored spoken replies in Realtime Live mode, brought a hidden command bar forward when confirmation or input is needed, and polished the Provider dialog and release-page links.
 
 ## [0.2.1] - 2026-12-17
 
-### Architecture & Runtime
-- **TaskSupervisor & Exclusive `DesktopControlLease`:** Separated conversation control from background execution with an exclusive `Semaphore(1)` desktop lease for `ComputerUse` workers, concurrent non-GUI `Background` workers (AXP/MCP/search), and a semantic `EventReducer` so the Pill only receives clean `WorkerEvent`s (including `StepSummary` overlays) instead of raw internal debug traces.
-- **Configurable `TrustPolicy` (`Smooth` / `Balanced` / `Strict`):** Replaced hardcoded web-search nagging with user-configurable safety presets and trusted HTTPS domains (`safety.toml`, Settings → Execution) while tightening hard security floors (blocking `javascript:`/`data:text/html` in typed input, gating UNC paths, unlisted URI schemes, private/loopback IPv4+IPv6 hosts, and open redirects).
-- **Session Continuity & Voice-Aware Context:** Preserved `InputSource::Voice` end-to-end, recorded cancelled/failed runs with partial steps into `0600`-protected session JSONL so follow-ups and spoken spellings have full context, and added voice-transcript normalization guidance to the planner.
+### Added
+- **Configurable Web & Safety Trust Policy:** Choose between **Smooth**, **Balanced**, and **Strict** safety presets and manage your trusted HTTPS domains right in **Settings → Execution**, while keeping hard protections against unsafe scripts, local network targets, and open redirects.
+- **Background Task Coordination:** Separated conversation handling from active desktop control so the command bar stays responsive while tasks run.
+- **Stronger Conversation Continuity:** Preserved voice input context and recorded stopped or failed attempts in your local conversation history so follow-up corrections and spoken spellings work naturally.
 
-### Voice & Audio
-- **Decoupled Voice Pipeline & Silero VAD Pre-Gate:** Removed raw-RMS `stop_run()` barge-in, fixed `sttInFlight` lockups so mid-run spoken `"stop"`/`"cancel"`, voice `Confirm`, and voice `AskUser` work reliably, added RIFF WAV chunk parsing + mono/16kHz resampling + `AddressingMode` (`Smart`/`WakeWord`) in STT, and silently dropped empty/noise/hallucination transcripts.
-
-### Desktop UI & Polish
-- **Unified Pill & Opt-In Conversation Drawer:** Removed the duplicate `AskUser` text input (both typing and voice answer in the single top bar), hid the Conversation drawer by default with an opt-in Settings toggle, fixed flex-column `max-height` & `96×96` compact orb sizing, added WCAG light/dark `--primary` & `--danger` contrast tokens, fixed `overlay.html` contrast/bounds clamping, and polished Settings (`Updates` banner placement, system-TTS field states, `Esc ×2` shortcut, and clean `doctor` labels).
+### Fixed
+- **Cleaner Voice Gating & Noise Filtering:** Stopped keyboard clicks and brief ambient noise from interrupting active runs, kept spoken `"stop"` / `"cancel"` and voice replies working reliably, and silently ignored empty or noise-only transcripts.
+- **Unified Command Bar & Opt-In Conversation Drawer:** Consolidated replies into the single top command bar (removing the duplicate input box when Gliderun asks a question), hid the Conversation drawer by default with a Settings toggle, improved light/dark button contrast, and polished Settings layout and diagnostics.
 
 ## [0.2.0] - 2026-12-17
 
-### Layered Control Plane (`axp-cu 0.13`)
-- **Explicit Working Memory & Graduated Recovery (`L0–L4`):** Added structured `RunState` tracking (phase, action journal, TTL-bounded dead-ends, user clarifications) and `RecoveryEngine` that escalates `L1 Nudge → L2 Pivot → L3 AskUser → L4 Abort` over real frame-hash oscillation and rate-limit signals instead of looping or blindly aborting.
-- **Interactive `AskUser` Pause & Stateful Resume:** When Gliderun needs clarification mid-run, it pauses cleanly (suspending takeover checks), prompts inline in the Pill or CLI, and resumes from saved `RunState` instead of restarting.
-- **Opt-In L2 Escalation & `SemanticSafetyJudge`:** Added configurable `RunConfig::{l2_thinking_override, fallback_provider}` (off by default) and optional `SemanticSafetyJudge` hook for ambiguous UI interactions.
-
 ### Added
-- **Pill Activity Drawer & Session Log Export:** Added a collapsible Activity trace drawer to the Pill showing live step progress, safety verdicts, recovery level, and step latency, plus auto-persisted `.jsonl` session traces and **Export `.jsonl` / `.txt`** buttons in Settings (and CLI `--trace-file`).
-- **Voice, Live Audio & Model Discovery Parity:** Added Whisper GPU/CPU compute diagnostics to `gliderun doctor` and Settings → Voice, wired `AskUser` & tracing into voice/live sessions, added `Fetch Models` support for Gemini, Anthropic, and Codex (`~/.codex/models_cache.json`), and updated installed model buttons to `Installed ✓` / `Reinstall`.
-- **Headless AXP Dev Server (`--features dev-server`):** Added an opt-in, loopback-only, bearer-authenticated AXP/MCP dev server exposing 33 capabilities and 5 `gliderun://*` state URIs for headless E2E testing (`scripts/e2e-dev-server.mjs`).
+- **Smarter Stuck-Loop Recovery & Mid-Run Questions:** Instead of looping endlessly or giving up silently, Gliderun now tracks what it has tried, switches tactics when stuck, and pauses to ask you for clarification inline before resuming right where it left off.
+- **Opt-In Model Escalation:** Optionally configure a higher reasoning level or fallback provider when a task gets stuck.
+- **Session Logs & Diagnostics:** Added automatic local session trace recording and export in Settings and the CLI, Whisper GPU/CPU status in **Settings → Voice** and `gliderun doctor`, and model discovery for Gemini, Anthropic, and Codex.
 
 ### Security
-- **Target-Aware `ConfirmStrict` & Prompt-Injection Hardening:** Upgraded safety evaluation to inspect target A11y/OCR labels and surrounding text (`nearby_text`), promoted cross-window paste, file-manager drag, ungrounded modal clicks, and non-HTTP schemes to `ConfirmStrict` (enforced even in Live mode and CLI `--yes`), fenced on-screen text in `<untrusted_screen_text>`, and sanitized second-order prompt inputs.
-- **Desktop Attack-Surface Lockdown:** Added CSPRNG bearer-token authentication + HTTP-prefix rejection to the local UI bridge, enabled a strict Tauri v2 Content Security Policy (CSP), and switched microphone capture to random-nonce `create_new` temp files.
+- **Prompt-Injection & Action Safety Hardening:** Gliderun now inspects the actual button or field label and surrounding screen text before acting, enforces strict confirmation on risky cross-app actions and suspicious web prompts (even in Live mode), and treats on-screen text as untrusted data.
+- **Local Desktop Hardening:** Tightened local bridge authentication, enabled a strict desktop Content Security Policy, and hardened temporary audio file handling.
 
 ### Fixed
-- **Instant Stop & Cancellation:** Wired `CancelSignal` (`AtomicBool` + `tokio::sync::Notify`) across `observe`, `plan_stream`, and `transcribe` with `CodexPlanner::kill_on_drop(true)` and `release_all_inputs()` for immediate cancellation and instant Pill reset.
-- **HiDPI / Retina & Multi-Monitor Grounding:** Fixed HiDPI/Retina A11y-vs-OCR coordinate transforms, negative-origin multi-monitor OCR hit-testing, redundant pre-action captures, and false-positive `RepeatGuard` triggers on valid repeated hotkeys.
-- **Capturable Pill & Overlay by Default:** Made the Pill and Overlay visible to Flameshot, Snipping Tool, OBS, QuickTime, and screen recordings by default across Windows, macOS, and Linux, with an opt-in **Hide Gliderun from screen capture** toggle in Settings.
-- **Human-Readable Action Labels & Thinking Parsers:** Replaced raw hex A11y IDs with readable element names/roles in UI & traces, fixed Anthropic extended-thinking `max_tokens > budget_tokens` + HTTP 400 fallback, and filtered Gemini `"thought": true` parts from JSON responses.
+- **Instant Stop:** Clicking **Stop** or pressing **Esc** twice now cancels in-flight planning, transcription, and external CLI processes immediately and releases any held keys or buttons.
+- **HiDPI / Retina & Multi-Monitor Accuracy:** Fixed coordinate scaling across Retina displays and negative-origin multi-monitor setups, and reduced redundant screen captures.
+- **Visible in Screenshots & Recordings by Default:** Made the command bar and overlay visible to Flameshot, Snipping Tool, OBS, QuickTime, and screen recordings by default across Windows, macOS, and Linux, with an opt-in **Hide Gliderun from screen capture** toggle in Settings.
+- **Readable Action Labels & Thinking Models:** Replaced raw accessibility IDs with human-readable control names, and fixed response parsing for Anthropic and Gemini reasoning models.
 
 ## [0.1.8] - 2026-12-17
 
