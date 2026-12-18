@@ -469,25 +469,65 @@ async function speak(text) {
   const ttsEngine = (localStorage.getItem("gliderun.ttsEngine") || "system").trim();
 
   if (ttsEngine && ttsEngine !== "system" && invoke) {
+    const voice = localStorage.getItem("gliderun.ttsVoice")?.trim() || null;
+    const style = localStorage.getItem("gliderun.ttsStyle")?.trim() || null;
+    if (ttsEngine === "axp-tts" && typeof AudioContext !== "undefined" && typeof listen === "function") {
+      let unlisten = null;
+      let streamedAny = false;
+      try {
+        unlisten = await listen("gliderun://tts-chunk", (event) => {
+          if (seq !== speakSeq) return;
+          const payload = event && event.payload;
+          if (!payload || !payload.pcm_base64) return;
+          streamedAny = true;
+          const rate = Number.isFinite(payload.sample_rate) ? payload.sample_rate : 24000;
+          playLiveAudio({
+            bytes: payload.pcm_base64,
+            mime_type: `audio/pcm;rate=${rate}`,
+            text,
+          }, text);
+        });
+        await invoke("speak_reply_stream", {
+          text,
+          voice,
+          speed,
+          ttsEngine: null,
+        });
+        if (unlisten) unlisten();
+        if (seq !== speakSeq) return;
+        if (streamedAny) {
+          handedOff = true;
+          startVoiceCooldown();
+          return;
+        }
+      } catch {
+        if (unlisten) unlisten();
+        if (seq !== speakSeq) return;
+      }
+    }
     let cleanup = null;
     try {
-      const voice = localStorage.getItem("gliderun.ttsVoice")?.trim() || null;
-      const style = localStorage.getItem("gliderun.ttsStyle")?.trim() || null;
-      const b64 = await invoke("speak_reply", {
+      const res = await invoke("speak_reply", {
         engineId: ttsEngine,
         text,
         voice,
         style,
         speed,
+        ttsEngine: null,
       });
       if (seq !== speakSeq) return;
+      const b64 = typeof res === "string" ? res : (res && res.wav_base64) || "";
+      const speedApplied = typeof res === "object" && res !== null
+        ? Boolean(res.speed_applied)
+        : (ttsEngine === "axp-tts");
+      if (!b64) throw new Error("empty tts audio");
       const bin = atob(b64);
       const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
       const blob = new Blob([bytes], { type: "audio/wav" });
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
-      audio.playbackRate = ttsEngine === "axp-tts" ? 1.0 : speed;
+      audio.playbackRate = speedApplied ? 1.0 : speed;
       activeReplyAudio = audio;
       activeReplyAudioUrl = url;
       cleanup = () => {

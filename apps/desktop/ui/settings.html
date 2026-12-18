@@ -114,7 +114,8 @@
         <option value="system">Browser / OS Speech</option>
       </select>
       <div class="group provider-form">
-        <label><b>TTS voice</b><input id="tts-voice" type="text" placeholder="Charon, Fenrir, Kore, Puck..."></label>
+        <label><b>TTS voice</b><input id="tts-voice" type="text" list="tts-voice-list" placeholder="Charon, Fenrir, Kore, Puck..."></label>
+        <datalist id="tts-voice-list"></datalist>
         <label><b>TTS style</b><input id="tts-style" type="text" placeholder="warm, calm, concise"></label>
         <label><b>TTS speed</b><input id="tts-speed" type="number" min="0.5" max="2.0" step="0.05" value="1.0"></label>
       </div>
@@ -181,6 +182,22 @@
           <span><b>Enable Smart Turn end-of-turn detection</b></span>
           <input type="checkbox" id="smart-turn-enabled" checked>
         </label>
+        <div class="row" id="tts-model-card">
+          <div>
+            <span class="lbl"><b>Local Neural TTS (Kokoro / VITS / VoxCPM2)</b><small>On-device speech synthesis model</small></span>
+            <div class="setup-row-actions">
+              <select id="tts-model-select" aria-label="Local Neural TTS model">
+                <option value="kokoro-82m" selected>Kokoro-82M</option>
+                <option value="vits-en">VITS English</option>
+                <option value="voxcpm2">VoxCPM2</option>
+              </select>
+            </div>
+          </div>
+          <div class="setup-row-actions">
+            <em id="tts-status-text">Missing</em>
+            <button type="button" id="tts-install-btn" class="open-settings-btn">Install Local TTS</button>
+          </div>
+        </div>
       </div>
       <h2><label for="voice-language">Speech language</label></h2>
       <input id="voice-language" type="text" list="voice-language-list" placeholder="Automatic (or any BCP-47 code, e.g. en, ms, ja)">

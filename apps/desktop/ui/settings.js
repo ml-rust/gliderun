@@ -83,6 +83,118 @@ if (byId("install-smart-turn-btn")) {
   byId("install-smart-turn-btn").onclick = runInstallSmartTurn;
 }
 
+let installingTts = false;
+
+async function refreshTtsVoices() {
+  const engineEl = byId("tts-engine");
+  const voiceEl = byId("tts-voice");
+  const listEl = byId("tts-voice-list");
+  if (!listEl) return;
+  const engineId = engineEl ? engineEl.value : "system";
+  if (!invoke || !engineId || engineId === "system") {
+    listEl.replaceChildren();
+    if (voiceEl) voiceEl.placeholder = "System default voice";
+    return;
+  }
+  try {
+    const voices = await invoke("tts_voices", { engineId });
+    listEl.replaceChildren();
+    if (Array.isArray(voices) && voices.length) {
+      for (const v of voices) {
+        const opt = document.createElement("option");
+        opt.value = v.id;
+        opt.textContent = v.display_name || v.id;
+        listEl.append(opt);
+      }
+      if (voiceEl) {
+        const sample = voices.slice(0, 4).map(v => v.id).join(", ");
+        voiceEl.placeholder = sample + (voices.length > 4 ? "..." : "");
+      }
+    } else if (voiceEl) {
+      voiceEl.placeholder = "Charon, Fenrir, Kore, Puck...";
+    }
+  } catch {
+    listEl.replaceChildren();
+  }
+}
+
+async function runInstallTts() {
+  const btn = byId("tts-install-btn");
+  const statusEl = byId("tts-status-text");
+  const modelSelect = byId("tts-model-select");
+  if (installingTts || !invoke) return;
+  const model = modelSelect ? modelSelect.value : "kokoro-82m";
+  installingTts = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Downloading…";
+  }
+  if (statusEl) statusEl.textContent = "Downloading…";
+  try {
+    const status = await invoke("install_tts_models", { model });
+    installingTts = false;
+    updateTtsStatusUi(status);
+    await load();
+    await refreshTtsVoices();
+  } catch (err) {
+    installingTts = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.className = "open-settings-btn";
+      btn.textContent = "Install Local TTS";
+    }
+    if (statusEl) statusEl.textContent = window.formatUserError(err, "Could not install Local TTS.");
+  }
+}
+
+function updateTtsStatusUi(status) {
+  const btn = byId("tts-install-btn");
+  const statusEl = byId("tts-status-text");
+  if (!statusEl && !btn) return;
+  if (installingTts) {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Downloading…";
+    }
+    return;
+  }
+  if (status && status.installed) {
+    if (statusEl) {
+      statusEl.textContent = status.detail || "Ready";
+      statusEl.classList.toggle("warn", false);
+    }
+    if (btn) {
+      btn.disabled = false;
+      btn.className = "secondary-btn";
+      btn.textContent = "Reinstall";
+    }
+  } else {
+    if (statusEl) {
+      statusEl.textContent = (status && status.detail) || "Missing";
+      statusEl.classList.toggle("warn", true);
+    }
+    if (btn) {
+      btn.disabled = false;
+      btn.className = "open-settings-btn";
+      btn.textContent = "Install Local TTS";
+    }
+  }
+}
+
+async function refreshTtsStatus() {
+  if (!invoke) return;
+  try {
+    const status = await invoke("tts_status", {});
+    updateTtsStatusUi(status);
+  } catch {
+    updateTtsStatusUi(null);
+  }
+}
+
+if (byId("tts-install-btn")) {
+  byId("tts-install-btn").onclick = runInstallTts;
+}
+
 async function runInstallVad(btn, statusEl) {
   if (installingVad || !invoke) return;
   installingVad = true;
@@ -328,6 +440,7 @@ if (ttsEngine) {
   ttsEngine.onchange = () => {
     save("ttsEngine", ttsEngine.value);
     syncTtsVoiceFields();
+    refreshTtsVoices();
   };
 }
 if (ttsVoice) {
@@ -690,7 +803,7 @@ async function load() {
     }));
     const requiredChecks = checks.filter(c => {
       const lower = c.name.toLowerCase();
-      return !lower.includes("ocr") && !lower.includes("whisper") && !lower.includes("vad") && !lower.includes("smart turn");
+      return !lower.includes("ocr") && !lower.includes("whisper") && !lower.includes("vad") && !lower.includes("smart turn") && !lower.includes("tts");
     });
     const issues = requiredChecks.filter(c => c.status !== "ok").length;
     byId("health").textContent = issues ? issues + " to review" : "All clear";
@@ -700,7 +813,7 @@ async function load() {
 
     const permChecks = checks.filter(c => {
       const lower = c.name.toLowerCase();
-      return !lower.includes("ocr") && !lower.includes("whisper") && !lower.includes("vad") && !lower.includes("smart turn");
+      return !lower.includes("ocr") && !lower.includes("whisper") && !lower.includes("vad") && !lower.includes("smart turn") && !lower.includes("tts");
     });
     const missingPerms = permChecks.filter(c => c.status !== "ok").length;
     const permOk = missingPerms === 0;
@@ -952,6 +1065,8 @@ async function load() {
         }
       }
     }
+    refreshTtsStatus();
+    refreshTtsVoices();
   } catch (err) {
     const msg = window.formatUserError(err, "Setup check failed.");
     byId("report").textContent = msg;

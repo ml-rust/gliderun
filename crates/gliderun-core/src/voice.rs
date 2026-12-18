@@ -1409,7 +1409,7 @@ pub fn synthesize_local_tts_stream<F>(
     sink: F,
 ) -> GlideResult<(u32, bool, String)>
 where
-    F: FnMut(&[f32]) -> Result<(), String>,
+    F: FnMut(&[f32], u32) -> Result<(), String>,
 {
     use axp_cu_plugin_voice::{TtsEngineKind, TtsSynthesizeOptions};
 
@@ -1432,6 +1432,7 @@ where
     } else {
         1.0
     };
+    let sr = synth.sample_rate();
     let mut sink = sink;
     let summary = synth
         .synthesize_stream(
@@ -1441,7 +1442,7 @@ where
                 speed: effective_speed,
                 engine: actual_engine,
             },
-            |chunk| sink(chunk).map_err(axp_cu::CuError::Backend),
+            |chunk| sink(chunk, sr).map_err(axp_cu::CuError::Backend),
         )
         .map_err(|e| GlideError::Provider(format!("axp-tts stream synthesis failed: {e}")))?;
     Ok((

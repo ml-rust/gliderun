@@ -69,7 +69,7 @@ pub enum PipelineCaptureState {
 pub enum VoiceTurnAction {
     /// Full turn ready for STT and routing according to `mode`.
     Transcribe {
-        pcm_16k: Vec<f32>,
+        pcm_16k: Arc<[f32]>,
         mode: VoiceListenMode,
     },
     /// Trailing <= 2.0s clip captured while a run is active; run local-only STT and check
@@ -284,20 +284,24 @@ pub fn is_strict_stop_command(text: &str) -> bool {
 }
 
 #[cfg(feature = "plugin-voice")]
-fn preprocess_voxr_enhance(raw_turn: &[f32]) -> (Vec<f32>, Vec<f32>) {
+fn preprocess_voxr_enhance(raw_turn: &[f32]) -> (Arc<[f32]>, Arc<[f32]>) {
     match axp_cu_plugin_voice::preprocess_turn_audio(
         raw_turn,
         VOICE_SAMPLE_RATE,
         axp_cu_plugin_voice::PreprocessMode::VoxrEnhance,
     ) {
-        Ok(out) => (out.turn_pcm.to_vec(), out.asr_pcm.to_vec()),
-        Err(_) => (raw_turn.to_vec(), raw_turn.to_vec()),
+        Ok(out) => (out.turn_pcm, out.asr_pcm),
+        Err(_) => {
+            let fallback: Arc<[f32]> = Arc::from(raw_turn);
+            (Arc::clone(&fallback), fallback)
+        }
     }
 }
 
 #[cfg(not(feature = "plugin-voice"))]
-fn preprocess_voxr_enhance(raw_turn: &[f32]) -> (Vec<f32>, Vec<f32>) {
-    (raw_turn.to_vec(), raw_turn.to_vec())
+fn preprocess_voxr_enhance(raw_turn: &[f32]) -> (Arc<[f32]>, Arc<[f32]>) {
+    let fallback: Arc<[f32]> = Arc::from(raw_turn);
+    (Arc::clone(&fallback), fallback)
 }
 
 /// Lightweight RMS-energy fallback VAD used only when Silero VAD is not available.

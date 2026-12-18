@@ -1,4 +1,4 @@
-//! Tauri v2 desktop shell embedding `gliderun-core` (`axp-cu` 0.15) in-process.
+//! Tauri v2 desktop shell embedding `gliderun-core` (`axp-cu` 0.16) in-process.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1409,18 +1409,28 @@ async fn start_live_session(
                     {
                         continue;
                     }
-                    let (focused_res, a11y_res) = tokio::join!(
+                    let raw_a11y = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        gliderun_core::A11yReader::read_a11y(backend_frames.as_ref()),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    let focused = raw_a11y
+                        .as_ref()
+                        .and_then(|s| s.focused_node().cloned());
+                    let focused = if focused.is_some() || cfg!(target_os = "linux") && raw_a11y.is_some() {
+                        focused
+                    } else {
                         tokio::time::timeout(
                             std::time::Duration::from_millis(150),
-                            gliderun_core::A11yReader::focused_node(backend_frames.as_ref())
-                        ),
-                        tokio::time::timeout(
-                            std::time::Duration::from_millis(250),
-                            gliderun_core::A11yReader::read_a11y(backend_frames.as_ref())
+                            gliderun_core::A11yReader::focused_node(backend_frames.as_ref()),
                         )
-                    );
-                    let focused = focused_res.ok().and_then(Result::ok).flatten();
-                    let raw_a11y = a11y_res.ok().and_then(Result::ok);
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten()
+                    };
                     if is_native_os && live_privacy.fail_closed_remote_frames && raw_a11y.is_none()
                     {
                         continue;
@@ -1473,18 +1483,25 @@ async fn start_live_session(
                 if last_hash == Some(hash) {
                     continue;
                 }
-                let (focused_res, a11y_res) = tokio::join!(
-                    tokio::time::timeout(
+                let raw_a11y = tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    gliderun_core::A11yReader::read_a11y(backend_frames.as_ref()),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
+                let focused = match raw_a11y.as_ref().and_then(|s| s.focused_node().cloned()) {
+                    Some(node) => Some(node),
+                    None if cfg!(target_os = "linux") && raw_a11y.is_some() => None,
+                    None => tokio::time::timeout(
                         std::time::Duration::from_millis(150),
-                        gliderun_core::A11yReader::focused_node(backend_frames.as_ref())
-                    ),
-                    tokio::time::timeout(
-                        std::time::Duration::from_millis(250),
-                        gliderun_core::A11yReader::read_a11y(backend_frames.as_ref())
+                        gliderun_core::A11yReader::focused_node(backend_frames.as_ref()),
                     )
-                );
-                let focused = focused_res.ok().and_then(Result::ok).flatten();
-                let raw_a11y = a11y_res.ok().and_then(Result::ok);
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten(),
+                };
                 if is_native_os && live_privacy.fail_closed_remote_frames && raw_a11y.is_none() {
                     continue;
                 }
@@ -1539,18 +1556,25 @@ async fn start_live_session(
             if is_native_os
                 && (live_privacy.mask_secure_fields || live_privacy.fail_closed_remote_frames)
             {
-                let (focused_res, a11y_res) = tokio::join!(
-                    tokio::time::timeout(
+                let raw_a11y = tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    gliderun_core::A11yReader::read_a11y(backend_frames.as_ref()),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
+                let focused = match raw_a11y.as_ref().and_then(|s| s.focused_node().cloned()) {
+                    Some(node) => Some(node),
+                    None if cfg!(target_os = "linux") && raw_a11y.is_some() => None,
+                    None => tokio::time::timeout(
                         std::time::Duration::from_millis(150),
-                        gliderun_core::A11yReader::focused_node(backend_frames.as_ref())
-                    ),
-                    tokio::time::timeout(
-                        std::time::Duration::from_millis(250),
-                        gliderun_core::A11yReader::read_a11y(backend_frames.as_ref())
+                        gliderun_core::A11yReader::focused_node(backend_frames.as_ref()),
                     )
-                );
-                let focused = focused_res.ok().and_then(Result::ok).flatten();
-                let raw_a11y = a11y_res.ok().and_then(Result::ok);
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten(),
+                };
                 if live_privacy.fail_closed_remote_frames && raw_a11y.is_none() {
                     continue;
                 }
@@ -2423,7 +2447,7 @@ async fn install_whisper_models(
     let dir = install_whisper_model(kind, dir_opt)
         .await
         .map_err(|err| err.to_string())?;
-    gliderun_core::clear_voice_caches();
+    gliderun_core::clear_voice_caches_async().await;
     warm.reload_voice();
     Ok(dir.display().to_string())
 }
@@ -2770,7 +2794,9 @@ async fn run_audio(
         .filter(|s| !s.is_empty())
     {
         Some(id) => voice_reg.get(id).map_err(|e| e.to_string())?,
-        None => voice_reg.default_engine().map_err(|e| e.to_string())?,
+        None => voice_reg
+            .default_stt_engine()
+            .ok_or_else(|| "no available voice engine".to_string())?,
     };
     let raw = match engine
         .transcribe(&TranscribeRequest {
@@ -2807,6 +2833,20 @@ async fn run_audio(
     .await
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+struct SpeakReplyPayload {
+    wav_base64: String,
+    speed_applied: bool,
+    engine: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct SpeakStreamPayload {
+    sample_rate: u32,
+    speed_applied: bool,
+    engine: String,
+}
+
 #[tauri::command]
 async fn speak_reply(
     warm: State<'_, WarmRegistries>,
@@ -2815,7 +2855,8 @@ async fn speak_reply(
     voice: Option<String>,
     style: Option<String>,
     speed: Option<f32>,
-) -> Result<String, String> {
+    tts_engine: Option<String>,
+) -> Result<SpeakReplyPayload, String> {
     let voice_reg = warm.voice_snapshot();
     let engine = match engine_id
         .as_deref()
@@ -2823,18 +2864,118 @@ async fn speak_reply(
         .filter(|s| !s.is_empty())
     {
         Some(id) => voice_reg.get(id).map_err(|e| e.to_string())?,
-        None => voice_reg.default_engine().map_err(|e| e.to_string())?,
+        None => voice_reg
+            .default_tts_engine()
+            .ok_or_else(|| "no available voice engine".to_string())?,
     };
     let opts = SpeakOptions {
         voice,
         style,
         speed,
+        engine: tts_engine,
     };
-    let wav = engine
-        .speak_with_options(&text, &opts)
+    let detailed = engine
+        .speak_detailed(&text, &opts)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(&wav))
+    Ok(SpeakReplyPayload {
+        wav_base64: base64::engine::general_purpose::STANDARD.encode(&detailed.wav_bytes),
+        speed_applied: detailed.speed_applied,
+        engine: detailed.engine,
+    })
+}
+
+#[tauri::command]
+async fn speak_reply_stream(
+    app: tauri::AppHandle,
+    text: String,
+    voice: Option<String>,
+    speed: Option<f32>,
+    tts_engine: Option<String>,
+) -> Result<SpeakStreamPayload, String> {
+    let app_cb = app.clone();
+    let (sample_rate, speed_applied, engine) = tokio::task::spawn_blocking(move || {
+        gliderun_core::synthesize_local_tts_stream(
+            text,
+            gliderun_core::SpeakOptions {
+                voice,
+                style: None,
+                speed,
+                engine: tts_engine,
+            },
+            |samples: &[f32], sample_rate: u32| {
+                let wav = gliderun_core::f32_samples_to_pcm16_wav(samples, sample_rate);
+                let pcm_bytes = if wav.len() > 44 { &wav[44..] } else { &[] };
+                let pcm_base64 = base64::engine::general_purpose::STANDARD.encode(pcm_bytes);
+                let _ = app_cb.emit(
+                    "gliderun://tts-chunk",
+                    serde_json::json!({
+                        "pcm_base64": pcm_base64,
+                        "sample_rate": sample_rate,
+                    }),
+                );
+                Ok(())
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("tts stream task join failed: {e}"))?
+    .map_err(|e| e.to_string())?;
+    Ok(SpeakStreamPayload {
+        sample_rate,
+        speed_applied,
+        engine,
+    })
+}
+
+#[tauri::command]
+async fn tts_voices(
+    warm: State<'_, WarmRegistries>,
+    engine_id: Option<String>,
+) -> Result<Vec<gliderun_core::VoiceInfo>, String> {
+    let voice_reg = warm.voice_snapshot();
+    let engine = match engine_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => voice_reg.get(id).map_err(|e| e.to_string())?,
+        None => voice_reg
+            .default_tts_engine()
+            .ok_or_else(|| "no available voice engine".to_string())?,
+    };
+    engine.list_voices().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn tts_status() -> Result<gliderun_core::TtsStatus, String> {
+    Ok(gliderun_core::tts_status())
+}
+
+#[tauri::command]
+async fn install_tts_models(
+    app: tauri::AppHandle,
+    warm: State<'_, WarmRegistries>,
+    model: Option<String>,
+) -> Result<gliderun_core::TtsStatus, String> {
+    let kind = gliderun_core::TtsModelKind::from_str_loose(model.as_deref().unwrap_or("kokoro-82m"))
+        .unwrap_or(gliderun_core::TtsModelKind::Kokoro82m);
+    gliderun_core::install_tts_models(kind, None, |file, downloaded, total| {
+        let pct = if let Some(t) = total.filter(|&t| t > 0) {
+            ((downloaded as f64 / t as f64) * 100.0).min(100.0)
+        } else {
+            0.0
+        };
+        let _ = app.emit(
+            "gliderun://model-progress",
+            serde_json::json!({ "kind": "tts", "percent": pct, "message": file }),
+        );
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    gliderun_core::clear_voice_caches_async().await;
+    warm.reload_voice();
+    Ok(gliderun_core::tts_status())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2868,8 +3009,7 @@ async fn transcribe_wav_bytes_inner(
     let use_local_axp_voice = match voice_engine.map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => id == "axp-voice",
         None => voice_reg
-            .default_engine()
-            .ok()
+            .default_stt_engine()
             .is_some_and(|engine| engine.id() == "axp-voice"),
     };
 
@@ -2921,7 +3061,9 @@ async fn transcribe_wav_bytes_inner(
         }
         let engine = match voice_engine.map(str::trim).filter(|s| !s.is_empty()) {
             Some(id) => voice_reg.get(id).map_err(|e| e.to_string())?,
-            None => voice_reg.default_engine().map_err(|e| e.to_string())?,
+            None => voice_reg
+                .default_stt_engine()
+                .ok_or_else(|| "no available voice engine".to_string())?,
         };
         let res = engine
             .transcribe(&TranscribeRequest {
@@ -3245,38 +3387,13 @@ impl SessionTraceState {
     }
 }
 
-fn pcm_f32_to_wav_base64(samples: &[f32]) -> String {
-    use base64::Engine as _;
-    let data_len = (samples.len() * 2) as u32;
-    let riff_len = 36u32.saturating_add(data_len);
-    let mut wav = Vec::with_capacity(44 + samples.len() * 2);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&riff_len.to_le_bytes());
-    wav.extend_from_slice(b"WAVE");
-    wav.extend_from_slice(b"fmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&16_000u32.to_le_bytes());
-    wav.extend_from_slice(&32_000u32.to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&data_len.to_le_bytes());
-    for &s in samples {
-        let clamped = s.clamp(-1.0, 1.0);
-        let q = (clamped * 32767.0).round() as i16;
-        wav.extend_from_slice(&q.to_le_bytes());
-    }
-    base64::engine::general_purpose::STANDARD.encode(&wav)
-}
-
 fn voice_turn_action_to_json(action: Option<gliderun_core::VoiceTurnAction>) -> serde_json::Value {
     match action {
         None => serde_json::json!({ "kind": "none" }),
         Some(gliderun_core::VoiceTurnAction::CheckStopCommand { pcm_16k }) => serde_json::json!({
             "kind": "check_stop",
-            "wav_base64": pcm_f32_to_wav_base64(&pcm_16k),
+            "wav_base64": base64::engine::general_purpose::STANDARD
+                .encode(gliderun_core::f32_samples_to_pcm16_wav(&pcm_16k, 16_000)),
         }),
         Some(gliderun_core::VoiceTurnAction::Transcribe { pcm_16k, mode }) => {
             let mode_str = match mode {
@@ -3287,7 +3404,8 @@ fn voice_turn_action_to_json(action: Option<gliderun_core::VoiceTurnAction>) -> 
             };
             serde_json::json!({
                 "kind": "transcribe",
-                "wav_base64": pcm_f32_to_wav_base64(&pcm_16k),
+                "wav_base64": base64::engine::general_purpose::STANDARD
+                    .encode(gliderun_core::f32_samples_to_pcm16_wav(&pcm_16k, 16_000)),
                 "mode": mode_str,
             })
         }
@@ -3307,7 +3425,7 @@ async fn install_smart_turn(
         .await
         .map_err(|e| e.to_string())?;
     smart_turn.0.invalidate();
-    gliderun_core::voice::clear_voice_caches();
+    gliderun_core::clear_voice_caches_async().await;
     Ok(gliderun_core::smart_turn_status())
 }
 
@@ -3322,6 +3440,7 @@ async fn prewarm_voice(
         let _ = voice;
         let _ = st.get_or_load();
     }));
+    let _ = gliderun_core::prewarm_local_tts().await;
     Ok(())
 }
 
@@ -4376,6 +4495,10 @@ pub fn run() {
             save_trust_policy,
             get_conversation_history,
             speak_reply,
+            speak_reply_stream,
+            tts_voices,
+            tts_status,
+            install_tts_models,
             start_live_session,
             send_live_audio,
             stop_live_session,
