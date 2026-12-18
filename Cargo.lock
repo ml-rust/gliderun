@@ -1799,7 +1799,7 @@ dependencies = [
 
 [[package]]
 name = "gliderun-cli"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "clap",
  "gliderun-core",
@@ -1811,7 +1811,7 @@ dependencies = [
 
 [[package]]
 name = "gliderun-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "axp-core",
  "axp-cu",

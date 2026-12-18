@@ -1,6 +1,6 @@
 {
   "name": "gliderun-desktop",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "description": "Gliderun native desktop app (Tauri v2 + axp-cu)",
   "scripts": {

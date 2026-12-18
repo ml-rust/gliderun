@@ -5,6 +5,18 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-18
+
+### Added
+- **Smart Turn v3 in First-Time Setup:** The Setup checklist now checks Smart Turn v3 directly (showing **Missing** with a 1-click **Install Smart Turn v3** button until installed) so voice pause detection is easy to discover and set up.
+- **Easy New Chat Access:** Start a fresh conversation anytime via right-click **New Chat** on the command bar or floating orb, clicking the message count pill, or saying `"start a new chat"` (including with a wake word like `"Hey Gliderun, start a new chat"`).
+
+### Fixed
+- **Eliminated Ghost Runs & Whisper Hallucinations:** Added a 45-second idle timeout on follow-up questions, tightened short-burst and low-confidence noise gating, filtered common Whisper subtitle hallucinations and ambient filler words (`"Haha!"`, `"Okay."`, `"Thank you."`) so background typing and silence no longer trigger unwanted actions.
+- **Reliable Windows App Launching & Multi-Monitor Control:** Launching built-in Windows apps like Calculator, Settings, Notepad, Explorer, and Terminal now resolves cleanly without flashing a console window, invalid shortcut attempts recover cleanly instead of aborting the run, and actions on secondary or mixed-DPI monitors verify against the right display.
+- **Clean Session Log Rotation:** Clicking **New Chat** now starts a fresh session log file in **Settings → Logs** instead of appending into the previous conversation's log, while skipping empty rotations on repeated clicks.
+- **Consistent Voice Settings & Pill Layout:** Unified the **Local Voice Models** card (Local Whisper, Silero VAD, and Smart Turn v3) with stacked titles, aligned status badges, and consistent button styles; hid Live-only overrides in Turn-based mode; and fixed status bar truncation when message counts are shown.
+
 ## [0.3.1] - 2026-12-18
 
 ### Fixed
