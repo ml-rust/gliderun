@@ -290,7 +290,7 @@ fn preprocess_voxr_enhance(raw_turn: &[f32]) -> (Vec<f32>, Vec<f32>) {
         VOICE_SAMPLE_RATE,
         axp_cu_plugin_voice::PreprocessMode::VoxrEnhance,
     ) {
-        Ok(out) => (out.turn_pcm, out.asr_pcm),
+        Ok(out) => (out.turn_pcm.to_vec(), out.asr_pcm.to_vec()),
         Err(_) => (raw_turn.to_vec(), raw_turn.to_vec()),
     }
 }

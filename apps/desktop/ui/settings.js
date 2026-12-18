@@ -633,7 +633,7 @@ async function load() {
     }
     byId("engines").replaceChildren(...engines.map(e => {
       const r = row(e.id, e.detail, e.available ? "Ready" : "Unavailable", e.available);
-      const isBuiltinLocal = e.id === "axp-voice" || e.id.toLowerCase().includes("whisper");
+      const isBuiltinLocal = e.id === "axp-voice" || e.id === "axp-tts" || e.id.toLowerCase().includes("whisper");
       if (!isBuiltinLocal) {
         r.classList.add("provider-item");
         r.title = "Click to edit in Voice Endpoint form";

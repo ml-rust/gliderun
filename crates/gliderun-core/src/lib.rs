@@ -134,12 +134,19 @@ pub use vad_gate::{
     BargeInResult, VoicePreGate, default_vad_model_dir, default_vad_model_path, has_vad_model,
     install_vad_model,
 };
+#[cfg(any(
+    feature = "plugin-voice-tts",
+    feature = "plugin-voice-kokoro",
+    feature = "plugin-voice-voxcpm"
+))]
+pub use voice::AxpTtsProvider;
 #[cfg(feature = "plugin-voice")]
 pub use voice::{AxpVoicePluginProvider, register_axp_voice_plugin};
 pub use voice::{
     GeminiVoiceProvider, OpenAiCompatibleVoiceProvider, SpeakOptions, TranscribeRequest,
     TranscribeResult, VoiceProvider, VoiceRegistry, VoiceStatus, WhisperHttpVoiceProvider,
-    clear_voice_caches, detect_voice_engines, transcribe_local_wav_bytes,
+    clear_voice_caches, clear_voice_caches_async, default_tts_models_dir, detect_voice_engines,
+    resolve_tts_model_path, transcribe_local_wav_bytes,
 };
 pub use voice_pipeline::{
     PipelineCaptureState, PipelineVadEvent, RAW_TURN_RING_MAX_SAMPLES, RawTurnRing,

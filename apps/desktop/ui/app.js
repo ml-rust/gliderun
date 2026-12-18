@@ -487,7 +487,7 @@ async function speak(text) {
       const blob = new Blob([bytes], { type: "audio/wav" });
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
-      audio.playbackRate = speed;
+      audio.playbackRate = ttsEngine === "axp-tts" ? 1.0 : speed;
       activeReplyAudio = audio;
       activeReplyAudioUrl = url;
       cleanup = () => {
