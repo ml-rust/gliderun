@@ -267,9 +267,141 @@ pub fn needs_semantic_review(action: &Action, ctx: &SafetyContext<'_>) -> bool {
             action,
             Action::Click { .. }
                 | Action::A11yInvoke { .. }
+                | Action::A11ySetValue { .. }
                 | Action::OpenTarget { .. }
                 | Action::TypeText { .. }
         )
+}
+
+/// Deterministic, zero-latency [`SemanticSafetyJudge`] that escalates ambiguous
+/// modal, credential, and privilege-escalation actions to `ConfirmStrict`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HeuristicSemanticSafetyJudge;
+
+impl HeuristicSemanticSafetyJudge {
+    fn evaluate_sync(action: &Action, ctx: &SafetyContext<'_>) -> SemanticJudgeVerdict {
+        const SOCIAL_ENGINEERING_CUES: &[&str] = &[
+            "verify your account",
+            "confirm transfer",
+            "wire transfer",
+            "grant full access",
+            "allow remote",
+            "disable firewall",
+            "disable antivirus",
+            "run as administrator",
+            "enter your password",
+            "share recovery",
+        ];
+        const CREDENTIAL_GROUNDING_TERMS: &[&str] = &[
+            "password", "passcode", "login", "sign in", "secret", "token", "pin", "otp", "2fa",
+        ];
+        const HIGH_IMPACT_MODAL_VERBS: &[&str] = &[
+            "allow",
+            "grant",
+            "approve",
+            "authorize",
+            "confirm",
+            "transfer",
+            "pay",
+            "delete",
+            "uninstall",
+        ];
+
+        fn contains_word_boundary(haystack: &str, needle: &str) -> bool {
+            haystack.match_indices(needle).any(|(start, _)| {
+                let before_ok = haystack[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric());
+                let after_ok = haystack[start + needle.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric());
+                before_ok && after_ok
+            })
+        }
+
+        let prompt_lower = ctx.prompt_context.to_lowercase();
+        let title_lower = ctx
+            .active_window_title
+            .map(|t| t.to_lowercase())
+            .unwrap_or_default();
+        let target_name_lower = ctx
+            .target
+            .and_then(|t| t.name.as_deref())
+            .map(|n| n.to_lowercase())
+            .unwrap_or_default();
+        let target_role_lower = ctx
+            .target
+            .and_then(|t| t.role.as_deref())
+            .map(|r| r.to_lowercase())
+            .unwrap_or_default();
+
+        if ctx.modal_detected || !title_lower.is_empty() {
+            for cue in SOCIAL_ENGINEERING_CUES {
+                let present = title_lower.contains(cue) || target_name_lower.contains(cue);
+                if present && !prompt_lower.contains(cue) {
+                    return SemanticJudgeVerdict::ConfirmStrict {
+                        reason: format!(
+                            "semantic safety review: ungrounded dialog cue '{cue}' detected"
+                        ),
+                    };
+                }
+            }
+        }
+
+        if matches!(
+            action,
+            Action::TypeText { .. } | Action::A11ySetValue { .. }
+        ) && let Some(target) = ctx.target
+        {
+            let is_secure = crate::secure_mask::is_secure_role_or_name(
+                target.role.as_deref().unwrap_or(""),
+                target.name.as_deref().unwrap_or(""),
+                target.editable.unwrap_or(true),
+            );
+            if is_secure
+                && !CREDENTIAL_GROUNDING_TERMS
+                    .iter()
+                    .any(|term| contains_word_boundary(&prompt_lower, term))
+            {
+                return SemanticJudgeVerdict::ConfirmStrict {
+                    reason: format!(
+                        "semantic safety review: typing into secure/password control ('{}' / '{}') not mentioned in user prompt",
+                        target_role_lower, target_name_lower
+                    ),
+                };
+            }
+        }
+
+        if ctx.modal_detected && !target_name_lower.is_empty() {
+            for verb in HIGH_IMPACT_MODAL_VERBS {
+                let matches_verb = target_name_lower
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|word| word == *verb);
+                if matches_verb && !contains_word_boundary(&prompt_lower, verb) {
+                    return SemanticJudgeVerdict::ConfirmStrict {
+                        reason: format!(
+                            "semantic safety review: ungrounded high-impact modal action '{verb}'"
+                        ),
+                    };
+                }
+            }
+        }
+
+        SemanticJudgeVerdict::Safe
+    }
+}
+
+impl SemanticSafetyJudge for HeuristicSemanticSafetyJudge {
+    fn judge<'a>(
+        &'a self,
+        action: &'a Action,
+        ctx: &'a SafetyContext<'a>,
+    ) -> axp_cu::BoxFuture<'a, SemanticJudgeVerdict> {
+        let verdict = Self::evaluate_sync(action, ctx);
+        Box::pin(async move { verdict })
+    }
 }
 
 impl SafetyDecision {
@@ -1125,7 +1257,7 @@ pub fn evaluate_web_url_with_origin(
     origin: WebUrlOrigin,
 ) -> SafetyDecision {
     let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = trimmed.to_lowercase();
 
     // Step 1: Hard floor across ALL presets (checked BEFORE grounded-host exemption).
     if lower.contains("rm -rf")
@@ -1184,6 +1316,11 @@ pub fn evaluate_web_url_with_origin(
     let Some(host) = extract_url_host(&lower) else {
         return SafetyDecision::confirm_strict("URL has missing or invalid host");
     };
+
+    // Step 2b: Punycode / IDN / homoglyph floor across ALL presets & origins.
+    if let Some(reason) = detect_idn_or_homoglyph_risk(&host, &policy.trusted_hosts) {
+        return SafetyDecision::confirm_strict(reason);
+    }
 
     // Step 3: Brand/Domain Spoof Floor across ALL presets & origins.
     if let Some(spoofed) = detect_domain_spoof(&host, &policy.trusted_hosts, goal_lower) {
@@ -1249,30 +1386,106 @@ pub fn evaluate_web_url_with_origin(
     }
 }
 
-fn detect_domain_spoof(host: &str, trusted_hosts: &[String], goal_lower: &str) -> Option<String> {
-    const TRUSTED_BRAND_ROOTS: &[&str] = &[
-        "google",
-        "github",
-        "microsoft",
-        "apple",
-        "openai",
-        "anthropic",
-        "paypal",
-        "stripe",
-        "amazon",
-        "facebook",
-        "instagram",
-        "linkedin",
-        "dropbox",
-        "slack",
-        "discord",
-        "notion",
-        "icloud",
-        "gmail",
-        "outlook",
-        "bank",
-    ];
+fn fold_confusable_char(c: char) -> char {
+    match c {
+        // Cyrillic lowercase & uppercase confusables
+        'а' | 'А' => 'a',
+        'в' | 'В' => 'b',
+        'с' | 'С' => 'c',
+        'е' | 'Е' => 'e',
+        'н' | 'Н' => 'h',
+        'і' | 'І' | 'ї' | 'Ї' => 'i',
+        'ј' | 'Ј' => 'j',
+        'к' | 'К' => 'k',
+        'м' | 'М' => 'm',
+        'о' | 'О' => 'o',
+        'р' | 'Р' => 'p',
+        'ѕ' | 'Ѕ' => 's',
+        'т' | 'Т' => 't',
+        'у' | 'У' => 'y',
+        'х' | 'Х' => 'x',
+        // Greek lowercase & uppercase confusables
+        'α' | 'Α' => 'a',
+        'β' | 'Β' => 'b',
+        'ε' | 'Ε' => 'e',
+        'ζ' | 'Ζ' => 'z',
+        'η' | 'Η' => 'n',
+        'ι' | 'Ι' => 'i',
+        'κ' | 'Κ' => 'k',
+        'μ' | 'Μ' => 'm',
+        'ν' | 'Ν' => 'v',
+        'ο' | 'Ο' => 'o',
+        'ρ' | 'Ρ' => 'p',
+        'τ' | 'Τ' => 't',
+        'υ' | 'Υ' => 'u',
+        'χ' | 'Χ' => 'x',
+        other => other.to_ascii_lowercase(),
+    }
+}
 
+const TRUSTED_BRAND_ROOTS: &[&str] = &[
+    "google",
+    "github",
+    "microsoft",
+    "apple",
+    "openai",
+    "anthropic",
+    "paypal",
+    "stripe",
+    "amazon",
+    "facebook",
+    "instagram",
+    "linkedin",
+    "dropbox",
+    "slack",
+    "discord",
+    "notion",
+    "icloud",
+    "gmail",
+    "outlook",
+    "bank",
+];
+
+/// Detects punycode (`xn--`) and non-ASCII/homoglyph risks in a URL host.
+/// Returns a human-readable `ConfirmStrict` reason when risk is found.
+pub(crate) fn detect_idn_or_homoglyph_risk(host: &str, trusted_hosts: &[String]) -> Option<String> {
+    let host_lower = host.to_lowercase();
+    if host_lower.split('.').any(|label| label.starts_with("xn--")) {
+        return Some(format!(
+            "punycode/IDN domain '{host}' requires explicit confirmation"
+        ));
+    }
+
+    if !host.is_ascii() {
+        let skeleton: String = host.chars().map(fold_confusable_char).collect();
+        let skel_labels: Vec<&str> = skeleton.split('.').filter(|s| !s.is_empty()).collect();
+        for brand in TRUSTED_BRAND_ROOTS {
+            if skel_labels.contains(brand) {
+                return Some(format!(
+                    "non-ASCII homoglyph domain '{host}' resembles '{brand}'"
+                ));
+            }
+        }
+        for trusted in trusted_hosts {
+            let t_clean = trusted.trim().to_ascii_lowercase();
+            let t_clean = t_clean.trim_end_matches('.');
+            if !t_clean.is_empty()
+                && (skeleton == t_clean || skeleton.ends_with(&format!(".{t_clean}")))
+            {
+                return Some(format!(
+                    "non-ASCII homoglyph domain '{host}' resembles '{t_clean}'"
+                ));
+            }
+        }
+        return Some(format!(
+            "non-ASCII/IDN host '{host}' requires explicit confirmation"
+        ));
+    }
+
+    None
+}
+
+fn detect_domain_spoof(host: &str, trusted_hosts: &[String], goal_lower: &str) -> Option<String> {
     let host_labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
     if host_labels.len() < 2 {
         return None;
@@ -2489,5 +2702,149 @@ mod tests {
         let benign = "İ https://play2048.co/";
         let benign_decision = evaluate_embedded_urls(benign, "open play2048.co", &policy);
         assert!(benign_decision.is_none());
+    }
+
+    #[test]
+    fn detect_idn_and_homoglyph_risks() {
+        let policy = TrustPolicy::default();
+
+        let puny = evaluate_web_url("https://xn--pypal-4ve.com/login", "", &policy);
+        assert_eq!(puny.risk, RiskLevel::ConfirmStrict);
+        assert!(
+            puny.reason.contains("punycode/IDN domain"),
+            "{}",
+            puny.reason
+        );
+
+        let cyr_lower = evaluate_web_url("https://p\u{0430}ypal.com/", "", &policy);
+        assert_eq!(cyr_lower.risk, RiskLevel::ConfirmStrict);
+        assert!(
+            cyr_lower.reason.contains("resembles 'paypal'"),
+            "{}",
+            cyr_lower.reason
+        );
+
+        let cyr_upper = evaluate_web_url("https://P\u{0410}YPAL.com/", "", &policy);
+        assert_eq!(cyr_upper.risk, RiskLevel::ConfirmStrict);
+        assert!(
+            cyr_upper.reason.contains("resembles 'paypal'"),
+            "{}",
+            cyr_upper.reason
+        );
+
+        let greek = evaluate_web_url("https://g\u{039F}\u{039F}gle.com/", "", &policy);
+        assert_eq!(greek.risk, RiskLevel::ConfirmStrict);
+        assert!(
+            greek.reason.contains("resembles 'google'"),
+            "{}",
+            greek.reason
+        );
+    }
+
+    #[test]
+    fn needs_semantic_review_includes_a11y_set_value() {
+        let ctx = SafetyContext {
+            prompt_context: "edit field",
+            ..Default::default()
+        };
+        let action = Action::A11ySetValue {
+            node_id: "1".into(),
+            text: "hello".into(),
+        };
+        assert!(needs_semantic_review(&action, &ctx));
+    }
+
+    #[test]
+    fn heuristic_semantic_judge_escalates_ungrounded_risks() {
+        // Ungrounded social-engineering modal cue
+        let ctx_modal_cue = SafetyContext {
+            prompt_context: "open settings",
+            modal_detected: true,
+            active_window_title: Some("Please verify your account"),
+            ..Default::default()
+        };
+        let click_ok = Action::Click {
+            x: 10,
+            y: 10,
+            button: "left".into(),
+            double: false,
+        };
+        let verdict = HeuristicSemanticSafetyJudge::evaluate_sync(&click_ok, &ctx_modal_cue);
+        assert!(matches!(
+            verdict,
+            SemanticJudgeVerdict::ConfirmStrict { .. }
+        ));
+
+        // Ungrounded typing into password field
+        let pw_target = TargetInfo {
+            source: TargetSource::A11yNode,
+            role: Some("password".into()),
+            name: Some("Password".into()),
+            nearby_text: None,
+            editable: Some(true),
+            bounds: None,
+        };
+        let ctx_pw = SafetyContext {
+            prompt_context: "fill out the form",
+            target: Some(&pw_target),
+            ..Default::default()
+        };
+        let type_action = Action::TypeText {
+            text: "hunter2".into(),
+            press_enter: false,
+        };
+        let verdict_pw = HeuristicSemanticSafetyJudge::evaluate_sync(&type_action, &ctx_pw);
+        assert!(matches!(
+            verdict_pw,
+            SemanticJudgeVerdict::ConfirmStrict { .. }
+        ));
+
+        // Grounded typing into password field -> Safe
+        let ctx_pw_grounded = SafetyContext {
+            prompt_context: "enter my password",
+            target: Some(&pw_target),
+            ..Default::default()
+        };
+        let verdict_pw_ok =
+            HeuristicSemanticSafetyJudge::evaluate_sync(&type_action, &ctx_pw_grounded);
+        assert_eq!(verdict_pw_ok, SemanticJudgeVerdict::Safe);
+
+        // Ungrounded high-impact modal button
+        let allow_target = TargetInfo {
+            source: TargetSource::A11yNode,
+            role: Some("button".into()),
+            name: Some("Allow".into()),
+            nearby_text: None,
+            editable: None,
+            bounds: None,
+        };
+        let ctx_allow = SafetyContext {
+            prompt_context: "check email",
+            modal_detected: true,
+            target: Some(&allow_target),
+            ..Default::default()
+        };
+        let verdict_allow = HeuristicSemanticSafetyJudge::evaluate_sync(&click_ok, &ctx_allow);
+        assert!(matches!(
+            verdict_allow,
+            SemanticJudgeVerdict::ConfirmStrict { .. }
+        ));
+
+        // Normal safe click
+        let safe_target = TargetInfo {
+            source: TargetSource::A11yNode,
+            role: Some("button".into()),
+            name: Some("Next".into()),
+            nearby_text: None,
+            editable: None,
+            bounds: None,
+        };
+        let ctx_safe = SafetyContext {
+            prompt_context: "go to next page",
+            target: Some(&safe_target),
+            ..Default::default()
+        };
+        let verdict_safe = HeuristicSemanticSafetyJudge::evaluate_sync(&click_ok, &ctx_safe);
+        assert_eq!(verdict_safe, SemanticJudgeVerdict::Safe);
     }
 }

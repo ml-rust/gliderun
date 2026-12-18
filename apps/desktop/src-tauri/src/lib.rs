@@ -2690,7 +2690,7 @@ async fn run_prompt_inner(
         target_window,
         use_session: true,
         initial_run_state: None,
-        semantic_judge: None,
+        semantic_judge: Some(Arc::new(gliderun_core::HeuristicSemanticSafetyJudge)),
         custom_planners: Some(warm.planners_snapshot()),
         voice: Some(warm.voice_snapshot()),
         cached_ocr: Some(warm.ocr_snapshot().await),

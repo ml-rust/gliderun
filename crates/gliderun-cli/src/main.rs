@@ -681,7 +681,10 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     ..RunConfig::default()
                 })
                 .with_confirm_handler(std::sync::Arc::new(CliConfirmHandler { auto_yes: yes }))
-                .with_ask_user_handler(std::sync::Arc::new(CliAskUserHandler));
+                .with_ask_user_handler(std::sync::Arc::new(CliAskUserHandler))
+                .with_semantic_judge(std::sync::Arc::new(
+                    gliderun_core::HeuristicSemanticSafetyJudge,
+                ));
 
             let trace_handle = if let Some(path) = trace_file {
                 let bus = gliderun_core::TraceBus::default();

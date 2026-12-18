@@ -95,12 +95,12 @@ pub use runner::{
     RunEvent, RunOutcome, StepReport, is_gliderun_window, load_default_ocr_engine,
 };
 pub use safety::{
-    RiskLevel, SafetyBlockKind, SafetyContext, SafetyDecision, SafetyPreset, SemanticJudgeVerdict,
-    SemanticSafetyJudge, TargetInfo, TargetSource, TrustPolicy, default_safety_config_path,
-    default_trusted_hosts, evaluate_action, evaluate_action_with_context, evaluate_web_url,
-    fence_untrusted_text, host_matches_trusted, is_open_redirect_url, load_trust_policy,
-    needs_semantic_review, normalize_host, normalize_trusted_host, sanitize_untrusted_text,
-    save_trust_policy,
+    HeuristicSemanticSafetyJudge, RiskLevel, SafetyBlockKind, SafetyContext, SafetyDecision,
+    SafetyPreset, SemanticJudgeVerdict, SemanticSafetyJudge, TargetInfo, TargetSource, TrustPolicy,
+    default_safety_config_path, default_trusted_hosts, evaluate_action,
+    evaluate_action_with_context, evaluate_web_url, fence_untrusted_text, host_matches_trusted,
+    is_open_redirect_url, load_trust_policy, needs_semantic_review, normalize_host,
+    normalize_trusted_host, sanitize_untrusted_text, save_trust_policy,
 };
 pub use screen_hub::{HubCadence, WarmFrameState, WarmScreenHub};
 pub use secure_mask::{

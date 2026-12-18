@@ -794,9 +794,11 @@ async fn execute_run(
             };
             (spec, None)
         };
-    let semantic_judge = semantic_judge_mode.map(|mode| {
-        Arc::new(DevSemanticJudge { mode }) as Arc<dyn crate::safety::SemanticSafetyJudge>
-    });
+    let semantic_judge: Option<Arc<dyn crate::safety::SemanticSafetyJudge>> =
+        Some(match semantic_judge_mode {
+            Some(mode) => Arc::new(DevSemanticJudge { mode }),
+            None => Arc::new(crate::safety::HeuristicSemanticSafetyJudge),
+        });
     let l2_thinking_override = params
         .l2_thinking_override
         .as_deref()
