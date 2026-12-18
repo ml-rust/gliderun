@@ -92,9 +92,12 @@ let sessionTurns = 0;
 
 const MODE_LABELS = {
   dry_run: "Preview",
+  guide: "Guide",
   confirm: "Confirm",
   live: "Live",
 };
+
+let annotationsActive = false;
 
 const activityPanel = document.getElementById("activity-panel");
 const activityList = document.getElementById("activity-list");
@@ -915,6 +918,12 @@ if (listen) {
     }
     if (st.reply) showReply(st.reply);
   });
+  listen("gliderun://annotation", () => {
+    annotationsActive = true;
+  });
+  listen("gliderun://annotations-clear", () => {
+    annotationsActive = false;
+  });
 }
 
 let pendingInputSource = "typed";
@@ -1551,6 +1560,10 @@ replyClose.addEventListener("click", () => {
 
 window.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
+  if (annotationsActive && invoke) {
+    annotationsActive = false;
+    invoke("clear_annotations").catch(() => {});
+  }
   if (running && invoke) {
     activeRunId += 1;
     pendingUtterance = null;

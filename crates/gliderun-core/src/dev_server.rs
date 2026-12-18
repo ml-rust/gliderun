@@ -685,6 +685,7 @@ fn parse_mode(raw: Option<&str>) -> Result<ExecutionMode, AxpError> {
     match raw.unwrap_or("dry_run") {
         "dry_run" => Ok(ExecutionMode::DryRun),
         "confirm" => Ok(ExecutionMode::Confirm),
+        "guide" => Ok(ExecutionMode::Guide),
         "live" => Ok(ExecutionMode::Live),
         other => Err(axp_invalid_params(format!(
             "unsupported execution mode: {other}"
@@ -1004,7 +1005,7 @@ pub fn build_gliderun_provider_with_options(
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["dry_run", "confirm", "live"] },
+                    "mode": { "type": "string", "enum": ["dry_run", "confirm", "guide", "live"] },
                     "provider": { "type": "string" },
                     "backend": { "type": "string", "enum": ["demo", "auto", "linux", "macos", "windows"] },
                     "monitor_id": { "type": "string" },
@@ -1345,6 +1346,7 @@ pub fn build_gliderun_provider_with_options(
                         trust_policy: parsed
                             .trust_policy
                             .unwrap_or_else(crate::safety::TrustPolicy::load_default),
+                        execution_mode: ExecutionMode::Confirm,
                     };
                     let decision = evaluate_action_with_context(&parsed.action, &ctx);
                     json_out(&decision)
@@ -1821,7 +1823,7 @@ pub fn build_gliderun_provider_with_options(
                     "voice_engine": { "type": "string" },
                     "model_dir": { "type": "string" },
                     "language": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["dry_run", "confirm", "live"] },
+                    "mode": { "type": "string", "enum": ["dry_run", "confirm", "guide", "live"] },
                     "provider": { "type": "string" },
                     "backend": { "type": "string", "enum": ["demo", "auto", "linux", "macos", "windows"] },
                     "monitor_id": { "type": "string" }

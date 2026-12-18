@@ -41,12 +41,12 @@ pub mod voice;
 pub mod voice_pipeline;
 pub mod whisper_install;
 
-pub use action::{Action, ActionKind};
+pub use action::{Action, ActionKind, AnnotationShape};
 pub use axp_cu::reactive::OcrEngine;
 pub use axp_cu::{
     A11yEvent, A11yEventKind, A11yEventSubscription, A11yFilter, A11yReader, BoxFuture,
-    InputInjector, MonitorInfo, ScreenCapture, WindowManager, capture_jpeg, compact_a11y_snapshot,
-    encode_resized_jpeg, hash_frame, open_target,
+    InputCoordSpace, InputInjector, MonitorInfo, ScreenCapture, WindowManager, capture_jpeg,
+    compact_a11y_snapshot, encode_resized_jpeg, hash_frame, open_target,
 };
 pub use backend::{BackendKind, DesktopBackend};
 pub use config::{
@@ -81,12 +81,12 @@ pub use router::{
     filter_addressed_utterance,
 };
 pub use runner::{
-    AskUserHandler, AskUserReply, AskUserRequest, CancelSignal, ConfirmDecision, ConfirmHandler,
-    ConfirmRequest, ExecutionMode, GlideRunner, RunConfig, RunEvent, RunOutcome, StepReport,
-    is_gliderun_window, load_default_ocr_engine,
+    AskUserHandler, AskUserReply, AskUserRequest, CancelSignal, CaptureVisibilityGuard,
+    ConfirmDecision, ConfirmHandler, ConfirmRequest, ExecutionMode, GlideRunner, RunConfig,
+    RunEvent, RunOutcome, StepReport, is_gliderun_window, load_default_ocr_engine,
 };
 pub use safety::{
-    RiskLevel, SafetyContext, SafetyDecision, SafetyPreset, SemanticJudgeVerdict,
+    RiskLevel, SafetyBlockKind, SafetyContext, SafetyDecision, SafetyPreset, SemanticJudgeVerdict,
     SemanticSafetyJudge, TargetInfo, TargetSource, TrustPolicy, default_safety_config_path,
     default_trusted_hosts, evaluate_action, evaluate_action_with_context, evaluate_web_url,
     fence_untrusted_text, host_matches_trusted, is_open_redirect_url, load_trust_policy,

@@ -280,6 +280,30 @@ fn smart_turn_status_isolated() {
 }
 
 #[test]
+fn run_guide_mode_demo_succeeds() {
+    let env = TempEnv::new("run-guide");
+    let out = env
+        .cmd()
+        .args([
+            "run",
+            "--provider",
+            "demo",
+            "--backend",
+            "demo",
+            "--mode",
+            "guide",
+            "--json",
+            "hello",
+        ])
+        .output()
+        .expect("run guide mode");
+    assert_ok(&out, "run --mode guide --json");
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout_str(&out)).expect("run JSON output");
+    assert_eq!(value.get("mode").and_then(|v| v.as_str()), Some("guide"));
+}
+
+#[test]
 fn system1_status_json_defaults_and_custom_config() {
     let env = TempEnv::new("system1-status");
 

@@ -42,9 +42,88 @@ struct HudCaptionsEnabled(AtomicBool);
 
 struct HideFromCapture(AtomicBool);
 
+struct AnnotationsReady(AtomicBool);
+
 struct PendingOverlayPayload(std::sync::Mutex<Option<serde_json::Value>>);
 
 struct PendingHudPayload(std::sync::Mutex<Option<serde_json::Value>>);
+
+struct PendingAnnotations(std::sync::Mutex<Vec<AnnotationPayload>>);
+
+#[derive(Debug, Clone, Serialize)]
+struct AnnotationPayload {
+    id: Option<String>,
+    shape: gliderun_core::AnnotationShape,
+    x: f64,
+    y: f64,
+    width: Option<f64>,
+    height: Option<f64>,
+    to_x: Option<f64>,
+    to_y: Option<f64>,
+    label: Option<String>,
+    step_number: Option<u32>,
+    ttl_ms: Option<u64>,
+}
+
+struct TauriCaptureVisibilityGuard {
+    app: tauri::AppHandle,
+    was_visible: AtomicBool,
+}
+
+impl TauriCaptureVisibilityGuard {
+    fn new(app: tauri::AppHandle) -> Self {
+        Self {
+            app,
+            was_visible: AtomicBool::new(false),
+        }
+    }
+}
+
+impl gliderun_core::CaptureVisibilityGuard for TauriCaptureVisibilityGuard {
+    fn before_observation_capture(&self) -> gliderun_core::BoxFuture<'_, ()> {
+        #[cfg(target_os = "linux")]
+        {
+            let app = self.app.clone();
+            let was_visible = &self.was_visible;
+            Box::pin(async move {
+                if let Some(win) = app.get_webview_window("annotations")
+                    && win.is_visible().unwrap_or(false)
+                {
+                    was_visible.store(true, Ordering::Release);
+                    let _ = win.hide();
+                    tokio::time::sleep(std::time::Duration::from_millis(24)).await;
+                } else {
+                    was_visible.store(false, Ordering::Release);
+                }
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (&self.app, &self.was_visible);
+            Box::pin(async {})
+        }
+    }
+
+    fn after_observation_capture(&self) -> gliderun_core::BoxFuture<'_, ()> {
+        #[cfg(target_os = "linux")]
+        {
+            let app = self.app.clone();
+            let restore = self.was_visible.swap(false, Ordering::AcqRel);
+            Box::pin(async move {
+                if restore
+                    && let Some(win) = app.get_webview_window("annotations")
+                    && win.show().is_ok()
+                {
+                    let _ = win.set_ignore_cursor_events(true);
+                }
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Box::pin(async {})
+        }
+    }
+}
 
 struct PendingOpenUpdates(AtomicBool);
 
@@ -229,6 +308,298 @@ fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String
     let _ = win.set_content_protected(hide);
     let _ = win.set_ignore_cursor_events(true);
     Ok(win)
+}
+
+fn ensure_annotations_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(win) = app.get_webview_window("annotations") {
+        return Ok(win);
+    }
+    if let Some(ready) = app.try_state::<AnnotationsReady>() {
+        ready.0.store(false, Ordering::Relaxed);
+    }
+    let hide = app
+        .try_state::<HideFromCapture>()
+        .is_some_and(|s| s.0.load(Ordering::Relaxed));
+    let builder = WebviewWindowBuilder::new(
+        app,
+        "annotations",
+        WebviewUrl::App("annotations.html".into()),
+    )
+    .title("Gliderun Annotations")
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .focusable(false)
+    .resizable(false)
+    .visible(false)
+    .content_protected(hide)
+    .browser_accelerator_keys(false)
+    .initialization_script(INIT_DISABLE_CONTEXT_MENU_JS);
+    #[cfg(target_os = "windows")]
+    let builder = builder.additional_browser_args(WIN_WEBVIEW2_ARGS);
+    let win = builder
+        .on_page_load(|window, payload| {
+            if !matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                return;
+            }
+            if let Some(ready) = window.app_handle().try_state::<AnnotationsReady>() {
+                ready.0.store(true, Ordering::Relaxed);
+            }
+            let pending = window
+                .app_handle()
+                .try_state::<PendingAnnotations>()
+                .and_then(|s| s.0.lock().ok().map(|mut g| std::mem::take(&mut *g)))
+                .unwrap_or_default();
+            for item in pending {
+                let _ = window
+                    .app_handle()
+                    .emit_to("annotations", "gliderun://annotation", item);
+            }
+        })
+        .build()
+        .map_err(|err| err.to_string())?;
+    let _ = win.set_content_protected(hide);
+    let _ = win.set_ignore_cursor_events(true);
+    Ok(win)
+}
+
+fn position_annotations_window(win: &WebviewWindow, target_monitor: Option<&tauri::Monitor>) {
+    let fallback = if target_monitor.is_none() {
+        win.primary_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| win.current_monitor().ok().flatten())
+    } else {
+        None
+    };
+    if let Some(mon) = target_monitor.or(fallback.as_ref()) {
+        let mpos = mon.position();
+        let msize = mon.size();
+        let _ = win.set_position(Position::Physical(PhysicalPosition::new(mpos.x, mpos.y)));
+        let _ = win.set_size(Size::Physical(tauri::PhysicalSize::new(
+            msize.width,
+            msize.height,
+        )));
+    }
+}
+
+fn find_matching_tauri_monitor(
+    app: &tauri::AppHandle,
+    mon_info: Option<&gliderun_core::MonitorInfo>,
+) -> Option<tauri::Monitor> {
+    let monitors = app.available_monitors().ok()?;
+    if let Some(info) = mon_info {
+        let gx = info.geometry.physical_origin_x;
+        let gy = info.geometry.physical_origin_y;
+        if let Some(found) = monitors
+            .iter()
+            .find(|m| m.position().x == gx && m.position().y == gy)
+        {
+            return Some(found.clone());
+        }
+    }
+    app.primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| monitors.into_iter().next())
+}
+
+fn emit_annotation(
+    app: &tauri::AppHandle,
+    payload: AnnotationPayload,
+    mon_info: Option<&gliderun_core::MonitorInfo>,
+) {
+    let Ok(win) = ensure_annotations_window(app) else {
+        return;
+    };
+    let target_mon = find_matching_tauri_monitor(app, mon_info);
+    position_annotations_window(&win, target_mon.as_ref());
+    if win.show().is_ok() {
+        let _ = win.set_ignore_cursor_events(true);
+    }
+    let _ = app.emit_to("main", "gliderun://annotation", payload.clone());
+    let is_ready = app
+        .try_state::<AnnotationsReady>()
+        .is_some_and(|s| s.0.load(Ordering::Relaxed));
+    if !is_ready {
+        if let Some(pending) = app.try_state::<PendingAnnotations>()
+            && let Ok(mut guard) = pending.0.lock()
+        {
+            guard.push(payload);
+        }
+    } else {
+        let _ = app.emit_to("annotations", "gliderun://annotation", payload);
+    }
+}
+
+fn clear_annotations_inner(app: &tauri::AppHandle) {
+    if let Some(pending) = app.try_state::<PendingAnnotations>()
+        && let Ok(mut guard) = pending.0.lock()
+    {
+        guard.clear();
+    }
+    let _ = app.emit_to("main", "gliderun://annotations-clear", serde_json::json!({}));
+    if let Some(win) = app.get_webview_window("annotations") {
+        let _ = app.emit_to(
+            "annotations",
+            "gliderun://annotations-clear",
+            serde_json::json!({}),
+        );
+        let _ = win.hide();
+    }
+}
+
+async fn emit_annotation_for_action(
+    app: &tauri::AppHandle,
+    backend: Option<&DesktopBackend>,
+    action: &Action,
+) {
+    let Action::Annotate {
+        id,
+        shape,
+        x,
+        y,
+        width,
+        height,
+        to_x,
+        to_y,
+        label,
+        step_number,
+        ttl_ms,
+    } = action
+    else {
+        return;
+    };
+
+    let monitors = match backend {
+        Some(b) => ScreenCapture::list_monitors(b).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let mut matched_monitor: Option<gliderun_core::MonitorInfo> = None;
+    let mut mapped_xy: Option<(f64, f64)> = None;
+    for mon in &monitors {
+        let tf = gliderun_core::CoordTransform::new(
+            Some(mon.geometry),
+            (mon.geometry.physical_width, mon.geometry.physical_height),
+        );
+        if let Some(pt) = tf.input_to_overlay_logical(*x, *y, mon) {
+            matched_monitor = Some(mon.clone());
+            mapped_xy = Some(pt);
+            break;
+        }
+    }
+    if matched_monitor.is_none() {
+        matched_monitor = monitors
+            .iter()
+            .find(|m| m.is_primary)
+            .cloned()
+            .or_else(|| monitors.into_iter().next());
+    }
+    let (lx, ly) = mapped_xy.unwrap_or((f64::from(*x), f64::from(*y)));
+    let scale = matched_monitor
+        .as_ref()
+        .map(|m| f64::from(m.geometry.scale_factor))
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(1.0);
+    let is_physical = matched_monitor
+        .as_ref()
+        .is_some_and(|m| m.geometry.input_space == gliderun_core::InputCoordSpace::PhysicalPixels);
+    let scale_dim = |v: i32| {
+        if is_physical {
+            f64::from(v) / scale
+        } else {
+            f64::from(v)
+        }
+    };
+    let (l_to_x, l_to_y) = match (to_x, to_y, matched_monitor.as_ref()) {
+        (Some(tx), Some(ty), Some(mon)) => {
+            let tf = gliderun_core::CoordTransform::new(
+                Some(mon.geometry),
+                (mon.geometry.physical_width, mon.geometry.physical_height),
+            );
+            if let Some((ox, oy)) = tf.input_to_overlay_logical(*tx, *ty, mon) {
+                (Some(ox), Some(oy))
+            } else {
+                (Some(scale_dim(*tx)), Some(scale_dim(*ty)))
+            }
+        }
+        (Some(tx), Some(ty), None) => (Some(f64::from(*tx)), Some(f64::from(*ty))),
+        (tx, ty, _) => (tx.map(f64::from), ty.map(f64::from)),
+    };
+
+    let payload = AnnotationPayload {
+        id: id.clone(),
+        shape: *shape,
+        x: lx,
+        y: ly,
+        width: width.map(scale_dim),
+        height: height.map(scale_dim),
+        to_x: l_to_x,
+        to_y: l_to_y,
+        label: label.clone(),
+        step_number: *step_number,
+        ttl_ms: *ttl_ms,
+    };
+    emit_annotation(app, payload, matched_monitor.as_ref());
+}
+
+fn confirm_highlight_action(req: &gliderun_core::ConfirmRequest) -> Option<Action> {
+    match &req.action {
+        Action::Click { x, y, .. } => Some(Action::Annotate {
+            id: Some(format!("confirm-{}", req.id)),
+            shape: gliderun_core::AnnotationShape::Highlight,
+            x: x.saturating_sub(24),
+            y: y.saturating_sub(24),
+            width: Some(48),
+            height: Some(48),
+            to_x: None,
+            to_y: None,
+            label: Some(req.description.clone()),
+            step_number: None,
+            ttl_ms: None,
+        }),
+        Action::Scroll { x, y, .. } => Some(Action::Annotate {
+            id: Some(format!("confirm-{}", req.id)),
+            shape: gliderun_core::AnnotationShape::Highlight,
+            x: x.saturating_sub(28),
+            y: y.saturating_sub(28),
+            width: Some(56),
+            height: Some(56),
+            to_x: None,
+            to_y: None,
+            label: Some(req.description.clone()),
+            step_number: None,
+            ttl_ms: None,
+        }),
+        Action::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            ..
+        } => {
+            let min_x = (*from_x).min(*to_x);
+            let min_y = (*from_y).min(*to_y);
+            let w = (*from_x - *to_x).abs().max(24);
+            let h = (*from_y - *to_y).abs().max(24);
+            Some(Action::Annotate {
+                id: Some(format!("confirm-{}", req.id)),
+                shape: gliderun_core::AnnotationShape::Highlight,
+                x: min_x,
+                y: min_y,
+                width: Some(w),
+                height: Some(h),
+                to_x: None,
+                to_y: None,
+                label: Some(req.description.clone()),
+                step_number: None,
+                ttl_ms: None,
+            })
+        }
+        _ => None,
+    }
 }
 
 fn hide_overlay_window(app: &tauri::AppHandle) {
@@ -622,10 +993,12 @@ fn live_providers(warm: State<'_, WarmRegistries>) -> Vec<ProviderStatus> {
 
 #[tauri::command]
 fn respond_confirm(
+    app: tauri::AppHandle,
     supervisor: State<'_, SharedTaskSupervisor>,
     id: String,
     decision: ConfirmDecision,
 ) {
+    clear_annotations_inner(&app);
     supervisor.0.respond_confirm(&id, decision);
 }
 
@@ -741,7 +1114,22 @@ async fn execute_live_action(
     backend: &DesktopBackend,
     action: &Action,
     _description: &str,
+    mode: ExecutionMode,
 ) -> Result<String, String> {
+    let mutates = matches!(
+        action,
+        Action::Click { .. }
+            | Action::Drag { .. }
+            | Action::Scroll { .. }
+            | Action::TypeText { .. }
+            | Action::Hotkey { .. }
+            | Action::A11yInvoke { .. }
+            | Action::A11ySetValue { .. }
+            | Action::OpenTarget { .. }
+    );
+    if mode == ExecutionMode::Guide && mutates {
+        return Err("Guide mode is read-only; desktop mutation refused".into());
+    }
     let injects_input = matches!(
         action,
         Action::Click { .. }
@@ -840,6 +1228,27 @@ async fn execute_live_action(
         Action::Label { text } => {
             emit_overlay(app, text.clone(), None);
             Ok(format!("label displayed: {text}"))
+        }
+        Action::Annotate {
+            shape,
+            x,
+            y,
+            label,
+            ..
+        } => {
+            emit_annotation_for_action(app, Some(backend), action).await;
+            Ok(format!(
+                "annotation displayed: {shape:?} at ({x}, {y}){}",
+                label
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|l| format!(" \"{l}\""))
+                    .unwrap_or_default()
+            ))
+        }
+        Action::ClearAnnotations => {
+            clear_annotations_inner(app);
+            Ok("annotations cleared".to_string())
         }
         Action::Capture => {
             let shot = gliderun_core::ScreenCapture::capture_screen(backend)
@@ -1161,6 +1570,7 @@ async fn start_live_session(
                                     .try_state::<CachedTrustPolicy>()
                                     .and_then(|c| c.0.read().ok().map(|g| g.clone()))
                                     .unwrap_or_else(gliderun_core::TrustPolicy::load_default),
+                                execution_mode: mode,
                             },
                         );
                         if let Action::Hotkey { keys } = &action {
@@ -1240,10 +1650,21 @@ async fn start_live_session(
                                     action.describe()
                                 ),
                                 gliderun_core::RiskLevel::ConfirmStrict
-                                | gliderun_core::RiskLevel::Blocked => format!(
-                                    "Blocked (high risk): {} — cannot run autonomously in Live voice; run from the Pill to review and confirm.",
-                                    action.describe()
-                                ),
+                                | gliderun_core::RiskLevel::Blocked => {
+                                    if safety.block_kind
+                                        == Some(gliderun_core::SafetyBlockKind::GuideMutationForbidden)
+                                    {
+                                        format!(
+                                            "Blocked in Guide mode: {} — use annotate or clear_annotations instead.",
+                                            action.describe()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Blocked (high risk): {} — cannot run autonomously in Live voice; run from the Pill to review and confirm.",
+                                            action.describe()
+                                        )
+                                    }
+                                }
                                 gliderun_core::RiskLevel::Safe => continue,
                             };
                             emit_hud_overlay(&app, "Blocked", notice.clone());
@@ -1262,7 +1683,9 @@ async fn start_live_session(
                         let (executed, _output) = if mode == ExecutionMode::DryRun {
                             (false, "preview only".to_string())
                         } else {
-                            match execute_live_action(&app, &backend_reader, &action, &desc).await {
+                            match execute_live_action(&app, &backend_reader, &action, &desc, mode)
+                                .await
+                            {
                                 Ok(out) => (true, out),
                                 Err(err) => (false, format!("error: {err}")),
                             }
@@ -1507,6 +1930,11 @@ async fn stop_live_session(
 #[tauri::command]
 async fn clear_overlay(app: tauri::AppHandle) {
     hide_overlay(&app);
+}
+
+#[tauri::command]
+async fn clear_annotations(app: tauri::AppHandle) {
+    clear_annotations_inner(&app);
 }
 
 #[tauri::command]
@@ -2121,6 +2549,7 @@ async fn run_prompt_inner(
         cached_ocr: Some(warm.ocr_snapshot().await),
         trace_bus: Some(trace_bus),
         screen_hub: if use_demo_backend { None } else { shared_hub },
+        capture_guard: Some(Arc::new(TauriCaptureVisibilityGuard::new(app.clone()))),
     };
     let handle = supervisor
         .0
@@ -3373,6 +3802,9 @@ fn set_hide_from_capture(
     if let Some(hud) = app.get_webview_window("hud") {
         let _ = hud.set_content_protected(hidden);
     }
+    if let Some(annotations) = app.get_webview_window("annotations") {
+        let _ = annotations.set_content_protected(hidden);
+    }
     Ok(hidden)
 }
 
@@ -3451,8 +3883,10 @@ pub fn run() {
         .manage(HudEpoch(AtomicU64::new(0)))
         .manage(HudCaptionsEnabled(AtomicBool::new(true)))
         .manage(HideFromCapture(AtomicBool::new(false)))
+        .manage(AnnotationsReady(AtomicBool::new(false)))
         .manage(PendingOverlayPayload(std::sync::Mutex::new(None)))
         .manage(PendingHudPayload(std::sync::Mutex::new(None)))
+        .manage(PendingAnnotations(std::sync::Mutex::new(Vec::new())))
         .manage(PendingOpenUpdates(AtomicBool::new(false)))
         .manage(LastTargetWindow(std::sync::Mutex::new(None)))
         .manage(shared_backend)
@@ -3582,6 +4016,26 @@ pub fn run() {
                                         emit_overlay(&app_events, summary.clone(), None);
                                     }
                                 }
+                                gliderun_core::WorkerEvent::AnnotationEmitted {
+                                    action, ..
+                                } => {
+                                    let app_h = app_events.clone();
+                                    let action_c = action.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let backend = app_h
+                                            .try_state::<SharedBackend>()
+                                            .and_then(|s| s.0.as_ref().map(Arc::clone));
+                                        emit_annotation_for_action(
+                                            &app_h,
+                                            backend.as_deref(),
+                                            &action_c,
+                                        )
+                                        .await;
+                                    });
+                                }
+                                gliderun_core::WorkerEvent::AnnotationsCleared { .. } => {
+                                    clear_annotations_inner(&app_events);
+                                }
                                 gliderun_core::WorkerEvent::RunFinished { outcome, .. } => {
                                     emit_hud_overlay(
                                         &app_events,
@@ -3605,8 +4059,29 @@ pub fn run() {
                                         });
                                     }
                                 }
-                                gliderun_core::WorkerEvent::ConfirmRequested { .. }
-                                | gliderun_core::WorkerEvent::AskUserRequested { .. } => {
+                                gliderun_core::WorkerEvent::ConfirmRequested { req, .. } => {
+                                    if let Some(ann) = confirm_highlight_action(req) {
+                                        let app_h = app_events.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            let backend = app_h
+                                                .try_state::<SharedBackend>()
+                                                .and_then(|s| s.0.as_ref().map(Arc::clone));
+                                            emit_annotation_for_action(
+                                                &app_h,
+                                                backend.as_deref(),
+                                                &ann,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                    if let Some(win) = app_events.get_webview_window("main")
+                                        && !win.is_visible().unwrap_or(true)
+                                    {
+                                        let _ = win.show();
+                                        let _ = win.set_focus();
+                                    }
+                                }
+                                gliderun_core::WorkerEvent::AskUserRequested { .. } => {
                                     if let Some(win) = app_events.get_webview_window("main")
                                         && !win.is_visible().unwrap_or(true)
                                     {
@@ -3617,6 +4092,7 @@ pub fn run() {
                                 gliderun_core::WorkerEvent::RunCancelled { .. }
                                 | gliderun_core::WorkerEvent::RunFailed { .. } => {
                                     clear_hud_overlay(&app_events);
+                                    clear_annotations_inner(&app_events);
                                     if let Some(epoch_state) = app_events.try_state::<HudEpoch>() {
                                         epoch_state.0.fetch_add(1, Ordering::Relaxed);
                                     }
@@ -3736,6 +4212,7 @@ pub fn run() {
             respond_ask_user,
             stop_run,
             clear_overlay,
+            clear_annotations,
             open_settings,
             close_settings,
             resize_pill,

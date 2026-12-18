@@ -3,6 +3,18 @@
 use axp_cu::ClickButton;
 use serde::{Deserialize, Serialize};
 
+/// Shape rendered by an on-screen guide annotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationShape {
+    Point,
+    Circle,
+    Box,
+    Highlight,
+    Arrow,
+    Step,
+}
+
 /// High-level category of a desktop action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,6 +28,8 @@ pub enum ActionKind {
     A11ySetValue,
     OpenTarget,
     Label,
+    Annotate,
+    ClearAnnotations,
     Capture,
     AskUser,
     Done,
@@ -66,6 +80,30 @@ pub enum Action {
     OpenTarget { target: String },
     /// Display a non-destructive on-screen callout/label (zero-key safe demo).
     Label { text: String },
+    /// Draw a non-destructive visual annotation on the click-through overlay.
+    Annotate {
+        #[serde(default)]
+        id: Option<String>,
+        shape: AnnotationShape,
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        width: Option<i32>,
+        #[serde(default)]
+        height: Option<i32>,
+        #[serde(default)]
+        to_x: Option<i32>,
+        #[serde(default)]
+        to_y: Option<i32>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        step_number: Option<u32>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
+    /// Clear all visible guide annotations from the overlay.
+    ClearAnnotations,
     /// Capture a screenshot for observation.
     Capture,
     /// Ask the user a concise clarifying question in chat when genuinely uncertain.
@@ -115,6 +153,8 @@ impl Action {
             Self::A11ySetValue { .. } => ActionKind::A11ySetValue,
             Self::OpenTarget { .. } => ActionKind::OpenTarget,
             Self::Label { .. } => ActionKind::Label,
+            Self::Annotate { .. } => ActionKind::Annotate,
+            Self::ClearAnnotations => ActionKind::ClearAnnotations,
             Self::Capture => ActionKind::Capture,
             Self::AskUser { .. } => ActionKind::AskUser,
             Self::Done { .. } => ActionKind::Done,
@@ -171,6 +211,24 @@ impl Action {
             }
             Self::OpenTarget { target } => format!("open \"{target}\""),
             Self::Label { text } => format!("label \"{text}\""),
+            Self::Annotate {
+                shape,
+                x,
+                y,
+                label,
+                step_number,
+                ..
+            } => {
+                let mut desc = format!("annotate {shape:?} at ({x}, {y})").to_ascii_lowercase();
+                if let Some(step) = step_number {
+                    desc.push_str(&format!(" step {step}"));
+                }
+                if let Some(lbl) = label.as_deref().filter(|s| !s.is_empty()) {
+                    desc.push_str(&format!(" \"{lbl}\""));
+                }
+                desc
+            }
+            Self::ClearAnnotations => "clear annotations".to_string(),
             Self::Capture => "capture screen".to_string(),
             Self::AskUser { question } => format!("ask user: {question}"),
             Self::Done { summary } => format!("done: {summary}"),
@@ -194,5 +252,27 @@ mod tests {
                 .expect("parse a11y_set_value");
         assert_eq!(set_val.kind(), ActionKind::A11ySetValue);
         assert_eq!(set_val.describe(), "a11y_set_value \"n2\" = \"hello\"");
+    }
+
+    #[test]
+    fn annotation_actions_serde_and_kind_round_trip() {
+        let ann: Action = serde_json::from_str(
+            r#"{"kind":"annotate","shape":"arrow","x":10,"y":20,"to_x":100,"to_y":200,"label":"Click here","step_number":1}"#,
+        )
+        .expect("parse annotate");
+        assert_eq!(ann.kind(), ActionKind::Annotate);
+        assert!(ann.describe().contains("annotate arrow at (10, 20)"));
+        assert!(ann.describe().contains("step 1"));
+        assert!(ann.describe().contains("\"Click here\""));
+
+        let round_trip: Action =
+            serde_json::from_value(serde_json::to_value(&ann).expect("serialize annotate"))
+                .expect("deserialize annotate");
+        assert_eq!(round_trip, ann);
+
+        let clear: Action =
+            serde_json::from_str(r#"{"kind":"clear_annotations"}"#).expect("parse clear");
+        assert_eq!(clear.kind(), ActionKind::ClearAnnotations);
+        assert_eq!(clear.describe(), "clear annotations");
     }
 }

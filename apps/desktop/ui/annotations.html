@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Gliderun Annotations</title>
+    <link rel="stylesheet" href="theme.css" />
+    <style>
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        padding: 0;
+        background: transparent;
+        overflow: hidden;
+        pointer-events: none;
+        user-select: none;
+      }
+
+      #annotation-layer {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        display: block;
+        pointer-events: none;
+        overflow: visible;
+      }
+
+      .ann-group {
+        pointer-events: none;
+      }
+
+      .ann-label-bg {
+        fill: rgba(17, 21, 32, 0.92);
+        stroke: rgba(145, 184, 255, 0.6);
+        stroke-width: 1;
+        filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.35));
+      }
+
+      .ann-label-text {
+        fill: #f4f7ff;
+        font-family: var(--font-sans);
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.01em;
+      }
+
+      .ann-point-ring {
+        fill: rgba(37, 99, 235, 0.18);
+        stroke: #3b82f6;
+        stroke-width: 2;
+      }
+
+      .ann-point-core {
+        fill: #60a5fa;
+        stroke: #ffffff;
+        stroke-width: 2;
+      }
+
+      .ann-circle {
+        fill: rgba(37, 99, 235, 0.1);
+        stroke: #3b82f6;
+        stroke-width: 2.5;
+      }
+
+      .ann-box {
+        fill: rgba(37, 99, 235, 0.08);
+        stroke: #3b82f6;
+        stroke-width: 2.5;
+      }
+
+      .ann-highlight {
+        fill: rgba(250, 204, 21, 0.22);
+        stroke: rgba(234, 179, 8, 0.9);
+        stroke-width: 2;
+      }
+
+      .ann-arrow-line {
+        fill: none;
+        stroke: #3b82f6;
+        stroke-width: 3;
+        stroke-linecap: round;
+      }
+
+      .ann-step-circle {
+        fill: #2563eb;
+        stroke: #ffffff;
+        stroke-width: 2;
+        filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.35));
+      }
+
+      .ann-step-number {
+        fill: #ffffff;
+        font-family: var(--font-sans);
+        font-size: 13px;
+        font-weight: 700;
+      }
+
+      .ann-glow {
+        filter: drop-shadow(0 0 6px rgba(59, 130, 246, 0.55));
+      }
+    </style>
+  </head>
+  <body>
+    <svg id="annotation-layer" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <defs>
+        <marker
+          id="ann-arrowhead"
+          markerWidth="10"
+          markerHeight="10"
+          refX="8.5"
+          refY="5"
+          orient="auto"
+          markerUnits="strokeWidth"
+        >
+          <path d="M 0 1 L 9 5 L 0 9 Z" fill="#3b82f6" />
+        </marker>
+      </defs>
+      <g id="ann-items"></g>
+    </svg>
+    <script src="annotations.js"></script>
+  </body>
+</html>

@@ -304,6 +304,19 @@ pub fn format_action_dsl(action: &Action) -> String {
             let safe = sanitize_untrusted_text(text, 40);
             format!("label(\"{safe}\")")
         }
+        Action::Annotate {
+            shape, x, y, label, ..
+        } => {
+            let shape_name = format!("{shape:?}").to_ascii_lowercase();
+            match label.as_deref().filter(|s| !s.is_empty()) {
+                Some(lbl) => {
+                    let safe = sanitize_untrusted_text(lbl, 40);
+                    format!("annotate({shape_name}, {x}, {y}, \"{safe}\")")
+                }
+                None => format!("annotate({shape_name}, {x}, {y})"),
+            }
+        }
+        Action::ClearAnnotations => "clear_annotations()".to_string(),
         Action::Capture => "capture()".to_string(),
         Action::AskUser { question } => {
             let safe = sanitize_untrusted_text(question, 60);
@@ -395,6 +408,11 @@ pub fn normalized_action_key(action: &Action) -> String {
             let safe = sanitize_untrusted_text(text, 48);
             format!("label:{safe}")
         }
+        Action::Annotate { shape, x, y, .. } => {
+            let shape_name = format!("{shape:?}").to_ascii_lowercase();
+            format!("annotate:{shape_name}:{x}:{y}")
+        }
+        Action::ClearAnnotations => "clear_annotations".to_string(),
         Action::Capture => "capture".to_string(),
         Action::AskUser { .. } => "ask_user".to_string(),
         Action::Done { .. } => "done".to_string(),

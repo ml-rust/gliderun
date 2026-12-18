@@ -300,7 +300,7 @@ fn gemini_setup_payload(config: &LiveSessionConfig) -> Value {
         "tools": [{
             "functionDeclarations": [{
                 "name": "desktop_action",
-                "description": "Execute a desktop GUI action",
+                "description": "Execute a desktop GUI action (including non-destructive visual guide actions: annotate with shape/x/y/width/height/to_x/to_y/label/step_number/ttl_ms, and clear_annotations)",
                 "parameters": {
                     "type": "object",
                     "properties": { "action": { "type": "object" } }
@@ -591,7 +591,7 @@ fn openai_session_update_payload(config: &LiveSessionConfig) -> Value {
         "tools": [{
             "type": "function",
             "name": "desktop_action",
-            "description": "Execute a desktop GUI action",
+            "description": "Execute a desktop GUI action (including non-destructive visual guide actions: annotate with shape/x/y/width/height/to_x/to_y/label/step_number/ttl_ms, and clear_annotations)",
             "parameters": { "type": "object" }
         }]
     });

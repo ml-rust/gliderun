@@ -3,6 +3,7 @@
 //! Classifies every action before execution into `Safe`, `Confirm`, `ConfirmStrict`, or `Blocked`.
 
 use crate::action::Action;
+use crate::runner::ExecutionMode;
 use serde::{Deserialize, Serialize};
 
 /// Risk classification assigned by the safety gate.
@@ -18,6 +19,16 @@ pub enum RiskLevel {
     ConfirmStrict,
     /// Disallowed action that will never execute automatically.
     Blocked,
+}
+
+/// Distinguishes inherent security blocks from read-only Guide mode mutation blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyBlockKind {
+    /// Inherent security violation (e.g. destructive command, executable URI scheme).
+    Security,
+    /// Attempted desktop mutation while running in read-only `ExecutionMode::Guide`.
+    GuideMutationForbidden,
 }
 
 /// How [`TargetInfo`] was resolved from the current desktop observation.
@@ -192,7 +203,7 @@ impl TrustPolicy {
 }
 
 /// Full context passed into [`evaluate_action_with_context`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SafetyContext<'a> {
     pub prompt_context: &'a str,
     pub target: Option<&'a TargetInfo>,
@@ -203,6 +214,24 @@ pub struct SafetyContext<'a> {
     pub recent_typed_in_shell: Option<&'a str>,
     pub user_clarifications: &'a [(String, String)],
     pub trust_policy: TrustPolicy,
+    pub execution_mode: ExecutionMode,
+}
+
+impl Default for SafetyContext<'_> {
+    fn default() -> Self {
+        Self {
+            prompt_context: "",
+            target: None,
+            active_window_title: None,
+            active_window_app: None,
+            modal_detected: false,
+            recent_copy_window: None,
+            recent_typed_in_shell: None,
+            user_clarifications: &[],
+            trust_policy: TrustPolicy::default(),
+            execution_mode: ExecutionMode::Confirm,
+        }
+    }
 }
 
 /// Output of evaluating an [`Action`] against the safety gate.
@@ -210,6 +239,8 @@ pub struct SafetyContext<'a> {
 pub struct SafetyDecision {
     pub risk: RiskLevel,
     pub reason: String,
+    #[serde(default)]
+    pub block_kind: Option<SafetyBlockKind>,
 }
 
 /// Verdict returned by an optional [`SemanticSafetyJudge`] for ambiguous actions.
@@ -246,6 +277,7 @@ impl SafetyDecision {
         Self {
             risk: RiskLevel::Safe,
             reason: reason.into(),
+            block_kind: None,
         }
     }
 
@@ -253,6 +285,7 @@ impl SafetyDecision {
         Self {
             risk: RiskLevel::Confirm,
             reason: reason.into(),
+            block_kind: None,
         }
     }
 
@@ -260,6 +293,7 @@ impl SafetyDecision {
         Self {
             risk: RiskLevel::ConfirmStrict,
             reason: reason.into(),
+            block_kind: None,
         }
     }
 
@@ -267,6 +301,15 @@ impl SafetyDecision {
         Self {
             risk: RiskLevel::Blocked,
             reason: reason.into(),
+            block_kind: Some(SafetyBlockKind::Security),
+        }
+    }
+
+    fn blocked_guide(reason: impl Into<String>) -> Self {
+        Self {
+            risk: RiskLevel::Blocked,
+            reason: reason.into(),
+            block_kind: Some(SafetyBlockKind::GuideMutationForbidden),
         }
     }
 }
@@ -357,9 +400,14 @@ pub fn evaluate_action_with_context(action: &Action, ctx: &SafetyContext<'_>) ->
     let goal_text = build_goal_corpus(ctx.prompt_context, ctx.user_clarifications);
     let context_lower = goal_text.to_ascii_lowercase();
 
-    match action {
-        Action::Label { .. } | Action::Capture | Action::AskUser { .. } | Action::Done { .. } => {
-            SafetyDecision::safe("read-only observation, callout, or task completion")
+    let decision = match action {
+        Action::Annotate { .. }
+        | Action::ClearAnnotations
+        | Action::Label { .. }
+        | Action::Capture
+        | Action::AskUser { .. }
+        | Action::Done { .. } => {
+            return SafetyDecision::safe("read-only observation, callout, or task completion");
         }
         Action::Scroll { .. } => SafetyDecision::safe("non-destructive scroll"),
         Action::OpenTarget { target } => {
@@ -375,7 +423,20 @@ pub fn evaluate_action_with_context(action: &Action, ctx: &SafetyContext<'_>) ->
         Action::Click { .. } => evaluate_pointer_or_invoke("click", &context_lower, ctx),
         Action::A11yInvoke { .. } => evaluate_pointer_or_invoke("a11y_invoke", &context_lower, ctx),
         Action::Drag { .. } => evaluate_drag(&context_lower, ctx),
+    };
+
+    if decision.risk == RiskLevel::Blocked {
+        return decision;
     }
+
+    if ctx.execution_mode == ExecutionMode::Guide {
+        return SafetyDecision::blocked_guide(format!(
+            "Guide mode is read-only; use annotate/clear_annotations instead of {}",
+            action.describe()
+        ));
+    }
+
+    decision
 }
 
 fn evaluate_open_target(target: &str, goal_lower: &str, policy: &TrustPolicy) -> SafetyDecision {
@@ -2189,6 +2250,125 @@ mod tests {
             evaluate_web_url("https://play2048.co/", "play 2048", &strict).risk,
             RiskLevel::ConfirmStrict
         );
+    }
+
+    #[test]
+    fn guide_mode_allows_annotations_blocks_mutations_and_preserves_security_blocks() {
+        use crate::action::AnnotationShape;
+
+        let ctx = SafetyContext {
+            prompt_context: "show me how to open settings",
+            execution_mode: ExecutionMode::Guide,
+            ..SafetyContext::default()
+        };
+
+        let safe_actions = [
+            Action::Annotate {
+                id: Some("a1".into()),
+                shape: AnnotationShape::Circle,
+                x: 10,
+                y: 20,
+                width: None,
+                height: None,
+                to_x: None,
+                to_y: None,
+                label: Some("Settings".into()),
+                step_number: Some(1),
+                ttl_ms: Some(5000),
+            },
+            Action::ClearAnnotations,
+            Action::Label {
+                text: "Look here".into(),
+            },
+            Action::Capture,
+            Action::AskUser {
+                question: "Which menu?".into(),
+            },
+            Action::Done {
+                summary: "guided".into(),
+            },
+        ];
+        for act in &safe_actions {
+            let dec = evaluate_action_with_context(act, &ctx);
+            assert_eq!(dec.risk, RiskLevel::Safe, "expected Safe for {act:?}");
+            assert_eq!(dec.block_kind, None);
+        }
+
+        let mutating_actions = [
+            Action::Click {
+                x: 50,
+                y: 60,
+                button: "left".into(),
+                double: false,
+            },
+            Action::Drag {
+                from_x: 10,
+                from_y: 10,
+                to_x: 90,
+                to_y: 90,
+                button: "left".into(),
+                duration_ms: 200,
+            },
+            Action::TypeText {
+                text: "hello".into(),
+                press_enter: false,
+            },
+            Action::Hotkey {
+                keys: vec!["ctrl".into(), "s".into()],
+            },
+            Action::Scroll {
+                x: 100,
+                y: 100,
+                clicks: -3,
+            },
+            Action::A11yInvoke {
+                node_id: "btn1".into(),
+            },
+            Action::A11ySetValue {
+                node_id: "input1".into(),
+                text: "world".into(),
+            },
+            Action::OpenTarget {
+                target: "https://example.com".into(),
+            },
+        ];
+        for act in &mutating_actions {
+            let dec = evaluate_action_with_context(act, &ctx);
+            assert_eq!(dec.risk, RiskLevel::Blocked, "expected Blocked for {act:?}");
+            assert_eq!(
+                dec.block_kind,
+                Some(SafetyBlockKind::GuideMutationForbidden),
+                "expected GuideMutationForbidden for {act:?}"
+            );
+        }
+
+        let rm_rf = evaluate_action_with_context(
+            &Action::TypeText {
+                text: "rm -rf /tmp/demo".into(),
+                press_enter: true,
+            },
+            &ctx,
+        );
+        assert_eq!(rm_rf.risk, RiskLevel::Blocked);
+        assert_eq!(rm_rf.block_kind, Some(SafetyBlockKind::Security));
+
+        let js_uri = evaluate_action_with_context(
+            &Action::OpenTarget {
+                target: "javascript:alert(1)".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(js_uri.risk, RiskLevel::Blocked);
+        assert_eq!(js_uri.block_kind, Some(SafetyBlockKind::Security));
+
+        let open_rm = evaluate_action_with_context(
+            &Action::OpenTarget {
+                target: "rm -rf /".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(open_rm.risk, RiskLevel::Blocked);
+        assert_eq!(open_rm.block_kind, Some(SafetyBlockKind::Security));
     }
 
     #[test]

@@ -287,6 +287,7 @@ enum VoiceCommand {
 enum ModeArg {
     DryRun,
     Confirm,
+    Guide,
     Live,
 }
 
@@ -295,6 +296,7 @@ impl From<ModeArg> for ExecutionMode {
         match value {
             ModeArg::DryRun => Self::DryRun,
             ModeArg::Confirm => Self::Confirm,
+            ModeArg::Guide => Self::Guide,
             ModeArg::Live => Self::Live,
         }
     }

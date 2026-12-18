@@ -20,7 +20,7 @@ use axp_cu::{
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-use crate::action::Action;
+use crate::action::{Action, AnnotationShape};
 use crate::backend::DesktopBackend;
 use crate::config::{ActionSpeed, CdpConfig, System1Config};
 use crate::error::{GlideError, GlideResult};
@@ -31,8 +31,8 @@ use crate::perception::{
 use crate::provider::{Observation, PlanContext, PlannerRegistry, ProviderSpec};
 use crate::router::{RouteTier, classify_intent};
 use crate::safety::{
-    RiskLevel, SafetyContext, SafetyDecision, SemanticJudgeVerdict, SemanticSafetyJudge,
-    evaluate_action, evaluate_action_with_context, needs_semantic_review,
+    RiskLevel, SafetyBlockKind, SafetyContext, SafetyDecision, SemanticJudgeVerdict,
+    SemanticSafetyJudge, evaluate_action, evaluate_action_with_context, needs_semantic_review,
 };
 use crate::screen_hub::WarmScreenHub;
 use crate::state::{
@@ -52,8 +52,17 @@ pub enum ExecutionMode {
     DryRun,
     /// Execute `Safe` actions immediately; pause on `Confirm` actions.
     Confirm,
+    /// Read-only visual coaching mode: emits annotations and blocks all desktop mutations.
+    Guide,
     /// Execute both `Safe` and `Confirm` actions (`Blocked` actions are still refused).
     Live,
+}
+
+/// Optional guard invoked around direct observation captures so overlay windows
+/// (such as annotations) can be temporarily hidden on compositors that lack content protection.
+pub trait CaptureVisibilityGuard: Send + Sync {
+    fn before_observation_capture(&self) -> axp_cu::BoxFuture<'_, ()>;
+    fn after_observation_capture(&self) -> axp_cu::BoxFuture<'_, ()>;
 }
 
 /// Decision returned by a [`ConfirmHandler`] for a `Confirm`-risk action.
@@ -352,6 +361,7 @@ pub struct GlideRunner {
     custom_tiered: bool,
     system1_ctx: Arc<std::sync::RwLock<System1TurnContext>>,
     screen_hub: Option<Arc<WarmScreenHub>>,
+    capture_guard: Option<Arc<dyn CaptureVisibilityGuard>>,
     ocr: OcrSlot,
     trajectory_logger: Option<TrajectoryLogger>,
     confirm_handler: Option<Arc<dyn ConfirmHandler>>,
@@ -420,6 +430,7 @@ impl GlideRunner {
             custom_tiered: false,
             system1_ctx,
             screen_hub: None,
+            capture_guard: None,
             ocr: OcrSlot::Uninitialized,
             trajectory_logger,
             confirm_handler: None,
@@ -561,6 +572,13 @@ impl GlideRunner {
     #[must_use]
     pub fn with_screen_hub(mut self, hub: Arc<WarmScreenHub>) -> Self {
         self.screen_hub = Some(hub);
+        self
+    }
+
+    /// Attaches a [`CaptureVisibilityGuard`] invoked around direct observation captures.
+    #[must_use]
+    pub fn with_capture_guard(mut self, guard: Arc<dyn CaptureVisibilityGuard>) -> Self {
+        self.capture_guard = Some(guard);
         self
     }
 
@@ -860,6 +878,7 @@ impl GlideRunner {
         let route = classify_intent(trimmed);
         if route.tier == RouteTier::Rule
             && let Some(instant_action) = route.instant_action
+            && !(self.mode == ExecutionMode::Guide && is_mutating_action(&instant_action))
         {
             turns_started.fetch_add(1, Ordering::Relaxed);
             self.emit_trace(TraceEvent::TurnStarted {
@@ -1020,6 +1039,8 @@ impl GlideRunner {
         let mut step_counter: usize = 0;
         let mut actions_since_ask: Option<usize> = None;
         let mut anti_ping_pong_used = false;
+        let mut guide_replans: usize = 0;
+        const MAX_GUIDE_REPLANS: usize = 2;
         let prompt_lower = trimmed.to_ascii_lowercase();
 
         for turn in 1..=max_turns {
@@ -1030,7 +1051,7 @@ impl GlideRunner {
 
             run_state.begin_turn(turn);
             run_state.phase = RunPhase::Planning;
-            if turn == 1 && self.mode != ExecutionMode::DryRun {
+            if turn == 1 && !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide) {
                 let _ = self.ensure_non_gliderun_focus(&prompt_lower).await;
                 last_mutation_at = Some(Instant::now());
             }
@@ -1089,7 +1110,7 @@ impl GlideRunner {
             if let Some(m) = monitor.as_ref() {
                 m.disarm_cursor_drift();
             }
-            if self.mode != ExecutionMode::DryRun {
+            if !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide) {
                 let _ = self.ensure_non_gliderun_focus(&prompt_lower).await;
             }
 
@@ -1178,6 +1199,7 @@ impl GlideRunner {
             let mut system1_actions = None;
             if let Some(controller) = &self.tiered
                 && !candidates.is_empty()
+                && run_state.active_directive.is_none()
             {
                 let mut policy_state = PolicyState::new(trimmed);
                 if let Some(raw) = raw_frame.as_ref() {
@@ -1202,10 +1224,18 @@ impl GlideRunner {
                                 turn_display.as_ref(),
                                 prompt_type_payload.as_deref(),
                             );
+                            let mapped = if self.mode == ExecutionMode::Guide {
+                                convert_tier1_for_guide(mapped, &candidate).unwrap_or_default()
+                            } else {
+                                mapped
+                            };
                             if !mapped.is_empty() {
                                 let mut drifted = false;
                                 if (self.backend.is_native_os() || self.screen_hub.is_some())
-                                    && self.mode != ExecutionMode::DryRun
+                                    && !matches!(
+                                        self.mode,
+                                        ExecutionMode::DryRun | ExecutionMode::Guide
+                                    )
                                     && let Some(obs_frame) = raw_frame.as_ref()
                                 {
                                     let check_frame = match self
@@ -1480,8 +1510,13 @@ impl GlideRunner {
                     let step = exec.step;
                     let step_action = step.action.clone();
                     let step_risk = step.safety.risk;
+                    let step_block_kind = step.safety.block_kind;
                     let step_executed = step.executed;
                     let step_output = step.output.clone();
+                    if step_executed && matches!(&step_action, Action::Annotate { .. }) {
+                        run_state.active_directive = None;
+                        guide_replans = 0;
+                    }
                     if step_executed
                         && crate::safety::is_terminal_window(&SafetyContext {
                             active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
@@ -1565,6 +1600,41 @@ impl GlideRunner {
                     last_structural_hash = post_struct_hash;
                     last_mutation_at = Some(Instant::now());
                     steps.push(step);
+
+                    if step_block_kind == Some(SafetyBlockKind::GuideMutationForbidden) {
+                        let action_key = crate::state::normalized_action_key(&step_action);
+                        run_state.record_dead_end(action_key, pre_step_struct_hash, &step_output);
+                        if guide_replans < MAX_GUIDE_REPLANS {
+                            guide_replans += 1;
+                            run_state.active_directive = Some(crate::state::CoachDirective {
+                                level: RecoveryLevel::L1Nudge,
+                                reason: "guide_mutation_forbidden".into(),
+                                constraint: "Guide mode is read-only. You MUST NOT mutate the desktop. Emit annotate or clear_annotations to show the user where to act, or done/ask_user.".into(),
+                                bump_thinking: false,
+                            });
+                            self.emit_trace(TraceEvent::SupervisorDecision {
+                                turn,
+                                kind: "replan".to_string(),
+                                level: run_state.recovery_level,
+                                reason: format!(
+                                    "guide_mutation_forbidden ({guide_replans}/{MAX_GUIDE_REPLANS})"
+                                ),
+                                timestamp_ms: now_timestamp_ms(),
+                            });
+                        } else {
+                            run_state.phase = RunPhase::Aborted;
+                            self.emit_trace(TraceEvent::SupervisorDecision {
+                                turn,
+                                kind: "abort".to_string(),
+                                level: run_state.recovery_level,
+                                reason: "guide_mutation_replan_limit_reached".to_string(),
+                                timestamp_ms: now_timestamp_ms(),
+                            });
+                            done_summary = Some("Guide mode stopped: planner attempted mutations repeatedly instead of emitting annotations.".into());
+                            finished = true;
+                        }
+                        break;
+                    }
 
                     if matches!(
                         step_outcome,
@@ -1962,7 +2032,12 @@ impl GlideRunner {
                             on_event(&RunEvent::StepCompleted(step.clone()));
                             let step_action = step.action.clone();
                             let step_risk = step.safety.risk;
+                            let step_block_kind = step.safety.block_kind;
                             let step_executed = step.executed;
+                            if step_executed && matches!(&step_action, Action::Annotate { .. }) {
+                                run_state.active_directive = None;
+                                guide_replans = 0;
+                            }
                             steps.push(step);
 
                             if exec.changed == Some(true) {
@@ -2036,6 +2111,45 @@ impl GlideRunner {
                             }
                             last_structural_hash = post_struct_hash;
                             last_mutation_at = Some(Instant::now());
+
+                            if step_block_kind == Some(SafetyBlockKind::GuideMutationForbidden) {
+                                let blocked_output =
+                                    steps.last().map(|s| s.output.as_str()).unwrap_or_default();
+                                let action_key = crate::state::normalized_action_key(&step_action);
+                                run_state.record_dead_end(
+                                    action_key,
+                                    pre_step_struct_hash,
+                                    blocked_output,
+                                );
+                                if guide_replans < MAX_GUIDE_REPLANS {
+                                    guide_replans += 1;
+                                    run_state.active_directive = Some(crate::CoachDirective {
+                                        level: crate::RecoveryLevel::L1Nudge,
+                                        reason: "guide_mutation_forbidden".into(),
+                                        constraint: "Guide mode is read-only. You MUST NOT mutate the desktop. Emit annotate or clear_annotations to show the user where to act, or done/ask_user.".into(),
+                                        bump_thinking: false,
+                                    });
+                                    self.emit_trace(TraceEvent::SupervisorDecision {
+                                        turn,
+                                        kind: "replan".to_string(),
+                                        level: run_state.recovery_level,
+                                        reason: format!("guide_mutation_forbidden ({guide_replans}/{MAX_GUIDE_REPLANS})"),
+                                        timestamp_ms: now_timestamp_ms(),
+                                    });
+                                } else {
+                                    run_state.phase = RunPhase::Aborted;
+                                    self.emit_trace(TraceEvent::SupervisorDecision {
+                                        turn,
+                                        kind: "abort".to_string(),
+                                        level: run_state.recovery_level,
+                                        reason: "guide_mutation_replan_limit_reached".to_string(),
+                                        timestamp_ms: now_timestamp_ms(),
+                                    });
+                                    done_summary = Some("Guide mode stopped: planner attempted mutations repeatedly instead of emitting annotations.".into());
+                                    finished = true;
+                                }
+                                break;
+                            }
 
                             if exec.failed {
                                 let failed_output =
@@ -2440,6 +2554,23 @@ impl GlideRunner {
         None
     }
 
+    async fn guarded_capture_raw(
+        &self,
+        monitor_id: Option<&str>,
+    ) -> axp_cu::CuResult<Option<RawFrame>> {
+        if let Some(guard) = &self.capture_guard {
+            guard.before_observation_capture().await;
+        }
+        let res = match monitor_id {
+            Some(id) => self.backend.capture_monitor_raw(id).await,
+            None => self.backend.capture_raw().await,
+        };
+        if let Some(guard) = &self.capture_guard {
+            guard.after_observation_capture().await;
+        }
+        res
+    }
+
     async fn observe(
         &self,
         turn: usize,
@@ -2467,10 +2598,7 @@ impl GlideRunner {
         {
             let (a11y_res, raw_res) = match monitor_id {
                 Some(id) => {
-                    tokio::join!(
-                        self.backend.read_a11y(),
-                        self.backend.capture_monitor_raw(id)
-                    )
+                    tokio::join!(self.backend.read_a11y(), self.guarded_capture_raw(Some(id)))
                 }
                 None => {
                     let warm_raw = self
@@ -2486,7 +2614,7 @@ impl GlideRunner {
                         let a11y_res = self.backend.read_a11y().await;
                         (a11y_res, Ok(Some(raw)))
                     } else {
-                        tokio::join!(self.backend.read_a11y(), self.backend.capture_raw())
+                        tokio::join!(self.backend.read_a11y(), self.guarded_capture_raw(None))
                     }
                 }
             };
@@ -2530,10 +2658,7 @@ impl GlideRunner {
         if self.config.observe_screen && !skip_vision {
             let raw_res = match prefetched_raw {
                 Some(res) => res,
-                None => match monitor_id {
-                    Some(id) => self.backend.capture_monitor_raw(id).await,
-                    None => self.backend.capture_raw().await,
-                },
+                None => self.guarded_capture_raw(monitor_id).await,
             };
             if let Ok(Some(raw)) = raw_res {
                 if let Ok((raw, encode_res)) = tokio::task::spawn_blocking(move || {
@@ -2654,6 +2779,7 @@ impl GlideRunner {
             recent_typed_in_shell: safety_input.recent_typed_in_shell,
             user_clarifications: safety_input.user_clarifications,
             trust_policy: self.config.trust_policy.clone(),
+            execution_mode: self.mode,
         };
         let mut safety = evaluate_action_with_context(&action, &safety_ctx);
         if safety.risk == RiskLevel::Safe
@@ -2670,6 +2796,7 @@ impl GlideRunner {
                     safety = SafetyDecision {
                         risk: RiskLevel::ConfirmStrict,
                         reason,
+                        block_kind: None,
                     };
                 }
                 Ok(SemanticJudgeVerdict::Safe) => {}
@@ -2681,6 +2808,7 @@ impl GlideRunner {
                         } else {
                             "semantic safety judge timed out (failing closed)".into()
                         },
+                        block_kind: None,
                     };
                 }
             }
@@ -2698,6 +2826,25 @@ impl GlideRunner {
         let description = human_dsl;
 
         if safety.risk == RiskLevel::Blocked {
+            if safety.block_kind == Some(SafetyBlockKind::GuideMutationForbidden) {
+                let output = safety.reason.clone();
+                return Ok(StepExec {
+                    step: StepReport {
+                        turn,
+                        action,
+                        description,
+                        safety,
+                        executed: false,
+                        output,
+                    },
+                    changed: None,
+                    changed_ratio: None,
+                    post_frame: None,
+                    target_editable: None,
+                    target,
+                    failed: false,
+                });
+            }
             return Err(GlideError::Blocked(format!(
                 "{description}: {}",
                 safety.reason
@@ -3182,14 +3329,14 @@ impl GlideRunner {
                 Ok(res.output)
             }
             Action::TypeText { text, press_enter } => {
-                if self.mode != ExecutionMode::DryRun {
+                if !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide) {
                     self.ensure_non_gliderun_focus(prompt_lower).await?;
                 }
                 let res = self.backend.type_text(text, *press_enter).await?;
                 Ok(res.output)
             }
             Action::Hotkey { keys } => {
-                if self.mode != ExecutionMode::DryRun {
+                if !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide) {
                     self.ensure_non_gliderun_focus(prompt_lower).await?;
                 }
                 let _guard = axp_cu::OwnedInputGuard::new(Arc::clone(&self.backend));
@@ -3197,7 +3344,7 @@ impl GlideRunner {
                 Ok(res.output)
             }
             Action::Scroll { x, y, clicks } => {
-                if self.mode != ExecutionMode::DryRun {
+                if !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide) {
                     self.ensure_non_gliderun_focus(prompt_lower).await?;
                 }
                 let res = self.backend.scroll(*x, *y, *clicks).await?;
@@ -3216,6 +3363,17 @@ impl GlideRunner {
                 Ok(res.output)
             }
             Action::Label { text } => Ok(format!("label displayed: {text}")),
+            Action::Annotate {
+                shape, x, y, label, ..
+            } => Ok(format!(
+                "annotation displayed: {shape:?} at ({x}, {y}){}",
+                label
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|l| format!(" \"{l}\""))
+                    .unwrap_or_default()
+            )),
+            Action::ClearAnnotations => Ok("annotations cleared".to_string()),
             Action::Capture => {
                 let shot = self.backend.capture_screen().await?;
                 Ok(format!(
@@ -3405,6 +3563,62 @@ fn is_copy_or_cut_hotkey(keys: &[String]) -> bool {
         l == "c" || l == "x"
     });
     has_mod && has_cx
+}
+
+fn is_mutating_action(action: &Action) -> bool {
+    !matches!(
+        action,
+        Action::Annotate { .. }
+            | Action::ClearAnnotations
+            | Action::Label { .. }
+            | Action::Capture
+            | Action::AskUser { .. }
+            | Action::Done { .. }
+    )
+}
+
+fn convert_tier1_for_guide(
+    mapped: Vec<Action>,
+    candidate: &ActionCandidate,
+) -> Option<Vec<Action>> {
+    let mut converted = Vec::with_capacity(mapped.len());
+    for action in mapped {
+        match action {
+            Action::Click { x, y, .. }
+            | Action::Scroll { x, y, .. }
+            | Action::Drag {
+                from_x: x,
+                from_y: y,
+                ..
+            } => {
+                converted.push(Action::Annotate {
+                    id: Some(format!("guide-{}", candidate.id)),
+                    shape: AnnotationShape::Circle,
+                    x,
+                    y,
+                    width: candidate.bbox.map(|b| b.width.round() as i32),
+                    height: candidate.bbox.map(|b| b.height.round() as i32),
+                    to_x: None,
+                    to_y: None,
+                    label: candidate.label.clone(),
+                    step_number: None,
+                    ttl_ms: Some(8000),
+                });
+            }
+            Action::Annotate { .. }
+            | Action::ClearAnnotations
+            | Action::Label { .. }
+            | Action::Capture
+            | Action::AskUser { .. }
+            | Action::Done { .. } => converted.push(action),
+            Action::TypeText { .. }
+            | Action::Hotkey { .. }
+            | Action::A11yInvoke { .. }
+            | Action::A11ySetValue { .. }
+            | Action::OpenTarget { .. } => return None,
+        }
+    }
+    Some(converted)
 }
 
 fn action_needs_pre_frame(action: &Action) -> bool {
@@ -6054,5 +6268,366 @@ mod tests {
             Some(false),
             "second Click should reuse first Click's post_frame (80 -> 80 unchanged)"
         );
+    }
+
+    struct RecordingCaptureGuard {
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    impl CaptureVisibilityGuard for RecordingCaptureGuard {
+        fn before_observation_capture(&self) -> axp_cu::BoxFuture<'_, ()> {
+            let events = Arc::clone(&self.events);
+            Box::pin(async move {
+                if let Ok(mut g) = events.lock() {
+                    g.push("before");
+                }
+            })
+        }
+
+        fn after_observation_capture(&self) -> axp_cu::BoxFuture<'_, ()> {
+            let events = Arc::clone(&self.events);
+            Box::pin(async move {
+                if let Ok(mut g) = events.lock() {
+                    g.push("after");
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn guide_convert_tier1_maps_coords_to_circle_and_escalates_non_coords() {
+        let cand = ActionCandidate {
+            id: "c1".into(),
+            action: CandidateAction::Click { x: 40.0, y: 25.0 },
+            source: CandidateSource::A11y,
+            role: Some("button".into()),
+            label: Some("Save".into()),
+            bbox: Some(axp_cu::reactive::BoundingBox {
+                x: 10.0,
+                y: 10.0,
+                width: 60.0,
+                height: 30.0,
+            }),
+            prior_confidence: 0.9,
+        };
+        let converted = convert_tier1_for_guide(
+            vec![
+                Action::Click {
+                    x: 40,
+                    y: 25,
+                    button: "left".into(),
+                    double: false,
+                },
+                Action::Drag {
+                    from_x: 12,
+                    from_y: 14,
+                    to_x: 80,
+                    to_y: 90,
+                    button: "left".into(),
+                    duration_ms: 200,
+                },
+                Action::Scroll {
+                    x: 50,
+                    y: 60,
+                    clicks: -2,
+                },
+            ],
+            &cand,
+        )
+        .expect("coordinate actions convert to annotations");
+        assert_eq!(converted.len(), 3);
+        for act in &converted {
+            assert!(matches!(
+                act,
+                Action::Annotate {
+                    shape: AnnotationShape::Circle,
+                    ..
+                }
+            ));
+        }
+
+        assert!(
+            convert_tier1_for_guide(
+                vec![Action::TypeText {
+                    text: "hi".into(),
+                    press_enter: false,
+                }],
+                &cand,
+            )
+            .is_none()
+        );
+        assert!(
+            convert_tier1_for_guide(
+                vec![Action::A11yInvoke {
+                    node_id: "n1".into(),
+                }],
+                &cand,
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn guide_mode_bypasses_tier0_mutation_and_converts_tier1_click_to_annotate() {
+        let backend_impl = Arc::new(System1MockBackend::new(
+            vec![save_button_node("btn-save", 10, 10)],
+            vec![],
+            sized_solid_frame(160, 120, 20),
+        ));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&backend_impl) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let mut planners = crate::provider::PlannerRegistry::new();
+        planners.register(Arc::new(ScriptedPlanner::new(vec![vec![Action::Done {
+            summary: "tier2 guided".into(),
+        }]])));
+        let runner = GlideRunner::from_shared_backend(
+            backend,
+            Arc::new(planners),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+            ProviderSpec::parse("scripted:test").expect("spec"),
+            ExecutionMode::Guide,
+        )
+        .with_cached_ocr(None)
+        .with_config(RunConfig {
+            max_turns: 2,
+            observe_screen: true,
+            observe_a11y: true,
+            record_trajectories: false,
+            ..RunConfig::default()
+        });
+
+        let outcome = runner.run("open Settings").await.expect("run");
+        assert!(
+            backend_impl.clicks.lock().expect("clicks").is_empty(),
+            "Guide mode must never inject clicks"
+        );
+        assert_eq!(outcome.mode, ExecutionMode::Guide);
+        assert!(
+            outcome
+                .steps
+                .iter()
+                .any(|s| matches!(s.action, Action::Done { .. })),
+            "Tier-0 mutating intent 'open Settings' should bypass Tier-0 and reach planner"
+        );
+    }
+
+    #[tokio::test]
+    async fn guide_mode_bounds_replan_and_clears_directive_after_annotate() {
+        // Case 1: Active directive bypasses Tier-1; planner emits Click (replan 1/2), then Annotate + Done.
+        let backend_impl = Arc::new(System1MockBackend::new(
+            vec![save_button_node("btn-save", 10, 10)],
+            vec![],
+            sized_solid_frame(160, 120, 20),
+        ));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&backend_impl) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let mut planners = crate::provider::PlannerRegistry::new();
+        planners.register(Arc::new(ScriptedPlanner::new(vec![
+            vec![Action::Click {
+                x: 40,
+                y: 25,
+                button: "left".into(),
+                double: false,
+            }],
+            vec![
+                Action::Annotate {
+                    id: Some("g1".into()),
+                    shape: AnnotationShape::Circle,
+                    x: 40,
+                    y: 25,
+                    width: None,
+                    height: None,
+                    to_x: None,
+                    to_y: None,
+                    label: Some("Save".into()),
+                    step_number: Some(1),
+                    ttl_ms: Some(5000),
+                },
+                Action::Done {
+                    summary: "guided ok".into(),
+                },
+            ],
+        ])));
+        let seeded_state = {
+            let mut st = RunState::new("click Save");
+            st.active_directive = Some(crate::state::CoachDirective {
+                level: RecoveryLevel::L1Nudge,
+                reason: "prior".into(),
+                constraint: "Use annotate only.".into(),
+                bump_thinking: false,
+            });
+            st
+        };
+        let trace_bus = TraceBus::new(32);
+        let mut rx = trace_bus.subscribe();
+        let runner = GlideRunner::from_shared_backend(
+            backend,
+            Arc::new(planners),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+            ProviderSpec::parse("scripted:test").expect("spec"),
+            ExecutionMode::Guide,
+        )
+        .with_initial_run_state(seeded_state)
+        .with_cached_ocr(None)
+        .with_trace_bus(trace_bus)
+        .with_config(RunConfig {
+            max_turns: 4,
+            observe_screen: true,
+            observe_a11y: true,
+            record_trajectories: false,
+            ..RunConfig::default()
+        });
+        let outcome = runner.run("click Save").await.expect("run succeeds");
+        assert_eq!(outcome.turns, 2);
+        assert_eq!(outcome.done_summary.as_deref(), Some("guided ok"));
+        assert!(backend_impl.clicks.lock().expect("clicks").is_empty());
+        let mut saw_guide_replan = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let TraceEvent::SupervisorDecision { kind, reason, .. } = ev
+                && kind == "replan"
+                && reason.contains("guide_mutation_forbidden (1/2)")
+            {
+                saw_guide_replan = true;
+            }
+        }
+        assert!(
+            saw_guide_replan,
+            "expected Tier-1 bypass via active_directive and GuideMutationForbidden replan (1/2)"
+        );
+
+        // Case 2: Planner emits Click repeatedly -> stops after max_guide_replans = 2 (3 attempts total).
+        let backend_impl2 = Arc::new(System1MockBackend::new(
+            vec![],
+            vec![],
+            sized_solid_frame(160, 120, 20),
+        ));
+        let backend2 = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&backend_impl2) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let mut planners2 = crate::provider::PlannerRegistry::new();
+        planners2.register(Arc::new(ScriptedPlanner::new(vec![
+            vec![Action::Click {
+                x: 10,
+                y: 10,
+                button: "left".into(),
+                double: false,
+            }],
+            vec![Action::Click {
+                x: 10,
+                y: 10,
+                button: "left".into(),
+                double: false,
+            }],
+            vec![Action::Click {
+                x: 10,
+                y: 10,
+                button: "left".into(),
+                double: false,
+            }],
+            vec![Action::Click {
+                x: 10,
+                y: 10,
+                button: "left".into(),
+                double: false,
+            }],
+        ])));
+        let runner2 = GlideRunner::from_shared_backend(
+            backend2,
+            Arc::new(planners2),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+            ProviderSpec::parse("scripted:test").expect("spec"),
+            ExecutionMode::Guide,
+        )
+        .with_cached_ocr(None)
+        .with_config(RunConfig {
+            max_turns: 6,
+            observe_screen: true,
+            observe_a11y: false,
+            record_trajectories: false,
+            ..RunConfig::default()
+        });
+        let bounded = runner2.run("show me").await.expect("bounded abort");
+        assert_eq!(
+            bounded.turns, 3,
+            "expected 2 replans then abort on 3rd attempt"
+        );
+
+        // Case 3: Security violation (rm -rf) still aborts immediately with GlideError::Blocked.
+        let backend_impl3 = Arc::new(System1MockBackend::new(
+            vec![],
+            vec![],
+            sized_solid_frame(160, 120, 20),
+        ));
+        let backend3 = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&backend_impl3) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let mut planners3 = crate::provider::PlannerRegistry::new();
+        planners3.register(Arc::new(ScriptedPlanner::new(vec![vec![
+            Action::TypeText {
+                text: "rm -rf /tmp/demo".into(),
+                press_enter: true,
+            },
+        ]])));
+        let runner3 = GlideRunner::from_shared_backend(
+            backend3,
+            Arc::new(planners3),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+            ProviderSpec::parse("scripted:test").expect("spec"),
+            ExecutionMode::Guide,
+        )
+        .with_cached_ocr(None)
+        .with_config(RunConfig {
+            max_turns: 3,
+            observe_screen: true,
+            observe_a11y: false,
+            record_trajectories: false,
+            ..RunConfig::default()
+        });
+        let err = runner3.run("wipe temp").await.expect_err("must abort");
+        assert!(
+            matches!(err, GlideError::Blocked(_)),
+            "expected Blocked, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_visibility_guard_wraps_direct_observation_capture() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let guard = Arc::new(RecordingCaptureGuard {
+            events: Arc::clone(&events),
+        });
+        let backend_impl = Arc::new(System1MockBackend::new(
+            vec![],
+            vec![],
+            sized_solid_frame(160, 120, 20),
+        ));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&backend_impl) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let mut planners = crate::provider::PlannerRegistry::new();
+        planners.register(Arc::new(ScriptedPlanner::new(vec![vec![Action::Done {
+            summary: "ok".into(),
+        }]])));
+        let runner = GlideRunner::from_shared_backend(
+            backend,
+            Arc::new(planners),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+            ProviderSpec::parse("scripted:test").expect("spec"),
+            ExecutionMode::Guide,
+        )
+        .with_capture_guard(guard)
+        .with_cached_ocr(None)
+        .with_config(RunConfig {
+            max_turns: 1,
+            observe_screen: true,
+            observe_a11y: false,
+            record_trajectories: false,
+            ..RunConfig::default()
+        });
+        let _ = runner.run("look at screen").await.expect("run");
+        let seq = events.lock().expect("events").clone();
+        assert_eq!(seq, vec!["before", "after"]);
     }
 }

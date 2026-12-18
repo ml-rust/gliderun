@@ -61,6 +61,47 @@ impl CoordTransform {
         }
         None
     }
+
+    /// Converts an input-space point `(x, y)` into logical pixels relative to `monitor`'s top-left corner.
+    #[must_use]
+    pub fn input_to_overlay_logical(
+        &self,
+        x: i32,
+        y: i32,
+        monitor: &axp_cu::MonitorInfo,
+    ) -> Option<(f64, f64)> {
+        let g = monitor.geometry;
+        let scale = f64::from(g.scale_factor);
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let input_space = self.display.map(|d| d.input_space).unwrap_or(g.input_space);
+        let (lx, ly) = match input_space {
+            InputCoordSpace::LogicalPoints => (
+                f64::from(x) - f64::from(g.origin_x),
+                f64::from(y) - f64::from(g.origin_y),
+            ),
+            InputCoordSpace::PhysicalPixels => (
+                (f64::from(x) - f64::from(g.physical_origin_x)) / scale,
+                (f64::from(y) - f64::from(g.physical_origin_y)) / scale,
+            ),
+        };
+        let (w_pt, h_pt) = if g.width_pt > 0 && g.height_pt > 0 {
+            (f64::from(g.width_pt), f64::from(g.height_pt))
+        } else if g.physical_width > 0 && g.physical_height > 0 {
+            (
+                f64::from(g.physical_width) / scale,
+                f64::from(g.physical_height) / scale,
+            )
+        } else {
+            return None;
+        };
+        if lx >= 0.0 && ly >= 0.0 && lx < w_pt && ly < h_pt {
+            Some((lx, ly))
+        } else {
+            None
+        }
+    }
 }
 
 /// Resolves target metadata for an [`Action`] from raw and compact accessibility snapshots.
@@ -373,6 +414,126 @@ mod tests {
         assert_eq!(tf.input_to_frame_px(-1440, 0), Some((0, 0)));
         assert_eq!(tf.input_to_frame_px(-720, 450), Some((1440, 900)));
         assert_eq!(tf.input_to_frame_px(100, 100), None);
+    }
+
+    #[test]
+    fn input_to_overlay_logical_handles_scale_spaces_and_negative_origins() {
+        let make_mon = |geometry: DisplayGeometry| axp_cu::MonitorInfo {
+            id: "m".into(),
+            name: "M".into(),
+            is_primary: true,
+            geometry,
+        };
+
+        // 1x primary logical
+        let m1x = make_mon(DisplayGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            width_pt: 1280,
+            height_pt: 720,
+            scale_factor: 1.0,
+            physical_origin_x: 0,
+            physical_origin_y: 0,
+            physical_width: 1280,
+            physical_height: 720,
+            input_space: InputCoordSpace::LogicalPoints,
+        });
+        let tf1x = CoordTransform::new(Some(m1x.geometry), (1280, 720));
+        assert_eq!(
+            tf1x.input_to_overlay_logical(640, 360, &m1x),
+            Some((640.0, 360.0))
+        );
+        assert_eq!(tf1x.input_to_overlay_logical(1280, 0, &m1x), None);
+
+        // 2x Retina logical
+        let m2x = make_mon(DisplayGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            width_pt: 1440,
+            height_pt: 900,
+            scale_factor: 2.0,
+            physical_origin_x: 0,
+            physical_origin_y: 0,
+            physical_width: 2880,
+            physical_height: 1800,
+            input_space: InputCoordSpace::LogicalPoints,
+        });
+        let tf2x = CoordTransform::new(Some(m2x.geometry), (2880, 1800));
+        assert_eq!(
+            tf2x.input_to_overlay_logical(720, 450, &m2x),
+            Some((720.0, 450.0))
+        );
+
+        // Windows/Linux PhysicalPixels at 1.5x scale
+        let mphys = make_mon(DisplayGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            width_pt: 1280,
+            height_pt: 720,
+            scale_factor: 1.5,
+            physical_origin_x: 0,
+            physical_origin_y: 0,
+            physical_width: 1920,
+            physical_height: 1080,
+            input_space: InputCoordSpace::PhysicalPixels,
+        });
+        let tfphys = CoordTransform::new(Some(mphys.geometry), (1920, 1080));
+        assert_eq!(
+            tfphys.input_to_overlay_logical(960, 540, &mphys),
+            Some((640.0, 360.0))
+        );
+        assert_eq!(tfphys.input_to_overlay_logical(1920, 540, &mphys), None);
+
+        // Negative-origin multi-monitor (PhysicalPixels)
+        let mneg_phys = make_mon(DisplayGeometry {
+            origin_x: -1280,
+            origin_y: 0,
+            width_pt: 1280,
+            height_pt: 720,
+            scale_factor: 1.5,
+            physical_origin_x: -1920,
+            physical_origin_y: -150,
+            physical_width: 1920,
+            physical_height: 1080,
+            input_space: InputCoordSpace::PhysicalPixels,
+        });
+        let tfneg_phys = CoordTransform::new(Some(mneg_phys.geometry), (1920, 1080));
+        assert_eq!(
+            tfneg_phys.input_to_overlay_logical(-1920, -150, &mneg_phys),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            tfneg_phys.input_to_overlay_logical(-960, 390, &mneg_phys),
+            Some((640.0, 360.0))
+        );
+        assert_eq!(
+            tfneg_phys.input_to_overlay_logical(10, 10, &mneg_phys),
+            None
+        );
+
+        // Negative-origin multi-monitor (LogicalPoints 2x Retina)
+        let mneg_log = make_mon(DisplayGeometry {
+            origin_x: -1440,
+            origin_y: -200,
+            width_pt: 1440,
+            height_pt: 900,
+            scale_factor: 2.0,
+            physical_origin_x: -2880,
+            physical_origin_y: -400,
+            physical_width: 2880,
+            physical_height: 1800,
+            input_space: InputCoordSpace::LogicalPoints,
+        });
+        let tfneg_log = CoordTransform::new(Some(mneg_log.geometry), (2880, 1800));
+        assert_eq!(
+            tfneg_log.input_to_overlay_logical(-1440, -200, &mneg_log),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            tfneg_log.input_to_overlay_logical(-720, 250, &mneg_log),
+            Some((720.0, 450.0))
+        );
+        assert_eq!(tfneg_log.input_to_overlay_logical(0, 0, &mneg_log), None);
     }
 
     #[test]

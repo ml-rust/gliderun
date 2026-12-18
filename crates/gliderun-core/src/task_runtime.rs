@@ -109,6 +109,7 @@ pub struct RunSpec {
     pub cached_ocr: Option<Option<Arc<dyn axp_cu::reactive::OcrEngine>>>,
     pub trace_bus: Option<TraceBus>,
     pub screen_hub: Option<Arc<crate::screen_hub::WarmScreenHub>>,
+    pub capture_guard: Option<Arc<dyn crate::runner::CaptureVisibilityGuard>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,6 +132,13 @@ pub enum WorkerEvent {
         verb: String,
         summary: String,
         target_xy: Option<(i32, i32)>,
+    },
+    AnnotationEmitted {
+        run_id: RunId,
+        action: Action,
+    },
+    AnnotationsCleared {
+        run_id: RunId,
     },
     ConfirmRequested {
         run_id: RunId,
@@ -227,6 +235,8 @@ impl EventReducer {
                     Action::A11ySetValue { .. } => ("Set value", None),
                     Action::OpenTarget { .. } => ("Open", None),
                     Action::Label { .. } => ("Label", None),
+                    Action::Annotate { x, y, .. } => ("Annotate", Some((*x, *y))),
+                    Action::ClearAnnotations => ("Clear annotations", None),
                     Action::Capture => ("Capture", None),
                     Action::AskUser { .. } => ("Ask", None),
                     Action::Done { .. } => ("Done", None),
@@ -645,6 +655,9 @@ impl TaskSupervisor {
                         if let Some(hub) = spec.screen_hub {
                             runner = runner.with_screen_hub(hub);
                         }
+                        if let Some(guard) = spec.capture_guard {
+                            runner = runner.with_capture_guard(guard);
+                        }
                         runner = runner.with_run_id(run_id);
                         if let Some(bus) = spec.trace_bus {
                             runner = runner.with_trace_bus(bus);
@@ -652,6 +665,24 @@ impl TaskSupervisor {
 
                         runner
                             .run_with_events_and_source(&spec.prompt, spec.source, |ev| {
+                                if let RunEvent::StepCompleted(report) = ev
+                                    && report.executed
+                                {
+                                    match &report.action {
+                                        Action::Annotate { .. } => {
+                                            let _ =
+                                                events_tx.send(WorkerEvent::AnnotationEmitted {
+                                                    run_id,
+                                                    action: report.action.clone(),
+                                                });
+                                        }
+                                        Action::ClearAnnotations => {
+                                            let _ = events_tx
+                                                .send(WorkerEvent::AnnotationsCleared { run_id });
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 if let Some(worker_ev) = reducer.reduce_run_event(ev) {
                                     if let Ok(mut snap) = snapshot.lock() {
                                         match &worker_ev {
@@ -1022,6 +1053,7 @@ mod tests {
             safety: crate::safety::SafetyDecision {
                 risk: RiskLevel::Safe,
                 reason: "safe".into(),
+                block_kind: None,
             },
             executed: true,
             output: "clicked".into(),
@@ -1077,6 +1109,7 @@ mod tests {
             safety: crate::safety::SafetyDecision {
                 risk: crate::safety::RiskLevel::Confirm,
                 reason: "test".into(),
+                block_kind: None,
             },
         };
         let cancel_clone = cancel.clone();
@@ -1114,6 +1147,7 @@ mod tests {
             cached_ocr: None,
             trace_bus: None,
             screen_hub: None,
+            capture_guard: None,
         };
         let h1 = supervisor.submit_computer_use(make_spec("first")).unwrap();
         let h2 = supervisor.submit_computer_use(make_spec("second")).unwrap();
