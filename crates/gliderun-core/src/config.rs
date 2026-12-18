@@ -5,9 +5,9 @@
 //! built-in providers without modifying code. Credentials are referenced by
 //! environment-variable name only (`api_key_env`), never plaintext keys.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -376,7 +376,16 @@ fn keyring_delete(env_name: &str) {
     }
 }
 
+static SECRET_CACHE: LazyLock<RwLock<HashMap<String, Option<String>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn invalidate_secret_cache(key: &str) {
+    let mut cache = SECRET_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    cache.remove(key);
+}
+
 fn remove_from_credentials_file(env_name: &str, path: &Path) {
+    invalidate_secret_cache(env_name);
     if !path.exists() {
         return;
     }
@@ -399,6 +408,7 @@ fn remove_from_credentials_file(env_name: &str, path: &Path) {
 pub fn save_credential(env_name: &str, secret: &str, path: Option<&Path>) -> GlideResult<PathBuf> {
     let env_name = env_name.trim();
     validate_env_var_name("credential", env_name)?;
+    invalidate_secret_cache(env_name);
 
     if path.is_none() && secret.trim().is_empty() {
         keyring_delete(env_name);
@@ -527,13 +537,21 @@ pub fn resolve_secret(key: &str) -> Option<String> {
     {
         return Some(v);
     }
-    if let Some(v) = keyring_get(key) {
-        return Some(v);
+    {
+        let cache = SECRET_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.get(key) {
+            return cached.clone();
+        }
     }
-    load_credentials_map(None)
-        .get(key)
-        .filter(|v| !v.trim().is_empty())
-        .cloned()
+    let resolved = keyring_get(key).or_else(|| {
+        load_credentials_map(None)
+            .get(key)
+            .filter(|v| !v.trim().is_empty())
+            .cloned()
+    });
+    let mut cache = SECRET_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    cache.insert(key.to_string(), resolved.clone());
+    resolved
 }
 
 /// Returns `true` if `key` is set and non-empty in env or `credentials.env`.
@@ -737,5 +755,47 @@ codex_home = "/tmp/custom-codex-home"
         assert_eq!(model, "gpt-5-codex");
         assert!(planner.models_endpoint().is_none());
         assert_eq!(planner.status().kind, "cli");
+    }
+
+    #[test]
+    fn secret_cache_invalidation_works() {
+        let key = "GLIDERUN_TEST_CACHE_KEY_21B";
+        invalidate_secret_cache(key);
+        {
+            let mut cache = SECRET_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            cache.insert(key.to_string(), Some("cached-val".to_string()));
+        }
+        assert_eq!(resolve_secret(key).as_deref(), Some("cached-val"));
+
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let path =
+            std::env::temp_dir().join(format!("gliderun-config-test-{}.toml", std::process::id()));
+        let _tmp = TempFileGuard(path.clone());
+        save_credential(key, "new-val", Some(&path)).expect("save credential");
+        assert!(
+            SECRET_CACHE
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+                .is_none()
+        );
+
+        {
+            let mut cache = SECRET_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            cache.insert(key.to_string(), Some("stale-val".to_string()));
+        }
+        remove_from_credentials_file(key, &path);
+        assert!(
+            SECRET_CACHE
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+                .is_none()
+        );
     }
 }

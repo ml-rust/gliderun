@@ -12,6 +12,7 @@
 
 pub mod action;
 pub mod backend;
+pub mod codex_app_server;
 pub mod config;
 pub mod config_ops;
 #[cfg(feature = "dev-server")]

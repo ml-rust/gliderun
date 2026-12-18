@@ -1206,6 +1206,10 @@ impl GlideRunner {
                     conversation_history,
                     thinking_override,
                     input_source,
+                    session_id: self
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.lock().ok().map(|guard| guard.session_id().to_string())),
                 };
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
                 let started = std::time::Instant::now();
@@ -2960,6 +2964,7 @@ mod tests {
             conversation_history: Vec::new(),
             thinking_override: None,
             input_source: crate::session::InputSource::Typed,
+            session_id: None,
         };
         let rendered = ctx.render_user_text();
         assert!(rendered.contains("Foreground modal detected"));

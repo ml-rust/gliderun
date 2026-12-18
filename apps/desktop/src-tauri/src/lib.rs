@@ -1731,11 +1731,16 @@ async fn list_monitors(
 }
 
 #[tauri::command]
-fn reset_session(app: tauri::AppHandle, session: State<'_, SharedSession>) -> String {
+fn reset_session(
+    app: tauri::AppHandle,
+    session: State<'_, SharedSession>,
+    desktop: State<'_, WarmRegistries>,
+) -> String {
     let reply = match session.lock() {
         Ok(mut guard) => guard.reset(),
         Err(poisoned) => poisoned.into_inner().reset(),
     };
+    desktop.planners_snapshot().reset_all_sessions();
     let timestamp_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

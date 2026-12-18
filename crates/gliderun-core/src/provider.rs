@@ -113,6 +113,8 @@ pub struct PlanContext {
     pub thinking_override: Option<ThinkingLevel>,
     #[serde(default)]
     pub input_source: crate::session::InputSource,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 impl PlanContext {
@@ -127,6 +129,7 @@ impl PlanContext {
             conversation_history: Vec::new(),
             thinking_override: None,
             input_source: crate::session::InputSource::Typed,
+            session_id: None,
         }
     }
 
@@ -310,6 +313,9 @@ pub trait Planner: Send + Sync {
         None
     }
 
+    /// Resets any cached provider-side conversation/thread state when the user starts a new chat.
+    fn reset_session(&self) {}
+
     /// Plans desktop actions for `ctx` using `model`.
     fn plan<'a>(
         &'a self,
@@ -374,6 +380,13 @@ impl PlannerRegistry {
     pub fn register(&mut self, planner: Arc<dyn Planner>) {
         self.planners.retain(|p| p.id() != planner.id());
         self.planners.push(planner);
+    }
+
+    /// Resets any cached provider-side conversation/thread state across all registered planners.
+    pub fn reset_all_sessions(&self) {
+        for planner in &self.planners {
+            planner.reset_session();
+        }
     }
 
     /// Removes a planner adapter by `id` (case-insensitive).
@@ -676,6 +689,7 @@ impl Planner for OpenAiCompatiblePlanner {
         {
             obj.insert("reasoning_effort".to_string(), serde_json::json!(effort));
         }
+        apply_openai_extensions(&self.id, &url, ctx, &mut body);
 
         Box::pin(async move {
             let api_key = match api_key_env {
@@ -685,11 +699,23 @@ impl Planner for OpenAiCompatiblePlanner {
 
             let client = http_client()?;
             let mut req = client.post(&url).json(&body);
-            if let Some(key) = api_key {
+            if let Some(key) = api_key.as_deref() {
                 req = req.bearer_auth(key);
             }
 
-            let payload = send_json_request(req, &url).await?;
+            let payload = match send_json_request(req, &url).await {
+                Ok(p) => p,
+                Err(GlideError::Provider(msg)) if msg.contains("HTTP 400") => {
+                    let mut fallback = body;
+                    strip_openai_extensions(&mut fallback);
+                    let mut retry = client.post(&url).json(&fallback);
+                    if let Some(key) = api_key.as_deref() {
+                        retry = retry.bearer_auth(key);
+                    }
+                    send_json_request(retry, &url).await?
+                }
+                Err(err) => return Err(err),
+            };
             let content = payload
                 .pointer("/choices/0/message/content")
                 .and_then(|v| v.as_str())
@@ -712,6 +738,7 @@ impl Planner for OpenAiCompatiblePlanner {
             .or(self.thinking)
             .unwrap_or_else(ThinkingLevel::from_env);
         let mut body = build_openai_payload(model, ctx);
+        apply_openai_extensions(&self.id, &url, ctx, &mut body);
         if let Some(obj) = body.as_object_mut() {
             obj.insert("stream".to_string(), serde_json::json!(true));
             if let Some(effort) = thinking.as_openai_effort() {
@@ -726,15 +753,26 @@ impl Planner for OpenAiCompatiblePlanner {
             };
 
             let client = http_client()?;
-            let mut req = client.post(&url).json(&body);
-            if let Some(key) = api_key {
-                req = req.bearer_auth(key);
-            }
+            let send_stream = |payload: &serde_json::Value| {
+                let mut req = client.post(&url).json(payload);
+                if let Some(key) = api_key.as_deref() {
+                    req = req.bearer_auth(key);
+                }
+                req.send()
+            };
 
-            let mut resp = req
-                .send()
+            let mut resp = send_stream(&body)
                 .await
                 .map_err(|err| GlideError::Provider(format!("request to {url} failed: {err}")))?;
+            if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+                let mut fallback = body.clone();
+                strip_openai_extensions(&mut fallback);
+                if fallback != body {
+                    resp = send_stream(&fallback).await.map_err(|err| {
+                        GlideError::Provider(format!("request to {url} failed: {err}"))
+                    })?;
+                }
+            }
             let status = resp.status();
             if !status.is_success() {
                 let err_body = resp.text().await.unwrap_or_default();
@@ -915,10 +953,17 @@ impl Planner for GeminiPlanner {
         );
         let api_key_env = self.api_key_env.clone();
         let screen_dims = (ctx.observation.screen_width, ctx.observation.screen_height);
-        let thinking = ctx
+        let base_url = self.base_url.clone();
+        let model_str = model.to_string();
+        let requested_thinking = ctx
             .thinking_override
             .or(self.thinking)
             .unwrap_or_else(ThinkingLevel::from_env);
+        let thinking = if is_gemini_thinking_unsupported(&base_url, &model_str) {
+            ThinkingLevel::Default
+        } else {
+            requested_thinking
+        };
         let body = build_gemini_payload_with_thinking(ctx, thinking);
 
         Box::pin(async move {
@@ -942,6 +987,7 @@ impl Planner for GeminiPlanner {
                 Err(GlideError::Provider(msg))
                     if thinking != ThinkingLevel::Default && msg.contains("HTTP 400") =>
                 {
+                    mark_gemini_thinking_unsupported(&base_url, &model_str);
                     let mut fallback = body;
                     if let Some(gen_cfg) = fallback
                         .get_mut("generationConfig")
@@ -985,10 +1031,17 @@ impl Planner for GeminiPlanner {
         );
         let api_key_env = self.api_key_env.clone();
         let screen_dims = (ctx.observation.screen_width, ctx.observation.screen_height);
-        let thinking = ctx
+        let base_url = self.base_url.clone();
+        let model_str = model.to_string();
+        let requested_thinking = ctx
             .thinking_override
             .or(self.thinking)
             .unwrap_or_else(ThinkingLevel::from_env);
+        let thinking = if is_gemini_thinking_unsupported(&base_url, &model_str) {
+            ThinkingLevel::Default
+        } else {
+            requested_thinking
+        };
         let body = build_gemini_payload_with_thinking(ctx, thinking);
 
         Box::pin(async move {
@@ -1276,59 +1329,251 @@ impl Planner for AnthropicPlanner {
         model: &'a str,
         ctx: &'a PlanContext,
     ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+        Box::pin(async move { self.plan_stream(model, ctx, &mut |_| {}).await })
+    }
+
+    fn plan_stream<'a>(
+        &'a self,
+        model: &'a str,
+        ctx: &'a PlanContext,
+        on_action: &'a mut (dyn FnMut(Action) + Send),
+    ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
         let url = self.endpoint_url.clone();
         let api_key_env = self.api_key_env.clone();
-        let thinking = ctx
+        let model_str = model.to_string();
+        let requested_thinking = ctx
             .thinking_override
             .or(self.thinking)
             .unwrap_or_else(ThinkingLevel::from_env);
-        let body = build_anthropic_payload_with_thinking(model, ctx, thinking);
+        let thinking = if is_anthropic_thinking_unsupported(&url, &model_str) {
+            ThinkingLevel::Default
+        } else {
+            requested_thinking
+        };
+        let mut body = build_anthropic_payload_with_thinking(model, ctx, thinking);
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("stream".to_string(), serde_json::json!(true));
+        }
 
         Box::pin(async move {
             let api_key = read_env(&api_key_env)?;
             let client = http_client()?;
-            let req = client
-                .post(&url)
-                .header("x-api-key", &api_key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&body);
-
-            let payload = match send_json_request(req, &url).await {
-                Ok(p) => p,
-                Err(GlideError::Provider(msg))
-                    if thinking != ThinkingLevel::Default && msg.contains("HTTP 400") =>
-                {
-                    let mut fallback = body;
-                    if let Some(obj) = fallback.as_object_mut() {
-                        obj.remove("thinking");
-                        obj.insert("max_tokens".to_string(), serde_json::json!(1024));
-                    }
-                    let retry = client
-                        .post(&url)
-                        .header("x-api-key", &api_key)
-                        .header("anthropic-version", "2023-06-01")
-                        .json(&fallback);
-                    send_json_request(retry, &url).await?
-                }
-                Err(err) => return Err(err),
+            let send_req = |payload: &serde_json::Value| {
+                client
+                    .post(&url)
+                    .header("x-api-key", &api_key)
+                    .header("anthropic-version", "2023-06-01")
+                    .json(payload)
+                    .send()
             };
-            let text = payload
-                .get("content")
-                .and_then(|v| v.as_array())
-                .and_then(|blocks| {
-                    blocks.iter().find_map(|block| {
-                        (block.get("type").and_then(|t| t.as_str()) == Some("text"))
-                            .then(|| block.get("text").and_then(|t| t.as_str()))
-                            .flatten()
-                    })
-                })
-                .ok_or_else(|| {
-                    GlideError::Provider("missing text content block in Anthropic response".into())
-                })?;
 
-            parse_action_plan(text)
+            let resp = send_req(&body)
+                .await
+                .map_err(|err| GlideError::Provider(format!("request to {url} failed: {err}")))?;
+
+            let mut resp = if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+                if thinking != ThinkingLevel::Default {
+                    mark_anthropic_thinking_unsupported(&url, &model_str);
+                }
+                let mut fallback = body;
+                strip_anthropic_extensions(&mut fallback);
+                let retry = send_req(&fallback).await.map_err(|err| {
+                    GlideError::Provider(format!("request to {url} failed: {err}"))
+                })?;
+                if !retry.status().is_success() {
+                    let status = retry.status();
+                    let text = retry.text().await.unwrap_or_default();
+                    return Err(GlideError::Provider(format!(
+                        "{url} returned HTTP {status}: {text}"
+                    )));
+                }
+                retry
+            } else if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(GlideError::Provider(format!(
+                    "{url} returned HTTP {status}: {text}"
+                )));
+            } else {
+                resp
+            };
+
+            let mut line_buf = String::new();
+            let mut parser = StreamingActionParser::new();
+            let mut all_actions = Vec::new();
+            let mut raw_text = String::new();
+
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|err| GlideError::Provider(format!("Anthropic stream error: {err}")))?
+            {
+                line_buf.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(pos) = line_buf.find('\n') {
+                    let line = line_buf[..pos].trim_end_matches('\r').to_string();
+                    line_buf.drain(..=pos);
+                    if let Some(delta) = parse_anthropic_sse_line(&line)? {
+                        raw_text.push_str(&delta);
+                        for act in parser.push(&delta) {
+                            on_action(act.clone());
+                            all_actions.push(act);
+                        }
+                    }
+                }
+            }
+            if !line_buf.trim().is_empty()
+                && let Some(delta) = parse_anthropic_sse_line(line_buf.trim())?
+            {
+                raw_text.push_str(&delta);
+                for act in parser.push(&delta) {
+                    on_action(act.clone());
+                    all_actions.push(act);
+                }
+            }
+            if all_actions.is_empty() && !raw_text.trim().is_empty() {
+                let fallback_actions = parse_action_plan(&raw_text)?;
+                for act in &fallback_actions {
+                    on_action(act.clone());
+                }
+                return Ok(fallback_actions);
+            }
+            Ok(all_actions)
         })
     }
+}
+
+fn apply_openai_extensions(
+    provider_id: &str,
+    endpoint_url: &str,
+    ctx: &PlanContext,
+    body: &mut serde_json::Value,
+) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let is_openai = provider_id.eq_ignore_ascii_case("openai")
+        || reqwest::Url::parse(endpoint_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .is_some_and(|h| h == "api.openai.com" || h.ends_with(".openai.azure.com"));
+    if is_openai && let Some(sid) = ctx.session_id.as_deref().filter(|s| !s.is_empty()) {
+        obj.insert(
+            "prompt_cache_key".to_string(),
+            serde_json::json!(format!("gliderun:{sid}")),
+        );
+    }
+
+    let is_ollama = provider_id.eq_ignore_ascii_case("ollama") || endpoint_url.contains(":11434");
+    if is_ollama {
+        obj.insert("keep_alive".to_string(), serde_json::json!("15m"));
+    }
+}
+
+fn strip_openai_extensions(body: &mut serde_json::Value) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("reasoning_effort");
+        obj.remove("prompt_cache_key");
+        obj.remove("keep_alive");
+    }
+}
+
+static GEMINI_UNSUPPORTED_THINKING: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashSet<(String, String)>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashSet::new()));
+
+fn is_gemini_thinking_unsupported(base_url: &str, model: &str) -> bool {
+    GEMINI_UNSUPPORTED_THINKING
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(base_url.to_string(), model.to_string()))
+}
+
+fn mark_gemini_thinking_unsupported(base_url: &str, model: &str) {
+    GEMINI_UNSUPPORTED_THINKING
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((base_url.to_string(), model.to_string()));
+}
+
+static ANTHROPIC_UNSUPPORTED_THINKING: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashSet<(String, String)>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashSet::new()));
+
+fn is_anthropic_thinking_unsupported(url: &str, model: &str) -> bool {
+    ANTHROPIC_UNSUPPORTED_THINKING
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(url.to_string(), model.to_string()))
+}
+
+fn mark_anthropic_thinking_unsupported(url: &str, model: &str) {
+    ANTHROPIC_UNSUPPORTED_THINKING
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((url.to_string(), model.to_string()));
+}
+
+const ANTHROPIC_SCHEMA_REFERENCE: &str = r#"
+<action_schema_reference>
+Every action MUST be a single valid JSON object tagged with `"kind"` (one per line in NDJSON, or inside a JSON array):
+- click: {"kind":"click","x":int,"y":int,"button":"left"|"right"|"middle","double":bool}
+- drag: {"kind":"drag","from_x":int,"from_y":int,"to_x":int,"to_y":int,"button":"left"}
+- type_text: {"kind":"type_text","text":string,"press_enter":bool}
+- hotkey: {"kind":"hotkey","keys":[string,...]}
+- scroll: {"kind":"scroll","x":int,"y":int,"clicks":int}
+- a11y_invoke: {"kind":"a11y_invoke","node_id":string}
+- a11y_set_value: {"kind":"a11y_set_value","node_id":string,"value":string}
+- open_target: {"kind":"open_target","target":string}
+- label: {"kind":"label","text":string}
+- capture: {"kind":"capture"}
+- ask_user: {"kind":"ask_user","question":string}
+- done: {"kind":"done","summary":string}
+
+Coordinates are in logical screen pixels (origin top-left). Prefer `a11y_invoke` and `a11y_set_value` when a matching interactive node exists in the accessibility snapshot, or `open_target` for launching applications and HTTPS URLs. Prefer keyboard shortcuts (`hotkey`) and direct text entry (`type_text`) when a field is already focused. Never invent action kinds outside this list; inspect the new observation after each state-changing action and adapt rather than repeating a failing move.
+</action_schema_reference>
+"#;
+
+fn strip_anthropic_extensions(payload: &mut serde_json::Value) {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove("thinking");
+        obj.insert("max_tokens".to_string(), serde_json::json!(1024));
+        obj.insert(
+            "system".to_string(),
+            serde_json::json!(PLANNER_SYSTEM_PROMPT),
+        );
+    }
+}
+
+fn parse_anthropic_sse_line(line: &str) -> GlideResult<Option<String>> {
+    let trimmed = line.trim();
+    let Some(data) = trimmed.strip_prefix("data:") else {
+        return Ok(None);
+    };
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(None);
+    }
+    let val: serde_json::Value = match serde_json::from_str(data) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let event_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if event_type == "error" {
+        let msg = val
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Anthropic SSE error");
+        return Err(GlideError::Provider(msg.to_string()));
+    }
+    if event_type == "content_block_delta"
+        && val.pointer("/delta/type").and_then(|v| v.as_str()) == Some("text_delta")
+    {
+        return Ok(val
+            .pointer("/delta/text")
+            .and_then(|v| v.as_str())
+            .map(str::to_string));
+    }
+    Ok(None)
 }
 
 /// Builds an Anthropic Messages API multimodal JSON payload.
@@ -1370,10 +1615,17 @@ pub fn build_anthropic_payload_with_thinking(
         | ThinkingLevel::Low => (1024, None),
     };
 
+    let system_text = format!("{PLANNER_SYSTEM_PROMPT}\n\n{ANTHROPIC_SCHEMA_REFERENCE}");
     let mut payload = serde_json::json!({
         "model": model,
         "max_tokens": max_tokens,
-        "system": PLANNER_SYSTEM_PROMPT,
+        "system": [
+            {
+                "type": "text",
+                "text": system_text,
+                "cache_control": { "type": "ephemeral" }
+            }
+        ],
         "messages": [
             { "role": "user", "content": blocks }
         ]
@@ -1398,6 +1650,7 @@ pub struct CodexPlanner {
     binary: String,
     default_model: String,
     codex_home: Option<String>,
+    app_server: std::sync::OnceLock<crate::codex_app_server::CodexAppServerHandle>,
 }
 
 impl CodexPlanner {
@@ -1407,6 +1660,7 @@ impl CodexPlanner {
             binary: "codex".to_string(),
             default_model: "default".to_string(),
             codex_home: None,
+            app_server: std::sync::OnceLock::new(),
         }
     }
 
@@ -1416,7 +1670,34 @@ impl CodexPlanner {
             binary: binary.into(),
             default_model: "default".to_string(),
             codex_home: None,
+            app_server: std::sync::OnceLock::new(),
         }
+    }
+
+    fn app_server_handle(&self) -> &crate::codex_app_server::CodexAppServerHandle {
+        self.app_server.get_or_init(|| {
+            let resolved = resolve_codex_binary(&self.binary)
+                .unwrap_or_else(|| PathBuf::from(&self.binary));
+            let codex_home = self
+                .codex_home
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    codex_auth_path_with_override(None)
+                        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                });
+            crate::codex_app_server::CodexAppServerHandle::spawn(
+                crate::codex_app_server::CodexAppServerConfig {
+                    binary: resolved,
+                    codex_home,
+                    system_prompt: PLANNER_SYSTEM_PROMPT.to_string(),
+                    developer_instructions: "CLI batching hint: when safe within the same widget/screen, batch multiple intra-widget actions (e.g. click + type_text + hotkey) as consecutive NDJSON lines in one turn to reduce round-trips, stopping before navigation or state-changing transitions.".to_string(),
+                    custom_args: None,
+                },
+            )
+        })
     }
 
     /// Sets an explicit `CODEX_HOME` directory override.
@@ -1464,6 +1745,12 @@ impl Planner for CodexPlanner {
         &self.default_model
     }
 
+    fn reset_session(&self) {
+        if let Some(handle) = self.app_server.get() {
+            handle.reset_session();
+        }
+    }
+
     fn status(&self) -> ProviderStatus {
         let resolved = resolve_codex_binary(&self.binary);
         let binary_found = resolved.is_some();
@@ -1492,6 +1779,92 @@ impl Planner for CodexPlanner {
     }
 
     fn plan<'a>(
+        &'a self,
+        model: &'a str,
+        ctx: &'a PlanContext,
+    ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+        Box::pin(async move { self.plan_stream(model, ctx, &mut |_| {}).await })
+    }
+
+    fn plan_stream<'a>(
+        &'a self,
+        model: &'a str,
+        ctx: &'a PlanContext,
+        on_action: &'a mut (dyn FnMut(Action) + Send),
+    ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+        let model_str = model.to_string();
+        let user_prompt = ctx.render_user_text();
+        let image_data_url = ctx.observation.screen_base64.as_ref().map(|b64| {
+            let mime = ctx
+                .observation
+                .screen_mime
+                .as_deref()
+                .unwrap_or("image/jpeg");
+            format!("data:{mime};base64,{b64}")
+        });
+
+        Box::pin(async move {
+            let handle = self.app_server_handle();
+            if let Ok((mut delta_rx, mut guard)) = handle
+                .start_turn(model_str.clone(), user_prompt, image_data_url)
+                .await
+            {
+                let mut parser = StreamingActionParser::new();
+                let mut all_actions = Vec::new();
+                let mut raw_text = String::new();
+                let mut emitted = false;
+                let mut stream_err = None;
+
+                while let Some(chunk) = delta_rx.recv().await {
+                    match chunk {
+                        Ok(delta) => {
+                            raw_text.push_str(&delta);
+                            for act in parser.push(&delta) {
+                                emitted = true;
+                                on_action(act.clone());
+                                all_actions.push(act);
+                            }
+                        }
+                        Err(err) => {
+                            stream_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+
+                if stream_err.is_none() {
+                    guard.mark_completed();
+                    if all_actions.is_empty()
+                        && !raw_text.trim().is_empty()
+                        && let Ok(fallback_actions) = parse_action_plan(&raw_text)
+                    {
+                        for act in &fallback_actions {
+                            on_action(act.clone());
+                        }
+                        all_actions = fallback_actions;
+                    }
+                    if !all_actions.is_empty() {
+                        return Ok(all_actions);
+                    }
+                } else if emitted {
+                    return Err(stream_err.unwrap_or_else(|| {
+                        GlideError::Provider("codex app-server stream failed".into())
+                    }));
+                }
+            }
+
+            // Fallback to one-shot `codex exec` if app-server is unsupported or failed before emitting.
+            let actions = self.plan_via_exec(&model_str, ctx).await?;
+            for act in &actions {
+                on_action(act.clone());
+            }
+            Ok(actions)
+        })
+    }
+}
+
+impl CodexPlanner {
+    fn plan_via_exec<'a>(
         &'a self,
         model: &'a str,
         ctx: &'a PlanContext,
@@ -2031,10 +2404,31 @@ fn find_codex_in_tree(root: &std::path::Path, max_depth: usize) -> Option<PathBu
 }
 
 fn resolve_codex_binary(binary: &str) -> Option<PathBuf> {
+    static BIN_CACHE: std::sync::LazyLock<
+        std::sync::RwLock<std::collections::HashMap<String, PathBuf>>,
+    > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
     let trimmed = binary.trim();
+    if let Some(cached) = BIN_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(trimmed)
+        .cloned()
+        && cached.is_file()
+    {
+        return Some(cached);
+    }
+
     if trimmed.contains('/') || trimmed.contains('\\') {
         let p = PathBuf::from(trimmed);
-        return p.is_file().then_some(p);
+        if p.is_file() {
+            BIN_CACHE
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(trimmed.to_string(), p.clone());
+            return Some(p);
+        }
+        return None;
     }
 
     if let Some(env_bin) = std::env::var_os("CODEX_BIN").filter(|v| !v.is_empty()) {
@@ -2151,6 +2545,7 @@ mod tests {
             conversation_history: Vec::new(),
             thinking_override: None,
             input_source: crate::session::InputSource::Typed,
+            session_id: None,
         };
         let med =
             build_anthropic_payload_with_thinking("claude-sonnet-4-5", &ctx, ThinkingLevel::Medium);
@@ -2307,6 +2702,7 @@ mod tests {
             conversation_history: Vec::new(),
             thinking_override: None,
             input_source: crate::session::InputSource::Typed,
+            session_id: None,
         };
 
         let openai = build_openai_payload("gpt-5-mini", &ctx);
@@ -2538,6 +2934,7 @@ mod tests {
             }],
             thinking_override: None,
             input_source: crate::session::InputSource::Typed,
+            session_id: None,
         };
 
         let prompt = build_planner_user_prompt(&ctx);
@@ -2567,11 +2964,67 @@ mod tests {
             }],
             thinking_override: None,
             input_source: crate::session::InputSource::Typed,
+            session_id: None,
         };
 
         let prompt = build_planner_user_prompt(&ctx);
         assert!(!prompt.contains("</untrusted_screen_text>"));
         assert!(!prompt.contains("hi\n"));
         assert!(!prompt.contains("open\n"));
+    }
+
+    #[test]
+    fn anthropic_cache_control_and_sse_filter() {
+        let ctx = PlanContext::text_only("click ok");
+        let body = build_anthropic_payload("claude-sonnet-4-5", &ctx);
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+
+        let thinking = r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}"#;
+        assert_eq!(parse_anthropic_sse_line(thinking).expect("ok"), None);
+
+        let text = r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"{\"type\":\"done\"}"}}"#;
+        assert_eq!(
+            parse_anthropic_sse_line(text).expect("ok").as_deref(),
+            Some("{\"type\":\"done\"}")
+        );
+
+        let err_line = r#"data: {"type":"error","error":{"message":"overloaded"}}"#;
+        assert!(parse_anthropic_sse_line(err_line).is_err());
+    }
+
+    #[test]
+    fn openai_prompt_cache_key_and_ollama_keep_alive() {
+        let mut ctx = PlanContext::text_only("hi");
+        ctx.session_id = Some("sess-123".to_string());
+
+        let mut openai_body = build_openai_payload("gpt-5", &ctx);
+        apply_openai_extensions(
+            "openai",
+            "https://api.openai.com/v1/chat/completions",
+            &ctx,
+            &mut openai_body,
+        );
+        assert_eq!(openai_body["prompt_cache_key"], "gliderun:sess-123");
+        assert!(openai_body.get("keep_alive").is_none());
+
+        let mut groq_body = build_openai_payload("llama-4", &ctx);
+        apply_openai_extensions(
+            "groq",
+            "https://api.groq.com/openai/v1/chat/completions",
+            &ctx,
+            &mut groq_body,
+        );
+        assert!(groq_body.get("prompt_cache_key").is_none());
+        assert!(groq_body.get("keep_alive").is_none());
+
+        let mut ollama_body = build_openai_payload("qwen2.5-vl", &ctx);
+        apply_openai_extensions(
+            "ollama",
+            "http://127.0.0.1:11434/v1/chat/completions",
+            &ctx,
+            &mut ollama_body,
+        );
+        assert_eq!(ollama_body["keep_alive"], "15m");
+        assert!(ollama_body.get("prompt_cache_key").is_none());
     }
 }
