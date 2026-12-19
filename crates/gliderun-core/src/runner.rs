@@ -1862,6 +1862,8 @@ impl GlideRunner {
                                 width: r.width as f32,
                                 height: r.height as f32,
                             });
+                        } else {
+                            cand.bbox = None;
                         }
                     }
                 }
@@ -2436,6 +2438,17 @@ impl GlideRunner {
                         let _ = self.backend.release_all_inputs().await;
                         return Err(GlideError::Cancelled);
                     }
+                    let action = if !matches!(
+                        action,
+                        Action::Done { .. } | Action::AskUser { .. }
+                    ) {
+                        match composite_layout.as_ref() {
+                            Some(layout) => translate_action_from_composite(layout, action),
+                            None => action,
+                        }
+                    } else {
+                        action
+                    };
                     let focused = if matches!(action, Action::TypeText { .. }) {
                         self.backend.focused_node().await.ok().flatten()
                     } else {
@@ -2475,10 +2488,6 @@ impl GlideRunner {
                         break;
                     }
 
-                    let action = match composite_layout.as_ref() {
-                        Some(layout) => translate_action_from_composite(layout, action),
-                        None => action,
-                    };
                     let step_started = Instant::now();
                     let needs_pre = action_needs_pre_frame(&action);
                     let exec = match self

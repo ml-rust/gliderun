@@ -2499,6 +2499,7 @@ window.addEventListener("storage", (e) => {
     for (const radio of document.querySelectorAll('input[name="mode"]')) {
       radio.checked = radio.value === e.newValue;
     }
+    render();
   }
 });
 

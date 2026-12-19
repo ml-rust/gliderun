@@ -217,18 +217,18 @@
             <span class="lbl"><b>Local Whisper</b><small>On-device speech-to-text model</small></span>
             <div class="setup-row-actions">
               <select id="whisper-model-select" aria-label="Local Whisper model">
-                <option value="base.en-q6" selected>Whisper Base English Q6_K — ~63 MB (recommended)</option>
-                <option value="base-q6">Whisper Base Multilingual Q6_K — ~63 MB</option>
-                <option value="tiny.en-q8">Whisper Tiny English Q8_0 — ~42 MB (fastest CPU)</option>
-                <option value="base.en">Whisper base.en (~290 MB — English)</option>
-                <option value="base">Whisper base (~290 MB — Multilingual)</option>
-                <option value="tiny">Whisper tiny (~151 MB — SafeTensors)</option>
-                <option value="small">Whisper small (~970 MB — High accuracy)</option>
+                <option value="base.en-q6" selected>Base EN Q6_K · 63 MB (Rec)</option>
+                <option value="base-q6">Base Multi Q6_K · 63 MB</option>
+                <option value="tiny.en-q8">Tiny EN Q8_0 · 42 MB (Fast)</option>
+                <option value="base.en">Base EN · 290 MB</option>
+                <option value="base">Base Multi · 290 MB</option>
+                <option value="tiny">Tiny · 151 MB</option>
+                <option value="small">Small · 970 MB</option>
               </select>
             </div>
           </div>
           <div class="setup-row-actions">
-            <em id="whisper-install-status">Missing</em>
+            <em id="whisper-install-status" class="warn">Missing</em>
             <button type="button" id="install-whisper-btn" class="open-settings-btn">Install Local Whisper</button>
           </div>
         </div>
@@ -237,7 +237,7 @@
             <span class="lbl"><b>Silero VAD</b><small>Voice activity detection (1.2 MB)</small></span>
           </div>
           <div class="setup-row-actions">
-            <em id="vad-install-status">Missing</em>
+            <em id="vad-install-status" class="warn">Missing</em>
             <button type="button" id="install-vad-btn" class="open-settings-btn">Install Silero VAD</button>
           </div>
         </div>
@@ -246,13 +246,13 @@
             <span class="lbl"><b>Smart Turn v3</b><small>Natural end-of-turn pause detection (~31 MB)</small></span>
           </div>
           <div class="setup-row-actions">
-            <em id="smart-turn-status">Missing</em>
+            <em id="smart-turn-status" class="warn">Missing</em>
             <button type="button" id="install-smart-turn-btn" class="open-settings-btn">Install Smart Turn v3</button>
           </div>
         </div>
         <label class="toggle-row" for="smart-turn-enabled">
           <span><b>Enable Smart Turn end-of-turn detection</b></span>
-          <input type="checkbox" id="smart-turn-enabled" checked>
+          <input type="checkbox" id="smart-turn-enabled">
         </label>
         <div class="row" id="tts-model-card">
           <div>
@@ -266,7 +266,7 @@
             </div>
           </div>
           <div class="setup-row-actions">
-            <em id="tts-status-text">Missing</em>
+            <em id="tts-status-text" class="warn">Missing</em>
             <button type="button" id="tts-install-btn" class="open-settings-btn">Install Local TTS</button>
           </div>
         </div>

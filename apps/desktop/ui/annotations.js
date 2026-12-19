@@ -200,20 +200,33 @@
       }
 
       case "arrow": {
+        let startX = x;
+        let startY = y;
+        let endX = toX;
+        let endY = toY;
+        const len = Math.hypot(endX - startX, endY - startY);
+        if (len < 40) {
+          const dx = width > 0 ? Math.max(width, 40) : 51;
+          const dy = height > 0 ? Math.max(height, 40) : 51;
+          startX = x - dx;
+          startY = y - dy;
+          endX = x;
+          endY = y;
+        }
         group.appendChild(
           el("line", {
             class: "ann-arrow-line ann-glow",
-            x1: x,
-            y1: y,
-            x2: toX,
-            y2: toY,
+            x1: startX,
+            y1: startY,
+            x2: endX,
+            y2: endY,
             "marker-end": "url(#ann-arrowhead)",
           })
         );
         if (label) {
-          const midX = (x + toX) / 2;
-          const midY = (y + toY) / 2;
-          appendLabel(group, label, midX, midY - 18, "middle");
+          const midX = (startX + endX) / 2;
+          const midY = (startY + endY) / 2;
+          appendLabel(group, label, midX, midY - 26, "middle");
         }
         break;
       }

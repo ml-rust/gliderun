@@ -146,9 +146,10 @@ function getCaptureSelection() {
 
 function updateTargetPill() {
   if (!targetPill) return;
-  const { label } = getCaptureSelection();
+  const { captureKind, label } = getCaptureSelection();
   targetPill.textContent = label;
   targetPill.title = `Target: ${label} — click to change`;
+  targetPill.classList.toggle("target-pinned", captureKind !== "auto");
 }
 
 targetPill?.addEventListener("click", () => {

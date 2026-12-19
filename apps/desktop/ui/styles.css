@@ -22,13 +22,16 @@ input {
   font-size: 16px;
   font-weight: 500;
 }
+#prompt-input {
+  padding-left: 2px;
+}
 input::placeholder { color: var(--muted); opacity: 1; }
 input:focus-visible { outline: none; }
 main:focus-within { border-color: color-mix(in srgb, var(--accent) 42%, var(--line)); }
 .meta { gap: 5px; margin-top: 2px; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .meta > :not(:first-child)::before { margin-right: 5px; }
 #status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--good); flex: none; }
-#status-text { flex: 1 1 auto; min-width: 60px; max-width: none; overflow: hidden; text-overflow: ellipsis; }
+#status-text { flex: 0 1 auto; min-width: 0; max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
 #status-text.has-turns { flex: 0 1 auto; min-width: 0; max-width: 165px; }
 #provider { flex: 0 1 auto; min-width: 44px; max-width: 96px; overflow: hidden; text-overflow: ellipsis; }
 #mode { flex-shrink: 0; font-weight: 600; color: var(--accent); }
@@ -52,6 +55,7 @@ main:focus-within { border-color: color-mix(in srgb, var(--accent) 42%, var(--li
   font-size: 11px;
   font-weight: 500;
   line-height: 1;
+  margin: 0 1px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

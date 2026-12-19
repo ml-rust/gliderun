@@ -20,7 +20,7 @@ nav .icon::before { width: 18px; height: 18px; }
 [data-page=access] { --icon: url(icons/doctor.svg); }
 [data-page=shortcuts] { --icon: url(icons/keyboard.svg); }
 [data-page=logs] { --icon: url(icons/logs.svg); }
-footer { margin-top: auto; padding: 20px 10px 0; color: var(--muted); font-size: 12px; }
+footer { margin-top: auto; padding: 14px 10px 4px; color: var(--muted); font-size: 11px; line-height: 1.35; }
 main { overflow: auto; padding: 30px clamp(20px, 4vw, 52px); }
 section { max-width: 660px; margin: auto; }
 h1 { margin: 0; font-size: 25px; letter-spacing: -.7px; }
@@ -321,6 +321,8 @@ dialog.modal form {
 #local-voice-models > .row > .setup-row-actions {
   flex-wrap: nowrap;
   flex-shrink: 0;
+  min-width: 215px;
+  justify-content: flex-end;
   white-space: nowrap;
 }
 #local-voice-models > .row > div:first-child .setup-row-actions {
@@ -575,14 +577,26 @@ a.secondary-btn {
   font-weight: 600;
 }
 .capture-stage {
+  position: relative;
   background: var(--base);
   border: 1px solid var(--line);
   border-radius: 14px;
   padding: 12px;
-  height: 332px;
+  min-height: 356px;
+  max-height: 376px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+.capture-stage::after {
+  content: "";
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 0;
+  height: 24px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--base));
 }
 .capture-panel {
   flex: 1;
@@ -609,7 +623,8 @@ a.secondary-btn {
   display: grid;
   gap: 10px;
   align-content: start;
-  padding: 2px;
+  padding: 6px 8px;
+  scrollbar-gutter: stable;
 }
 .capture-grid-displays {
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -637,8 +652,8 @@ a.secondary-btn {
 }
 .capture-card.active {
   background: var(--tint);
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+  border: 2px solid var(--accent);
+  box-shadow: none;
 }
 .capture-thumb {
   aspect-ratio: 16 / 10;
@@ -796,4 +811,14 @@ a.secondary-btn {
 .advanced-details[open] > .group {
   border-top-left-radius: 0;
   border-top-right-radius: 0;
+}
+#trust-hosts {
+  resize: vertical;
+}
+#system1-act-threshold,
+#system1-margin-threshold,
+#cdp-port,
+#cdp-max-nodes,
+#tts-speed {
+  max-width: 120px;
 }

@@ -171,19 +171,42 @@ struct PendingOpenUpdates(AtomicBool);
 
 struct PendingSettingsTab(std::sync::Mutex<Option<String>>);
 
-fn offset_action_origin(action: Action, ox: i32, oy: i32) -> Action {
+#[derive(Clone, Copy)]
+struct LiveFrameGeometry {
+    jpeg_w: u32,
+    jpeg_h: u32,
+    raw_w: u32,
+    raw_h: u32,
+    display: gliderun_core::DisplayGeometry,
+}
+
+fn translate_scaled_action_to_desktop(action: Action, geom: LiveFrameGeometry) -> Action {
+    if geom.jpeg_w == 0 || geom.jpeg_h == 0 || geom.raw_w == 0 || geom.raw_h == 0 {
+        return action;
+    }
+    let tx = gliderun_core::CoordTransform::new(Some(geom.display), (geom.raw_w, geom.raw_h));
+    let scale_x = f64::from(geom.raw_w) / f64::from(geom.jpeg_w);
+    let scale_y = f64::from(geom.raw_h) / f64::from(geom.jpeg_h);
+    let map_pt = |x: i32, y: i32| -> (i32, i32) {
+        let px_x = (f64::from(x) * scale_x).round() as i32;
+        let px_y = (f64::from(y) * scale_y).round() as i32;
+        tx.window_frame_to_desktop_input(px_x, px_y)
+    };
     match action {
         Action::Click {
             x,
             y,
             button,
             double,
-        } => Action::Click {
-            x: ox + x,
-            y: oy + y,
-            button,
-            double,
-        },
+        } => {
+            let (dx, dy) = map_pt(x, y);
+            Action::Click {
+                x: dx,
+                y: dy,
+                button,
+                double,
+            }
+        }
         Action::Drag {
             from_x,
             from_y,
@@ -191,19 +214,26 @@ fn offset_action_origin(action: Action, ox: i32, oy: i32) -> Action {
             to_y,
             button,
             duration_ms,
-        } => Action::Drag {
-            from_x: ox + from_x,
-            from_y: oy + from_y,
-            to_x: ox + to_x,
-            to_y: oy + to_y,
-            button,
-            duration_ms,
-        },
-        Action::Scroll { x, y, clicks } => Action::Scroll {
-            x: ox + x,
-            y: oy + y,
-            clicks,
-        },
+        } => {
+            let (fx, fy) = map_pt(from_x, from_y);
+            let (tx, ty) = map_pt(to_x, to_y);
+            Action::Drag {
+                from_x: fx,
+                from_y: fy,
+                to_x: tx,
+                to_y: ty,
+                button,
+                duration_ms,
+            }
+        }
+        Action::Scroll { x, y, clicks } => {
+            let (dx, dy) = map_pt(x, y);
+            Action::Scroll {
+                x: dx,
+                y: dy,
+                clicks,
+            }
+        }
         Action::Annotate {
             id,
             shape,
@@ -216,19 +246,38 @@ fn offset_action_origin(action: Action, ox: i32, oy: i32) -> Action {
             label,
             step_number,
             ttl_ms,
-        } => Action::Annotate {
-            id,
-            shape,
-            x: ox + x,
-            y: oy + y,
-            width,
-            height,
-            to_x: to_x.map(|tx| ox + tx),
-            to_y: to_y.map(|ty| oy + ty),
-            label,
-            step_number,
-            ttl_ms,
-        },
+        } => {
+            let (dx, dy) = map_pt(x, y);
+            let input_scale = match geom.display.input_space {
+                gliderun_core::InputCoordSpace::LogicalPoints => {
+                    let s = f64::from(geom.display.scale_factor);
+                    if s.is_finite() && s > 0.0 { s } else { 1.0 }
+                }
+                gliderun_core::InputCoordSpace::PhysicalPixels => 1.0,
+            };
+            let dw = width.map(|w| (f64::from(w) * scale_x / input_scale).round() as i32);
+            let dh = height.map(|h| (f64::from(h) * scale_y / input_scale).round() as i32);
+            let (d_to_x, d_to_y) = match (to_x, to_y) {
+                (Some(tx), Some(ty)) => {
+                    let (nx, ny) = map_pt(tx, ty);
+                    (Some(nx), Some(ny))
+                }
+                _ => (to_x, to_y),
+            };
+            Action::Annotate {
+                id,
+                shape,
+                x: dx,
+                y: dy,
+                width: dw,
+                height: dh,
+                to_x: d_to_x,
+                to_y: d_to_y,
+                label,
+                step_number,
+                ttl_ms,
+            }
+        }
         other => other,
     }
 }
@@ -1339,12 +1388,12 @@ fn open_settings_inner(app: &tauri::AppHandle) {
 }
 
 fn open_settings_at_tab(app: &tauri::AppHandle, tab: &str) -> Result<(), String> {
-    if let Some(pending) = app.try_state::<PendingSettingsTab>()
-        && let Ok(mut guard) = pending.0.lock()
-    {
-        *guard = Some(tab.to_string());
-    }
     if let Some(win) = app.get_webview_window("settings") {
+        if let Some(pending) = app.try_state::<PendingSettingsTab>()
+            && let Ok(mut guard) = pending.0.lock()
+        {
+            *guard = None;
+        }
         if let Some(main) = app.get_webview_window("main") {
             let _ = main.hide();
         }
@@ -1352,6 +1401,11 @@ fn open_settings_at_tab(app: &tauri::AppHandle, tab: &str) -> Result<(), String>
         let _ = win.set_focus();
         let _ = app.emit_to("settings", "gliderun://open-settings-tab", tab.to_string());
     } else {
+        if let Some(pending) = app.try_state::<PendingSettingsTab>()
+            && let Ok(mut guard) = pending.0.lock()
+        {
+            *guard = Some(tab.to_string());
+        }
         open_settings_inner(app);
     }
     Ok(())
@@ -1715,7 +1769,9 @@ async fn start_live_session(
         Arc::new(std::sync::Mutex::new(None));
     let latest_bg_window: Arc<std::sync::Mutex<Option<gliderun_core::WindowInfo>>> =
         Arc::new(std::sync::Mutex::new(None));
-    let latest_monitor_display: Arc<std::sync::Mutex<Option<gliderun_core::DisplayGeometry>>> =
+    let latest_bg_geom: Arc<std::sync::Mutex<Option<LiveFrameGeometry>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let latest_monitor_geom: Arc<std::sync::Mutex<Option<LiveFrameGeometry>>> =
         Arc::new(std::sync::Mutex::new(None));
     let frames_scope = scope.clone();
     let reader_scope = scope.clone();
@@ -1723,8 +1779,10 @@ async fn start_live_session(
     let reader_composite = Arc::clone(&latest_composite);
     let frames_bg_window = Arc::clone(&latest_bg_window);
     let reader_bg_window = Arc::clone(&latest_bg_window);
-    let frames_monitor_display = Arc::clone(&latest_monitor_display);
-    let reader_monitor_display = Arc::clone(&latest_monitor_display);
+    let frames_bg_geom = Arc::clone(&latest_bg_geom);
+    let reader_bg_geom = Arc::clone(&latest_bg_geom);
+    let frames_monitor_geom = Arc::clone(&latest_monitor_geom);
+    let reader_monitor_geom = Arc::clone(&latest_monitor_geom);
 
     let live_hub = if use_demo_backend
         || !gliderun_core::is_single_monitor_hub_eligible(&scope, norm_monitor_id.as_deref())
@@ -1888,15 +1946,23 @@ async fn start_live_session(
                     let Some(mut raw) = raw_opt else {
                         continue;
                     };
-                    if let Some(d) = raw.display
-                        && let Ok(mut guard) = frames_monitor_display.lock()
-                    {
-                        *guard = Some(d);
-                    }
                     let hash = gliderun_core::hash_frame(&raw.bytes);
                     if last_hash == Some(hash) {
                         continue;
                     }
+                    let effective_display = match raw.display {
+                        Some(d) => Some(d),
+                        None => gliderun_core::ScreenCapture::list_monitors(
+                            backend_frames.as_ref(),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|ms| {
+                            ms.into_iter()
+                                .find(|m| m.id == *monitor_id)
+                                .map(|m| m.geometry)
+                        }),
+                    };
                     let raw_a11y = tokio::time::timeout(
                         std::time::Duration::from_millis(250),
                         gliderun_core::A11yReader::read_a11y(backend_frames.as_ref()),
@@ -1955,7 +2021,7 @@ async fn start_live_session(
                             focused.as_ref(),
                             raw_a11y.as_ref(),
                             &[],
-                            raw.display.as_ref(),
+                            effective_display.as_ref(),
                             Some((raw.width, raw.height)),
                         );
                         if !rects.is_empty() {
@@ -1975,6 +2041,17 @@ async fn start_live_session(
                     };
                     if shot.bytes.is_empty() {
                         continue;
+                    }
+                    if let Some(display) = effective_display
+                        && let Ok(mut guard) = frames_monitor_geom.lock()
+                    {
+                        *guard = Some(LiveFrameGeometry {
+                            jpeg_w: shot.width,
+                            jpeg_h: shot.height,
+                            raw_w: shot.source_width,
+                            raw_h: shot.source_height,
+                            display,
+                        });
                     }
                     last_hash = Some(hash);
                     if session_frames
@@ -2035,20 +2112,10 @@ async fn start_live_session(
                     .await
                     .ok()
                     .and_then(Result::ok);
-                    let (focused, focused_probe_ok) =
-                        match raw_a11y.as_ref().and_then(|s| s.focused_node().cloned()) {
-                            Some(node) => (Some(node), true),
-                            None if cfg!(target_os = "linux") && raw_a11y.is_some() => (None, true),
-                            None => match tokio::time::timeout(
-                                std::time::Duration::from_millis(150),
-                                gliderun_core::A11yReader::focused_node(backend_frames.as_ref()),
-                            )
-                            .await
-                            {
-                                Ok(Ok(node)) => (node, true),
-                                _ => (None, false),
-                            },
-                        };
+                    let (focused, focused_probe_ok) = (
+                        raw_a11y.as_ref().and_then(|s| s.focused_node().cloned()),
+                        raw_a11y.is_some(),
+                    );
                     if is_native_os && live_privacy.fail_closed_remote_frames {
                         let decision = gliderun_core::evaluate_truncation_fail_closed(
                             &gliderun_core::TruncationContext {
@@ -2069,16 +2136,16 @@ async fn start_live_session(
                             continue;
                         }
                     }
+                    let window_display = win_info.as_ref().map(|w| {
+                        gliderun_core::display_geometry_from_window(w, raw.width, raw.height)
+                    });
+                    let effective_display = raw.display.or(window_display);
                     if live_privacy.mask_secure_fields {
-                        let window_display = win_info.as_ref().map(|w| {
-                            gliderun_core::display_geometry_from_window(w, raw.width, raw.height)
-                        });
-                        let effective_display = raw.display.as_ref().or(window_display.as_ref());
                         let rects = gliderun_core::collect_secure_rects_px(
                             focused.as_ref(),
                             raw_a11y.as_ref(),
                             &[],
-                            effective_display,
+                            effective_display.as_ref(),
                             Some((raw.width, raw.height)),
                         );
                         if !rects.is_empty() {
@@ -2098,6 +2165,17 @@ async fn start_live_session(
                     };
                     if shot.bytes.is_empty() {
                         continue;
+                    }
+                    if let Some(display) = effective_display
+                        && let Ok(mut guard) = frames_bg_geom.lock()
+                    {
+                        *guard = Some(LiveFrameGeometry {
+                            jpeg_w: shot.width,
+                            jpeg_h: shot.height,
+                            raw_w: shot.source_width,
+                            raw_h: shot.source_height,
+                            display,
+                        });
                     }
                     last_hash = Some(hash);
                     if session_frames
@@ -2578,35 +2656,17 @@ async fn start_live_session(
                                 }
                             }
                             gliderun_core::ExecutionScope::Monitor { .. } => {
-                                let display_opt = reader_monitor_display
-                                    .lock()
-                                    .ok()
-                                    .and_then(|g| *g);
-                                if let Some(display) = display_opt {
-                                    let (ox, oy) = match display.input_space {
-                                        gliderun_core::InputCoordSpace::PhysicalPixels => {
-                                            (display.physical_origin_x, display.physical_origin_y)
-                                        }
-                                        gliderun_core::InputCoordSpace::LogicalPoints => {
-                                            (display.origin_x, display.origin_y)
-                                        }
-                                    };
-                                    offset_action_origin(action, ox, oy)
+                                let geom_opt = reader_monitor_geom.lock().ok().and_then(|g| *g);
+                                if let Some(geom) = geom_opt {
+                                    translate_scaled_action_to_desktop(action, geom)
                                 } else {
                                     action
                                 }
                             }
                             gliderun_core::ExecutionScope::BackgroundWindow { .. } => {
-                                let win_opt = reader_bg_window
-                                    .lock()
-                                    .ok()
-                                    .and_then(|g| g.clone());
-                                if let Some(win) = win_opt {
-                                    let (ox, oy) = win
-                                        .bounds
-                                        .map(|b| (b.x, b.y))
-                                        .unwrap_or((0, 0));
-                                    offset_action_origin(action, ox, oy)
+                                let geom_opt = reader_bg_geom.lock().ok().and_then(|g| *g);
+                                if let Some(geom) = geom_opt {
+                                    translate_scaled_action_to_desktop(action, geom)
                                 } else {
                                     action
                                 }
@@ -3743,11 +3803,23 @@ async fn capture_target_preview(
                 }
             }
             let masked = if privacy.mask_secure_fields {
+                let effective_display = match frame.display {
+                    Some(d) => Some(d),
+                    None => backend
+                        .list_monitors()
+                        .await
+                        .ok()
+                        .and_then(|ms| {
+                            ms.into_iter()
+                                .find(|m| m.id == mon_id)
+                                .map(|m| m.geometry)
+                        }),
+                };
                 let rects = gliderun_core::collect_secure_rects_px(
                     focused.as_ref(),
                     raw_a11y.as_ref(),
                     &[],
-                    frame.display.as_ref(),
+                    effective_display.as_ref(),
                     Some((frame.width, frame.height)),
                 );
                 !rects.is_empty()
@@ -4318,6 +4390,8 @@ async fn run_audio(
     use_demo_backend: bool,
     monitor_id: Option<String>,
     action_speed: Option<gliderun_core::ActionSpeed>,
+    window_id: Option<String>,
+    allow_focus_fallback: Option<bool>,
 ) -> Result<RunOutcome, String> {
     let model_dir = model_dir.and_then(|s| {
         let t = s.trim().to_string();
@@ -4353,10 +4427,6 @@ async fn run_audio(
         clear_hud_overlay(&app);
         return Err("empty transcript".to_string());
     };
-    let (_scope, norm_monitor_id) = gliderun_core::normalize_scope_and_monitor(
-        gliderun_core::ExecutionScope::FullDesktop,
-        monitor_id,
-    );
     run_prompt_inner(
         &app,
         &supervisor,
@@ -4368,9 +4438,9 @@ async fn run_audio(
         mode,
         provider,
         use_demo_backend,
-        norm_monitor_id,
-        None,
-        None,
+        monitor_id,
+        window_id,
+        allow_focus_fallback,
         action_speed,
     )
     .await
