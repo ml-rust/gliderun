@@ -58,7 +58,7 @@ pub enum ActorCmd {
     PlanTurn {
         model: String,
         user_prompt: String,
-        image_data_url: Option<String>,
+        image_data_urls: Vec<String>,
         delta_tx: mpsc::UnboundedSender<GlideResult<String>>,
         ack_tx: oneshot::Sender<GlideResult<(String, String)>>,
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -125,7 +125,7 @@ impl CodexAppServerHandle {
         &self,
         model: String,
         user_prompt: String,
-        image_data_url: Option<String>,
+        image_data_urls: Vec<String>,
     ) -> GlideResult<(
         mpsc::UnboundedReceiver<GlideResult<String>>,
         TurnCancelGuard,
@@ -150,7 +150,7 @@ impl CodexAppServerHandle {
             .send(ActorCmd::PlanTurn {
                 model,
                 user_prompt,
-                image_data_url,
+                image_data_urls,
                 delta_tx,
                 ack_tx,
                 cancelled: cancelled.clone(),
@@ -529,7 +529,7 @@ impl ActorState {
         &mut self,
         model: String,
         user_prompt: String,
-        image_data_url: Option<String>,
+        image_data_urls: Vec<String>,
         delta_tx: mpsc::UnboundedSender<GlideResult<String>>,
     ) -> GlideResult<(String, String)> {
         self.ensure_started().await?;
@@ -539,7 +539,7 @@ impl ActorState {
             "type": "text",
             "text": user_prompt,
         })];
-        if let Some(url) = image_data_url {
+        for url in image_data_urls {
             input.push(json!({
                 "type": "image",
                 "url": url,
@@ -794,8 +794,8 @@ async fn run_actor(config: CodexAppServerConfig, mut cmd_rx: mpsc::Receiver<Acto
             tokio::select! {
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        Some(ActorCmd::PlanTurn { model, user_prompt, image_data_url, delta_tx, ack_tx, cancelled }) => {
-                            let res = state.handle_plan_turn(model, user_prompt, image_data_url, delta_tx).await;
+                        Some(ActorCmd::PlanTurn { model, user_prompt, image_data_urls, delta_tx, ack_tx, cancelled }) => {
+                            let res = state.handle_plan_turn(model, user_prompt, image_data_urls, delta_tx).await;
                             if let Ok((thread_id, turn_id)) = &res
                                 && cancelled.load(std::sync::atomic::Ordering::Acquire)
                             {
@@ -855,7 +855,7 @@ async fn run_actor(config: CodexAppServerConfig, mut cmd_rx: mpsc::Receiver<Acto
                 Some(ActorCmd::PlanTurn {
                     model,
                     user_prompt,
-                    image_data_url,
+                    image_data_urls,
                     delta_tx,
                     ack_tx,
                     cancelled,
@@ -864,7 +864,7 @@ async fn run_actor(config: CodexAppServerConfig, mut cmd_rx: mpsc::Receiver<Acto
                         let _ = ack_tx.send(Err(GlideError::Cancelled));
                     } else {
                         let res = state
-                            .handle_plan_turn(model, user_prompt, image_data_url, delta_tx)
+                            .handle_plan_turn(model, user_prompt, image_data_urls, delta_tx)
                             .await;
                         if let Ok((tid, turn_id)) = &res
                             && cancelled.load(std::sync::atomic::Ordering::Acquire)
@@ -967,7 +967,7 @@ for raw in sys.stdin:
 
         // Turn 1
         let (mut rx1, mut guard1) = handle
-            .start_turn("default".to_string(), "hello".to_string(), None)
+            .start_turn("default".to_string(), "hello".to_string(), Vec::new())
             .await
             .expect("turn 1");
         let mut out1 = String::new();
@@ -979,7 +979,7 @@ for raw in sys.stdin:
 
         // Turn 2 reuses thread, then drop guard without mark_completed to exercise turn/interrupt
         let (mut rx2, guard2) = handle
-            .start_turn("default".to_string(), "hello 2".to_string(), None)
+            .start_turn("default".to_string(), "hello 2".to_string(), Vec::new())
             .await
             .expect("turn 2");
         drop(guard2);
@@ -988,7 +988,7 @@ for raw in sys.stdin:
         // Reset session clears cached thread_id
         handle.reset_session();
         let (mut rx3, mut guard3) = handle
-            .start_turn("default".to_string(), "hello 3".to_string(), None)
+            .start_turn("default".to_string(), "hello 3".to_string(), Vec::new())
             .await
             .expect("turn 3");
         let mut out3 = String::new();
