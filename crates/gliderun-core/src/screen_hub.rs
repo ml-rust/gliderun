@@ -273,7 +273,12 @@ impl WarmScreenHub {
                 .map(|w| w.title.clone())
                 .unwrap_or_default();
 
-            let Ok(mut raw_a11y) = backend.read_a11y().await else {
+            let Some(mut raw_a11y) =
+                tokio::time::timeout(crate::runner::A11Y_READ_TIMEOUT, backend.read_a11y())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            else {
                 return;
             };
             let _ = crate::secure_mask::redact_secure_a11y_snapshot(&mut raw_a11y);

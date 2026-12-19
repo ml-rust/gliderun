@@ -1286,11 +1286,19 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         None
                     } else {
                         let a11y_res = if let Some(win_id) = &parsed.window_id {
-                            backend.read_a11y_for_window(win_id).await
+                            tokio::time::timeout(
+                                crate::runner::A11Y_READ_TIMEOUT,
+                                backend.read_a11y_for_window(win_id),
+                            )
+                            .await
                         } else {
-                            backend.read_a11y().await
+                            tokio::time::timeout(
+                                crate::runner::A11Y_READ_TIMEOUT,
+                                backend.read_a11y(),
+                            )
+                            .await
                         };
-                        a11y_res.ok()
+                        a11y_res.ok().and_then(Result::ok)
                     };
                     let compact_a11y = raw_a11y.clone().map(|mut raw| {
                         let _ = crate::secure_mask::redact_secure_a11y_snapshot(&mut raw);
@@ -1370,6 +1378,10 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                                     active_window_app: active_window
                                         .as_ref()
                                         .and_then(|w| w.app_name.as_deref()),
+                                    active_window_safe_for_degraded_a11y:
+                                        crate::secure_mask::is_active_window_safe_for_degraded_a11y(
+                                            active_window.as_ref(),
+                                        ),
                                 },
                             );
                             if let crate::secure_mask::TruncationDecision::FailClosed(reason) =

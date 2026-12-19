@@ -1,6 +1,6 @@
 //! Secure-field detection, frame pixel masking, a11y redaction, and remote-provider classification.
 
-use axp_cu::{A11yNode, A11ySnapshot, DisplayGeometry, PixelFormat, RawFrame, Rect};
+use axp_cu::{A11yNode, A11ySnapshot, DisplayGeometry, PixelFormat, RawFrame, Rect, WindowInfo};
 
 use crate::config::{ProviderApi, ProvidersConfig};
 use crate::perception::CompositeMonitorLayout;
@@ -80,6 +80,7 @@ pub struct TruncationContext<'a> {
     pub focused_node: Option<&'a A11yNode>,
     pub active_window_title: Option<&'a str>,
     pub active_window_app: Option<&'a str>,
+    pub active_window_safe_for_degraded_a11y: bool,
 }
 
 const SENSITIVE_SUBSTRINGS: &[&str] = &[".env", "id_rsa", "id_ed25519", "2fa", "mfa", "api_key"];
@@ -101,6 +102,10 @@ const SENSITIVE_WORD_TOKENS: &[&str] = &[
     "windows security",
     "creduibroker",
     "ssh-askpass",
+    "uac",
+    "consent",
+    "authenticator",
+    "vault",
     // Auth / payment titles
     "sign in",
     "signin",
@@ -124,6 +129,37 @@ const SENSITIVE_WORD_TOKENS: &[&str] = &[
     "api token",
 ];
 
+const UNSAFE_DEGRADED_A11Y_APP_TOKENS: &[&str] = &[
+    // Browsers
+    "chrome",
+    "msedge",
+    "edge",
+    "firefox",
+    "brave",
+    "safari",
+    "arc",
+    "opera",
+    "vivaldi",
+    "chromium",
+    "webview",
+    // Terminals
+    "terminal",
+    "windowsterminal",
+    "wt",
+    "powershell",
+    "pwsh",
+    "cmd",
+    "iterm",
+    "kitty",
+    "alacritty",
+    "wezterm",
+    "konsole",
+    "gnome-terminal",
+    "bash",
+    "zsh",
+    "ssh",
+];
+
 pub(crate) fn contains_sensitive_surface_token(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if SENSITIVE_SUBSTRINGS.iter().any(|t| lower.contains(t)) {
@@ -134,11 +170,37 @@ pub(crate) fn contains_sensitive_surface_token(text: &str) -> bool {
         .any(|t| contains_word_boundary_token(&lower, t))
 }
 
+/// Returns `true` only when `active_win` is known, does not match any sensitive surface token,
+/// and is neither a browser nor a terminal.
+#[must_use]
+pub fn is_active_window_safe_for_degraded_a11y(active_win: Option<&WindowInfo>) -> bool {
+    let Some(win) = active_win else {
+        return false;
+    };
+    let app = win.app_name.as_deref().unwrap_or("");
+    if contains_sensitive_surface_token(&win.title) || contains_sensitive_surface_token(app) {
+        return false;
+    }
+    let app_lower = app.to_ascii_lowercase();
+    !UNSAFE_DEGRADED_A11Y_APP_TOKENS
+        .iter()
+        .any(|t| contains_word_boundary_token(&app_lower, t))
+}
+
 /// Evaluates whether a frame should be withheld (fail-closed) when the A11y tree is missing
 /// or truncated. Rules run in strict priority order.
 #[must_use]
 pub fn evaluate_truncation_fail_closed(ctx: &TruncationContext<'_>) -> TruncationDecision {
+    if ctx.focused_node.is_some_and(is_secure_a11y_node) && !ctx.raw_a11y_present {
+        return TruncationDecision::FailClosed("focused_sensitive_field");
+    }
     if !ctx.raw_a11y_present {
+        if ctx.focused_probe_ok
+            && ctx.focused_node.is_some()
+            && ctx.active_window_safe_for_degraded_a11y
+        {
+            return TruncationDecision::AllowWithMasking;
+        }
         return TruncationDecision::FailClosed("a11y_unavailable_fail_closed");
     }
     if !ctx.raw_a11y_truncated {
@@ -793,6 +855,7 @@ mod tests {
                 focused_node: None,
                 active_window_title: Some("New Tab - Google Chrome"),
                 active_window_app: Some("Google Chrome"),
+                active_window_safe_for_degraded_a11y: false,
             }),
             TruncationDecision::AllowWithMasking
         );
@@ -807,6 +870,7 @@ mod tests {
                 focused_node: None,
                 active_window_title: Some("Sign in - Google Accounts"),
                 active_window_app: Some("Google Chrome"),
+                active_window_safe_for_degraded_a11y: false,
             }),
             TruncationDecision::FailClosed("a11y_truncated_sensitive_surface_fail_closed")
         );
@@ -821,6 +885,7 @@ mod tests {
                 focused_node: Some(&bounded_pw),
                 active_window_title: Some("Sign in - Google Accounts"),
                 active_window_app: Some("Google Chrome"),
+                active_window_safe_for_degraded_a11y: false,
             }),
             TruncationDecision::AllowWithMasking
         );
@@ -835,6 +900,7 @@ mod tests {
                 focused_node: Some(&unbounded_pw),
                 active_window_title: Some("New Tab - Google Chrome"),
                 active_window_app: Some("Google Chrome"),
+                active_window_safe_for_degraded_a11y: false,
             }),
             TruncationDecision::FailClosed("a11y_truncated_focused_secret_unbounded")
         );
@@ -849,6 +915,7 @@ mod tests {
                 focused_node: None,
                 active_window_title: Some(".env - gliderun - Visual Studio Code"),
                 active_window_app: Some("Code"),
+                active_window_safe_for_degraded_a11y: false,
             }),
             TruncationDecision::FailClosed("a11y_truncated_sensitive_surface_fail_closed")
         );
@@ -863,6 +930,7 @@ mod tests {
                 focused_node: None,
                 active_window_title: Some("Vault"),
                 active_window_app: Some("1Password"),
+                active_window_safe_for_degraded_a11y: false,
             }),
             TruncationDecision::FailClosed("a11y_truncated_sensitive_surface_fail_closed")
         );
@@ -875,6 +943,7 @@ mod tests {
                 focused_node: None,
                 active_window_title: Some("Windows Security"),
                 active_window_app: Some("CredentialUIBroker"),
+                active_window_safe_for_degraded_a11y: false,
             }),
             TruncationDecision::FailClosed("a11y_truncated_sensitive_surface_fail_closed")
         );
@@ -889,8 +958,156 @@ mod tests {
                 focused_node: None,
                 active_window_title: Some("New Tab - Google Chrome"),
                 active_window_app: Some("Google Chrome"),
+                active_window_safe_for_degraded_a11y: false,
             }),
             TruncationDecision::FailClosed("a11y_truncated_focus_probe_failed")
+        );
+    }
+
+    #[test]
+    fn degraded_a11y_unavailable_fail_closed_matrix() {
+        let safe_node = A11yNode {
+            role: "button".into(),
+            name: "Equals".into(),
+            text: String::new(),
+            x: 10,
+            y: 10,
+            w: 40,
+            h: 40,
+            editable: false,
+            focused: true,
+        };
+        let pw_node = A11yNode {
+            role: "password".into(),
+            name: "Password".into(),
+            text: String::new(),
+            x: 10,
+            y: 10,
+            w: 120,
+            h: 24,
+            editable: true,
+            focused: true,
+        };
+        let make_win = |app: &str, title: &str| WindowInfo {
+            window_id: Some("w1".into()),
+            app_name: Some(app.into()),
+            title: title.into(),
+            bounds: None,
+            pid: None,
+            focused: true,
+            coord_space: axp_cu::InputCoordSpace::PhysicalPixels,
+            process_start_time_ms: None,
+        };
+
+        // focused_node: None (Ok(None)) -> FailClosed.
+        assert_eq!(
+            evaluate_truncation_fail_closed(&TruncationContext {
+                raw_a11y_present: false,
+                raw_a11y_truncated: false,
+                cdp_inspected: false,
+                focused_probe_ok: true,
+                focused_node: None,
+                active_window_title: Some("Calculator"),
+                active_window_app: Some("Calculator"),
+                active_window_safe_for_degraded_a11y: is_active_window_safe_for_degraded_a11y(
+                    Some(&make_win("Calculator", "Calculator"))
+                ),
+            }),
+            TruncationDecision::FailClosed("a11y_unavailable_fail_closed")
+        );
+
+        // Browser -> FailClosed.
+        let chrome = make_win("Google Chrome", "GitHub");
+        assert_eq!(
+            evaluate_truncation_fail_closed(&TruncationContext {
+                raw_a11y_present: false,
+                raw_a11y_truncated: false,
+                cdp_inspected: false,
+                focused_probe_ok: true,
+                focused_node: Some(&safe_node),
+                active_window_title: Some(&chrome.title),
+                active_window_app: chrome.app_name.as_deref(),
+                active_window_safe_for_degraded_a11y: is_active_window_safe_for_degraded_a11y(
+                    Some(&chrome)
+                ),
+            }),
+            TruncationDecision::FailClosed("a11y_unavailable_fail_closed")
+        );
+
+        // Terminal -> FailClosed.
+        let wt = make_win("WindowsTerminal", "PowerShell");
+        assert_eq!(
+            evaluate_truncation_fail_closed(&TruncationContext {
+                raw_a11y_present: false,
+                raw_a11y_truncated: false,
+                cdp_inspected: false,
+                focused_probe_ok: true,
+                focused_node: Some(&safe_node),
+                active_window_title: Some(&wt.title),
+                active_window_app: wt.app_name.as_deref(),
+                active_window_safe_for_degraded_a11y: is_active_window_safe_for_degraded_a11y(
+                    Some(&wt)
+                ),
+            }),
+            TruncationDecision::FailClosed("a11y_unavailable_fail_closed")
+        );
+
+        // 1Password / UAC / None active window -> FailClosed.
+        let one_pw = make_win("1Password", "1Password");
+        assert!(!is_active_window_safe_for_degraded_a11y(Some(&one_pw)));
+        let uac = make_win("consent.exe", "User Account Control - UAC");
+        assert!(!is_active_window_safe_for_degraded_a11y(Some(&uac)));
+        assert!(!is_active_window_safe_for_degraded_a11y(None));
+
+        // Password node on Calculator -> FailClosed("focused_sensitive_field").
+        let calc = make_win("Calculator", "Calculator");
+        assert_eq!(
+            evaluate_truncation_fail_closed(&TruncationContext {
+                raw_a11y_present: false,
+                raw_a11y_truncated: false,
+                cdp_inspected: false,
+                focused_probe_ok: true,
+                focused_node: Some(&pw_node),
+                active_window_title: Some(&calc.title),
+                active_window_app: calc.app_name.as_deref(),
+                active_window_safe_for_degraded_a11y: is_active_window_safe_for_degraded_a11y(
+                    Some(&calc)
+                ),
+            }),
+            TruncationDecision::FailClosed("focused_sensitive_field")
+        );
+
+        // Safe non-sensitive node on Calculator / Program Manager -> AllowWithMasking.
+        let desktop = make_win("explorer.exe", "Program Manager");
+        assert_eq!(
+            evaluate_truncation_fail_closed(&TruncationContext {
+                raw_a11y_present: false,
+                raw_a11y_truncated: false,
+                cdp_inspected: false,
+                focused_probe_ok: true,
+                focused_node: Some(&safe_node),
+                active_window_title: Some(&calc.title),
+                active_window_app: calc.app_name.as_deref(),
+                active_window_safe_for_degraded_a11y: is_active_window_safe_for_degraded_a11y(
+                    Some(&calc)
+                ),
+            }),
+            TruncationDecision::AllowWithMasking
+        );
+        assert_eq!(
+            evaluate_truncation_fail_closed(&TruncationContext {
+                raw_a11y_present: false,
+                raw_a11y_truncated: false,
+                cdp_inspected: false,
+                focused_probe_ok: true,
+                focused_node: Some(&safe_node),
+                active_window_title: Some(&desktop.title),
+                active_window_app: desktop.app_name.as_deref(),
+                active_window_safe_for_degraded_a11y: is_active_window_safe_for_degraded_a11y(
+                    Some(&desktop)
+                ),
+            }),
+            TruncationDecision::AllowWithMasking
         );
     }
 

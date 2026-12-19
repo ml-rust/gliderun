@@ -99,11 +99,12 @@ pub use router::{
     filter_addressed_utterance,
 };
 pub use runner::{
-    ALL_MONITORS_SENTINEL, AskUserHandler, AskUserReply, AskUserRequest, CancelSignal,
-    CaptureVisibilityGuard, ConfirmDecision, ConfirmHandler, ConfirmRequest, ExecutionMode,
-    ExecutionScope, GlideRunner, RunConfig, RunEvent, RunOutcome, StepReport,
-    capture_all_monitors_composite, is_gliderun_window, is_single_monitor_hub_eligible,
-    load_default_ocr_engine, normalize_scope_and_monitor, resolve_background_window_scope,
+    A11Y_READ_TIMEOUT, ALL_MONITORS_SENTINEL, AskUserHandler, AskUserReply, AskUserRequest,
+    CancelSignal, CaptureVisibilityGuard, ConfirmDecision, ConfirmHandler, ConfirmRequest,
+    ExecutionMode, ExecutionScope, FOCUSED_NODE_TIMEOUT, GlideRunner, RunConfig, RunEvent,
+    RunOutcome, StepReport, capture_all_monitors_composite, is_gliderun_window,
+    is_single_monitor_hub_eligible, load_default_ocr_engine, normalize_scope_and_monitor,
+    resolve_background_window_scope,
 };
 pub use safety::{
     HeuristicSemanticSafetyJudge, RiskLevel, SafetyBlockKind, SafetyContext, SafetyDecision,
@@ -116,8 +117,9 @@ pub use safety::{
 pub use screen_hub::{HubCadence, WarmA11ySnapshot, WarmFrameState, WarmScreenHub};
 pub use secure_mask::{
     TruncationContext, TruncationDecision, collect_secure_rects_composite, collect_secure_rects_px,
-    evaluate_truncation_fail_closed, has_any_secure_field, is_remote_provider, is_secure_a11y_node,
-    is_secure_role_or_name, mask_raw_frame_rects, redact_secure_a11y_snapshot,
+    evaluate_truncation_fail_closed, has_any_secure_field, is_active_window_safe_for_degraded_a11y,
+    is_remote_provider, is_secure_a11y_node, is_secure_role_or_name, mask_raw_frame_rects,
+    redact_secure_a11y_snapshot,
 };
 pub use session::{ConversationSession, ConversationTurn, InputSource, SharedSession, TurnOutcome};
 pub use smart_turn_install::{

@@ -180,7 +180,11 @@ struct LiveFrameGeometry {
     display: gliderun_core::DisplayGeometry,
 }
 
-fn translate_scaled_action_to_desktop(action: Action, geom: LiveFrameGeometry) -> Action {
+fn translate_scaled_action_to_desktop(
+    action: Action,
+    geom: LiveFrameGeometry,
+    target_surface: Option<&str>,
+) -> Action {
     if geom.jpeg_w == 0 || geom.jpeg_h == 0 || geom.raw_w == 0 || geom.raw_h == 0 {
         return action;
     }
@@ -278,6 +282,14 @@ fn translate_scaled_action_to_desktop(action: Action, geom: LiveFrameGeometry) -
                 }
                 _ => (to_x, to_y),
             };
+            let resolved_surface = surface.or_else(|| target_surface.map(str::to_string));
+            let resolved_to_surface = to_surface.or_else(|| {
+                if d_to_x.is_some() && d_to_y.is_some() {
+                    target_surface.map(str::to_string)
+                } else {
+                    None
+                }
+            });
             Action::Annotate {
                 id,
                 shape,
@@ -290,8 +302,8 @@ fn translate_scaled_action_to_desktop(action: Action, geom: LiveFrameGeometry) -
                 label,
                 step_number,
                 ttl_ms,
-                surface,
-                to_surface,
+                surface: resolved_surface,
+                to_surface: resolved_to_surface,
             }
         }
         other => other,
@@ -667,10 +679,13 @@ fn position_annotations_window(win: &WebviewWindow, target_monitor: Option<&taur
         {
             eprintln!("gliderun: failed to position annotations window (may be unsupported on Wayland): {err}");
         }
-        let _ = win.set_size(Size::Physical(tauri::PhysicalSize::new(
-            msize.width,
-            msize.height,
-        )));
+        let target_size = tauri::PhysicalSize::new(msize.width, msize.height);
+        let _ = win.set_size(Size::Physical(target_size));
+        if let Ok(actual) = win.inner_size()
+            && (actual.width != msize.width || actual.height != msize.height)
+        {
+            let _ = win.set_size(Size::Physical(target_size));
+        }
     }
 }
 
@@ -815,6 +830,7 @@ async fn emit_annotation_for_action(
         label,
         step_number,
         ttl_ms,
+        surface,
         ..
     } = action
     else {
@@ -827,15 +843,41 @@ async fn emit_annotation_for_action(
     };
     let mut matched_monitor: Option<gliderun_core::MonitorInfo> = None;
     let mut mapped_xy: Option<(f64, f64)> = None;
-    for mon in &monitors {
-        let tf = gliderun_core::CoordTransform::new(
-            Some(mon.geometry),
-            (mon.geometry.physical_width, mon.geometry.physical_height),
-        );
-        if let Some(pt) = tf.input_to_overlay_logical(*x, *y, mon) {
-            matched_monitor = Some(mon.clone());
-            mapped_xy = Some(pt);
-            break;
+    if let Some(mid) = surface.as_deref().and_then(|s| s.strip_prefix("monitor:"))
+        && let Some(mon) = monitors.iter().find(|m| m.id == mid)
+    {
+        let scale = f64::from(mon.geometry.scale_factor);
+        let safe_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let (raw_lx, raw_ly) = match mon.geometry.input_space {
+            gliderun_core::InputCoordSpace::PhysicalPixels => (
+                f64::from(*x - mon.geometry.physical_origin_x) / safe_scale,
+                f64::from(*y - mon.geometry.physical_origin_y) / safe_scale,
+            ),
+            gliderun_core::InputCoordSpace::LogicalPoints => (
+                f64::from(*x - mon.geometry.origin_x),
+                f64::from(*y - mon.geometry.origin_y),
+            ),
+        };
+        let max_w = f64::from(mon.geometry.width_pt).max(0.0);
+        let max_h = f64::from(mon.geometry.height_pt).max(0.0);
+        matched_monitor = Some(mon.clone());
+        mapped_xy = Some((raw_lx.clamp(0.0, max_w), raw_ly.clamp(0.0, max_h)));
+    }
+    if matched_monitor.is_none() {
+        for mon in &monitors {
+            let tf = gliderun_core::CoordTransform::new(
+                Some(mon.geometry),
+                (mon.geometry.physical_width, mon.geometry.physical_height),
+            );
+            if let Some(pt) = tf.input_to_overlay_logical(*x, *y, mon) {
+                matched_monitor = Some(mon.clone());
+                mapped_xy = Some(pt);
+                break;
+            }
         }
     }
     if matched_monitor.is_none() {
@@ -1892,6 +1934,8 @@ async fn start_live_session(
         Arc::new(std::sync::Mutex::new(None));
     let latest_monitor_geom: Arc<std::sync::Mutex<Option<LiveFrameGeometry>>> =
         Arc::new(std::sync::Mutex::new(None));
+    let latest_full_desktop_mon_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let frames_scope = scope.clone();
     let reader_scope = scope.clone();
     let frames_composite = Arc::clone(&latest_composite);
@@ -1902,6 +1946,8 @@ async fn start_live_session(
     let reader_bg_geom = Arc::clone(&latest_bg_geom);
     let frames_monitor_geom = Arc::clone(&latest_monitor_geom);
     let reader_monitor_geom = Arc::clone(&latest_monitor_geom);
+    let frames_full_desktop_mon_id = Arc::clone(&latest_full_desktop_mon_id);
+    let reader_full_desktop_mon_id = Arc::clone(&latest_full_desktop_mon_id);
 
     let live_hub = if use_demo_backend
         || !gliderun_core::is_single_monitor_hub_eligible(&scope, norm_monitor_id.as_deref())
@@ -1974,7 +2020,9 @@ async fn start_live_session(
                             },
                         };
                     if is_native_os && live_privacy.fail_closed_remote_frames {
-                        let active_win = if raw_a11y.as_ref().is_some_and(|a| a.truncated) {
+                        let active_win = if raw_a11y.is_none()
+                            || raw_a11y.as_ref().is_some_and(|a| a.truncated)
+                        {
                             tokio::time::timeout(
                                 std::time::Duration::from_millis(150),
                                 gliderun_core::ScreenCapture::active_window(backend_frames.as_ref()),
@@ -1999,6 +2047,10 @@ async fn start_live_session(
                                 active_window_app: active_win
                                     .as_ref()
                                     .and_then(|w| w.app_name.as_deref()),
+                                active_window_safe_for_degraded_a11y:
+                                    gliderun_core::is_active_window_safe_for_degraded_a11y(
+                                        active_win.as_ref(),
+                                    ),
                             },
                         );
                         if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
@@ -2104,7 +2156,9 @@ async fn start_live_session(
                             },
                         };
                     if is_native_os && live_privacy.fail_closed_remote_frames {
-                        let active_win = if raw_a11y.as_ref().is_some_and(|a| a.truncated) {
+                        let active_win = if raw_a11y.is_none()
+                            || raw_a11y.as_ref().is_some_and(|a| a.truncated)
+                        {
                             tokio::time::timeout(
                                 std::time::Duration::from_millis(150),
                                 gliderun_core::ScreenCapture::active_window(backend_frames.as_ref()),
@@ -2129,6 +2183,10 @@ async fn start_live_session(
                                 active_window_app: active_win
                                     .as_ref()
                                     .and_then(|w| w.app_name.as_deref()),
+                                active_window_safe_for_degraded_a11y:
+                                    gliderun_core::is_active_window_safe_for_degraded_a11y(
+                                        active_win.as_ref(),
+                                    ),
                             },
                         );
                         if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
@@ -2249,6 +2307,10 @@ async fn start_live_session(
                                 active_window_app: win_info
                                     .as_ref()
                                     .and_then(|w| w.app_name.as_deref()),
+                                active_window_safe_for_degraded_a11y:
+                                    gliderun_core::is_active_window_safe_for_degraded_a11y(
+                                        win_info.as_ref(),
+                                    ),
                             },
                         );
                         if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
@@ -2492,7 +2554,9 @@ async fn start_live_session(
                             }
                         };
                     if is_native_os && live_privacy.fail_closed_remote_frames {
-                        let active_win = if raw_a11y.as_ref().is_some_and(|a| a.truncated) {
+                        let active_win = if raw_a11y.is_none()
+                            || raw_a11y.as_ref().is_some_and(|a| a.truncated)
+                        {
                             tokio::time::timeout(
                                 std::time::Duration::from_millis(150),
                                 gliderun_core::ScreenCapture::active_window(backend_frames.as_ref()),
@@ -2517,6 +2581,10 @@ async fn start_live_session(
                                 active_window_app: active_win
                                     .as_ref()
                                     .and_then(|w| w.app_name.as_deref()),
+                                active_window_safe_for_degraded_a11y:
+                                    gliderun_core::is_active_window_safe_for_degraded_a11y(
+                                        active_win.as_ref(),
+                                    ),
                             },
                         );
                         if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
@@ -2524,6 +2592,7 @@ async fn start_live_session(
                         }
                     }
                     let mut raw = stream_frame.frame.as_ref().clone();
+                    let raw_display = raw.display;
                     if live_privacy.mask_secure_fields {
                         let rects = gliderun_core::collect_secure_rects_px(
                             focused.as_ref(),
@@ -2549,6 +2618,28 @@ async fn start_live_session(
                     };
                     if shot.bytes.is_empty() {
                         continue;
+                    }
+                    if let Some(display) = raw_display {
+                        if let Ok(mut guard) = frames_monitor_geom.lock() {
+                            *guard = Some(LiveFrameGeometry {
+                                jpeg_w: shot.width,
+                                jpeg_h: shot.height,
+                                raw_w: shot.source_width,
+                                raw_h: shot.source_height,
+                                display,
+                            });
+                        }
+                        if let Ok(mons) =
+                            gliderun_core::ScreenCapture::list_monitors(backend_frames.as_ref())
+                                .await
+                            && let Some(mon) = mons
+                                .iter()
+                                .find(|m| m.is_primary)
+                                .or_else(|| mons.first())
+                            && let Ok(mut guard) = frames_full_desktop_mon_id.lock()
+                        {
+                            *guard = Some(mon.id.clone());
+                        }
                     }
                     last_seq = Some(stream_frame.seq);
                     last_hash = Some(stream_frame.frame_hash);
@@ -2593,7 +2684,9 @@ async fn start_live_session(
                         },
                     };
                 if is_native_os && live_privacy.fail_closed_remote_frames {
-                    let active_win = if raw_a11y.as_ref().is_some_and(|a| a.truncated) {
+                    let active_win = if raw_a11y.is_none()
+                        || raw_a11y.as_ref().is_some_and(|a| a.truncated)
+                    {
                         tokio::time::timeout(
                             std::time::Duration::from_millis(150),
                             gliderun_core::ScreenCapture::active_window(backend_frames.as_ref()),
@@ -2616,12 +2709,17 @@ async fn start_live_session(
                             active_window_app: active_win
                                 .as_ref()
                                 .and_then(|w| w.app_name.as_deref()),
+                            active_window_safe_for_degraded_a11y:
+                                gliderun_core::is_active_window_safe_for_degraded_a11y(
+                                    active_win.as_ref(),
+                                ),
                         },
                     );
                     if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
                         continue;
                     }
                 }
+                let raw_display = raw.display;
                 if live_privacy.mask_secure_fields {
                     let rects = gliderun_core::collect_secure_rects_px(
                         focused.as_ref(),
@@ -2647,6 +2745,27 @@ async fn start_live_session(
                 };
                 if shot.bytes.is_empty() {
                     continue;
+                }
+                if let Some(display) = raw_display {
+                    if let Ok(mut guard) = frames_monitor_geom.lock() {
+                        *guard = Some(LiveFrameGeometry {
+                            jpeg_w: shot.width,
+                            jpeg_h: shot.height,
+                            raw_w: shot.source_width,
+                            raw_h: shot.source_height,
+                            display,
+                        });
+                    }
+                    if let Ok(mons) =
+                        gliderun_core::ScreenCapture::list_monitors(backend_frames.as_ref()).await
+                        && let Some(mon) = mons
+                            .iter()
+                            .find(|m| m.is_primary)
+                            .or_else(|| mons.first())
+                        && let Ok(mut guard) = frames_full_desktop_mon_id.lock()
+                    {
+                        *guard = Some(mon.id.clone());
+                    }
                 }
                 last_hash = Some(hash);
                 if session_frames
@@ -2695,7 +2814,9 @@ async fn start_live_session(
                         },
                     };
                 if live_privacy.fail_closed_remote_frames {
-                    let active_win = if raw_a11y.as_ref().is_some_and(|a| a.truncated) {
+                    let active_win = if raw_a11y.is_none()
+                        || raw_a11y.as_ref().is_some_and(|a| a.truncated)
+                    {
                         tokio::time::timeout(
                             std::time::Duration::from_millis(150),
                             gliderun_core::ScreenCapture::active_window(backend_frames.as_ref()),
@@ -2718,6 +2839,10 @@ async fn start_live_session(
                             active_window_app: active_win
                                 .as_ref()
                                 .and_then(|w| w.app_name.as_deref()),
+                            active_window_safe_for_degraded_a11y:
+                                gliderun_core::is_active_window_safe_for_degraded_a11y(
+                                    active_win.as_ref(),
+                                ),
                         },
                     );
                     if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
@@ -2932,10 +3057,32 @@ async fn start_live_session(
                                     action
                                 }
                             }
-                            gliderun_core::ExecutionScope::Monitor { .. } => {
+                            gliderun_core::ExecutionScope::Monitor { monitor_id } => {
                                 let geom_opt = reader_monitor_geom.lock().ok().and_then(|g| *g);
                                 if let Some(geom) = geom_opt {
-                                    translate_scaled_action_to_desktop(action, geom)
+                                    let surf = format!("monitor:{monitor_id}");
+                                    translate_scaled_action_to_desktop(
+                                        action,
+                                        geom,
+                                        Some(surf.as_str()),
+                                    )
+                                } else {
+                                    action
+                                }
+                            }
+                            gliderun_core::ExecutionScope::FullDesktop => {
+                                let geom_opt = reader_monitor_geom.lock().ok().and_then(|g| *g);
+                                let mon_id_opt = reader_full_desktop_mon_id
+                                    .lock()
+                                    .ok()
+                                    .and_then(|m| m.clone());
+                                if let Some(geom) = geom_opt {
+                                    let surf = mon_id_opt.map(|id| format!("monitor:{id}"));
+                                    translate_scaled_action_to_desktop(
+                                        action,
+                                        geom,
+                                        surf.as_deref(),
+                                    )
                                 } else {
                                     action
                                 }
@@ -2944,12 +3091,11 @@ async fn start_live_session(
                             | gliderun_core::ExecutionScope::Windows { .. } => {
                                 let geom_opt = reader_bg_geom.lock().ok().and_then(|g| *g);
                                 if let Some(geom) = geom_opt {
-                                    translate_scaled_action_to_desktop(action, geom)
+                                    translate_scaled_action_to_desktop(action, geom, None)
                                 } else {
                                     action
                                 }
                             }
-                            _ => action,
                         };
                         let target = gliderun_core::resolve_target_info(
                             &action,
@@ -4020,6 +4166,10 @@ async fn capture_target_preview(
                         active_window_app: active_win
                             .as_ref()
                             .and_then(|w| w.app_name.as_deref()),
+                        active_window_safe_for_degraded_a11y:
+                            gliderun_core::is_active_window_safe_for_degraded_a11y(
+                                active_win.as_ref(),
+                            ),
                     },
                 );
                 if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
@@ -4074,6 +4224,10 @@ async fn capture_target_preview(
                         active_window_app: active_win
                             .as_ref()
                             .and_then(|w| w.app_name.as_deref()),
+                        active_window_safe_for_degraded_a11y:
+                            gliderun_core::is_active_window_safe_for_degraded_a11y(
+                                active_win.as_ref(),
+                            ),
                     },
                 );
                 if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
@@ -4139,6 +4293,10 @@ async fn capture_target_preview(
                         active_window_app: active_win
                             .as_ref()
                             .and_then(|w| w.app_name.as_deref()),
+                        active_window_safe_for_degraded_a11y:
+                            gliderun_core::is_active_window_safe_for_degraded_a11y(
+                                active_win.as_ref(),
+                            ),
                     },
                 );
                 if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
@@ -4213,6 +4371,10 @@ async fn capture_target_preview(
                         active_window_app: target_win
                             .as_ref()
                             .and_then(|w| w.app_name.as_deref()),
+                        active_window_safe_for_degraded_a11y:
+                            gliderun_core::is_active_window_safe_for_degraded_a11y(
+                                target_win.as_ref(),
+                            ),
                     },
                 );
                 if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {

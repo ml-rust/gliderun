@@ -149,6 +149,67 @@ impl CoordTransform {
             }
         }
     }
+
+    /// Converts observation-space coordinates `(x, y)` from an image of size `(obs_w, obs_h)`
+    /// into desktop-global input coordinates for `self.display`.
+    ///
+    /// Guards `obs_w == 0 || obs_h == 0` with `scale = 1.0` to prevent divide-by-zero/`NaN`.
+    #[must_use]
+    pub fn obs_to_desktop_input(&self, x: i32, y: i32, obs_w: u32, obs_h: u32) -> (i32, i32) {
+        let Some(d) = self.display else {
+            return (x, y);
+        };
+        let (target_w, target_h, ox, oy) = match d.input_space {
+            InputCoordSpace::PhysicalPixels => (
+                d.physical_width,
+                d.physical_height,
+                d.physical_origin_x,
+                d.physical_origin_y,
+            ),
+            InputCoordSpace::LogicalPoints => (d.width_pt, d.height_pt, d.origin_x, d.origin_y),
+        };
+        let sx = if obs_w > 0 && target_w > 0 {
+            f64::from(target_w) / f64::from(obs_w)
+        } else {
+            1.0
+        };
+        let sy = if obs_h > 0 && target_h > 0 {
+            f64::from(target_h) / f64::from(obs_h)
+        } else {
+            1.0
+        };
+        let dx = ox + (f64::from(x) * sx).round() as i32;
+        let dy = oy + (f64::from(y) * sy).round() as i32;
+        (dx, dy)
+    }
+
+    /// Scales observation-space dimensions `(w, h)` from an image of size `(obs_w, obs_h)`
+    /// into desktop-global input dimensions for `self.display`.
+    ///
+    /// Guards `obs_w == 0 || obs_h == 0` with `scale = 1.0` to prevent divide-by-zero/`NaN`.
+    #[must_use]
+    pub fn obs_size_to_desktop_input(&self, w: i32, h: i32, obs_w: u32, obs_h: u32) -> (i32, i32) {
+        let Some(d) = self.display else {
+            return (w, h);
+        };
+        let (target_w, target_h) = match d.input_space {
+            InputCoordSpace::PhysicalPixels => (d.physical_width, d.physical_height),
+            InputCoordSpace::LogicalPoints => (d.width_pt, d.height_pt),
+        };
+        let sx = if obs_w > 0 && target_w > 0 {
+            f64::from(target_w) / f64::from(obs_w)
+        } else {
+            1.0
+        };
+        let sy = if obs_h > 0 && target_h > 0 {
+            f64::from(target_h) / f64::from(obs_h)
+        } else {
+            1.0
+        };
+        let dw = (f64::from(w) * sx).round() as i32;
+        let dh = (f64::from(h) * sy).round() as i32;
+        (dw, dh)
+    }
 }
 
 /// Builds a [`DisplayGeometry`] describing a cropped window frame captured from `w`.
@@ -653,11 +714,8 @@ impl CompositeMonitorLayout {
         if s.is_finite() && s > 0.0 { s } else { 1.0 }
     }
 
-    /// Maps composite frame pixel coordinates `(cx, cy)` to desktop input coordinates.
-    #[must_use]
-    pub fn composite_px_to_desktop_input(&self, cx: f64, cy: f64) -> (i32, i32) {
-        let Some(p) = self
-            .placements
+    fn placement_for_composite_px(&self, cx: f64, cy: f64) -> Option<&CompositeMonitorPlacement> {
+        self.placements
             .iter()
             .find(|p| {
                 let x0 = f64::from(p.dst_x);
@@ -673,7 +731,12 @@ impl CompositeMonitorLayout {
                     da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
                 })
             })
-        else {
+    }
+
+    /// Maps composite frame pixel coordinates `(cx, cy)` to desktop input coordinates.
+    #[must_use]
+    pub fn composite_px_to_desktop_input(&self, cx: f64, cy: f64) -> (i32, i32) {
+        let Some(p) = self.placement_for_composite_px(cx, cy) else {
             return (cx.round() as i32, cy.round() as i32);
         };
 
@@ -847,6 +910,9 @@ impl CompositeMonitorLayout {
             return action.clone();
         };
         let (dx, dy) = self.composite_px_to_desktop_input(f64::from(*x), f64::from(*y));
+        let src_surface = self
+            .placement_for_composite_px(f64::from(*x), f64::from(*y))
+            .map(|p| format!("monitor:{}", p.monitor.id));
         let (mapped_w, mapped_h) = match (*width, *height) {
             (Some(w), Some(h)) => {
                 let (dx2, dy2) =
@@ -863,20 +929,29 @@ impl CompositeMonitorLayout {
             }
             (None, None) => (None, None),
         };
-        let (mapped_to_x, mapped_to_y) = match (*to_x, *to_y) {
+        let (mapped_to_x, mapped_to_y, dst_surface) = match (*to_x, *to_y) {
             (Some(tx), Some(ty)) => {
                 let (m_tx, m_ty) = self.composite_px_to_desktop_input(f64::from(tx), f64::from(ty));
-                (Some(m_tx), Some(m_ty))
+                let s = self
+                    .placement_for_composite_px(f64::from(tx), f64::from(ty))
+                    .map(|p| format!("monitor:{}", p.monitor.id));
+                (Some(m_tx), Some(m_ty), s)
             }
             (Some(tx), None) => {
                 let (m_tx, _) = self.composite_px_to_desktop_input(f64::from(tx), f64::from(*y));
-                (Some(m_tx), None)
+                let s = self
+                    .placement_for_composite_px(f64::from(tx), f64::from(*y))
+                    .map(|p| format!("monitor:{}", p.monitor.id));
+                (Some(m_tx), None, s)
             }
             (None, Some(ty)) => {
                 let (_, m_ty) = self.composite_px_to_desktop_input(f64::from(*x), f64::from(ty));
-                (None, Some(m_ty))
+                let s = self
+                    .placement_for_composite_px(f64::from(*x), f64::from(ty))
+                    .map(|p| format!("monitor:{}", p.monitor.id));
+                (None, Some(m_ty), s)
             }
-            (None, None) => (None, None),
+            (None, None) => (None, None, None),
         };
         Action::Annotate {
             id: id.clone(),
@@ -890,8 +965,8 @@ impl CompositeMonitorLayout {
             label: label.clone(),
             step_number: *step_number,
             ttl_ms: *ttl_ms,
-            surface: None,
-            to_surface: None,
+            surface: src_surface,
+            to_surface: dst_surface,
         }
     }
 
@@ -1727,8 +1802,8 @@ mod tests {
                 label: None,
                 step_number: None,
                 ttl_ms: None,
-                surface: None,
-                to_surface: None,
+                surface: Some("monitor:mon-primary".into()),
+                to_surface: Some("monitor:mon-left".into()),
             }
         );
     }
@@ -2009,6 +2084,18 @@ pub fn translate_action_from_multi_surface(layout: &MultiSurfaceLayout, action: 
         } => {
             let src_ref = surface.as_deref();
             let dst_ref = to_surface.as_deref().or(src_ref);
+            let mapped_src_surface = layout.resolve(src_ref).and_then(|e| match &e.kind {
+                SurfaceKind::Monitor(mon) => Some(format!("monitor:{}", mon.id)),
+                _ => None,
+            });
+            let mapped_dst_surface = if to_x.is_some() || to_y.is_some() {
+                layout.resolve(dst_ref).and_then(|e| match &e.kind {
+                    SurfaceKind::Monitor(mon) => Some(format!("monitor:{}", mon.id)),
+                    _ => None,
+                })
+            } else {
+                None
+            };
             let (dx, dy) = layout.surface_px_to_desktop(src_ref, x, y);
             let (mapped_w, mapped_h) = match (width, height) {
                 (Some(w), Some(h)) => {
@@ -2052,8 +2139,8 @@ pub fn translate_action_from_multi_surface(layout: &MultiSurfaceLayout, action: 
                 label,
                 step_number,
                 ttl_ms,
-                surface: None,
-                to_surface: None,
+                surface: mapped_src_surface,
+                to_surface: mapped_dst_surface,
             }
         }
         other => other,

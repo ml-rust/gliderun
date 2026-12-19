@@ -60,11 +60,20 @@ pub enum ExecutionMode {
     Live,
 }
 
+/// Timeout for accessibility tree reads (`read_a11y`, `read_a11y_for_window`).
+pub const A11Y_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Timeout for single focused-node accessibility probes (`focused_node`).
+pub const FOCUSED_NODE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Optional guard invoked around direct observation captures so overlay windows
 /// (such as annotations) can be temporarily hidden on compositors that lack content protection.
 pub trait CaptureVisibilityGuard: Send + Sync {
     fn before_observation_capture(&self) -> axp_cu::BoxFuture<'_, ()>;
     fn after_observation_capture(&self) -> axp_cu::BoxFuture<'_, ()>;
+    fn should_bypass_warm_cache(&self) -> bool {
+        false
+    }
 }
 
 /// Decision returned by a [`ConfirmHandler`] for a `Confirm`-risk action.
@@ -665,21 +674,23 @@ fn translate_action_for_background_window(
     }
     if mode == ExecutionMode::Guide {
         return match translated {
-            Action::Click { x, y, .. } => BackgroundActionTranslation::Execute(Action::Annotate {
-                id: None,
-                shape: crate::action::AnnotationShape::Highlight,
-                x,
-                y,
-                width: Some(24),
-                height: Some(24),
-                to_x: None,
-                to_y: None,
-                label: None,
-                step_number: None,
-                ttl_ms: None,
-                surface: None,
-                to_surface: None,
-            }),
+            Action::Click { x, y, surface, .. } => {
+                BackgroundActionTranslation::Execute(Action::Annotate {
+                    id: None,
+                    shape: crate::action::AnnotationShape::Highlight,
+                    x,
+                    y,
+                    width: Some(24),
+                    height: Some(24),
+                    to_x: None,
+                    to_y: None,
+                    label: None,
+                    step_number: None,
+                    ttl_ms: None,
+                    surface,
+                    to_surface: None,
+                })
+            }
             other => BackgroundActionTranslation::Execute(other),
         };
     }
@@ -2043,6 +2054,7 @@ impl GlideRunner {
                 observed_watch,
                 composite_layout,
                 multi_surface_layout,
+                single_monitor,
             ) = tokio::select! {
                 biased;
                 _ = self.cancel_signal.cancelled() => {
@@ -2197,6 +2209,10 @@ impl GlideRunner {
                     focused_node: focused_node.as_ref(),
                     active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
                     active_window_app: active_win.as_ref().and_then(|w| w.app_name.as_deref()),
+                    active_window_safe_for_degraded_a11y:
+                        crate::secure_mask::is_active_window_safe_for_degraded_a11y(
+                            active_win.as_ref(),
+                        ),
                 },
             );
             if any_remote
@@ -2690,13 +2706,27 @@ impl GlideRunner {
                                 ) && cached_a11y_window_id.as_deref()
                                     != Some(entry.os_id.as_str())
                                 {
-                                    let _ = self.backend.read_a11y_for_window(&entry.os_id).await;
+                                    let _ = tokio::time::timeout(
+                                        A11Y_READ_TIMEOUT,
+                                        self.backend.read_a11y_for_window(&entry.os_id),
+                                    )
+                                    .await;
                                     cached_a11y_window_id = Some(entry.os_id.clone());
                                 }
                             }
                             translate_action_from_multi_surface(layout, action)
                         } else if let Some(layout) = composite_layout.as_ref() {
                             translate_action_from_composite(layout, action)
+                        } else if let Some(mon) = single_monitor.as_ref()
+                            && matches!(action, Action::Annotate { .. })
+                        {
+                            let mut action = action;
+                            if let Action::Annotate { surface, .. } = &mut action
+                                && surface.is_none()
+                            {
+                                *surface = Some(format!("monitor:{}", mon.id));
+                            }
+                            action
                         } else {
                             action
                         }
@@ -2704,7 +2734,11 @@ impl GlideRunner {
                         action
                     };
                     let focused = if matches!(action, Action::TypeText { .. }) {
-                        self.backend.focused_node().await.ok().flatten()
+                        tokio::time::timeout(FOCUSED_NODE_TIMEOUT, self.backend.focused_node())
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .flatten()
                     } else {
                         None
                     };
@@ -3173,7 +3207,14 @@ impl GlideRunner {
                             }
                             count += 1;
                             let focused = if matches!(action, Action::TypeText { .. }) {
-                                self.backend.focused_node().await.ok().flatten()
+                                tokio::time::timeout(
+                                    FOCUSED_NODE_TIMEOUT,
+                                    self.backend.focused_node(),
+                                )
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .flatten()
                             } else {
                                 None
                             };
@@ -3344,14 +3385,22 @@ impl GlideRunner {
                                     ) && cached_a11y_window_id.as_deref()
                                         != Some(entry.os_id.as_str())
                                     {
-                                        let _ =
-                                            self.backend.read_a11y_for_window(&entry.os_id).await;
+                                        let _ = tokio::time::timeout(
+                                            A11Y_READ_TIMEOUT,
+                                            self.backend.read_a11y_for_window(&entry.os_id),
+                                        )
+                                        .await;
                                         cached_a11y_window_id = Some(entry.os_id.clone());
                                     }
                                 }
                                 translate_action_from_multi_surface(layout, action)
                             } else if let Some(layout) = composite_layout.as_ref() {
                                 translate_action_from_composite(layout, action)
+                            } else if let Some(mon) = single_monitor.as_ref()
+                                && matches!(action, Action::Annotate { .. })
+                                && let Some((obs_w, obs_h)) = frame_dims
+                            {
+                                translate_single_monitor_annotate(action, mon, obs_w, obs_h)
                             } else {
                                 action
                             };
@@ -4382,9 +4431,14 @@ impl GlideRunner {
         let need_a11y = self.config.observe_a11y || self.config.privacy.mask_secure_fields;
         let (raw_a11y_out, a11y_tree_ok) = if need_a11y {
             if let Some(wid) = ordered[0].window_id.as_deref() {
-                match self.backend.read_a11y_for_window(wid).await {
-                    Ok(snap) => (Some(snap), true),
-                    Err(_) => (None, false),
+                match tokio::time::timeout(
+                    A11Y_READ_TIMEOUT,
+                    self.backend.read_a11y_for_window(wid),
+                )
+                .await
+                {
+                    Ok(Ok(snap)) => (Some(snap), true),
+                    _ => (None, false),
                 }
             } else {
                 (None, false)
@@ -4667,6 +4721,7 @@ impl GlideRunner {
         (Option<String>, u64),
         Option<CompositeMonitorLayout>,
         Option<MultiSurfaceLayout>,
+        Option<axp_cu::MonitorInfo>,
     ) {
         let mut a11y_json = None;
         let mut a11y_count = 0;
@@ -4675,15 +4730,15 @@ impl GlideRunner {
         let mut a11y_read_ok = false;
         match &self.config.scope {
             ExecutionScope::AllMonitors => {
-                if let Some(res) = self
+                if let Some((o, c, ra, ca, rf, ff, fn_, fpo, ato, aw, rmid, ow, cl, msl)) = self
                     .observe_multi_monitors(turn, history, None, _last_acted_surface_id)
                     .await
                 {
-                    return res;
+                    return (o, c, ra, ca, rf, ff, fn_, fpo, ato, aw, rmid, ow, cl, msl, None);
                 }
             }
             ExecutionScope::Monitors { monitor_ids } => {
-                if let Some(res) = self
+                if let Some((o, c, ra, ca, rf, ff, fn_, fpo, ato, aw, rmid, ow, cl, msl)) = self
                     .observe_multi_monitors(
                         turn,
                         history,
@@ -4692,15 +4747,15 @@ impl GlideRunner {
                     )
                     .await
                 {
-                    return res;
+                    return (o, c, ra, ca, rf, ff, fn_, fpo, ato, aw, rmid, ow, cl, msl, None);
                 }
             }
             ExecutionScope::Windows { windows, .. } => {
-                if let Some(res) = self
+                if let Some((o, c, ra, ca, rf, ff, fn_, fpo, ato, aw, rmid, ow, cl, msl)) = self
                     .observe_multi_windows(turn, history, windows, _last_acted_surface_id)
                     .await
                 {
-                    return res;
+                    return (o, c, ra, ca, rf, ff, fn_, fpo, ato, aw, rmid, ow, cl, msl, None);
                 }
             }
             _ => {}
@@ -4731,9 +4786,15 @@ impl GlideRunner {
             });
             Some(snap.raw_a11y)
         };
+        let bypass_warm = self
+            .capture_guard
+            .as_ref()
+            .is_some_and(|g| g.should_bypass_warm_cache());
         let (raw_a11y_res, prefetched_raw) = if all_monitors_scope {
             let a11y_res = if need_a11y {
-                Some(self.backend.read_a11y().await)
+                tokio::time::timeout(A11Y_READ_TIMEOUT, self.backend.read_a11y())
+                    .await
+                    .ok()
             } else {
                 None
             };
@@ -4741,13 +4802,15 @@ impl GlideRunner {
         } else if let Some((wid, _pid, _, _)) = bg_scope {
             if need_a11y && self.config.observe_screen && !(self.config.a11y_first && turn == 1) {
                 let (a11y_res, raw_res) = tokio::join!(
-                    self.backend.read_a11y_for_window(wid),
+                    tokio::time::timeout(A11Y_READ_TIMEOUT, self.backend.read_a11y_for_window(wid)),
                     self.backend.capture_window_raw(wid)
                 );
-                (Some(a11y_res), Some(raw_res))
+                (a11y_res.ok(), Some(raw_res))
             } else {
                 let a11y_res = if need_a11y {
-                    Some(self.backend.read_a11y_for_window(wid).await)
+                    tokio::time::timeout(A11Y_READ_TIMEOUT, self.backend.read_a11y_for_window(wid))
+                        .await
+                        .ok()
                 } else {
                     None
                 };
@@ -4757,42 +4820,57 @@ impl GlideRunner {
         {
             let (a11y_res, raw_res) = match monitor_id {
                 Some(id) => {
-                    tokio::join!(self.backend.read_a11y(), self.guarded_capture_raw(Some(id)))
+                    let (a_res, r_res) = tokio::join!(
+                        tokio::time::timeout(A11Y_READ_TIMEOUT, self.backend.read_a11y()),
+                        self.guarded_capture_raw(Some(id))
+                    );
+                    (a_res.ok(), r_res)
                 }
                 None => {
-                    let warm_raw = self
-                        .screen_hub
-                        .as_ref()
-                        .and_then(|hub| match min_frame_at {
-                            Some(t) => hub.latest_since(t),
-                            None => hub.latest_fresh(500),
-                        })
-                        .and_then(|state| state.frame)
-                        .map(|f| f.frame.as_ref().clone());
+                    let warm_raw = if bypass_warm {
+                        None
+                    } else {
+                        self.screen_hub
+                            .as_ref()
+                            .and_then(|hub| match min_frame_at {
+                                Some(t) => hub.latest_since(t),
+                                None => hub.latest_fresh(500),
+                            })
+                            .and_then(|state| state.frame)
+                            .map(|f| f.frame.as_ref().clone())
+                    };
                     if let Some(raw) = warm_raw {
                         let a11y_res = if let Some(cached) = try_warm_a11y() {
                             used_warm_a11y = true;
-                            Ok(cached)
+                            Some(Ok(cached))
                         } else {
-                            self.backend.read_a11y().await
+                            tokio::time::timeout(A11Y_READ_TIMEOUT, self.backend.read_a11y())
+                                .await
+                                .ok()
                         };
                         (a11y_res, Ok(Some(raw)))
                     } else if let Some(cached) = try_warm_a11y() {
                         used_warm_a11y = true;
-                        (Ok(cached), self.guarded_capture_raw(None).await)
+                        (Some(Ok(cached)), self.guarded_capture_raw(None).await)
                     } else {
-                        tokio::join!(self.backend.read_a11y(), self.guarded_capture_raw(None))
+                        let (a_res, r_res) = tokio::join!(
+                            tokio::time::timeout(A11Y_READ_TIMEOUT, self.backend.read_a11y()),
+                            self.guarded_capture_raw(None)
+                        );
+                        (a_res.ok(), r_res)
                     }
                 }
             };
-            (Some(a11y_res), Some(raw_res))
+            (a11y_res, Some(raw_res))
         } else {
             let a11y_res = if need_a11y {
                 if let Some(cached) = try_warm_a11y() {
                     used_warm_a11y = true;
                     Some(Ok(cached))
                 } else {
-                    Some(self.backend.read_a11y().await)
+                    tokio::time::timeout(A11Y_READ_TIMEOUT, self.backend.read_a11y())
+                        .await
+                        .ok()
                 }
             } else {
                 None
@@ -4811,10 +4889,13 @@ impl GlideRunner {
             let need_focused_rpc = used_warm_a11y
                 || (from_a11y.is_none() && (!cfg!(target_os = "linux") || raw_ok.is_none()));
             if need_focused_rpc {
-                let (f_res, w_res) =
-                    tokio::join!(self.backend.focused_node(), self.backend.active_window());
-                let ok = f_res.is_ok();
-                (f_res.ok().flatten(), ok, w_res.ok().flatten())
+                let (f_res, w_res) = tokio::join!(
+                    tokio::time::timeout(FOCUSED_NODE_TIMEOUT, self.backend.focused_node()),
+                    self.backend.active_window()
+                );
+                let ok = matches!(f_res, Ok(Ok(_)));
+                let node = f_res.ok().and_then(Result::ok).flatten();
+                (node, ok, w_res.ok().flatten())
             } else {
                 let w_res = self.backend.active_window().await;
                 (from_a11y, raw_ok.is_some(), w_res.ok().flatten())
@@ -4892,38 +4973,65 @@ impl GlideRunner {
                         })
                         .unwrap_or((None, 0));
                     raw_frame = Some(raw);
-                } else if monitor_id.is_none()
-                    && let Ok(encoded) = axp_cu::capture_jpeg(self.backend.as_ref(), 1280, 75).await
-                    && !encoded.bytes.is_empty()
-                {
-                    fallback_frame = Some(FallbackFrame {
-                        bytes: encoded.bytes,
-                        mime_type: encoded.mime_type,
-                        width: Some(encoded.source_width),
-                        height: Some(encoded.source_height),
-                    });
-                } else if let Ok(shot) = match monitor_id {
-                    Some(id) => self.backend.capture_monitor(id).await,
-                    None => self.backend.capture_screen().await,
-                } && !shot.bytes.is_empty()
-                {
-                    let (w, h) = match (shot.width, shot.height) {
-                        (Some(w), Some(h)) => (Some(w), Some(h)),
-                        _ => match image_dimensions(&shot.bytes) {
-                            Some((w, h)) => (Some(w), Some(h)),
-                            None => (None, None),
-                        },
-                    };
-                    fallback_frame = Some(FallbackFrame {
-                        bytes: shot.bytes,
-                        mime_type: shot.mime_type,
-                        width: w,
-                        height: h,
-                    });
+                } else {
+                    if let Some(guard) = &self.capture_guard {
+                        guard.before_observation_capture().await;
+                    }
+                    if monitor_id.is_none()
+                        && let Ok(encoded) =
+                            axp_cu::capture_jpeg(self.backend.as_ref(), 1280, 75).await
+                        && !encoded.bytes.is_empty()
+                    {
+                        fallback_frame = Some(FallbackFrame {
+                            bytes: encoded.bytes,
+                            mime_type: encoded.mime_type,
+                            width: Some(encoded.source_width),
+                            height: Some(encoded.source_height),
+                        });
+                    } else if let Ok(shot) = match monitor_id {
+                        Some(id) => self.backend.capture_monitor(id).await,
+                        None => self.backend.capture_screen().await,
+                    } && !shot.bytes.is_empty()
+                    {
+                        let (w, h) = match (shot.width, shot.height) {
+                            (Some(w), Some(h)) => (Some(w), Some(h)),
+                            _ => match image_dimensions(&shot.bytes) {
+                                Some((w, h)) => (Some(w), Some(h)),
+                                None => (None, None),
+                            },
+                        };
+                        fallback_frame = Some(FallbackFrame {
+                            bytes: shot.bytes,
+                            mime_type: shot.mime_type,
+                            width: w,
+                            height: h,
+                        });
+                    }
+                    if let Some(guard) = &self.capture_guard {
+                        guard.after_observation_capture().await;
+                    }
                 }
             }
         }
 
+        let single_monitor = if bg_scope.is_none()
+            && !all_monitors_scope
+            && composite_layout.is_none()
+            && multi_surface_layout.is_none()
+        {
+            self.backend.list_monitors().await.ok().and_then(|mons| {
+                if let Some(mid) = &resolved_monitor_id {
+                    mons.into_iter().find(|m| m.id == *mid)
+                } else {
+                    mons.iter()
+                        .find(|m| m.is_primary)
+                        .cloned()
+                        .or_else(|| mons.into_iter().next())
+                }
+            })
+        } else {
+            None
+        };
         (
             Observation {
                 turn,
@@ -4944,6 +5052,7 @@ impl GlideRunner {
             observed_watch,
             composite_layout,
             multi_surface_layout,
+            single_monitor,
         )
     }
 
@@ -5008,7 +5117,11 @@ impl GlideRunner {
             }
         }
         let focused = if matches!(action, Action::TypeText { .. }) {
-            self.backend.focused_node().await.ok().flatten()
+            tokio::time::timeout(FOCUSED_NODE_TIMEOUT, self.backend.focused_node())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
         } else {
             None
         };
@@ -6161,6 +6274,73 @@ pub fn is_gliderun_protected_window(win: &axp_cu::WindowInfo, prompt_lower: &str
         return false;
     }
     is_gliderun_window(win)
+}
+
+pub fn translate_single_monitor_annotate(
+    action: Action,
+    mon: &axp_cu::MonitorInfo,
+    obs_w: u32,
+    obs_h: u32,
+) -> Action {
+    let Action::Annotate {
+        id,
+        shape,
+        x,
+        y,
+        width,
+        height,
+        to_x,
+        to_y,
+        label,
+        step_number,
+        ttl_ms,
+        surface,
+        to_surface,
+    } = action
+    else {
+        return action;
+    };
+    let transform = CoordTransform::new(
+        Some(mon.geometry),
+        (mon.geometry.physical_width, mon.geometry.physical_height),
+    );
+    let (dx, dy) = transform.obs_to_desktop_input(x, y, obs_w, obs_h);
+    let (dw, dh) = match (width, height) {
+        (Some(w), Some(h)) => {
+            let (nw, nh) = transform.obs_size_to_desktop_input(w, h, obs_w, obs_h);
+            (Some(nw), Some(nh))
+        }
+        other => other,
+    };
+    let (dto_x, dto_y) = match (to_x, to_y) {
+        (Some(tx), Some(ty)) => {
+            let (ntx, nty) = transform.obs_to_desktop_input(tx, ty, obs_w, obs_h);
+            (Some(ntx), Some(nty))
+        }
+        other => other,
+    };
+    let surf = format!("monitor:{}", mon.id);
+    let surface = surface.or_else(|| Some(surf.clone()));
+    let to_surface = if dto_x.is_some() && dto_y.is_some() {
+        to_surface.or(Some(surf))
+    } else {
+        to_surface
+    };
+    Action::Annotate {
+        id,
+        shape,
+        x: dx,
+        y: dy,
+        width: dw,
+        height: dh,
+        to_x: dto_x,
+        to_y: dto_y,
+        label,
+        step_number,
+        ttl_ms,
+        surface,
+        to_surface,
+    }
 }
 
 #[cfg(test)]
@@ -10256,5 +10436,222 @@ mod tests {
             }
         );
         assert_eq!(last_acted_surface_id.as_deref(), Some("win-alpha"));
+    }
+
+    #[test]
+    fn unit35a_single_monitor_annotate_secondary_and_negative_origin() {
+        let make_annotate = |x, y, to_x, to_y| Action::Annotate {
+            id: None,
+            shape: crate::action::AnnotationShape::Highlight,
+            x,
+            y,
+            width: Some(40),
+            height: Some(20),
+            to_x,
+            to_y,
+            label: None,
+            step_number: None,
+            ttl_ms: None,
+            surface: None,
+            to_surface: None,
+        };
+
+        // Case 1: Secondary monitor at +1920, 1.0x, native & downscaled 1280x720
+        let mon_pos = axp_cu::MonitorInfo {
+            id: "2".to_string(),
+            name: "Secondary".to_string(),
+            is_primary: false,
+            geometry: axp_cu::DisplayGeometry {
+                origin_x: 1920,
+                origin_y: 0,
+                width_pt: 1920,
+                height_pt: 1080,
+                scale_factor: 1.0,
+                physical_origin_x: 1920,
+                physical_origin_y: 0,
+                physical_width: 1920,
+                physical_height: 1080,
+                input_space: axp_cu::InputCoordSpace::PhysicalPixels,
+            },
+        };
+        let tf_pos = CoordTransform::new(Some(mon_pos.geometry), (1920, 1080));
+
+        if let Action::Annotate {
+            x,
+            y,
+            surface,
+            to_surface,
+            ..
+        } = translate_single_monitor_annotate(make_annotate(900, 300, Some(1000), Some(400)), &mon_pos, 1920, 1080)
+        {
+            assert_eq!(surface.as_deref(), Some("monitor:2"));
+            assert_eq!(to_surface.as_deref(), Some("monitor:2"));
+            assert_eq!((x, y), (2820, 300));
+            let (lx, ly) = tf_pos
+                .input_to_overlay_logical(x, y, &mon_pos)
+                .expect("overlay logical on mon_pos");
+            assert!((lx - 900.0).abs() < 1.0 && (ly - 300.0).abs() < 1.0);
+        } else {
+            panic!("expected Annotate");
+        }
+
+        if let Action::Annotate { x, y, surface, .. } =
+            translate_single_monitor_annotate(make_annotate(600, 200, None, None), &mon_pos, 1280, 720)
+        {
+            assert_eq!(surface.as_deref(), Some("monitor:2"));
+            assert_eq!((x, y), (2820, 300));
+            let (lx, ly) = tf_pos
+                .input_to_overlay_logical(x, y, &mon_pos)
+                .expect("overlay logical on mon_pos downscaled");
+            assert!((lx - 900.0).abs() < 1.5 && (ly - 300.0).abs() < 1.5);
+        } else {
+            panic!("expected Annotate");
+        }
+
+        // Case 2: Negative-origin monitor at -1920, 1.25x, native & downscaled 1280x720
+        let mon_neg = axp_cu::MonitorInfo {
+            id: "2".to_string(),
+            name: "Left".to_string(),
+            is_primary: false,
+            geometry: axp_cu::DisplayGeometry {
+                origin_x: -1536,
+                origin_y: 0,
+                width_pt: 1536,
+                height_pt: 864,
+                scale_factor: 1.25,
+                physical_origin_x: -1920,
+                physical_origin_y: 0,
+                physical_width: 1920,
+                physical_height: 1080,
+                input_space: axp_cu::InputCoordSpace::PhysicalPixels,
+            },
+        };
+        let tf_neg = CoordTransform::new(Some(mon_neg.geometry), (1920, 1080));
+
+        if let Action::Annotate { x, y, surface, .. } =
+            translate_single_monitor_annotate(make_annotate(900, 300, None, None), &mon_neg, 1920, 1080)
+        {
+            assert_eq!(surface.as_deref(), Some("monitor:2"));
+            let (lx, ly) = tf_neg
+                .input_to_overlay_logical(x, y, &mon_neg)
+                .expect("overlay logical on mon_neg");
+            assert!((lx - 720.0).abs() < 2.0 && (ly - 240.0).abs() < 2.0);
+        } else {
+            panic!("expected Annotate");
+        }
+
+        if let Action::Annotate { x, y, surface, .. } =
+            translate_single_monitor_annotate(make_annotate(600, 200, None, None), &mon_neg, 1280, 720)
+        {
+            assert_eq!(surface.as_deref(), Some("monitor:2"));
+            let (lx, ly) = tf_neg
+                .input_to_overlay_logical(x, y, &mon_neg)
+                .expect("overlay logical on mon_neg downscaled");
+            assert!((lx - 720.0).abs() < 2.0 && (ly - 240.0).abs() < 2.0);
+        } else {
+            panic!("expected Annotate");
+        }
+    }
+
+    #[test]
+    fn unit35a_composite_and_multi_surface_preserve_monitor_surface() {
+        let mon1 = axp_cu::MonitorInfo {
+            id: "1".to_string(),
+            name: "Primary".to_string(),
+            is_primary: true,
+            geometry: axp_cu::DisplayGeometry {
+                origin_x: 0,
+                origin_y: 0,
+                width_pt: 1920,
+                height_pt: 1080,
+                scale_factor: 1.0,
+                physical_origin_x: 0,
+                physical_origin_y: 0,
+                physical_width: 1920,
+                physical_height: 1080,
+                input_space: axp_cu::InputCoordSpace::PhysicalPixels,
+            },
+        };
+        let mon2 = axp_cu::MonitorInfo {
+            id: "2".to_string(),
+            name: "Secondary".to_string(),
+            is_primary: false,
+            geometry: axp_cu::DisplayGeometry {
+                origin_x: 1920,
+                origin_y: 0,
+                width_pt: 1920,
+                height_pt: 1080,
+                scale_factor: 1.0,
+                physical_origin_x: 1920,
+                physical_origin_y: 0,
+                physical_width: 1920,
+                physical_height: 1080,
+                input_space: axp_cu::InputCoordSpace::PhysicalPixels,
+            },
+        };
+        let comp = CompositeMonitorLayout {
+            placements: vec![crate::perception::CompositeMonitorPlacement {
+                monitor: mon2.clone(),
+                dst_x: 0,
+                dst_y: 0,
+                dst_w: 1920,
+                dst_h: 1080,
+                scale_x: 1.0,
+                scale_y: 1.0,
+            }],
+            virtual_origin_x: 1920,
+            virtual_origin_y: 0,
+            composite_width: 1920,
+            composite_height: 1080,
+        };
+        let ann = Action::Annotate {
+            id: None,
+            shape: crate::action::AnnotationShape::Highlight,
+            x: 100,
+            y: 100,
+            width: None,
+            height: None,
+            to_x: None,
+            to_y: None,
+            label: None,
+            step_number: None,
+            ttl_ms: None,
+            surface: Some("monitor_2".to_string()),
+            to_surface: None,
+        };
+        if let Action::Annotate { surface, .. } = comp.composite_annotate_to_desktop_input(&ann) {
+            assert_eq!(surface.as_deref(), Some("monitor:2"));
+        } else {
+            panic!("expected Annotate");
+        }
+
+        let msl = MultiSurfaceLayout {
+            entries: vec![
+                MultiSurfaceEntry {
+                    alias: "monitor_1".to_string(),
+                    os_id: "1".to_string(),
+                    kind: SurfaceKind::Monitor(mon1),
+                    image_width: 1920,
+                    image_height: 1080,
+                    is_active: true,
+                },
+                MultiSurfaceEntry {
+                    alias: "monitor_2".to_string(),
+                    os_id: "2".to_string(),
+                    kind: SurfaceKind::Monitor(mon2),
+                    image_width: 1920,
+                    image_height: 1080,
+                    is_active: false,
+                },
+            ],
+            coord_space: axp_cu::InputCoordSpace::PhysicalPixels,
+        };
+        if let Action::Annotate { surface, .. } =
+            crate::perception::translate_action_from_multi_surface(&msl, ann)
+        {
+            assert_eq!(surface.as_deref(), Some("monitor:2"));
+        } else {
+            panic!("expected Annotate");
+        }
     }
 }
