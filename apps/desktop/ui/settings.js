@@ -316,6 +316,10 @@ function applyRuntimeConfigToUi(cfg) {
     if (actionSpeedEl) actionSpeedEl.value = cfg.execution.speed;
     save("actionSpeed", cfg.execution.speed);
   }
+  if (cfg.execution?.max_turns != null && executionMaxTurnsEl) {
+    executionMaxTurnsEl.value = String(cfg.execution.max_turns);
+    save("maxTurns", String(cfg.execution.max_turns));
+  }
   if (cfg.execution?.all_displays_mode) {
     const mode = normalizeAllDisplaysMode(cfg.execution.all_displays_mode);
     const qualityWasClean = stagedCapture.allDisplaysMode === appliedCapture.allDisplaysMode;
@@ -371,6 +375,7 @@ async function saveRuntimeConfig() {
       ...loadedRuntimeConfig.execution,
       speed: actionSpeedEl ? actionSpeedEl.value : loadedRuntimeConfig.execution?.speed,
       all_displays_mode: appliedCapture.allDisplaysMode || get("allDisplaysMode") || "foveated",
+      max_turns: Math.min(200, Math.max(1, Math.round(parseFiniteNumber(executionMaxTurnsEl, loadedRuntimeConfig.execution?.max_turns ?? 30)))),
     },
     cdp: {
       ...loadedRuntimeConfig.cdp,
@@ -407,6 +412,17 @@ if (actionSpeedEl) {
   actionSpeedEl.value = get("actionSpeed") || "balanced";
   actionSpeedEl.onchange = () => {
     save("actionSpeed", actionSpeedEl.value);
+    if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
+  };
+}
+
+const executionMaxTurnsEl = byId("execution-max-turns");
+if (executionMaxTurnsEl) {
+  executionMaxTurnsEl.value = get("maxTurns") || "30";
+  executionMaxTurnsEl.onchange = () => {
+    const parsed = Math.min(200, Math.max(1, Math.round(Number(executionMaxTurnsEl.value) || 30)));
+    executionMaxTurnsEl.value = String(parsed);
+    save("maxTurns", String(parsed));
     if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
   };
 }

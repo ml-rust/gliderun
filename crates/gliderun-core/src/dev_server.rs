@@ -839,8 +839,13 @@ async fn execute_run(
     let (scope, monitor_id) = crate::runner::normalize_scope_and_monitor(scope, params.monitor_id);
     let hub_eligible = crate::runner::is_single_monitor_hub_eligible(&scope, monitor_id.as_deref());
     let defaults = RunConfig::default();
+    let runtime_max_turns = crate::config::load_runtime_config(None)
+        .ok()
+        .flatten()
+        .map(|cfg| cfg.execution.max_turns)
+        .unwrap_or(defaults.max_turns);
     let config = RunConfig {
-        max_turns: params.max_turns.unwrap_or(defaults.max_turns),
+        max_turns: params.max_turns.unwrap_or(runtime_max_turns),
         monitor_id,
         scope,
         fallback_provider,

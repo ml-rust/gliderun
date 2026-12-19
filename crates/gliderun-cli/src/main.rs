@@ -131,9 +131,9 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
         backend: BackendArg,
 
-        /// Maximum observe -> plan -> act turns for multi-turn prompts
-        #[arg(long, default_value_t = 15)]
-        max_turns: usize,
+        /// Maximum observe -> plan -> act turns for multi-turn prompts (defaults to config.toml or 30)
+        #[arg(long)]
+        max_turns: Option<usize>,
 
         /// Automatically approve Confirm-risk actions without prompting
         #[arg(short = 'y', long, default_value_t = false)]
@@ -775,6 +775,9 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 system1.enabled = false;
             }
             let action_speed = speed.map(Into::into).unwrap_or(runtime_cfg.execution.speed);
+            let resolved_max_turns = max_turns
+                .unwrap_or(runtime_cfg.execution.max_turns)
+                .clamp(1, gliderun_core::config::MAX_ALLOWED_TURNS);
             let spec = ProviderSpec::parse(&provider)?;
             let resolved_backend = DesktopBackend::resolve(backend.into())?;
             let raw_scope = if let Some(win_id) = &window {
@@ -805,7 +808,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             };
             let mut runner = GlideRunner::new(resolved_backend, spec, mode.into())
                 .with_config(RunConfig {
-                    max_turns,
+                    max_turns: resolved_max_turns,
                     monitor_id,
                     scope,
                     system1,

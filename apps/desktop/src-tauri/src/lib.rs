@@ -4594,6 +4594,7 @@ async fn run_prompt_inner(
         backend_kind,
         scope: scope.clone(),
         config: gliderun_core::RunConfig {
+            max_turns: runtime_cfg.execution.max_turns,
             monitor_id,
             scope,
             system1: runtime_cfg.system1,

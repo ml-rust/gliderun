@@ -603,13 +603,35 @@ pub enum AllDisplaysMode {
     StitchedComposite,
 }
 
+/// Default maximum observe -> plan -> act turns per run.
+pub const DEFAULT_MAX_TURNS: usize = 30;
+
+/// Upper bound for configured maximum turns per run.
+pub const MAX_ALLOWED_TURNS: usize = 200;
+
+fn default_execution_max_turns() -> usize {
+    DEFAULT_MAX_TURNS
+}
+
 /// Execution pacing configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExecutionConfig {
     pub speed: ActionSpeed,
     #[serde(default)]
     pub all_displays_mode: AllDisplaysMode,
+    #[serde(default = "default_execution_max_turns")]
+    pub max_turns: usize,
+}
+
+impl Default for ExecutionConfig {
+    fn default() -> Self {
+        Self {
+            speed: ActionSpeed::default(),
+            all_displays_mode: AllDisplaysMode::default(),
+            max_turns: DEFAULT_MAX_TURNS,
+        }
+    }
 }
 
 /// Optional Chrome DevTools Protocol (CDP) bridge configuration.
@@ -710,6 +732,11 @@ impl RuntimeConfig {
             return Err(GlideError::InvalidInput(
                 "system1.margin_threshold must be a finite number in [0.0, 1.0]".into(),
             ));
+        }
+        if !(1..=MAX_ALLOWED_TURNS).contains(&self.execution.max_turns) {
+            return Err(GlideError::InvalidInput(format!(
+                "execution.max_turns must be in 1..={MAX_ALLOWED_TURNS}"
+            )));
         }
         if self.cdp.port == 0 {
             return Err(GlideError::InvalidInput(
@@ -1190,5 +1217,19 @@ min_margin = 0.30
             stitched.execution.all_displays_mode,
             AllDisplaysMode::StitchedComposite
         );
+    }
+
+    #[test]
+    fn execution_max_turns_default_roundtrip_and_bounds() {
+        let cfg = RuntimeConfig::default();
+        assert_eq!(cfg.execution.max_turns, DEFAULT_MAX_TURNS);
+        assert_eq!(cfg.execution.max_turns, 30);
+
+        let parsed = RuntimeConfig::from_toml("[execution]\nmax_turns = 75\n")
+            .expect("parse custom max_turns");
+        assert_eq!(parsed.execution.max_turns, 75);
+
+        assert!(RuntimeConfig::from_toml("[execution]\nmax_turns = 0\n").is_err());
+        assert!(RuntimeConfig::from_toml("[execution]\nmax_turns = 201\n").is_err());
     }
 }

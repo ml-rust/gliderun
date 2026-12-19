@@ -960,7 +960,7 @@ fn default_ask_user_timeout_ms() -> Option<u64> {
 impl Default for RunConfig {
     fn default() -> Self {
         Self {
-            max_turns: 15,
+            max_turns: crate::config::DEFAULT_MAX_TURNS,
             observe_screen: true,
             observe_a11y: true,
             max_a11y_nodes: 80,

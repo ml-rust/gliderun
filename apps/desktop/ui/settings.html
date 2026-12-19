@@ -319,7 +319,7 @@
         <label><input name="mode" type="radio" value="live"><span><b>Live</b>Run permitted actions immediately, including actions that usually require confirmation.</span></label>
       </div>
       <p>Blocked actions stay blocked in every mode. Use Preview mode to see planned actions without executing them.</p>
-      <h2>Action Speed</h2>
+      <h2>Pacing &amp; Limits</h2>
       <div class="group provider-form">
         <label><b>Action speed</b>
           <select id="action-speed">
@@ -328,7 +328,11 @@
             <option value="fast">Fast</option>
           </select>
         </label>
+        <label><b>Max turns per run</b>
+          <input id="execution-max-turns" type="number" min="1" max="200" step="1" value="30">
+        </label>
       </div>
+      <p>Each turn can batch multiple actions. Higher turn caps let unattended or multi-page runs finish without typing "continue".</p>
     </section>
     <section id="safety" hidden>
       <h1>Safety &amp; Privacy</h1>
