@@ -674,7 +674,17 @@ pub fn reconcile_final_utterance(final_text: &str, consumed_prefix: &str) -> Tai
     }
 
     // Replacement self-correction phrases.
-    const CORRECTION_MARKERS: &[&[&str]] = &[&["wait", "no"], &["actually"], &["instead"], &["no"]];
+    const CORRECTION_MARKERS: &[&[&str]] = &[
+        &["wait", "no"],
+        &["no", "wait"],
+        &["no", "actually"],
+        &["actually", "no"],
+        &["actually"],
+        &["instead"],
+        &["cancel"],
+        &["never", "mind"],
+        &["nevermind"],
+    ];
     for marker in CORRECTION_MARKERS {
         if let Some(idx) = final_tokens
             .windows(marker.len())
@@ -771,7 +781,8 @@ fn has_negation_or_hedge(tokens: &[String], raw: &str) -> bool {
         "don't", "dont", "won't", "wont", "never", "wait", "stop", "cancel", "nope", "actually",
         "not", "maybe", "whether", "instead", "scratch", "forget", "no",
     ];
-    // Check negation tokens in command position (ignore trailing quoted song/title after `play`).
+    // Check negation tokens in command position (before `play`), plus explicit
+    // cancellation/correction markers even after `play`.
     let scan_end = tokens
         .iter()
         .position(|t| t == "play")
@@ -791,6 +802,29 @@ fn has_negation_or_hedge(tokens: &[String], raw: &str) -> bool {
         }
         if tok == "should" && tokens.get(idx + 1).is_some_and(|n| n == "i") {
             return true;
+        }
+    }
+    if scan_end < tokens.len() {
+        const TRAILING_CANCEL_TOKENS: &[&str] = &[
+            "cancel",
+            "stop",
+            "actually",
+            "instead",
+            "nevermind",
+            "don't",
+            "dont",
+        ];
+        let trailing = &tokens[scan_end + 1..];
+        for (idx, tok) in trailing.iter().enumerate() {
+            if TRAILING_CANCEL_TOKENS.contains(&tok.as_str()) {
+                return true;
+            }
+            if tok == "wait" && trailing.get(idx + 1).is_some_and(|n| n == "no") {
+                return true;
+            }
+            if tok == "never" && trailing.get(idx + 1).is_some_and(|n| n == "mind") {
+                return true;
+            }
         }
     }
     false
@@ -2163,6 +2197,34 @@ mod tests {
             reconcile_final_utterance("open Spotify and play piano concerto", "open Spotify"),
             TailReconciliation::RunTail {
                 tail: "play piano concerto".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn negation_after_play_blocks_speculation_and_bare_no_preserves_title() {
+        let mut spec = IncrementalSpeculator::new(
+            SpeculationConfig::default(),
+            DEFAULT_SAFE_GUI_APPS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        );
+        let res = spec.evaluate_partial(
+            "open Spotify and play actually no cancel",
+            600,
+            ExecutionMode::Live,
+            "en",
+        );
+        assert!(matches!(res, SpeculationDecision::NotYet { .. }));
+
+        assert_eq!(
+            reconcile_final_utterance(
+                "open Spotify and search for no country for old men",
+                "open Spotify"
+            ),
+            TailReconciliation::RunTail {
+                tail: "search for no country for old men".into(),
             }
         );
     }

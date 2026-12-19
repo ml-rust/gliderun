@@ -644,9 +644,18 @@ fn format_sanitized_summary(
     url_sanitized: &str,
     candidates: &[ActionCandidate],
     raw_node_count: usize,
+    display: Option<&axp_cu::DisplayGeometry>,
 ) -> String {
     let url = sanitize_untrusted_text(url_sanitized, MAX_URL_CHARS);
     let mut out = format!("CDP url={url} nodes={}/{raw_node_count}", candidates.len());
+    let scale = match display {
+        Some(d)
+            if d.input_space == axp_cu::InputCoordSpace::LogicalPoints && d.scale_factor > 0.0 =>
+        {
+            d.scale_factor
+        }
+        _ => 1.0,
+    };
     for c in candidates {
         let role = c
             .role
@@ -660,7 +669,7 @@ fn format_sanitized_summary(
             .unwrap_or_default();
         let (cx, cy) = match &c.action {
             CandidateAction::Click { x, y } | CandidateAction::Type { x, y, .. } => {
-                (x.round() as i32, y.round() as i32)
+                ((*x / scale).round() as i32, (*y / scale).round() as i32)
             }
             _ => (0, 0),
         };
@@ -682,49 +691,91 @@ fn build_extract_js(max_nodes: usize) -> String {
   const selector = 'a[href],button,input:not([type="hidden"]),textarea,select,summary,[role="button"],[role="link"],[role="textbox"],[role="searchbox"],[role="checkbox"],[role="radio"],[role="combobox"],[role="tab"],[role="menuitem"],[role="switch"],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
   const nonTextInputs = new Set(['button','submit','reset','checkbox','radio','file','image','range','color']);
   const secureAutocompletes = new Set(['current-password','new-password','one-time-code','cc-csc','cc-number','cc-exp']);
-  const els = document.querySelectorAll(selector);
+  const sensitiveNameRe = /\b(password|passwd|passcode|secret|otp|pin|cvv|cvc|ssn|api_key|apikey|token|bearer|private_key|card|routing|iban|totp|mfa|seed|mnemonic|recovery)\b/i;
   const nodes = [];
   const secureRects = [];
   let rawCount = 0;
-  for (let i = 0; i < els.length; i++) {{
-    const el = els[i];
-    if (el.disabled === true) continue;
-    const r = el.getBoundingClientRect();
-    if (!(r.width > 0 && r.height > 0)) continue;
-    if (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) continue;
-    const cs = window.getComputedStyle(el);
-    if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0)) continue;
-    const tag = (el.tagName || '').toLowerCase();
-    const inputType = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';
-    const autocomplete = String(el.getAttribute('autocomplete') || '').trim().toLowerCase();
-    const isSecure = inputType === 'password' || secureAutocompletes.has(autocomplete);
-    if (isSecure) {{
-      secureRects.push({{ x: r.left, y: r.top, w: r.width, h: r.height }});
+  function walk(root, win, offsetX, offsetY) {{
+    let els;
+    try {{
+      els = root.querySelectorAll(selector);
+    }} catch (_e) {{
+      return;
     }}
-    rawCount++;
-    if (nodes.length >= maxNodes) continue;
-    let role = (el.getAttribute('role') || '').trim().toLowerCase();
-    if (!role) {{
-      if (tag === 'a') role = 'link';
-      else if (tag === 'button' || tag === 'summary') role = 'button';
-      else if (tag === 'textarea') role = 'textbox';
-      else if (tag === 'select') role = 'combobox';
-      else if (tag === 'input') {{
-        if (inputType === 'checkbox' || inputType === 'radio') role = inputType;
-        else if (inputType === 'button' || inputType === 'submit' || inputType === 'reset' || inputType === 'image') role = 'button';
-        else if (inputType === 'search') role = 'searchbox';
-        else role = 'textbox';
-      }} else {{
-        role = el.isContentEditable ? 'textbox' : 'button';
+    for (let i = 0; i < els.length; i++) {{
+      const el = els[i];
+      if (el.disabled === true) continue;
+      const r = el.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) continue;
+      const left = r.left + offsetX;
+      const top = r.top + offsetY;
+      const right = left + r.width;
+      const bottom = top + r.height;
+      if (right <= 0 || bottom <= 0 || left >= vw || top >= vh) continue;
+      const cs = win.getComputedStyle(el);
+      if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0)) continue;
+      const tag = (el.tagName || '').toLowerCase();
+      const inputType = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';
+      const autocomplete = String(el.getAttribute('autocomplete') || '').trim().toLowerCase();
+      const metaText = [
+        el.getAttribute('name') || '',
+        el.id || '',
+        el.getAttribute('aria-label') || '',
+        el.getAttribute('placeholder') || '',
+        autocomplete
+      ].join(' ');
+      const isSecure = inputType === 'password' || secureAutocompletes.has(autocomplete) || sensitiveNameRe.test(metaText);
+      if (isSecure) {{
+        secureRects.push({{ x: left, y: top, w: r.width, h: r.height }});
+      }}
+      rawCount++;
+      if (nodes.length >= maxNodes) continue;
+      let role = (el.getAttribute('role') || '').trim().toLowerCase();
+      if (!role) {{
+        if (tag === 'a') role = 'link';
+        else if (tag === 'button' || tag === 'summary') role = 'button';
+        else if (tag === 'textarea') role = 'textbox';
+        else if (tag === 'select') role = 'combobox';
+        else if (tag === 'input') {{
+          if (inputType === 'checkbox' || inputType === 'radio') role = inputType;
+          else if (inputType === 'button' || inputType === 'submit' || inputType === 'reset' || inputType === 'image') role = 'button';
+          else if (inputType === 'search') role = 'searchbox';
+          else role = 'textbox';
+        }} else {{
+          role = el.isContentEditable ? 'textbox' : 'button';
+        }}
+      }}
+      const editable = tag === 'textarea' || el.isContentEditable || role === 'textbox' || role === 'searchbox' || role === 'combobox' || (tag === 'input' && !nonTextInputs.has(inputType));
+      const rawLabel = isSecure || editable || tag === 'input' || tag === 'textarea'
+        ? (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '')
+        : (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '');
+      const label = String(rawLabel).replace(/\s+/g, ' ').trim().slice(0, 160);
+      nodes.push({{ role, label, x: left, y: top, w: r.width, h: r.height, editable }});
+    }}
+    let allEls;
+    try {{
+      allEls = root.querySelectorAll('*');
+    }} catch (_e) {{
+      return;
+    }}
+    for (let i = 0; i < allEls.length; i++) {{
+      const el = allEls[i];
+      if (el.shadowRoot) {{
+        walk(el.shadowRoot, win, offsetX, offsetY);
+      }}
+      if ((el.tagName || '').toLowerCase() === 'iframe') {{
+        try {{
+          const doc = el.contentDocument;
+          const cw = el.contentWindow;
+          if (doc && cw) {{
+            const fr = el.getBoundingClientRect();
+            walk(doc, cw, offsetX + fr.left, offsetY + fr.top);
+          }}
+        }} catch (_e) {{}}
       }}
     }}
-    const editable = tag === 'textarea' || el.isContentEditable || role === 'textbox' || role === 'searchbox' || role === 'combobox' || (tag === 'input' && !nonTextInputs.has(inputType));
-    const rawLabel = isSecure
-      ? (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '')
-      : (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '');
-    const label = String(rawLabel).replace(/\s+/g, ' ').trim().slice(0, 160);
-    nodes.push({{ role, label, x: r.left, y: r.top, w: r.width, h: r.height, editable }});
   }}
+  walk(document, window, 0, 0);
   const outerW = Number(window.outerWidth || 0);
   const innerW = Number(window.innerWidth || 0);
   const outerH = Number(window.outerHeight || 0);
@@ -850,7 +901,8 @@ pub async fn try_extract_cdp_candidates(
     let stripped_url = strip_url_secrets(&target.url);
     let url_sanitized = sanitize_untrusted_text(&stripped_url, MAX_URL_CHARS);
     let url_fenced = fence_untrusted_text(&url_sanitized);
-    let sanitized_summary = format_sanitized_summary(&url_sanitized, &candidates, raw_node_count);
+    let sanitized_summary =
+        format_sanitized_summary(&url_sanitized, &candidates, raw_node_count, display);
     let fenced_summary = fence_untrusted_text(&sanitized_summary);
 
     Some(CdpExtraction {
@@ -1458,5 +1510,17 @@ mod tests {
             truncated: false,
         };
         assert!(select_root_web_area(&no_web_area, Some(&win_bounds)).is_none());
+    }
+
+    #[test]
+    fn build_extract_js_masks_sensitive_names_omits_value_and_walks_frames() {
+        let js = build_extract_js(64);
+        assert!(js.contains("sensitiveNameRe"));
+        assert!(js.contains("api_key"));
+        assert!(js.contains("mnemonic"));
+        assert!(js.contains("shadowRoot"));
+        assert!(js.contains("contentDocument"));
+        assert!(js.contains("try {"));
+        assert!(!js.contains("el.value"));
     }
 }

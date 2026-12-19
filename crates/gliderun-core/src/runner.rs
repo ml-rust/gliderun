@@ -1628,6 +1628,7 @@ impl GlideRunner {
         let mut guide_replans: usize = 0;
         const MAX_GUIDE_REPLANS: usize = 2;
         let prompt_lower = trimmed.to_ascii_lowercase();
+        let providers_cfg_once = crate::config::load_providers_config(None).ok().flatten();
 
         for turn in 1..=max_turns {
             if self.cancel_signal.is_cancelled() {
@@ -1650,7 +1651,6 @@ impl GlideRunner {
                 None
             };
             let observe_started_at = Instant::now();
-            let providers_cfg_once = crate::config::load_providers_config(None).ok().flatten();
             let (
                 mut observation,
                 a11y_count,
@@ -1757,17 +1757,24 @@ impl GlideRunner {
                 );
 
             let mut held_frame = false;
+            let truncated_uncovered = raw_a11y.as_ref().is_some_and(|r| r.truncated)
+                && cdp_secure_rects.is_empty()
+                && focused_node.is_none();
             if any_remote
                 && is_native_os
                 && self.config.privacy.fail_closed_remote_frames
-                && !a11y_tree_ok
+                && (!a11y_tree_ok || truncated_uncovered)
             {
                 held_frame = true;
                 self.emit_trace(TraceEvent::SecureFieldMasked {
                     turn,
                     masked_rects: 0,
                     held_frame: true,
-                    reason: "a11y_unavailable_fail_closed".into(),
+                    reason: if !a11y_tree_ok {
+                        "a11y_unavailable_fail_closed".into()
+                    } else {
+                        "a11y_truncated_no_focus_or_cdp_fail_closed".into()
+                    },
                     timestamp_ms: now_timestamp_ms(),
                 });
             } else if any_remote
@@ -2009,14 +2016,27 @@ impl GlideRunner {
                                         .map(|f| f.frame.as_ref().clone())
                                     {
                                         Some(f) => Some(f),
-                                        None => match resolved_monitor_id.as_deref() {
-                                            Some(id) => self
+                                        None => match &self.config.scope {
+                                            ExecutionScope::BackgroundWindow {
+                                                window_id: wid,
+                                                ..
+                                            } => self
                                                 .backend
-                                                .capture_monitor_raw(id)
+                                                .capture_window_raw(wid)
                                                 .await
                                                 .ok()
                                                 .flatten(),
-                                            None => self.backend.capture_raw().await.ok().flatten(),
+                                            _ => match resolved_monitor_id.as_deref() {
+                                                Some(id) => self
+                                                    .backend
+                                                    .capture_monitor_raw(id)
+                                                    .await
+                                                    .ok()
+                                                    .flatten(),
+                                                None => {
+                                                    self.backend.capture_raw().await.ok().flatten()
+                                                }
+                                            },
                                         },
                                     };
                                     if let Some(check) = check_frame.as_ref() {
@@ -3164,10 +3184,12 @@ impl GlideRunner {
                                 if let Some(hrx) = hub_rx.as_mut() {
                                     hrx.mark_unchanged();
                                 }
-                                watch_armed = !matches!(
-                                    self.mode,
-                                    ExecutionMode::DryRun | ExecutionMode::Guide
-                                ) && consecutive_stale_aborts < 3;
+                                watch_armed = !self.is_background_window()
+                                    && !matches!(
+                                        self.mode,
+                                        ExecutionMode::DryRun | ExecutionMode::Guide
+                                    )
+                                    && consecutive_stale_aborts < 3;
                             }
                         }
                         Ok::<(), GlideError>(())
@@ -3547,7 +3569,7 @@ impl GlideRunner {
                 let _ = crate::secure_mask::redact_secure_a11y_snapshot(&mut raw_a11y);
             }
             if self.config.observe_a11y {
-                let mut compact = compact_a11y_snapshot(
+                let compact = compact_a11y_snapshot(
                     &raw_a11y,
                     A11yFilter {
                         interactive_only: true,
@@ -3556,17 +3578,22 @@ impl GlideRunner {
                         max_nodes: Some(self.config.max_a11y_nodes),
                     },
                 );
-                if let Some(win_bounds) = pinned_win.as_ref().and_then(|w| w.bounds) {
-                    for node in &mut compact.nodes {
-                        node.bounds[0] -= win_bounds.x;
-                        node.bounds[1] -= win_bounds.y;
-                    }
-                }
                 a11y_count = compact.nodes.len();
-                if a11y_count > 0
-                    && let Ok(serialized) = serde_json::to_string(&compact)
-                {
-                    a11y_json = Some(serialized);
+                if a11y_count > 0 {
+                    let serialized =
+                        if let Some(win_bounds) = pinned_win.as_ref().and_then(|w| w.bounds) {
+                            let mut rel = compact.clone();
+                            for node in &mut rel.nodes {
+                                node.bounds[0] -= win_bounds.x;
+                                node.bounds[1] -= win_bounds.y;
+                            }
+                            serde_json::to_string(&rel)
+                        } else {
+                            serde_json::to_string(&compact)
+                        };
+                    if let Ok(serialized) = serialized {
+                        a11y_json = Some(serialized);
+                    }
                 }
                 compact_a11y = Some(compact);
             }
@@ -4275,6 +4302,23 @@ impl GlideRunner {
                 button,
                 double,
             } => {
+                if !self.is_background_window()
+                    && !prompt_lower.contains("gliderun")
+                    && let Ok(windows) = self.backend.list_windows().await
+                    && windows.iter().any(|w| {
+                        is_gliderun_window(w)
+                            && w.bounds.is_some_and(|b| {
+                                *x >= b.x
+                                    && *x <= b.x.saturating_add(b.width as i32)
+                                    && *y >= b.y
+                                    && *y <= b.y.saturating_add(b.height as i32)
+                            })
+                    })
+                {
+                    return Err(GlideError::Blocked(
+                        "blocked click targeting Gliderun's own window".into(),
+                    ));
+                }
                 let res = self
                     .backend
                     .click(*x, *y, Action::click_button(button), *double)
@@ -4289,6 +4333,27 @@ impl GlideRunner {
                 button,
                 duration_ms,
             } => {
+                if !self.is_background_window()
+                    && !prompt_lower.contains("gliderun")
+                    && let Ok(windows) = self.backend.list_windows().await
+                    && windows.iter().any(|w| {
+                        is_gliderun_window(w)
+                            && w.bounds.is_some_and(|b| {
+                                (*from_x >= b.x
+                                    && *from_x <= b.x.saturating_add(b.width as i32)
+                                    && *from_y >= b.y
+                                    && *from_y <= b.y.saturating_add(b.height as i32))
+                                    || (*to_x >= b.x
+                                        && *to_x <= b.x.saturating_add(b.width as i32)
+                                        && *to_y >= b.y
+                                        && *to_y <= b.y.saturating_add(b.height as i32))
+                            })
+                    })
+                {
+                    return Err(GlideError::Blocked(
+                        "blocked drag targeting Gliderun's own window".into(),
+                    ));
+                }
                 let _guard = axp_cu::OwnedInputGuard::new(Arc::clone(&self.backend));
                 let res = self
                     .backend
@@ -4618,9 +4683,26 @@ fn convert_tier1_for_guide(
             | Action::Capture
             | Action::AskUser { .. }
             | Action::Done { .. } => converted.push(action),
+            Action::A11yInvoke { .. } => {
+                let b = candidate.bbox?;
+                let x = (b.x + b.width / 2.0).round() as i32;
+                let y = (b.y + b.height / 2.0).round() as i32;
+                converted.push(Action::Annotate {
+                    id: Some(format!("guide-{}", candidate.id)),
+                    shape: AnnotationShape::Circle,
+                    x,
+                    y,
+                    width: Some(b.width.round() as i32),
+                    height: Some(b.height.round() as i32),
+                    to_x: None,
+                    to_y: None,
+                    label: candidate.label.clone(),
+                    step_number: None,
+                    ttl_ms: Some(8000),
+                });
+            }
             Action::TypeText { .. }
             | Action::Hotkey { .. }
-            | Action::A11yInvoke { .. }
             | Action::A11ySetValue { .. }
             | Action::OpenTarget { .. } => return None,
         }
@@ -7389,12 +7471,28 @@ mod tests {
             )
             .is_none()
         );
+        let a11y_guided = convert_tier1_for_guide(
+            vec![Action::A11yInvoke {
+                node_id: "n1".into(),
+            }],
+            &cand,
+        )
+        .expect("A11yInvoke with bbox should convert to Circle annotation");
+        assert!(matches!(
+            a11y_guided.as_slice(),
+            [Action::Annotate {
+                shape: AnnotationShape::Circle,
+                ..
+            }]
+        ));
+        let mut cand_no_bbox = cand.clone();
+        cand_no_bbox.bbox = None;
         assert!(
             convert_tier1_for_guide(
                 vec![Action::A11yInvoke {
                     node_id: "n1".into(),
                 }],
-                &cand,
+                &cand_no_bbox,
             )
             .is_none()
         );
@@ -8137,6 +8235,62 @@ mod tests {
         assert_eq!(
             stale_aborts, 3,
             "expected exactly 3 consecutive stale aborts"
+        );
+    }
+
+    #[test]
+    fn translate_action_for_background_window_nonzero_origin() {
+        use axp_cu::reactive::{ActionCandidate, BoundingBox, CandidateAction, CandidateSource};
+        use axp_cu::{DisplayGeometry, InputCoordSpace};
+
+        let display = DisplayGeometry {
+            origin_x: 300,
+            origin_y: 200,
+            width_pt: 800,
+            height_pt: 600,
+            physical_origin_x: 300,
+            physical_origin_y: 200,
+            physical_width: 800,
+            physical_height: 600,
+            scale_factor: 1.0,
+            input_space: InputCoordSpace::LogicalPoints,
+        };
+        let candidates = vec![ActionCandidate {
+            id: "a11y:btn-submit".to_string(),
+            action: CandidateAction::Click { x: 390.0, y: 255.0 },
+            source: CandidateSource::A11y,
+            role: Some("button".to_string()),
+            label: Some("Submit".to_string()),
+            bbox: Some(BoundingBox {
+                x: 350.0,
+                y: 240.0,
+                width: 80.0,
+                height: 30.0,
+            }),
+            prior_confidence: 1.0,
+        }];
+        let mut last_editable = None;
+
+        // Window-relative LLM click (80, 55) + origin (300, 200) -> desktop-global (380, 255),
+        // which hits bbox (350, 240, 80, 30) -> A11yInvoke("btn-submit").
+        let res = translate_action_for_background_window(
+            Action::Click {
+                x: 80,
+                y: 55,
+                button: "left".to_string(),
+                double: false,
+            },
+            ExecutionMode::Live,
+            false,
+            Some(&display),
+            &candidates,
+            &mut last_editable,
+        );
+        assert_eq!(
+            res,
+            BackgroundActionTranslation::Execute(Action::A11yInvoke {
+                node_id: "btn-submit".to_string(),
+            })
         );
     }
 
