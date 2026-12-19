@@ -361,6 +361,9 @@ pub trait Planner: Send + Sync {
     /// Resets any cached provider-side conversation/thread state when the user starts a new chat.
     fn reset_session(&self) {}
 
+    /// Eagerly warms any background process or connection held by this planner.
+    fn prewarm(&self) {}
+
     /// Plans desktop actions for `ctx` using `model`.
     fn plan<'a>(
         &'a self,
@@ -431,6 +434,16 @@ impl PlannerRegistry {
     pub fn reset_all_sessions(&self) {
         for planner in &self.planners {
             planner.reset_session();
+        }
+    }
+
+    /// Eagerly warms the planner matching `id` (case-insensitive, checking aliases).
+    pub fn prewarm_provider(&self, id: &str) {
+        if let Some(planner) = self.planners.iter().find(|p| {
+            p.id().eq_ignore_ascii_case(id)
+                || p.aliases().iter().any(|a| a.eq_ignore_ascii_case(id))
+        }) {
+            planner.prewarm();
         }
     }
 
@@ -1989,6 +2002,14 @@ impl CodexPlanner {
         self
     }
 
+    /// Eagerly warms the background `codex app-server` process when called inside a Tokio runtime.
+    pub fn prewarm(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        self.app_server_handle().prewarm();
+    }
+
     fn app_server_handle(&self) -> &crate::codex_app_server::CodexAppServerHandle {
         self.app_server.get_or_init(|| {
             let resolved = resolve_codex_binary(&self.binary)
@@ -2064,6 +2085,10 @@ impl Planner for CodexPlanner {
         if let Some(handle) = self.app_server.get() {
             handle.reset_session();
         }
+    }
+
+    fn prewarm(&self) {
+        CodexPlanner::prewarm(self);
     }
 
     fn status(&self) -> ProviderStatus {
@@ -3687,5 +3712,12 @@ mod tests {
         );
         assert_eq!(codex_reasoning_effort(ThinkingLevel::High), Some("high"));
         assert_eq!(codex_reasoning_effort(ThinkingLevel::Default), None);
+    }
+
+    #[test]
+    fn codex_planner_prewarm_without_tokio_runtime_is_safe() {
+        let planner = CodexPlanner::new();
+        planner.prewarm();
+        assert!(planner.app_server.get().is_none());
     }
 }

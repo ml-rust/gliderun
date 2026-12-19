@@ -13,6 +13,59 @@ use crate::trace::{TraceBus, TraceEvent, now_timestamp_ms};
 /// Expected audio sample rate across the entire voice pipeline (16 kHz mono).
 pub const VOICE_SAMPLE_RATE: u32 = 16_000;
 
+/// Trims leading and trailing silence from PCM audio using 20 ms RMS frames
+/// (`rms >= 0.008`), keeping a 160 ms safety margin on both sides so plosives
+/// and quiet endings are preserved. Returns `pcm` unchanged if shorter than
+/// 400 ms or if no frame exceeds the threshold.
+pub fn trim_utterance_silence(pcm: &[f32], sample_rate: u32) -> &[f32] {
+    if sample_rate == 0 {
+        return pcm;
+    }
+    let min_samples = ((sample_rate as u64).saturating_mul(400) / 1000) as usize;
+    if pcm.len() < min_samples {
+        return pcm;
+    }
+    let frame_len = ((sample_rate / 50) as usize).max(1); // 20 ms frames
+    const ACTIVE_RMS_THRESHOLD: f32 = 0.008;
+
+    let mut first_active: Option<usize> = None;
+    let mut last_active: usize = 0;
+    for (idx, frame) in pcm.chunks(frame_len).enumerate() {
+        let sum_sq: f32 = frame.iter().map(|&s| s * s).sum();
+        let rms = (sum_sq / frame.len() as f32).sqrt();
+        if rms >= ACTIVE_RMS_THRESHOLD {
+            if first_active.is_none() {
+                first_active = Some(idx);
+            }
+            last_active = idx;
+        }
+    }
+
+    let Some(first) = first_active else {
+        return pcm;
+    };
+    let margin_samples = frame_len.saturating_mul(8); // 160 ms
+    let start = first
+        .saturating_mul(frame_len)
+        .saturating_sub(margin_samples);
+    let end = last_active
+        .saturating_add(1)
+        .saturating_mul(frame_len)
+        .min(pcm.len())
+        .saturating_add(margin_samples)
+        .min(pcm.len());
+    &pcm[start..end]
+}
+
+fn trim_utterance_for_asr(asr_pcm: Arc<[f32]>, sample_rate: u32) -> Arc<[f32]> {
+    let trimmed = trim_utterance_silence(&asr_pcm, sample_rate);
+    if trimmed.len() == asr_pcm.len() {
+        asr_pcm
+    } else {
+        Arc::from(trimmed)
+    }
+}
+
 /// Maximum untouched raw turn ring capacity (8.0 s @ 16 kHz = 128,000 samples).
 pub const RAW_TURN_RING_MAX_SAMPLES: usize = (VOICE_SAMPLE_RATE as usize) * 8;
 
@@ -1151,7 +1204,7 @@ impl VoiceCapturePipeline {
                 None
             } else {
                 Some(VoiceTurnAction::Transcribe {
-                    pcm_16k: asr_pcm,
+                    pcm_16k: trim_utterance_for_asr(asr_pcm, VOICE_SAMPLE_RATE),
                     mode: self.listen_mode,
                 })
             };
@@ -1244,7 +1297,7 @@ impl VoiceCapturePipeline {
         self.state = PipelineCaptureState::Idle;
         self.reset_turn_metrics();
         Some(VoiceTurnAction::Transcribe {
-            pcm_16k: asr_pcm,
+            pcm_16k: trim_utterance_for_asr(asr_pcm, VOICE_SAMPLE_RATE),
             mode: self.listen_mode,
         })
     }
@@ -1273,7 +1326,7 @@ impl VoiceCapturePipeline {
         }
         let (_, asr_pcm) = preprocess_voxr_enhance(&raw_turn);
         Some(VoiceTurnAction::Transcribe {
-            pcm_16k: asr_pcm,
+            pcm_16k: trim_utterance_for_asr(asr_pcm, VOICE_SAMPLE_RATE),
             mode: self.listen_mode,
         })
     }
@@ -2198,5 +2251,38 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn trim_utterance_silence_keeps_pure_silence_unchanged() {
+        let silence = vec![0.0f32; VOICE_SAMPLE_RATE as usize * 3];
+        let trimmed = trim_utterance_silence(&silence, VOICE_SAMPLE_RATE);
+        assert_eq!(trimmed.len(), silence.len());
+    }
+
+    #[test]
+    fn trim_utterance_silence_trims_leading_and_trailing_with_160ms_margin() {
+        let sr = VOICE_SAMPLE_RATE as usize;
+        let frame = sr / 50; // 320 samples (20 ms)
+        let lead = 2 * sr; // 2 s
+        let speech = sr / 2; // 0.5 s
+        let trail = 2 * sr; // 2 s
+        let mut pcm = vec![0.0f32; lead + speech + trail];
+        for s in &mut pcm[lead..lead + speech] {
+            *s = 0.05;
+        }
+        let trimmed = trim_utterance_silence(&pcm, VOICE_SAMPLE_RATE);
+        let margin = frame * 8; // 160 ms
+        let expected_len = speech + 2 * margin;
+        assert_eq!(trimmed.len(), expected_len);
+        assert!(trimmed[margin..margin + speech].iter().all(|&s| s == 0.05));
+    }
+
+    #[test]
+    fn trim_utterance_silence_keeps_short_clip_unchanged() {
+        let mut short = vec![0.0f32; (VOICE_SAMPLE_RATE as usize * 350) / 1000];
+        short[100] = 0.2;
+        let trimmed = trim_utterance_silence(&short, VOICE_SAMPLE_RATE);
+        assert_eq!(trimmed.len(), short.len());
     }
 }

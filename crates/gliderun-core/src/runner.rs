@@ -2058,6 +2058,7 @@ impl GlideRunner {
         }
         let mut supervisor = RecoveryEngine::new();
         let mut last_structural_hash: Option<u64> = None;
+        let mut prev_turn_a11y_clean = false;
         let mut prev_window_info: Option<WindowInfo> = None;
         let mut step_counter: usize = 0;
         let mut actions_since_ask: Option<usize> = None;
@@ -2081,6 +2082,7 @@ impl GlideRunner {
                 cached_a11y_window_id = None;
                 last_targeted_editable_node_id = None;
                 last_structural_hash = None;
+                prev_turn_a11y_clean = false;
                 let allow_focus_fallback = Self::background_scope_for(&turn_scope)
                     .map(|(_, _, _, allow)| allow)
                     .unwrap_or(false);
@@ -2100,6 +2102,8 @@ impl GlideRunner {
                 last_turn_scope = Some(turn_scope.clone());
             }
 
+            let mut turn_executed_count = 0usize;
+            let mut turn_all_actions_clean = true;
             run_state.begin_turn(turn);
             run_state.phase = RunPhase::Planning;
             if turn == 1
@@ -2229,6 +2233,9 @@ impl GlideRunner {
                     }
                 }
             }
+
+            // Snapshot previous turn's structural hash BEFORE the progressive pre-pass overwrites it.
+            let prev_structural_hash = last_structural_hash;
 
             // Progressive Local System-1 Fast Pre-Pass: evaluate local A11y+CDP candidates
             // BEFORE heavy visual encoding (secure masking, JPEG, Base64, OCR, full analyze_scene).
@@ -2577,6 +2584,11 @@ impl GlideRunner {
                         &cdp_secure_rects,
                     );
 
+                // Compute unmasked structural hash BEFORE mask_raw_frame_rects so masked secure
+                // pixels do not falsely compare different against unmasked prev_structural_hash.
+                let current_structural_hash =
+                    compute_structural_hash(raw_frame.as_ref(), active_win.as_ref(), a11y_count);
+
                 let mut held_frame = false;
                 let truncation_decision = crate::secure_mask::evaluate_truncation_fail_closed(
                     &crate::secure_mask::TruncationContext {
@@ -2640,9 +2652,35 @@ impl GlideRunner {
                     }
                 }
 
-                // Encode JPEG AFTER masking (and only when not held).
+                let a11y_truncated = raw_a11y.as_ref().is_some_and(|r| r.truncated);
+                let skip_followup_jpeg = !held_frame
+                    && should_skip_followup_vision(
+                        self.config.progressive_perception,
+                        turn,
+                        prev_turn_a11y_clean,
+                        run_state.recovery_level,
+                        self.mode,
+                        &turn_scope,
+                        a11y_count,
+                        a11y_truncated,
+                        prev_structural_hash,
+                        current_structural_hash,
+                    );
+
+                // Encode JPEG AFTER masking (and only when not held or skipped as a clean A11y follow-up).
                 let mut frame_hash = None;
-                if !held_frame {
+                if skip_followup_jpeg {
+                    if let Some(raw) = raw_frame.as_ref() {
+                        let (mw, mh) = CoordTransform::new(raw.display, (raw.width, raw.height))
+                            .model_screen_dims();
+                        observation.screen_width = Some(mw);
+                        observation.screen_height = Some(mh);
+                    } else if let Some(fb) = fallback_frame.as_ref() {
+                        observation.screen_width = fb.width;
+                        observation.screen_height = fb.height;
+                    }
+                    observation.screen_base64 = None;
+                } else if !held_frame {
                     if let Some(raw) = raw_frame.as_ref() {
                         let raw_clone = raw.clone();
                         if let Ok(Ok(encoded)) = tokio::task::spawn_blocking(move || {
@@ -2681,7 +2719,9 @@ impl GlideRunner {
                             Some(base64::engine::general_purpose::STANDARD.encode(&fb.bytes));
                     }
                 }
-                last_frame_hash = frame_hash;
+                if !skip_followup_jpeg {
+                    last_frame_hash = frame_hash;
+                }
 
                 let wm = run_state.render_prompt_window(last_structural_hash);
                 if !wm.is_empty() {
@@ -2703,6 +2743,7 @@ impl GlideRunner {
 
                 // Build ActionCandidates from a11y + optional pure-Rust local OCR (axp-cu 0.16) on masked frame.
                 if !held_frame
+                    && !skip_followup_jpeg
                     && let (Some(ocr), Some(raw)) = (&ocr_engine, raw_frame.as_ref())
                     && let Ok(merged) =
                         extract_and_merge_ocr(ocr.as_ref(), raw, candidates.clone(), 0.5).await
@@ -3290,6 +3331,14 @@ impl GlideRunner {
                         latency_ms: step_started.elapsed().as_millis() as u64,
                         timestamp_ms: now_timestamp_ms(),
                     });
+                    if step_executed {
+                        turn_executed_count += 1;
+                    }
+                    if step_outcome != StepOutcomeKind::Succeeded
+                        || !is_semantic_text_action(&step_action)
+                    {
+                        turn_all_actions_clean = false;
+                    }
                     let pre_step_struct_hash = last_structural_hash;
                     run_state.record_step(JournalEntry {
                         step: steps.len(),
@@ -3923,6 +3972,14 @@ impl GlideRunner {
                                 latency_ms: step_started.elapsed().as_millis() as u64,
                                 timestamp_ms: now_timestamp_ms(),
                             });
+                            if step_executed {
+                                turn_executed_count += 1;
+                            }
+                            if step_outcome != StepOutcomeKind::Succeeded
+                                || !is_semantic_text_action(&step_action)
+                            {
+                                turn_all_actions_clean = false;
+                            }
                             run_state.record_step(JournalEntry {
                                 step: steps.len(),
                                 turn,
@@ -4267,6 +4324,10 @@ impl GlideRunner {
                     break;
                 }
             }
+
+            prev_turn_a11y_clean = run_state.recovery_level == RecoveryLevel::L0Healthy
+                && turn_executed_count > 0
+                && turn_all_actions_clean;
 
             if finished || self.mode == ExecutionMode::DryRun {
                 break;
@@ -6753,6 +6814,49 @@ fn convert_tier1_for_guide(
     Some(converted)
 }
 
+fn is_semantic_text_action(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::A11yInvoke { .. }
+            | Action::A11ySetValue { .. }
+            | Action::TypeText { .. }
+            | Action::Hotkey { .. }
+            | Action::OpenTarget { .. }
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_skip_followup_vision(
+    progressive_perception: bool,
+    turn: usize,
+    prev_turn_a11y_clean: bool,
+    recovery_level: RecoveryLevel,
+    mode: ExecutionMode,
+    scope: &ExecutionScope,
+    a11y_count: usize,
+    a11y_truncated: bool,
+    prev_structural_hash: Option<u64>,
+    current_structural_hash: Option<u64>,
+) -> bool {
+    progressive_perception
+        && turn > 1
+        && prev_turn_a11y_clean
+        && recovery_level == RecoveryLevel::L0Healthy
+        && mode != ExecutionMode::Guide
+        && !matches!(
+            scope,
+            ExecutionScope::AllMonitors
+                | ExecutionScope::Monitors { .. }
+                | ExecutionScope::Windows { .. }
+        )
+        && a11y_count > 0
+        && !a11y_truncated
+        && matches!(
+            (prev_structural_hash, current_structural_hash),
+            (Some(prev), Some(curr)) if prev != curr
+        )
+}
+
 fn action_needs_pre_frame(action: &Action) -> bool {
     match action {
         Action::OpenTarget { .. }
@@ -7043,6 +7147,7 @@ mod tests {
                 id: "static-voice".into(),
                 available: true,
                 detail: "test".into(),
+                detail_hint: None,
                 supports_tts: false,
                 supports_stt: true,
             }
@@ -12017,5 +12122,202 @@ mod tests {
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0], (None, 0));
         assert_eq!(recorded[1], (Some("display_1".to_string()), 1));
+    }
+
+    #[test]
+    fn should_skip_followup_vision_enforces_all_eight_guards() {
+        let single = ExecutionScope::FullDesktop;
+        // Eligible baseline
+        assert!(should_skip_followup_vision(
+            true,
+            2,
+            true,
+            RecoveryLevel::L0Healthy,
+            ExecutionMode::Live,
+            &single,
+            12,
+            false,
+            Some(10),
+            Some(20),
+        ));
+        // 1. progressive_perception == false
+        assert!(!should_skip_followup_vision(
+            false,
+            2,
+            true,
+            RecoveryLevel::L0Healthy,
+            ExecutionMode::Live,
+            &single,
+            12,
+            false,
+            Some(10),
+            Some(20),
+        ));
+        // 2. turn == 1
+        assert!(!should_skip_followup_vision(
+            true,
+            1,
+            true,
+            RecoveryLevel::L0Healthy,
+            ExecutionMode::Live,
+            &single,
+            12,
+            false,
+            Some(10),
+            Some(20),
+        ));
+        // 3. prev_turn_a11y_clean == false (e.g. after Action::Click)
+        assert!(!should_skip_followup_vision(
+            true,
+            2,
+            false,
+            RecoveryLevel::L0Healthy,
+            ExecutionMode::Live,
+            &single,
+            12,
+            false,
+            Some(10),
+            Some(20),
+        ));
+        assert!(!is_semantic_text_action(&Action::Click {
+            x: 10,
+            y: 20,
+            button: "left".into(),
+            double: false,
+            surface: None,
+        }));
+        assert!(is_semantic_text_action(&Action::A11yInvoke {
+            node_id: "btn".into(),
+        }));
+        // 4. RecoveryLevel::L1Nudge
+        assert!(!should_skip_followup_vision(
+            true,
+            2,
+            true,
+            RecoveryLevel::L1Nudge,
+            ExecutionMode::Live,
+            &single,
+            12,
+            false,
+            Some(10),
+            Some(20),
+        ));
+        // 5. ExecutionMode::Guide
+        assert!(!should_skip_followup_vision(
+            true,
+            2,
+            true,
+            RecoveryLevel::L0Healthy,
+            ExecutionMode::Guide,
+            &single,
+            12,
+            false,
+            Some(10),
+            Some(20),
+        ));
+        // 6. Multi-target scopes
+        assert!(!should_skip_followup_vision(
+            true,
+            2,
+            true,
+            RecoveryLevel::L0Healthy,
+            ExecutionMode::Live,
+            &ExecutionScope::AllMonitors,
+            12,
+            false,
+            Some(10),
+            Some(20),
+        ));
+        assert!(!should_skip_followup_vision(
+            true,
+            2,
+            true,
+            RecoveryLevel::L0Healthy,
+            ExecutionMode::Live,
+            &ExecutionScope::Monitors {
+                monitor_ids: vec!["m1".into(), "m2".into()],
+            },
+            12,
+            false,
+            Some(10),
+            Some(20),
+        ));
+        assert!(!should_skip_followup_vision(
+            true,
+            2,
+            true,
+            RecoveryLevel::L0Healthy,
+            ExecutionMode::Live,
+            &ExecutionScope::Windows {
+                windows: vec![],
+                allow_focus_fallback: false,
+            },
+            12,
+            false,
+            Some(10),
+            Some(20),
+        ));
+        // 7. Empty or truncated A11y
+        assert!(!should_skip_followup_vision(
+            true,
+            2,
+            true,
+            RecoveryLevel::L0Healthy,
+            ExecutionMode::Live,
+            &single,
+            0,
+            false,
+            Some(10),
+            Some(20),
+        ));
+        assert!(!should_skip_followup_vision(
+            true,
+            2,
+            true,
+            RecoveryLevel::L0Healthy,
+            ExecutionMode::Live,
+            &single,
+            12,
+            true,
+            Some(10),
+            Some(20),
+        ));
+        // 8. Missing or unchanged structural hash
+        assert!(!should_skip_followup_vision(
+            true,
+            2,
+            true,
+            RecoveryLevel::L0Healthy,
+            ExecutionMode::Live,
+            &single,
+            12,
+            false,
+            None,
+            Some(20),
+        ));
+        assert!(!should_skip_followup_vision(
+            true,
+            2,
+            true,
+            RecoveryLevel::L0Healthy,
+            ExecutionMode::Live,
+            &single,
+            12,
+            false,
+            Some(10),
+            None,
+        ));
+        assert!(!should_skip_followup_vision(
+            true,
+            2,
+            true,
+            RecoveryLevel::L0Healthy,
+            ExecutionMode::Live,
+            &single,
+            12,
+            false,
+            Some(10),
+            Some(10),
+        ));
     }
 }

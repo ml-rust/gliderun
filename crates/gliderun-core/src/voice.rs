@@ -55,6 +55,8 @@ pub struct VoiceStatus {
     pub id: String,
     pub available: bool,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_hint: Option<String>,
     #[serde(default)]
     pub supports_tts: bool,
     #[serde(default = "default_true")]
@@ -414,6 +416,7 @@ impl VoiceProvider for GeminiVoiceProvider {
                 "Gemini API STT ({}) + TTS ({})",
                 self.stt_model, self.tts_model
             ),
+            detail_hint: None,
             supports_tts: true,
             supports_stt: true,
         }
@@ -837,6 +840,7 @@ impl VoiceProvider for WhisperHttpVoiceProvider {
             } else {
                 format!("refused non-loopback endpoint ({})", self.endpoint_url)
             },
+            detail_hint: None,
             supports_tts: false,
             supports_stt: true,
         }
@@ -942,10 +946,15 @@ impl VoiceProvider for AxpVoicePluginProvider {
         let meta = axp_cu::CuPlugin::metadata(&self.plugin);
         if cfg!(feature = "plugin-voice-whisper") {
             if let Some(dir) = crate::whisper_install::default_whisper_models_dir() {
+                let model_name = dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("whisper");
                 VoiceStatus {
                     id: self.id().into(),
                     available: true,
-                    detail: format!("local Rust Whisper (voxr) ready ({})", dir.display()),
+                    detail: format!("Local Whisper (voxr) · {model_name}"),
+                    detail_hint: Some(dir.display().to_string()),
                     supports_tts: false,
                     supports_stt: true,
                 }
@@ -953,7 +962,11 @@ impl VoiceProvider for AxpVoicePluginProvider {
                 VoiceStatus {
                     id: self.id().into(),
                     available: false,
-                    detail: "local Rust Whisper (voxr) — click Install Local Whisper in Settings -> Voice (or run `gliderun whisper install`)".into(),
+                    detail: "Local Whisper (voxr) · not installed".into(),
+                    detail_hint: Some(
+                        "Click Install Local Whisper in Settings -> Local Models (or run `gliderun whisper install`)"
+                            .into(),
+                    ),
                     supports_tts: false,
                     supports_stt: true,
                 }
@@ -963,6 +976,7 @@ impl VoiceProvider for AxpVoicePluginProvider {
                 id: self.id().into(),
                 available: true,
                 detail: format!("axp-cu-plugin-voice {} (in-process voxr)", meta.version),
+                detail_hint: None,
                 supports_tts: false,
                 supports_stt: true,
             }
@@ -1159,7 +1173,8 @@ impl VoiceProvider for AxpTtsProvider {
             VoiceStatus {
                 id: self.id().into(),
                 available: true,
-                detail: format!("local neural TTS ({engines}) ready ({})", path.display()),
+                detail: format!("Local neural TTS ({engines}) · ready"),
+                detail_hint: Some(path.display().to_string()),
                 supports_tts: true,
                 supports_stt: false,
             }
@@ -1168,10 +1183,12 @@ impl VoiceProvider for AxpTtsProvider {
             VoiceStatus {
                 id: self.id().into(),
                 available: false,
-                detail: format!(
-                    "local neural TTS ({engines}) — Set GLIDERUN_TTS_MODEL_PATH or place a Kokoro/VITS/VoxCPM2 model in {}",
+                detail: format!("Local neural TTS ({engines}) · not installed"),
+                detail_hint: Some(format!(
+                    "Set {} or place a Kokoro/VITS/VoxCPM2 model in {}",
+                    crate::tts_install::TTS_MODEL_ENV_VAR,
                     dir.display()
-                ),
+                )),
                 supports_tts: true,
                 supports_stt: false,
             }
@@ -1456,6 +1473,7 @@ impl VoiceProvider for OpenAiCompatibleVoiceProvider {
             id: self.id.clone(),
             available,
             detail,
+            detail_hint: None,
             supports_tts: true,
             supports_stt: true,
         }
@@ -1619,6 +1637,7 @@ mod tests {
                 id: "mock-voice".into(),
                 available: true,
                 detail: "test mock".into(),
+                detail_hint: None,
                 supports_tts: false,
                 supports_stt: true,
             }
@@ -1796,7 +1815,48 @@ mod tests {
         assert!(status.supports_tts);
         if crate::tts_install::resolve_tts_model_path().is_none() {
             assert!(!status.available);
-            assert!(status.detail.contains("GLIDERUN_TTS_MODEL_PATH"));
+            assert!(
+                status
+                    .detail_hint
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("GLIDERUN_TTS_MODEL_PATH")
+            );
+            assert!(!status.detail.contains("GLIDERUN_TTS_MODEL_PATH"));
         }
+    }
+
+    #[cfg(any(
+        feature = "plugin-voice",
+        feature = "plugin-voice-tts",
+        feature = "plugin-voice-kokoro",
+        feature = "plugin-voice-voxcpm"
+    ))]
+    fn contains_raw_abs_path(s: &str) -> bool {
+        s.contains("C:\\") || s.contains("/Users/") || s.contains("/home/")
+    }
+
+    #[cfg(feature = "plugin-voice")]
+    #[test]
+    fn axp_voice_status_omits_raw_paths_from_detail() {
+        let provider = AxpVoicePluginProvider::new();
+        let status = provider.status();
+        assert!(!contains_raw_abs_path(&status.detail));
+        if cfg!(feature = "plugin-voice-whisper") {
+            assert!(status.detail_hint.as_deref().is_some_and(|h| !h.is_empty()));
+        }
+    }
+
+    #[cfg(any(
+        feature = "plugin-voice-tts",
+        feature = "plugin-voice-kokoro",
+        feature = "plugin-voice-voxcpm"
+    ))]
+    #[test]
+    fn axp_tts_status_omits_raw_paths_from_detail_and_sets_hint() {
+        let provider = AxpTtsProvider::new();
+        let status = provider.status();
+        assert!(!contains_raw_abs_path(&status.detail));
+        assert!(status.detail_hint.as_deref().is_some_and(|h| !h.is_empty()));
     }
 }

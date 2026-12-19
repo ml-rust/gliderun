@@ -69,6 +69,7 @@ pub enum ActorCmd {
         turn_id: String,
     },
     ResetSession,
+    Prewarm,
 }
 
 /// Drop guard that sends `turn/interrupt` (with both `threadId` and `turnId`)
@@ -177,6 +178,12 @@ impl CodexAppServerHandle {
     /// Clears the cached `thread_id` while keeping the warm child process alive.
     pub fn reset_session(&self) {
         let _ = self.cmd_tx.try_send(ActorCmd::ResetSession);
+    }
+
+    /// Eagerly starts the background `app-server` process and JSON-RPC handshake
+    /// without starting a thread or turn. Idempotent and non-blocking.
+    pub fn prewarm(&self) {
+        let _ = self.cmd_tx.try_send(ActorCmd::Prewarm);
     }
 }
 
@@ -859,6 +866,7 @@ async fn run_actor(config: CodexAppServerConfig, mut cmd_rx: mpsc::Receiver<Acto
                         Some(ActorCmd::ResetSession) => {
                             state.cached_thread_id = None;
                         }
+                        Some(ActorCmd::Prewarm) => {}
                         None => break,
                     }
                 }
@@ -917,6 +925,11 @@ async fn run_actor(config: CodexAppServerConfig, mut cmd_rx: mpsc::Receiver<Acto
                 Some(ActorCmd::CancelTurn { .. }) => {}
                 Some(ActorCmd::ResetSession) => {
                     state.cached_thread_id = None;
+                }
+                Some(ActorCmd::Prewarm) => {
+                    if let Err(e) = state.ensure_started().await {
+                        eprintln!("codex app-server prewarm failed: {e}");
+                    }
                 }
                 None => break,
             }
@@ -1061,5 +1074,22 @@ for raw in sys.stdin:
             build_server_request_reply(&id, "tool/call")["error"]["code"],
             -32601
         );
+    }
+
+    #[tokio::test]
+    async fn prewarm_is_idempotent_and_non_blocking() {
+        let handle = CodexAppServerHandle::spawn(CodexAppServerConfig {
+            binary: PathBuf::from("gliderun-nonexistent-codex-binary-for-prewarm-test"),
+            codex_home: None,
+            system_prompt: "sys".to_string(),
+            developer_instructions: "dev".to_string(),
+            custom_args: None,
+        });
+        handle.prewarm();
+        handle.prewarm();
+        tokio::task::yield_now().await;
+        // Actor stays alive after failed prewarm and subsequent calls remain safe.
+        handle.reset_session();
+        handle.prewarm();
     }
 }
