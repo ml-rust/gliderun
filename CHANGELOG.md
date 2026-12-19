@@ -5,6 +5,23 @@ All notable changes to Gliderun are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-19
+
+### Added
+- **Multi-Monitor & Multi-Window Screen Capture (`axp-cu 0.17.1`):** Dedicated **Settings → Screen** picker with Chrome-Meet-style **Entire Screen** and **Window** tabs, live masked thumbnails, multi-select combinations, explicit **Apply / Reset**, and **Multi-Display Quality** modes (**Foveated** default: full-res active screen + 1024 px peripheral previews; **Full-Res** separate frames per monitor; **Stitched** single virtual desktop).
+- **Guide Mode & Visual Screen Annotations:** Read-only **Guide** execution mode (`Preview`, `Guide`, `Confirm`, `Live`) with click-through SVG overlays (`point`, `circle`, `box`, `highlight`, `arrow`, `step`), multi-monitor coordinate routing, OS-visible capture for screen sharing/recording, and 1-click **Clear Drawings** in the right-click menu, system tray, and `Esc`.
+- **Background Window Pinning:** Pin one or more background application windows for isolated per-window capture and accessibility targeting without stealing focus. Window pins are session-only (reset to default on restart) and automatically prune/revert when closed.
+- **Pure-Rust Local Neural TTS (`Kokoro-82M`, `VITS/MMS-TTS`, `VoxCPM2`):** On-device streaming speech synthesis with 1-click model installation and voice discovery in **Settings → Local Models** (`gliderun tts install`).
+- **System-1 Local Fast-Path, Drift Guard & Mid-Utterance Speculation:** Deterministic multi-signal System-1 policy (`CompositeSystem1Policy`), act-time pixel drift verification, speech-onset speculative A11y prefetch, and opt-in safe mid-utterance execution with compound-utterance tail reconciliation.
+- **Fail-Closed Secure-Field Masking & Safety Hardening:** Automatic masking of password/sensitive fields across A11y, CDP, OCR, and live streams; Unicode IDN/homoglyph spoof detection; and wired `HeuristicSemanticSafetyJudge`.
+- **AXP-Native Tool Server & Stdio MCP Bridge:** Expanded AXP server (39 tools including `gliderun.observe`, `gliderun.act`, and batched `gliderun.annotate`) plus `gliderun axp --stdio` / `gliderun mcp` stdio transport and opt-in loopback Chromium CDP grounding.
+- **Redesigned Settings & Floating Bar Controls:** Split Settings into focused sidebar groups (**Core**, **Voice**, **Engine**, **System**), raised default `max_turns` to `30` (configurable in **Settings → Execution**), added direct clickable **Mode** and **Capture Target** pills on the floating bar, and updated display branding to **GlideRun**.
+
+### Fixed
+- **Windows WebView2 Deadlock & Single-Instance Protection:** Moved Settings window creation off the sync IPC thread to eliminate UI freezes when clicking the capture target pill, and added `tauri-plugin-single-instance` so relaunching focuses the running instance instead of spawning duplicate tray icons.
+- **Instant Windows App Launching (`axp-cu 0.17.1`):** Eliminated the 15–17 s hang and console window flash when launching built-in Windows apps (such as Calculator) via `open_target`.
+- **Multi-Monitor A11y & Annotation Accuracy:** Fixed negative-origin and mixed-DPI secondary monitor annotation routing, prevented false-positive `a11y_unavailable_fail_closed` holds on multi-display runs, normalized Windows MSIX package paths in target labels, and escaped `&` in tray menu items.
+
 ## [0.3.2] - 2026-12-18
 
 ### Added
