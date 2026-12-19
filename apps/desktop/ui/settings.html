@@ -2,14 +2,14 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Gliderun Settings</title>
+  <title>GlideRun Settings</title>
   <script src="theme.js"></script>
   <link rel="stylesheet" href="theme.css">
   <link rel="stylesheet" href="settings.css">
 </head>
 <body>
   <aside>
-    <header><img src="icons/app.svg" width="32" height="32" alt="">Gliderun</header>
+    <header><img src="icons/app.svg" width="32" height="32" alt="">GlideRun</header>
     <nav aria-label="Settings">
       <div class="nav-group">Core</div>
       <button class="icon" data-page="setup">Setup <span id="setup-nav-badge" class="nav-badge hidden"></span></button>
@@ -32,17 +32,17 @@
   </aside>
   <main>
     <section id="setup" hidden>
-      <h1>Welcome to Gliderun</h1>
+      <h1>Welcome to GlideRun</h1>
       <p id="setup-summary">Checking your desktop setup…</p>
       <div class="group" id="setup-checklist"></div>
       <div class="setup-footer">
         <button type="button" id="setup-recheck">Recheck All</button>
-        <button type="button" id="setup-finish" class="primary-btn">Start Using Gliderun</button>
+        <button type="button" id="setup-finish" class="primary-btn">Start Using GlideRun</button>
       </div>
     </section>
     <section id="general">
       <h1>General</h1>
-      <p>Make Gliderun feel at home on your desktop.</p>
+      <p>Make GlideRun feel at home on your desktop.</p>
       <h2>Appearance</h2>
       <div class="themes">
         <label><input type="radio" name="theme" value="system"><span></span>System</label>
@@ -57,16 +57,16 @@
         <button data-page="access"><b>System checks</b><span id="health">Checking…</span></button>
       </div>
       <div class="group">
-        <label><b>Start Gliderun at login</b><input type="checkbox" id="autostart-toggle"></label>
+        <label><b>Start GlideRun at login</b><input type="checkbox" id="autostart-toggle"></label>
         <label><b>Show live status &amp; reply HUD</b><input type="checkbox" id="hud-captions-toggle"></label>
         <label><b>Show conversation activity drawer in Pill</b><input type="checkbox" id="show-activity-pill"></label>
-        <label><div><b>Hide Gliderun from screen capture</b><small>Off by default so Flameshot, OBS, and screenshots work</small></div><input type="checkbox" id="hide-from-capture"></label>
+        <label><div><b>Hide GlideRun from screen capture</b><small>Off by default so Flameshot, OBS, and screenshots work</small></div><input type="checkbox" id="hide-from-capture"></label>
       </div>
       <h2>Updates</h2>
       <div class="group">
         <div>
           <div>
-            <b>Gliderun version</b>
+            <b>GlideRun version</b>
             <small id="app-version">v…</small>
           </div>
           <button type="button" id="check-update-btn" class="secondary-btn">Check for Updates</button>
@@ -90,7 +90,7 @@
       <div class="capture-header">
         <div>
           <h1>Screen &amp; Capture</h1>
-          <p>Choose what Gliderun can see and target.</p>
+          <p>Choose what GlideRun can see and target.</p>
         </div>
         <button type="button" id="capture-refresh-btn" class="secondary-btn">Refresh</button>
       </div>
@@ -131,7 +131,7 @@
     </section>
     <section id="connection" hidden>
       <h1>Connection</h1>
-      <p>Choose how Gliderun plans desktop actions.</p>
+      <p>Choose how GlideRun plans desktop actions.</p>
       <h2><label for="provider-select">Provider</label></h2>
       <div class="provider-row">
         <select id="provider-select"></select>
@@ -174,7 +174,7 @@
       <select id="addressing-mode">
         <option value="always">Always respond</option>
         <option value="smart">Smart (ignore side-talk)</option>
-        <option value="wake_word">Wake word only (Hey Gliderun / Computer)</option>
+        <option value="wake_word">Wake word only (Hey GlideRun / Computer)</option>
       </select>
       <small class="hint">Smart / Wake word addressing keeps side-comments out of the active conversation thread.</small>
       <h2><label for="voice-mode">Voice mode</label></h2>
@@ -292,7 +292,7 @@
     </section>
     <section id="execution" hidden>
       <h1>Execution</h1>
-      <p>Choose what Gliderun can do on the next run.</p>
+      <p>Choose what GlideRun can do on the next run.</p>
       <div class="group modes">
         <label><input name="mode" type="radio" value="dry_run"><span><b>Preview</b>Plan the first turn without sending clicks or keystrokes.</span></label>
         <label><input name="mode" type="radio" value="guide"><span><b>Guide</b>Highlight targets visually without clicking or typing.</span></label>
@@ -372,7 +372,7 @@
     </section>
     <section id="access" hidden>
       <h1>Permissions</h1>
-      <p>Check which desktop services are available to Gliderun.</p>
+      <p>Check which desktop services are available to GlideRun.</p>
       <button id="refresh">Run checks again</button>
       <p id="report" role="status"></p>
       <div class="group" id="checks"></div>
@@ -382,7 +382,7 @@
       <h1>Shortcuts</h1>
       <p>Use the command bar from your keyboard.</p>
       <div class="group">
-        <div>Show or hide Gliderun <kbd>Ctrl + Space</kbd></div>
+        <div>Show or hide GlideRun <kbd>Ctrl + Space</kbd></div>
         <div>Stop active run immediately from anywhere <kbd>Esc ×2</kbd></div>
         <div>Submit command <kbd>Enter</kbd></div>
         <div>Stop task or turn off idle mic <kbd>Esc</kbd></div>

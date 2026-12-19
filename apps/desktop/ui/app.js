@@ -87,7 +87,7 @@ let uiRequestSeq = 0;
 let activeRustRunId = 0;
 let modalShownAtMs = 0;
 let savedPromptBeforeAskUser = "";
-const defaultPromptPlaceholder = input?.placeholder || "Ask Gliderun…";
+const defaultPromptPlaceholder = input?.placeholder || "Ask GlideRun…";
 let sessionTurns = 0;
 
 const MODE_LABELS = {
@@ -205,7 +205,7 @@ function updateSubtitle(extra = activity) {
   micBtn.setAttribute("aria-pressed", String(listeningEnabled));
   micBtn.title = micPending ? "Requesting microphone access" :
     listeningEnabled ? "Microphone on · Click to turn off" : "Microphone off · Click to turn on";
-  orbBtn.title = "Expand Gliderun · " + statusText.textContent + " · " + modeBadge.textContent;
+  orbBtn.title = "Expand GlideRun · " + statusText.textContent + " · " + modeBadge.textContent;
 }
 
 async function refreshSessionTurns() {
@@ -900,7 +900,7 @@ if (listen) {
       savedPromptBeforeAskUser = input?.value || "";
       if (input) {
         input.value = "";
-        input.placeholder = "Reply to Gliderun...";
+        input.placeholder = "Reply to GlideRun...";
         input.focus();
       }
       if (onboardingCard) onboardingCard.classList.add("hidden");

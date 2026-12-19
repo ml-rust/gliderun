@@ -513,7 +513,7 @@ fn ensure_settings_window(app: &tauri::AppHandle) -> Result<WebviewWindow, Strin
     }
     let builder =
         WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
-            .title("Gliderun Settings")
+            .title("GlideRun Settings")
             .inner_size(840.0, 680.0)
             .min_inner_size(720.0, 560.0)
             .center()
@@ -538,7 +538,7 @@ fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String
         .try_state::<HideFromCapture>()
         .is_some_and(|s| s.0.load(Ordering::Relaxed));
     let builder = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
-        .title("Gliderun Overlay")
+        .title("GlideRun Overlay")
         .inner_size(420.0, 140.0)
         .decorations(false)
         .transparent(true)
@@ -604,7 +604,7 @@ fn ensure_annotations_window(
         label,
         WebviewUrl::App("annotations.html".into()),
     )
-    .title("Gliderun Annotations")
+    .title("GlideRun Annotations")
     .decorations(false)
     .transparent(true)
     .shadow(false)
@@ -964,7 +964,7 @@ fn ensure_hud_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
         .try_state::<HideFromCapture>()
         .is_some_and(|s| s.0.load(Ordering::Relaxed));
     let builder = WebviewWindowBuilder::new(app, "hud", WebviewUrl::App("overlay.html".into()))
-        .title("Gliderun HUD")
+        .title("GlideRun HUD")
         .inner_size(420.0, 168.0)
         .decorations(false)
         .transparent(true)
@@ -1535,7 +1535,7 @@ async fn execute_live_action(
             && is_gliderun_window(&still_active)
         {
             return Err(
-                "refused to send live input to Gliderun's own window — focus a target app first"
+                "refused to send live input to GlideRun's own window — focus a target app first"
                     .into(),
             );
         }
@@ -6931,7 +6931,7 @@ fn setup_tray(app: &tauri::App) {
         .icon(icon)
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .tooltip("Gliderun")
+        .tooltip("GlideRun")
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray-new-chat" => {
                 let _ = app.emit("gliderun://menu-new-chat", ());

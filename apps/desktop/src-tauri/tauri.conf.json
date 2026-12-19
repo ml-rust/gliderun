@@ -12,7 +12,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Gliderun",
+        "title": "GlideRun",
         "url": "index.html",
         "width": 560,
         "height": 104,
@@ -45,7 +45,7 @@
       "icons/icon.ico"
     ],
     "shortDescription": "Native desktop agent powered by axp-cu",
-    "longDescription": "Talk or type what you want done. Gliderun runs on axp-cu with instant local commands, pluggable safe providers, and a default-safe action gate."
+    "longDescription": "Talk or type what you want done. GlideRun runs on axp-cu with instant local commands, pluggable safe providers, and a default-safe action gate."
   },
   "plugins": {
     "updater": {

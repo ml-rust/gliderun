@@ -95,7 +95,7 @@ enum Commands {
     /// Run a zero-API-key dry-run demo on the offline backend
     Demo {
         /// Optional prompt to test in demo mode
-        #[arg(default_value = "label Hello from Gliderun")]
+        #[arg(default_value = "label Hello from GlideRun")]
         prompt: String,
     },
     /// Run a text command, natural-language request, or audio file
@@ -167,7 +167,7 @@ enum Commands {
         #[arg(long, value_enum)]
         speed: Option<SpeedArg>,
     },
-    /// Run a headless AXP / MCP dev server for Gliderun.
+    /// Run a headless AXP / MCP dev server for GlideRun.
     #[cfg(feature = "dev-server")]
     DevServer {
         #[arg(long, default_value = "127.0.0.1:0")]
@@ -185,7 +185,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         allow_config_write: bool,
     },
-    /// Run a thin AXP / MCP stdio JSON-RPC 2.0 adapter for Gliderun.
+    /// Run a thin AXP / MCP stdio JSON-RPC 2.0 adapter for GlideRun.
     #[cfg(feature = "dev-server")]
     #[command(alias = "mcp")]
     Axp {
@@ -405,7 +405,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!("Gliderun doctor ({})", report.host_os);
+                println!("GlideRun doctor ({})", report.host_os);
                 println!("Backend: {}", report.backend);
                 for check in &report.checks {
                     let badge = match check.status {
@@ -957,7 +957,7 @@ impl ConfirmHandler for CliConfirmHandler {
 
 fn print_outcome(outcome: &gliderun_core::RunOutcome) {
     println!(
-        "Gliderun [{:?}] via {} on {} ({} turn(s))",
+        "GlideRun [{:?}] via {} on {} ({} turn(s))",
         outcome.mode, outcome.source, outcome.backend, outcome.turns
     );
     for (idx, step) in outcome.steps.iter().enumerate() {
