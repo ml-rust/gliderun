@@ -545,14 +545,26 @@ impl TaskSupervisor {
 
         tokio::spawn(async move {
             if let Some((old_done, old_notify)) = prior_done {
-                while !old_done.load(Ordering::Acquire) {
-                    let notified = old_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if old_done.load(Ordering::Acquire) {
-                        break;
+                let wait_fut = async {
+                    while !old_done.load(Ordering::Acquire) {
+                        let notified = old_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if old_done.load(Ordering::Acquire) {
+                            break;
+                        }
+                        notified.await;
                     }
-                    notified.await;
+                };
+                tokio::select! {
+                    res = tokio::time::timeout(std::time::Duration::from_secs(5), wait_fut) => {
+                        if res.is_err() {
+                            eprintln!(
+                                "warn: run_id={run_id} timed out after 5s waiting for prior task to finish; proceeding with desktop_lease"
+                            );
+                        }
+                    }
+                    () = cancel.cancelled() => {}
                 }
             }
 
@@ -824,14 +836,26 @@ impl TaskSupervisor {
 
         tokio::spawn(async move {
             if let Some((old_done, old_notify)) = prior_done {
-                while !old_done.load(Ordering::Acquire) {
-                    let notified = old_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if old_done.load(Ordering::Acquire) {
-                        break;
+                let wait_fut = async {
+                    while !old_done.load(Ordering::Acquire) {
+                        let notified = old_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if old_done.load(Ordering::Acquire) {
+                            break;
+                        }
+                        notified.await;
                     }
-                    notified.await;
+                };
+                tokio::select! {
+                    res = tokio::time::timeout(std::time::Duration::from_secs(5), wait_fut) => {
+                        if res.is_err() {
+                            eprintln!(
+                                "warn: run_id={run_id} timed out after 5s waiting for prior task to finish; proceeding with desktop_lease"
+                            );
+                        }
+                    }
+                    () = cancel.cancelled() => {}
                 }
             }
 

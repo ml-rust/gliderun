@@ -114,7 +114,8 @@ where
         }
     });
 
-    let active_jobs: Arc<Mutex<HashMap<String, JobId>>> = Arc::new(Mutex::new(HashMap::new()));
+    let active_jobs: Arc<Mutex<HashMap<String, (JobId, bool)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let mut in_flight = Vec::new();
 
     while let Some(raw_line) = line_rx.recv().await {
@@ -157,7 +158,7 @@ where
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain()
-            .map(|(_, j)| j)
+            .map(|(_, (j, _))| j)
             .collect();
         for job_id in jobs {
             let _ = runtime.cancel_job(&session_id, &job_id);
@@ -181,7 +182,7 @@ async fn handle_message(
     session_id: SessionId,
     cap_token: String,
     out_tx: mpsc::UnboundedSender<String>,
-    active_jobs: Arc<Mutex<HashMap<String, JobId>>>,
+    active_jobs: Arc<Mutex<HashMap<String, (JobId, bool)>>>,
 ) {
     let method = match msg.get("method").and_then(Value::as_str) {
         Some(m) => m,
@@ -198,17 +199,21 @@ async fn handle_message(
     match method {
         "notifications/initialized" => {}
         "notifications/cancelled" => {
+            let mut cancel_desktop_run = false;
             if let Some(req_id) = params.get("requestId") {
                 let key = request_id_key(req_id);
-                let job_id = active_jobs
+                let entry = active_jobs
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&key);
-                if let Some(job_id) = job_id {
+                if let Some((job_id, is_desktop_run)) = entry {
                     let _ = runtime.cancel_job(&session_id, &job_id);
+                    cancel_desktop_run = is_desktop_run;
                 }
             }
-            let _ = state.supervisor.cancel(None);
+            if cancel_desktop_run {
+                let _ = state.supervisor.cancel(None);
+            }
         }
         "initialize" => {
             if let Some(id) = id {
@@ -259,7 +264,7 @@ async fn handle_message(
                 session_id: session_id.clone(),
                 cap_token,
                 payload: JobPayload::Capability {
-                    name: tool_name,
+                    name: tool_name.clone(),
                     params: arguments,
                 },
                 cwd: None,
@@ -279,11 +284,15 @@ async fn handle_message(
                 }
             };
 
+            let is_desktop_run = matches!(
+                tool_name.as_str(),
+                "gliderun.run" | "gliderun.run_audio" | "gliderun.act"
+            );
             let key = request_id_key(&id);
             active_jobs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(key.clone(), job_id.clone());
+                .insert(key.clone(), (job_id.clone(), is_desktop_run));
 
             let final_resp = loop {
                 match runtime

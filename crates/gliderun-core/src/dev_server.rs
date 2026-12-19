@@ -168,13 +168,13 @@ pub struct DevServerState {
     session: SharedSession,
     live_session: tokio::sync::Mutex<Option<SharedLiveSession>>,
     pub(crate) supervisor: Arc<crate::task_runtime::TaskSupervisor>,
-    screen_hub: Mutex<Option<Arc<crate::screen_hub::WarmScreenHub>>>,
+    screen_hub: Mutex<Option<(BackendKind, Arc<crate::screen_hub::WarmScreenHub>)>>,
 }
 
 impl Drop for DevServerState {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.screen_hub.lock()
-            && let Some(hub) = guard.take()
+            && let Some((_, hub)) = guard.take()
         {
             hub.stop();
         }
@@ -261,7 +261,7 @@ impl DevServerState {
     /// Stop background resources owned by this state (e.g. [`WarmScreenHub`]).
     pub fn shutdown(&self) {
         let _ = self.supervisor.cancel(None);
-        if let Some(hub) = self
+        if let Some((_, hub)) = self
             .screen_hub
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -281,15 +281,20 @@ impl DevServerState {
             return None;
         }
         let mut guard = self.screen_hub.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hub) = guard.as_ref() {
-            return Some(Arc::clone(hub));
+        if let Some((cached_kind, hub)) = guard.as_ref() {
+            if *cached_kind == backend_kind {
+                return Some(Arc::clone(hub));
+            }
+            if let Some((_, old_hub)) = guard.take() {
+                old_hub.stop();
+            }
         }
         let backend = DesktopBackend::resolve(backend_kind).ok()?;
         if matches!(backend, DesktopBackend::Demo) {
             return None;
         }
         let hub = Arc::new(crate::screen_hub::WarmScreenHub::start(Arc::new(backend)));
-        *guard = Some(Arc::clone(&hub));
+        *guard = Some((backend_kind, Arc::clone(&hub)));
         Some(hub)
     }
 
@@ -1257,7 +1262,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     } else {
                         backend.active_window().await.ok().flatten()
                     };
-                    let compact_a11y = if is_demo {
+                    let runtime_cfg = RunConfig::default();
+                    let raw_a11y = if is_demo {
                         None
                     } else {
                         let a11y_res = if let Some(win_id) = &parsed.window_id {
@@ -1265,18 +1271,20 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         } else {
                             backend.read_a11y().await
                         };
-                        a11y_res.ok().map(|raw| {
-                            compact_a11y_snapshot(
-                                &raw,
-                                A11yFilter {
-                                    interactive_only: true,
-                                    drop_empty_labels: true,
-                                    max_text_len: 120,
-                                    max_nodes: Some(120),
-                                },
-                            )
-                        })
+                        a11y_res.ok()
                     };
+                    let compact_a11y = raw_a11y.clone().map(|mut raw| {
+                        let _ = crate::secure_mask::redact_secure_a11y_snapshot(&mut raw);
+                        compact_a11y_snapshot(
+                            &raw,
+                            A11yFilter {
+                                interactive_only: true,
+                                drop_empty_labels: true,
+                                max_text_len: 120,
+                                max_nodes: Some(120),
+                            },
+                        )
+                    });
                     let raw_frame = hub
                         .as_ref()
                         .and_then(|h| h.latest().frame)
@@ -1300,16 +1308,70 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     };
                     let modal_detected = scene.modal_detected;
                     let screenshot_base64 = if parsed.include_screenshot {
-                        let shot_res = if let Some(win_id) = &parsed.window_id {
-                            backend.capture_window(win_id).await
+                        if !is_demo
+                            && runtime_cfg.privacy.mask_secure_fields
+                            && runtime_cfg.privacy.fail_closed_remote_frames
+                            && raw_a11y.is_none()
+                        {
+                            return Err(axp_exec_err(
+                                "screenshot withheld: fail-closed privacy requires a readable accessibility tree",
+                            ));
+                        }
+                        let raw_shot_res = if let Some(win_id) = &parsed.window_id {
+                            backend.capture_window_raw(win_id).await
                         } else {
-                            backend.capture_screen().await
+                            backend.capture_raw().await
                         };
-                        shot_res.ok().map(|shot| BASE64.encode(&shot.bytes))
+                        match raw_shot_res {
+                            Ok(Some(mut raw)) => {
+                                if let Some(a11y) = raw_a11y.as_ref()
+                                    && runtime_cfg.privacy.mask_secure_fields
+                                {
+                                    let rects = crate::secure_mask::collect_secure_rects_px(
+                                        None,
+                                        Some(a11y),
+                                        &[],
+                                        raw.display.as_ref(),
+                                        Some((raw.width, raw.height)),
+                                    );
+                                    if !rects.is_empty() {
+                                        let _ = crate::secure_mask::mask_raw_frame_rects(
+                                            &mut raw,
+                                            &rects,
+                                            runtime_cfg.privacy.mask_padding_px,
+                                        );
+                                    }
+                                }
+                                let encoded = tokio::task::spawn_blocking(move || {
+                                    axp_cu::encode_resized_jpeg(&raw, 1280, 75)
+                                })
+                                .await
+                                .map_err(|e| axp_exec_err(format!("jpeg encode join error: {e}")))?
+                                .map_err(|e| axp_exec_err(format!("jpeg encode error: {e}")))?;
+                                if encoded.bytes.is_empty() {
+                                    None
+                                } else {
+                                    Some(BASE64.encode(&encoded.bytes))
+                                }
+                            }
+                            Ok(None) | Err(_) => None,
+                        }
                     } else {
                         None
                     };
                     let ocr_candidates: Option<Vec<Value>> = if parsed.include_ocr {
+                        let ready = crate::ocr_install::install_ocr_dir()
+                            .map(|dir| {
+                                dir.join("det.onnx").is_file()
+                                    && dir.join("rec.onnx").is_file()
+                                    && dir.join("dict.txt").is_file()
+                            })
+                            .unwrap_or(false);
+                        if !ready {
+                            return Err(axp_exec_err(
+                                "OCR requested but local OCR models are not installed",
+                            ));
+                        }
                         Some(Vec::new())
                     } else {
                         None
@@ -1377,6 +1439,15 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                             parsed.actions.len()
                         )));
                     }
+                    {
+                        let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if inner.status != "idle" {
+                            return Err(axp_exec_err(format!(
+                                "cannot execute act while server status is '{}'",
+                                inner.status
+                            )));
+                        }
+                    }
                     let mode = parse_mode(parsed.mode.as_deref())?;
                     if !mode_allowed(effective_max, mode) {
                         return Err(axp_exec_err(format!(
@@ -1417,6 +1488,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         trace_bus: None,
                         config: RunConfig {
                             scope,
+                            trust_policy: crate::safety::TrustPolicy::load_default(),
                             ..RunConfig::default()
                         },
                     };
@@ -1475,6 +1547,17 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         Value::Object(map) => map,
                         _ => serde_json::Map::new(),
                     };
+                    if let Some(action_val) = obj.get("action") {
+                        let action: Action = serde_json::from_value(action_val.clone())
+                            .map_err(|e| {
+                                axp_invalid_params(format!("invalid annotate action: {e}"))
+                            })?;
+                        if !matches!(action, Action::Annotate { .. } | Action::ClearAnnotations) {
+                            return Err(axp_invalid_params(
+                                "annotate action may only be annotate or clear_annotations",
+                            ));
+                        }
+                    }
                     if let Some(actions_val) = obj.get("actions") {
                         let actions: Vec<Action> = serde_json::from_value(actions_val.clone())
                             .map_err(|e| {
@@ -1530,19 +1613,23 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         )));
                     }
                     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-                    let connect = std::net::TcpStream::connect_timeout(
-                        &addr,
-                        std::time::Duration::from_millis(200),
-                    );
-                    let Ok(mut stream) = connect else {
+                    let connect = tokio::time::timeout(
+                        std::time::Duration::from_millis(400),
+                        tokio::net::TcpStream::connect(addr),
+                    )
+                    .await;
+                    let Ok(Ok(mut stream)) = connect else {
                         return json_out(&json!({
                             "rendered": false,
                             "reason": "desktop_overlay_not_running",
                         }));
                     };
-                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
-                    use std::io::Write as _;
-                    if stream.write_all(format!("{line}\n").as_bytes()).is_err() {
+                    use tokio::io::AsyncWriteExt as _;
+                    if stream
+                        .write_all(format!("{line}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
                         return json_out(&json!({
                             "rendered": false,
                             "reason": "desktop_overlay_not_running",
@@ -2395,7 +2482,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         backend_kind,
                         scope: config.scope.clone(),
                         config,
-                        trust_policy: None,
+                        trust_policy: Some(crate::safety::TrustPolicy::load_default()),
                         target_window: None,
                         use_session: true,
                         initial_run_state: None,

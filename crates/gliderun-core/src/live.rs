@@ -69,6 +69,16 @@ pub trait LiveSession: Send + Sync {
     /// Sends a text turn into the session.
     fn send_text<'a>(&'a self, text: &'a str) -> BoxFuture<'a, GlideResult<()>>;
 
+    /// Sends a tool execution result back into the session.
+    fn send_tool_result<'a>(
+        &'a self,
+        _call_id: &'a str,
+        _name: &'a str,
+        _result_json: &'a str,
+    ) -> BoxFuture<'a, GlideResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Receives the next [`LiveEvent`] (`Ok(None)` once closed).
     fn next_event(&self) -> BoxFuture<'_, GlideResult<Option<LiveEvent>>>;
 
@@ -271,6 +281,7 @@ impl LiveProvider for GeminiLiveProvider {
                 tx,
                 read: Mutex::new(read),
                 sample_rate_hz,
+                pending_events: Mutex::new(VecDeque::new()),
             }) as Box<dyn LiveSession>)
         })
     }
@@ -329,6 +340,7 @@ struct GeminiLiveSession {
     tx: mpsc::UnboundedSender<Message>,
     read: Mutex<WsReadHalf>,
     sample_rate_hz: u32,
+    pending_events: Mutex<VecDeque<LiveEvent>>,
 }
 
 impl LiveSession for GeminiLiveSession {
@@ -384,8 +396,38 @@ impl LiveSession for GeminiLiveSession {
         })
     }
 
+    fn send_tool_result<'a>(
+        &'a self,
+        call_id: &'a str,
+        name: &'a str,
+        result_json: &'a str,
+    ) -> BoxFuture<'a, GlideResult<()>> {
+        Box::pin(async move {
+            let response: Value = serde_json::from_str(result_json)
+                .unwrap_or_else(|_| json!({ "output": result_json }));
+            send_json_msg(
+                &self.tx,
+                &json!({
+                    "toolResponse": {
+                        "functionResponses": [{
+                            "id": call_id,
+                            "name": name,
+                            "response": response,
+                        }]
+                    }
+                }),
+            )
+        })
+    }
+
     fn next_event(&self) -> BoxFuture<'_, GlideResult<Option<LiveEvent>>> {
         Box::pin(async move {
+            {
+                let mut pending = self.pending_events.lock().await;
+                if let Some(ev) = pending.pop_front() {
+                    return Ok(Some(ev));
+                }
+            }
             let mut read = self.read.lock().await;
             while let Some(msg) = read.next().await {
                 let msg =
@@ -395,16 +437,26 @@ impl LiveSession for GeminiLiveSession {
                         let val: Value = serde_json::from_str(&txt).map_err(|e| {
                             GlideError::Provider(format!("gemini live invalid json: {e}"))
                         })?;
-                        if let Some(ev) = parse_gemini_event(&val) {
-                            return Ok(Some(ev));
+                        let mut events = parse_gemini_event(&val);
+                        if !events.is_empty() {
+                            let first = events.remove(0);
+                            if !events.is_empty() {
+                                self.pending_events.lock().await.extend(events);
+                            }
+                            return Ok(Some(first));
                         }
                     }
                     Message::Binary(bin) => {
                         let val: Value = serde_json::from_slice(&bin).map_err(|e| {
                             GlideError::Provider(format!("gemini live invalid json: {e}"))
                         })?;
-                        if let Some(ev) = parse_gemini_event(&val) {
-                            return Ok(Some(ev));
+                        let mut events = parse_gemini_event(&val);
+                        if !events.is_empty() {
+                            let first = events.remove(0);
+                            if !events.is_empty() {
+                                self.pending_events.lock().await.extend(events);
+                            }
+                            return Ok(Some(first));
                         }
                     }
                     Message::Close(frame) => {
@@ -434,7 +486,8 @@ impl LiveSession for GeminiLiveSession {
     }
 }
 
-fn parse_gemini_event(val: &Value) -> Option<LiveEvent> {
+fn parse_gemini_event(val: &Value) -> Vec<LiveEvent> {
+    let mut events = Vec::new();
     if let Some(sc) = val.get("serverContent") {
         if let Some(inp) = sc.get("inputTranscription")
             && let Some(text) = inp.get("text").and_then(Value::as_str)
@@ -443,7 +496,7 @@ fn parse_gemini_event(val: &Value) -> Option<LiveEvent> {
                 .get("finished")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            return Some(LiveEvent::Transcript {
+            events.push(LiveEvent::Transcript {
                 text: text.to_string(),
                 is_final,
             });
@@ -451,7 +504,7 @@ fn parse_gemini_event(val: &Value) -> Option<LiveEvent> {
         if let Some(out) = sc.get("outputTranscription")
             && let Some(text) = out.get("text").and_then(Value::as_str)
         {
-            return Some(LiveEvent::ReplyText {
+            events.push(LiveEvent::ReplyText {
                 text: text.to_string(),
             });
         }
@@ -469,13 +522,13 @@ fn parse_gemini_event(val: &Value) -> Option<LiveEvent> {
                     && mime.starts_with("audio/")
                     && let Ok(bytes) = BASE64.decode(data)
                 {
-                    return Some(LiveEvent::ReplyAudio {
+                    events.push(LiveEvent::ReplyAudio {
                         mime_type: mime.to_string(),
                         bytes,
                     });
                 }
                 if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    return Some(LiveEvent::ReplyText {
+                    events.push(LiveEvent::ReplyText {
                         text: text.to_string(),
                     });
                 }
@@ -494,10 +547,10 @@ fn parse_gemini_event(val: &Value) -> Option<LiveEvent> {
             }
         }
         if !actions.is_empty() {
-            return Some(LiveEvent::Actions { actions });
+            events.push(LiveEvent::Actions { actions });
         }
     }
-    None
+    events
 }
 
 /// Concrete [`LiveProvider`] for OpenAI Realtime (`/v1/realtime` WebSocket).
@@ -707,6 +760,27 @@ impl LiveSession for OpenAiRealtimeSession {
                 }),
             )?;
             send_json_msg(&self.tx, &json!({ "type": "response.create" }))
+        })
+    }
+
+    fn send_tool_result<'a>(
+        &'a self,
+        call_id: &'a str,
+        _name: &'a str,
+        result_json: &'a str,
+    ) -> BoxFuture<'a, GlideResult<()>> {
+        Box::pin(async move {
+            send_json_msg(
+                &self.tx,
+                &json!({
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": result_json,
+                    }
+                }),
+            )
         })
     }
 
@@ -1149,5 +1223,39 @@ mod tests {
             .await
             .expect("server timeout")
             .expect("server");
+    }
+
+    #[test]
+    fn parse_gemini_event_extracts_all_multipart_events() {
+        let audio_b64 = BASE64.encode(b"\x01\x02\x03\x04");
+        let payload = json!({
+            "serverContent": {
+                "modelTurn": {
+                    "parts": [
+                        { "inlineData": { "mimeType": "audio/pcm", "data": audio_b64 } },
+                        { "text": "hello world" }
+                    ]
+                }
+            },
+            "toolCall": {
+                "functionCalls": [
+                    {
+                        "name": "desktop_action",
+                        "args": { "action": { "kind": "click", "x": 10, "y": 20 } }
+                    }
+                ]
+            }
+        });
+        let events = parse_gemini_event(&payload);
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            &events[0],
+            LiveEvent::ReplyAudio { mime_type, bytes } if mime_type == "audio/pcm" && bytes == b"\x01\x02\x03\x04"
+        ));
+        assert!(matches!(
+            &events[1],
+            LiveEvent::ReplyText { text } if text == "hello world"
+        ));
+        assert!(matches!(&events[2], LiveEvent::Actions { actions } if actions.len() == 1));
     }
 }
