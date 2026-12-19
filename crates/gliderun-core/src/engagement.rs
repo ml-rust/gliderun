@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::router::{AddressingMode, filter_addressed_utterance, strip_wake_word};
+use crate::router::{
+    AddressingContext, AddressingMode, StructuralAddressingScorer, strip_wake_word,
+};
 use crate::voice::{
     is_ambient_filler, is_bare_domain_hallucination, is_new_chat_command,
     normalize_for_phrase_match,
@@ -82,6 +84,7 @@ pub fn is_dismiss_phrase(raw: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct ConversationEngagement {
     phase: EngagementPhase,
+    awaiting_return_to_engaged: bool,
     speaking: bool,
     timeout: Duration,
 }
@@ -92,6 +95,7 @@ impl ConversationEngagement {
     pub fn new(timeout: Duration) -> Self {
         Self {
             phase: EngagementPhase::Standby,
+            awaiting_return_to_engaged: false,
             speaking: false,
             timeout,
         }
@@ -175,16 +179,41 @@ impl ConversationEngagement {
     /// Marks that an agent run has started.
     pub fn on_run_started(&mut self) {
         self.phase = EngagementPhase::Running;
+        self.awaiting_return_to_engaged = false;
     }
 
     /// Marks that the agent is awaiting an `ask_user` or `confirm` reply.
     pub fn on_awaiting_reply(&mut self) {
+        if self.phase != EngagementPhase::AwaitingReply {
+            self.awaiting_return_to_engaged = matches!(
+                self.phase,
+                EngagementPhase::Running | EngagementPhase::Engaged { .. }
+            );
+        }
         self.phase = EngagementPhase::AwaitingReply;
+    }
+
+    /// Restores the prior phase after the user submits an `ask_user` or `confirm` reply.
+    pub fn on_reply_submitted(&mut self) {
+        if self.phase == EngagementPhase::AwaitingReply {
+            let return_to_engaged = std::mem::take(&mut self.awaiting_return_to_engaged);
+            self.phase = if return_to_engaged {
+                EngagementPhase::Running
+            } else {
+                EngagementPhase::Standby
+            };
+        }
     }
 
     /// Marks that an agent run has finished, optionally opening the follow-up window.
     pub fn on_run_finished_at(&mut self, now: Instant, engage_followup: bool) {
-        self.phase = if engage_followup {
+        let should_engage = match self.phase {
+            EngagementPhase::Running => true,
+            EngagementPhase::AwaitingReply => self.awaiting_return_to_engaged,
+            EngagementPhase::Standby | EngagementPhase::Engaged { .. } => false,
+        };
+        self.awaiting_return_to_engaged = false;
+        self.phase = if engage_followup && should_engage {
             EngagementPhase::Engaged {
                 expires_at: now + self.timeout,
             }
@@ -211,6 +240,7 @@ impl ConversationEngagement {
     /// Resets the state machine to `Standby` and clears `speaking`.
     pub fn reset_to_standby(&mut self) {
         self.phase = EngagementPhase::Standby;
+        self.awaiting_return_to_engaged = false;
         self.speaking = false;
     }
 
@@ -222,6 +252,42 @@ impl ConversationEngagement {
         mode: AddressingMode,
         wake_words: &[&str],
         listen_mode: VoiceListenMode,
+    ) -> EngagementDecision {
+        self.evaluate_transcript_with_context_at(now, raw, mode, wake_words, listen_mode, None, &[])
+    }
+
+    /// Evaluates a voice transcript with optional STT language hint.
+    pub fn evaluate_transcript_with_lang_at(
+        &mut self,
+        now: Instant,
+        raw: &str,
+        mode: AddressingMode,
+        wake_words: &[&str],
+        listen_mode: VoiceListenMode,
+        language: Option<&str>,
+    ) -> EngagementDecision {
+        self.evaluate_transcript_with_context_at(
+            now,
+            raw,
+            mode,
+            wake_words,
+            listen_mode,
+            language,
+            &[],
+        )
+    }
+
+    /// Evaluates a voice transcript with optional STT language hint and cached screen terms.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_transcript_with_context_at(
+        &mut self,
+        now: Instant,
+        raw: &str,
+        mode: AddressingMode,
+        wake_words: &[&str],
+        listen_mode: VoiceListenMode,
+        _language: Option<&str>,
+        screen_terms: &[String],
     ) -> EngagementDecision {
         // 1. Expire stale engagement window (no-op while speaking).
         self.poll_expiry_at(now);
@@ -361,22 +427,31 @@ impl ConversationEngagement {
                         woke_from_standby: true,
                     };
                 }
-                match filter_addressed_utterance(trimmed, AddressingMode::Smart, wake_words) {
-                    Some(accepted) => {
-                        self.phase = EngagementPhase::Engaged {
-                            expires_at: now + self.timeout,
-                        };
-                        EngagementDecision::Accept {
-                            text: accepted,
-                            wake_word_addressed: false,
-                            woke_from_standby: true,
-                        }
+                let ctx = AddressingContext {
+                    screen_terms,
+                    engaged: matches!(self.phase, EngagementPhase::Engaged { .. }),
+                };
+                let decision = StructuralAddressingScorer.classify_with_wake_words(
+                    trimmed,
+                    AddressingMode::Smart,
+                    wake_words,
+                    &ctx,
+                );
+                if decision.addressed {
+                    self.phase = EngagementPhase::Engaged {
+                        expires_at: now + self.timeout,
+                    };
+                    EngagementDecision::Accept {
+                        text: decision.cleaned_text,
+                        wake_word_addressed: false,
+                        woke_from_standby: true,
                     }
-                    None => EngagementDecision::Drop {
+                } else {
+                    EngagementDecision::Drop {
                         stage: "intent",
                         outcome: "dropped_side_talk",
                         detail: trimmed.to_string(),
-                    },
+                    }
                 }
             }
         }
@@ -392,7 +467,6 @@ mod tests {
         "hi gliderun",
         "gliderun",
         "hey glide",
-        "glide",
         "hey computer",
         "computer",
     ];
@@ -505,7 +579,7 @@ mod tests {
         assert_eq!(
             eng.evaluate_transcript_at(
                 t0,
-                "This tiny small",
+                "small",
                 AddressingMode::Smart,
                 WAKE_WORDS,
                 VoiceListenMode::Full
@@ -513,7 +587,7 @@ mod tests {
             EngagementDecision::Drop {
                 stage: "intent",
                 outcome: "dropped_side_talk",
-                detail: "This tiny small".into(),
+                detail: "small".into(),
             }
         );
 
@@ -576,7 +650,7 @@ mod tests {
         assert_eq!(
             eng.evaluate_transcript_at(
                 later,
-                "This tiny small",
+                "small",
                 AddressingMode::Smart,
                 WAKE_WORDS,
                 VoiceListenMode::Full
@@ -584,7 +658,7 @@ mod tests {
             EngagementDecision::Drop {
                 stage: "intent",
                 outcome: "dropped_side_talk",
-                detail: "This tiny small".into(),
+                detail: "small".into(),
             }
         );
     }
@@ -705,5 +779,198 @@ mod tests {
         assert!(!eng.poll_expiry_at(during_tts + Duration::from_secs(14)));
         assert!(eng.poll_expiry_at(during_tts + Duration::from_secs(15)));
         assert_eq!(eng.phase(), EngagementPhase::Standby);
+    }
+
+    #[test]
+    fn smart_multilingual_screen_grounding_and_noise_rejection() {
+        let t0 = Instant::now();
+        let chrome_terms = vec!["Google Chrome".to_string()];
+
+        // Screen-grounded short Malay command accepted even without language hint.
+        let mut eng = ConversationEngagement::new(Duration::from_secs(15));
+        assert_eq!(
+            eng.evaluate_transcript_with_context_at(
+                t0,
+                "buka Chrome",
+                AddressingMode::Smart,
+                WAKE_WORDS,
+                VoiceListenMode::Full,
+                None,
+                &chrome_terms,
+            ),
+            EngagementDecision::Accept {
+                text: "buka Chrome".to_string(),
+                wake_word_addressed: false,
+                woke_from_standby: true,
+            }
+        );
+
+        // Multilingual complete/question/numeric commands accepted in Standby with no screen terms.
+        for cmd in [
+            "tolong kira 10 tambah 5",
+            "tolong buka kalkulator untuk saya",
+            "電卓を開いて計算して",
+            "打开计算器算一下",
+            "屏幕上是啥？",
+            "abre la calculadora por favor",
+            "¿qué hay en mi pantalla?",
+            "افتح الآلة الحاسبة من فضلك",
+            "ما هذا؟",
+        ] {
+            let mut eng = ConversationEngagement::new(Duration::from_secs(15));
+            assert_eq!(
+                eng.evaluate_transcript_with_context_at(
+                    t0,
+                    cmd,
+                    AddressingMode::Smart,
+                    WAKE_WORDS,
+                    VoiceListenMode::Full,
+                    None,
+                    &[],
+                ),
+                EngagementDecision::Accept {
+                    text: cmd.to_string(),
+                    wake_word_addressed: false,
+                    woke_from_standby: true,
+                },
+                "expected Smart Standby to accept: {cmd}"
+            );
+        }
+
+        // Noise / side-talk / hallucination / filler rejections in Standby.
+        let mut eng = ConversationEngagement::new(Duration::from_secs(15));
+        assert_eq!(
+            eng.evaluate_transcript_with_context_at(
+                t0,
+                "He said we should meet tomorrow",
+                AddressingMode::Smart,
+                WAKE_WORDS,
+                VoiceListenMode::Full,
+                None,
+                &[],
+            ),
+            EngagementDecision::Drop {
+                stage: "intent",
+                outcome: "dropped_side_talk",
+                detail: "He said we should meet tomorrow".into(),
+            }
+        );
+        assert_eq!(
+            eng.evaluate_transcript_with_context_at(
+                t0,
+                "www.fj.gov",
+                AddressingMode::Smart,
+                WAKE_WORDS,
+                VoiceListenMode::Full,
+                None,
+                &[],
+            ),
+            EngagementDecision::Drop {
+                stage: "stt",
+                outcome: "dropped_hallucination",
+                detail: "www.fj.gov".into(),
+            }
+        );
+        assert_eq!(
+            eng.evaluate_transcript_with_context_at(
+                t0,
+                "Mmm.",
+                AddressingMode::Smart,
+                WAKE_WORDS,
+                VoiceListenMode::Full,
+                None,
+                &[],
+            ),
+            EngagementDecision::Drop {
+                stage: "intent",
+                outcome: "dropped_ambient_filler",
+                detail: "Mmm.".into(),
+            }
+        );
+        assert_eq!(
+            eng.evaluate_transcript_with_context_at(
+                t0,
+                "Thank you.",
+                AddressingMode::Smart,
+                WAKE_WORDS,
+                VoiceListenMode::Full,
+                None,
+                &[],
+            ),
+            EngagementDecision::Drop {
+                stage: "intent",
+                outcome: "dropped_ambient_filler",
+                detail: "Thank you.".into(),
+            }
+        );
+
+        // Short follow-ups accepted while Engaged.
+        let mut eng = ConversationEngagement::new(Duration::from_secs(15));
+        assert_eq!(
+            eng.evaluate_transcript_at(
+                t0,
+                "Hey GlideRun.",
+                AddressingMode::Smart,
+                WAKE_WORDS,
+                VoiceListenMode::Full,
+            ),
+            EngagementDecision::WakeOnly
+        );
+        for short in ["188", "do it", "faster"] {
+            assert_eq!(
+                eng.evaluate_transcript_with_context_at(
+                    t0 + Duration::from_secs(2),
+                    short,
+                    AddressingMode::Smart,
+                    WAKE_WORDS,
+                    VoiceListenMode::Full,
+                    None,
+                    &[],
+                ),
+                EngagementDecision::Accept {
+                    text: short.to_string(),
+                    wake_word_addressed: false,
+                    woke_from_standby: false,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn awaiting_reply_returns_to_origin_and_never_sticks() {
+        let t0 = Instant::now();
+
+        // Typed run from Standby -> AwaitingReply -> reply submitted -> Standby -> RunFinished stays Standby.
+        let mut eng = ConversationEngagement::new(Duration::from_secs(15));
+        eng.on_awaiting_reply();
+        assert_eq!(eng.phase(), EngagementPhase::AwaitingReply);
+        eng.on_reply_submitted();
+        assert_eq!(eng.phase(), EngagementPhase::Standby);
+        eng.on_run_finished_at(t0, true);
+        assert_eq!(eng.phase(), EngagementPhase::Standby);
+
+        // Typed run from Standby -> AwaitingReply -> RunFinished (without reply) -> Standby (not stuck).
+        let mut eng = ConversationEngagement::new(Duration::from_secs(15));
+        eng.on_awaiting_reply();
+        assert_eq!(eng.phase(), EngagementPhase::AwaitingReply);
+        eng.on_run_finished_at(t0, true);
+        assert_eq!(eng.phase(), EngagementPhase::Standby);
+
+        // Voice run (Running) -> AwaitingReply -> reply submitted -> Running -> RunFinished -> Engaged.
+        let mut eng = ConversationEngagement::new(Duration::from_secs(15));
+        eng.on_run_started();
+        eng.on_awaiting_reply();
+        assert_eq!(eng.phase(), EngagementPhase::AwaitingReply);
+        // Repeated on_awaiting_reply preserves return_to_engaged = true.
+        eng.on_awaiting_reply();
+        eng.on_reply_submitted();
+        assert_eq!(eng.phase(), EngagementPhase::Running);
+        eng.on_run_finished_at(t0, true);
+        assert_eq!(
+            eng.phase(),
+            EngagementPhase::Engaged {
+                expires_at: t0 + Duration::from_secs(15)
+            }
+        );
     }
 }

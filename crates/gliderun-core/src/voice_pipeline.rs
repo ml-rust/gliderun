@@ -578,9 +578,8 @@ impl VoiceCapturePipeline {
     fn should_drop_low_conf_timeout(&self) -> bool {
         !self.used_energy_fallback
             && self.listen_mode == VoiceListenMode::Full
-            && ((self.peak_vad_prob < 0.78
-                && self.last_st_prob.unwrap_or(1.0) < 0.45
-                && (self.voiced_ms() < 1600 || self.had_speech_cancel))
+            && (self.voiced_ms() < 1600 || self.had_speech_cancel)
+            && ((self.peak_vad_prob < 0.78 && self.last_st_prob.unwrap_or(1.0) < 0.45)
                 || (self.peak_vad_prob < 0.72 && self.last_st_prob.unwrap_or(1.0) < 0.10))
     }
 
@@ -2298,9 +2297,17 @@ mod tests {
         );
         p.used_energy_fallback = false;
         p.listen_mode = VoiceListenMode::Full;
-        p.peak_vad_prob = 0.65;
-        p.last_st_prob = Some(0.05);
+        // Quiet continuous 3-second speaker must NOT be dropped.
+        p.peak_vad_prob = 0.68;
+        p.last_st_prob = Some(0.08);
         p.voiced_samples = (VOICE_SAMPLE_RATE as usize) * 3;
+        p.had_speech_cancel = false;
+        assert!(!p.should_drop_low_conf_timeout());
+
+        // Short/intermittent low-VAD keyboard clacks ARE dropped.
+        p.peak_vad_prob = 0.65;
+        p.last_st_prob = Some(0.02);
+        p.voiced_samples = (VOICE_SAMPLE_RATE as usize) / 2;
         assert!(p.should_drop_low_conf_timeout());
 
         p.listen_mode = VoiceListenMode::AskUserReply;

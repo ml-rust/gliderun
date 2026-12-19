@@ -100,7 +100,8 @@ pub use provider::{
     parse_action_plan, probe_local_openai_endpoint,
 };
 pub use router::{
-    AddressingMode, IntentKind, RouteDecision, RouteTier, classify_intent,
+    AddressingClassifier, AddressingContext, AddressingDecision, AddressingMode, IntentKind,
+    RouteDecision, RouteTier, StructuralAddressingScorer, classify_intent,
     filter_addressed_utterance,
 };
 pub use runner::{

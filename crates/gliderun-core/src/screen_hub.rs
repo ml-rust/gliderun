@@ -64,6 +64,8 @@ pub struct WarmFrameState {
     pub frame_seq: u64,
     pub last_verified_at: Instant,
     pub active_window_id: Option<String>,
+    pub active_window_title: Option<String>,
+    pub active_window_app: Option<String>,
     pub raw_capture_supported: bool,
 }
 
@@ -74,6 +76,8 @@ impl Default for WarmFrameState {
             frame_seq: 0,
             last_verified_at: Instant::now(),
             active_window_id: None,
+            active_window_title: None,
+            active_window_app: None,
             raw_capture_supported: true,
         }
     }
@@ -179,6 +183,25 @@ impl WarmScreenHub {
     #[must_use]
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.inner.change_tx.subscribe()
+    }
+
+    /// Returns cached `(active_window_app, active_window_title)` without cloning frame buffers.
+    #[must_use]
+    pub fn latest_screen_terms(&self) -> Vec<String> {
+        let guard = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut terms = Vec::new();
+        if let Some(app_name) = guard.active_window_app.as_deref().filter(|s| !s.is_empty()) {
+            terms.push(app_name.to_string());
+        }
+        if let Some(title) = guard
+            .active_window_title
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            && !terms.iter().any(|t| t.eq_ignore_ascii_case(title))
+        {
+            terms.push(title.to_string());
+        }
+        terms
     }
 
     /// Returns the latest warm frame state snapshot.
@@ -363,12 +386,17 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
             break;
         }
 
-        let active_window_id = backend
-            .active_window()
-            .await
-            .ok()
-            .flatten()
-            .and_then(|w| w.window_id);
+        let active_window = backend.active_window().await.ok().flatten();
+        let active_window_id = active_window.as_ref().and_then(|w| w.window_id.clone());
+        let active_window_title = active_window
+            .as_ref()
+            .map(|w| w.title.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let active_window_app = active_window
+            .as_ref()
+            .and_then(|w| w.app_name.as_deref())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         match backend.capture_raw().await {
             Ok(Some(raw)) => {
@@ -388,6 +416,8 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
                         let mut changed = guard.active_window_id != active_window_id;
                         guard.raw_capture_supported = true;
                         guard.active_window_id = active_window_id;
+                        guard.active_window_title = active_window_title;
+                        guard.active_window_app = active_window_app;
                         guard.last_verified_at = now;
 
                         if !unchanged || guard.frame.is_none() {
@@ -424,6 +454,8 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
                     guard.raw_capture_supported = false;
                     guard.frame = None;
                     guard.active_window_id = active_window_id;
+                    guard.active_window_title = active_window_title;
+                    guard.active_window_app = active_window_app;
                     guard.last_verified_at = now;
                     changed
                 };

@@ -385,12 +385,7 @@ fn engagement_snapshot_at(
     now: std::time::Instant,
 ) -> (gliderun_core::EngagementUiState, Option<u64>) {
     let ui_state = eng.ui_state_at(now);
-    let remaining_ms = match eng.phase() {
-        gliderun_core::EngagementPhase::Engaged { expires_at } => {
-            Some(expires_at.saturating_duration_since(now).as_millis() as u64)
-        }
-        _ => None,
-    };
+    let remaining_ms = eng.remaining_ms_at(now);
     (ui_state, remaining_ms)
 }
 
@@ -1644,10 +1639,27 @@ fn respond_confirm(
 ) {
     clear_annotations_inner(&app);
     supervisor.0.respond_confirm(&id, decision);
+    if let Some(eng_state) = app.try_state::<SharedEngagement>() {
+        let now = std::time::Instant::now();
+        let snap = {
+            let mut guard = eng_state.0.lock().unwrap_or_else(|p| p.into_inner());
+            let before = guard.phase();
+            guard.on_reply_submitted();
+            if guard.phase() != before {
+                Some(engagement_snapshot_at(&guard, now))
+            } else {
+                None
+            }
+        };
+        if let Some((ui_state, remaining_ms)) = snap {
+            emit_engagement_state(&app, ui_state, remaining_ms);
+        }
+    }
 }
 
 #[tauri::command]
 fn respond_ask_user(
+    app: tauri::AppHandle,
     supervisor: State<'_, SharedTaskSupervisor>,
     id: String,
     kind: String,
@@ -1661,6 +1673,22 @@ fn respond_ask_user(
         _ => gliderun_core::AskUserReply::Cancel,
     };
     supervisor.0.respond_ask_user(&id, reply);
+    if let Some(eng_state) = app.try_state::<SharedEngagement>() {
+        let now = std::time::Instant::now();
+        let snap = {
+            let mut guard = eng_state.0.lock().unwrap_or_else(|p| p.into_inner());
+            let before = guard.phase();
+            guard.on_reply_submitted();
+            if guard.phase() != before {
+                Some(engagement_snapshot_at(&guard, now))
+            } else {
+                None
+            }
+        };
+        if let Some((ui_state, remaining_ms)) = snap {
+            emit_engagement_state(&app, ui_state, remaining_ms);
+        }
+    }
     Ok(())
 }
 
@@ -5807,7 +5835,6 @@ const VOICE_WAKE_WORDS: &[&str] = &[
     "hi gliderun",
     "gliderun",
     "hey glide",
-    "glide",
     "hey computer",
     "computer",
 ];
@@ -5824,18 +5851,28 @@ fn evaluate_and_emit_engagement(
     clean: &str,
     addressing_mode: Option<&str>,
     listen_mode: Option<&str>,
+    language: Option<&str>,
 ) -> Option<TranscribedVoice> {
     let parsed_mode = parse_addressing_mode(addressing_mode);
     let parsed_listen_mode = parse_listen_mode(listen_mode);
+    let screen_terms = if parsed_mode == gliderun_core::AddressingMode::Smart {
+        app.try_state::<SharedScreenHub>()
+            .and_then(|hub_state| hub_state.0.as_ref().map(|hub| hub.latest_screen_terms()))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let now = std::time::Instant::now();
     let (decision, snap) = {
         let mut guard = engagement.0.lock().unwrap_or_else(|p| p.into_inner());
-        let decision = guard.evaluate_transcript_at(
+        let decision = guard.evaluate_transcript_with_context_at(
             now,
             clean,
             parsed_mode,
             VOICE_WAKE_WORDS,
             parsed_listen_mode,
+            language,
+            &screen_terms,
         );
         let snap = engagement_snapshot_at(&guard, now);
         (decision, snap)
@@ -5919,6 +5956,7 @@ async fn transcribe_audio_bytes(
         &clean,
         addressing_mode.as_deref(),
         listen_mode.as_deref(),
+        language.as_deref(),
     ))
 }
 
@@ -5967,6 +6005,7 @@ async fn run_audio_bytes(
         &clean,
         addressing_mode.as_deref(),
         Some("full"),
+        language.as_deref(),
     ) else {
         return Ok(None);
     };
@@ -7584,10 +7623,24 @@ pub fn run() {
                                                 .0
                                                 .lock()
                                                 .unwrap_or_else(|p| p.into_inner());
-                                            guard.on_run_finished_at(now, true);
-                                            engagement_snapshot_at(&guard, now)
+                                            if matches!(
+                                                guard.phase(),
+                                                gliderun_core::EngagementPhase::Running
+                                                    | gliderun_core::EngagementPhase::AwaitingReply
+                                            ) {
+                                                guard.on_run_finished_at(now, true);
+                                                Some(engagement_snapshot_at(&guard, now))
+                                            } else {
+                                                None
+                                            }
                                         };
-                                        emit_engagement_state(&app_events, snap.0, snap.1);
+                                        if let Some((ui_state, remaining_ms)) = snap {
+                                            emit_engagement_state(
+                                                &app_events,
+                                                ui_state,
+                                                remaining_ms,
+                                            );
+                                        }
                                     }
                                     emit_hud_overlay(
                                         &app_events,

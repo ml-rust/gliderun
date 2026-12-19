@@ -455,7 +455,10 @@ function updateSubtitle(extra = activity) {
     defaultLabel = "Speech detected";
     defaultTitle = "Speech detected";
   } else if (listeningEnabled) {
-    if (engagementState === "engaged") {
+    if (engagementState === "speaking") {
+      defaultLabel = "Speaking";
+      defaultTitle = "Speaking";
+    } else if (engagementState === "engaged") {
       defaultLabel = "Active";
       defaultTitle = "Active — listening for follow-up";
     } else if (getAddressingMode() === "wake_word") {
@@ -1555,17 +1558,6 @@ async function disableListening() {
   if (context) await context.close();
 }
 
-
-const AMBIENT_FILLER_PHRASES = new Set([
-  "wow that's good", "wow thats good", "haha", "okay", "ok", "thank you",
-  "thank you very much", "thanks", "sounds good", "got it", "awesome",
-  "awesome that's good", "awesome thats good", "no problem", "lol",
-  "yeah", "yep", "nope", "uh huh", "hmm", "hm", "cool", "nice", "great",
-]);
-
-function isAmbientFiller(norm) {
-  return AMBIENT_FILLER_PHRASES.has(norm);
-}
 
 const NEW_CHAT_COMMANDS = new Set([
   "new chat", "start a new chat", "start new chat", "reset chat",

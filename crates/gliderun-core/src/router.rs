@@ -29,118 +29,66 @@ const DEFAULT_WAKE_WORDS: &[&str] = &[
     "hi gliderun",
     "gliderun",
     "hey glide",
-    "glide",
     "hey computer",
     "computer",
 ];
+
+/// Contextual signals provided to an [`AddressingClassifier`].
+#[derive(Debug, Clone, Default)]
+pub struct AddressingContext<'a> {
+    /// Titles/app names currently visible on the user's desktop (from WarmScreenHub / active window).
+    pub screen_terms: &'a [String],
+    /// Whether the user is in an active follow-up engagement window.
+    pub engaged: bool,
+}
+
+/// Result produced by an [`AddressingClassifier`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AddressingDecision {
+    pub addressed: bool,
+    pub cleaned_text: String,
+    pub score: f32,
+    pub reason: &'static str,
+}
+
+/// Trait for determining whether a voice utterance is addressed to the agent.
+pub trait AddressingClassifier: Send + Sync {
+    fn classify(
+        &self,
+        text: &str,
+        mode: AddressingMode,
+        ctx: &AddressingContext<'_>,
+    ) -> AddressingDecision;
+}
+
+/// Universal, language-agnostic structural addressing scorer.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StructuralAddressingScorer;
 
 const SMART_OPENERS: &[&str] = &[
     "okay", "ok", "alright", "well", "hey", "hi", "hello", "good", "now", "um", "uh",
 ];
 
 const SIDE_TALK_PREFIXES: &[&str] = &[
-    "so ",
-    "and ",
-    "yeah ",
-    "look at ",
-    "you know",
+    "he said",
+    "she said",
+    "they said",
     "i told you",
-    "this is ",
-    "that's ",
-    "it's ",
-    "okay so ",
+    "i was just",
+    "you know",
+    "never mind",
+    "nevermind",
+    "oh right",
+    "okay so",
 ];
 
-const DIRECT_REQUEST_PREFIXES: &[&str] = &[
-    "open",
-    "click",
-    "scroll",
-    "type",
-    "press",
-    "close",
-    "go",
-    "find",
-    "search",
-    "play",
-    "write",
-    "create",
-    "make",
-    "download",
-    "show",
-    "switch",
-    "move",
-    "copy",
-    "paste",
-    "save",
-    "delete",
-    "clear",
-    "stop",
-    "pause",
-    "zoom",
-    "refresh",
-    "back",
-    "forward",
-    "calculate",
-    "compute",
-    "multiply",
-    "divide",
-    "add",
-    "subtract",
-    "draw",
-    "circle",
-    "highlight",
-    "annotate",
-    "point to",
-    "point at",
-    "explain",
-    "tell me",
-    "help",
-    "check",
-    "read",
-    "summarize",
-    "list",
-    "run",
-    "start",
-    "launch",
-    "quit",
-    "minimize",
-    "maximize",
-    "focus",
-    "select",
-    "drag",
-    "send",
-    "reply",
-    "try",
-    "undo",
-    "redo",
-    "edit",
-    "fix",
-    "install",
-    "update",
-    "turn",
-    "set",
-    "change",
-    "toggle",
-    "enable",
-    "disable",
-    "mute",
-    "unmute",
-    "new chat",
-    "new conversation",
-    "reset",
-    "continue",
-    "resume",
-    "can you",
-    "could you",
-    "would you",
-    "will you",
-    "can i",
-    "are you seeing",
-    "please",
-    "what",
-    "where",
-    "how",
-    "why",
+const GENERIC_SCREEN_TOKENS: &[&str] = &[
+    "the", "and", "for", "new", "tab", "app", "all", "not", "you", "are", "was", "has", "had",
+    "but", "can", "get", "set", "one", "two", "its", "out", "off", "run", "use", "via", "this",
+    "that", "with", "from", "your", "have", "will", "what", "when", "where", "just", "very",
+    "into", "more", "some", "than", "then", "them", "they", "here", "there", "about", "after",
+    "other", "which", "their", "could", "would", "should", "window", "untitled", "document",
+    "page", "home", "file", "edit", "view", "general", "code", "studio", "preview", "pdf",
 ];
 
 pub(crate) fn strip_wake_word<'a>(trimmed: &'a str, wake_words: &[&str]) -> Option<&'a str> {
@@ -213,56 +161,300 @@ fn starts_with_word_or_phrase(lower: &str, prefix: &str) -> bool {
             .is_some_and(|c| !c.is_alphanumeric() && c != '_')
 }
 
+fn has_question_mark(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, '?' | '？' | '؟'))
+}
+
+fn is_non_spaced_script_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3040}'..='\u{309F}' // Hiragana
+            | '\u{30A0}'..='\u{30FF}' // Katakana
+            | '\u{31F0}'..='\u{31FF}' // Katakana Phonetic Extensions
+            | '\u{3400}'..='\u{4DBF}' // CJK Extension A
+            | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+            | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+            | '\u{FF65}'..='\u{FF9F}' // Halfwidth Katakana
+            | '\u{0E00}'..='\u{0EFF}' // Thai & Lao
+            | '\u{1000}'..='\u{109F}' // Myanmar
+            | '\u{1780}'..='\u{17FF}' // Khmer
+    ) && c.is_alphanumeric()
+}
+
+fn is_side_talk_narration(lower: &str) -> bool {
+    if SIDE_TALK_PREFIXES
+        .iter()
+        .any(|p| starts_with_word_or_phrase(lower, p))
+    {
+        return true;
+    }
+    let stripped = strip_smart_openers(lower);
+    SIDE_TALK_PREFIXES
+        .iter()
+        .any(|p| starts_with_word_or_phrase(stripped, p))
+}
+
+fn contains_term_with_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let needle_first_non_spaced = needle.chars().next().is_some_and(is_non_spaced_script_char);
+    let needle_last_non_spaced = needle
+        .chars()
+        .next_back()
+        .is_some_and(is_non_spaced_script_char);
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = needle_first_non_spaced
+            || haystack[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(|c| (!c.is_alphanumeric() && c != '_') || is_non_spaced_script_char(c));
+        let right_ok = needle_last_non_spaced
+            || haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| (!c.is_alphanumeric() && c != '_') || is_non_spaced_script_char(c));
+        if left_ok && right_ok {
+            return true;
+        }
+        let next_step = haystack[idx..].chars().next().map_or(1, char::len_utf8);
+        start = idx + next_step;
+    }
+    false
+}
+
+fn meets_screen_term_min_len(term: &str) -> bool {
+    let min_len = if term.chars().all(is_non_spaced_script_char) {
+        2
+    } else {
+        3
+    };
+    term.chars().count() >= min_len
+}
+
+fn is_screen_grounded(text: &str, screen_terms: &[String]) -> bool {
+    if screen_terms.is_empty() {
+        return false;
+    }
+    let haystack = text.to_lowercase();
+    for raw_term in screen_terms {
+        let term = raw_term.trim().to_lowercase();
+        if !meets_screen_term_min_len(&term) {
+            continue;
+        }
+        if contains_term_with_boundary(&haystack, &term) {
+            return true;
+        }
+        for token in term.split(|c: char| !c.is_alphanumeric()) {
+            if !meets_screen_term_min_len(token) {
+                continue;
+            }
+            if GENERIC_SCREEN_TOKENS.contains(&token) {
+                continue;
+            }
+            if contains_term_with_boundary(&haystack, token) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_complete_utterance(text: &str) -> bool {
+    let word_count = text
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .count();
+    if word_count >= 2 {
+        return true;
+    }
+    let non_spaced_chars = text
+        .chars()
+        .filter(|&c| is_non_spaced_script_char(c))
+        .count();
+    non_spaced_chars >= 2
+}
+
+impl StructuralAddressingScorer {
+    pub(crate) fn classify_with_wake_words(
+        &self,
+        text: &str,
+        mode: AddressingMode,
+        wake_words: &[&str],
+        ctx: &AddressingContext<'_>,
+    ) -> AddressingDecision {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return AddressingDecision {
+                addressed: false,
+                cleaned_text: String::new(),
+                score: 0.0,
+                reason: "empty",
+            };
+        }
+
+        match mode {
+            AddressingMode::Always => AddressingDecision {
+                addressed: true,
+                cleaned_text: trimmed.to_string(),
+                score: 1.0,
+                reason: "always",
+            },
+            AddressingMode::WakeWord => {
+                if let Some(rest) = strip_wake_word(trimmed, wake_words) {
+                    if rest.is_empty() {
+                        return AddressingDecision {
+                            addressed: false,
+                            cleaned_text: String::new(),
+                            score: 0.0,
+                            reason: "wake_word_only",
+                        };
+                    }
+                    return AddressingDecision {
+                        addressed: true,
+                        cleaned_text: rest.to_string(),
+                        score: 1.0,
+                        reason: "wake_word",
+                    };
+                }
+                if ctx.engaged {
+                    return AddressingDecision {
+                        addressed: true,
+                        cleaned_text: trimmed.to_string(),
+                        score: 1.0,
+                        reason: "engaged_followup",
+                    };
+                }
+                AddressingDecision {
+                    addressed: false,
+                    cleaned_text: trimmed.to_string(),
+                    score: 0.0,
+                    reason: "missing_wake_word",
+                }
+            }
+            AddressingMode::Smart => {
+                if let Some(rest) = strip_wake_word(trimmed, wake_words) {
+                    if rest.is_empty() {
+                        return AddressingDecision {
+                            addressed: false,
+                            cleaned_text: String::new(),
+                            score: 0.0,
+                            reason: "wake_word_only",
+                        };
+                    }
+                    return AddressingDecision {
+                        addressed: true,
+                        cleaned_text: rest.to_string(),
+                        score: 1.0,
+                        reason: "wake_word",
+                    };
+                }
+
+                if ctx.engaged {
+                    return AddressingDecision {
+                        addressed: true,
+                        cleaned_text: trimmed.to_string(),
+                        score: 1.0,
+                        reason: "engaged_followup",
+                    };
+                }
+
+                if has_question_mark(trimmed) {
+                    return AddressingDecision {
+                        addressed: true,
+                        cleaned_text: trimmed.to_string(),
+                        score: 0.9,
+                        reason: "question",
+                    };
+                }
+
+                if trimmed.chars().any(char::is_numeric) {
+                    return AddressingDecision {
+                        addressed: true,
+                        cleaned_text: trimmed.to_string(),
+                        score: 0.9,
+                        reason: "numeric_or_math",
+                    };
+                }
+
+                if is_screen_grounded(trimmed, ctx.screen_terms) {
+                    return AddressingDecision {
+                        addressed: true,
+                        cleaned_text: trimmed.to_string(),
+                        score: 0.85,
+                        reason: "screen_grounded",
+                    };
+                }
+
+                if parse_instant(trimmed).is_some() {
+                    return AddressingDecision {
+                        addressed: true,
+                        cleaned_text: trimmed.to_string(),
+                        score: 0.9,
+                        reason: "instant_command",
+                    };
+                }
+
+                let lower = trimmed.to_ascii_lowercase();
+                if is_side_talk_narration(&lower) {
+                    return AddressingDecision {
+                        addressed: false,
+                        cleaned_text: trimmed.to_string(),
+                        score: 0.0,
+                        reason: "side_talk_narration",
+                    };
+                }
+
+                if is_complete_utterance(trimmed) {
+                    return AddressingDecision {
+                        addressed: true,
+                        cleaned_text: trimmed.to_string(),
+                        score: 0.75,
+                        reason: "complete_utterance",
+                    };
+                }
+
+                AddressingDecision {
+                    addressed: false,
+                    cleaned_text: trimmed.to_string(),
+                    score: 0.0,
+                    reason: "short_ungrounded_fragment",
+                }
+            }
+        }
+    }
+}
+
+impl AddressingClassifier for StructuralAddressingScorer {
+    fn classify(
+        &self,
+        text: &str,
+        mode: AddressingMode,
+        ctx: &AddressingContext<'_>,
+    ) -> AddressingDecision {
+        self.classify_with_wake_words(text, mode, &[], ctx)
+    }
+}
+
 /// Filter a voice transcript according to [`AddressingMode`], returning `None` for ignored chatter.
 pub fn filter_addressed_utterance(
     transcript: &str,
     mode: AddressingMode,
     wake_words: &[&str],
 ) -> Option<String> {
-    let trimmed = transcript.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    match mode {
-        AddressingMode::Always => Some(trimmed.to_string()),
-        AddressingMode::WakeWord => {
-            let rest = strip_wake_word(trimmed, wake_words)?;
-            if rest.is_empty() {
-                None
-            } else {
-                Some(rest.to_string())
-            }
-        }
-        AddressingMode::Smart => {
-            if let Some(rest) = strip_wake_word(trimmed, wake_words) {
-                return if rest.is_empty() {
-                    None
-                } else {
-                    Some(rest.to_string())
-                };
-            }
-
-            let lower = trimmed.to_ascii_lowercase();
-            if SIDE_TALK_PREFIXES.iter().any(|p| lower.starts_with(p)) {
-                return None;
-            }
-
-            let stripped = strip_smart_openers(&lower);
-            if SIDE_TALK_PREFIXES.iter().any(|p| stripped.starts_with(p)) {
-                return None;
-            }
-
-            if parse_instant(trimmed).is_some()
-                || DIRECT_REQUEST_PREFIXES
-                    .iter()
-                    .any(|p| starts_with_word_or_phrase(stripped, p))
-            {
-                Some(trimmed.to_string())
-            } else {
-                None
-            }
-        }
+    let ctx = AddressingContext::default();
+    let decision = if wake_words.is_empty() {
+        StructuralAddressingScorer.classify(transcript, mode, &ctx)
+    } else {
+        StructuralAddressingScorer.classify_with_wake_words(transcript, mode, wake_words, &ctx)
+    };
+    if decision.addressed {
+        Some(decision.cleaned_text)
+    } else {
+        None
     }
 }
 
@@ -479,14 +671,6 @@ mod tests {
         );
         assert_eq!(
             filter_addressed_utterance(
-                "So yeah, look at what it's doing",
-                AddressingMode::Smart,
-                &[]
-            ),
-            None
-        );
-        assert_eq!(
-            filter_addressed_utterance(
                 "Okay, calculate 1622 times 180",
                 AddressingMode::Smart,
                 &[]
@@ -494,16 +678,210 @@ mod tests {
             Some("Okay, calculate 1622 times 180".to_string())
         );
         assert_eq!(
-            filter_addressed_utterance("Okay, so do you want lunch?", AddressingMode::Smart, &[]),
-            None
-        );
-        assert_eq!(
-            filter_addressed_utterance("Highlight the button", AddressingMode::Smart, &[]),
-            Some("Highlight the button".to_string())
-        );
-        assert_eq!(
             filter_addressed_utterance("Hey GlideRun. Open Chrome", AddressingMode::WakeWord, &[]),
             Some("Open Chrome".to_string())
         );
+        for cmd in [
+            "Can you open calculator for me",
+            "Highlight the button",
+            "scroll down",
+            "zoom in",
+            "who is on screen",
+            "calculate 1622 times 180",
+            "what's on my screen?",
+            "so what's on my screen?",
+            "look at Chrome and tell me",
+            "and scroll down",
+            "hold on, stop!",
+            "click Submit",
+            "draw a circle",
+        ] {
+            assert_eq!(
+                filter_addressed_utterance(cmd, AddressingMode::Smart, &[]),
+                Some(cmd.to_string()),
+                "expected Smart mode to accept: {cmd}"
+            );
+        }
+        for rejected in [
+            "He said we should meet tomorrow",
+            "Never mind",
+            "You know what I mean",
+            "small",
+        ] {
+            assert_eq!(
+                filter_addressed_utterance(rejected, AddressingMode::Smart, &[]),
+                None,
+                "expected Smart mode to reject: {rejected}"
+            );
+        }
+        assert_eq!(strip_wake_word("glide across the screen", &[]), None);
+    }
+
+    #[test]
+    fn structural_scorer_multilingual_standby_accepts_all_scripts() {
+        let scorer = StructuralAddressingScorer;
+        let empty = AddressingContext::default();
+        let chrome_terms = vec!["Google Chrome".to_string()];
+        let chrome_ctx = AddressingContext {
+            screen_terms: &chrome_terms,
+            engaged: false,
+        };
+
+        // English
+        assert_eq!(
+            scorer
+                .classify(
+                    "Can you open calculator for me",
+                    AddressingMode::Smart,
+                    &empty
+                )
+                .reason,
+            "complete_utterance"
+        );
+        assert_eq!(
+            scorer
+                .classify("What's on my screen?", AddressingMode::Smart, &empty)
+                .reason,
+            "question"
+        );
+        assert_eq!(
+            scorer
+                .classify("calculate 1622 times 180", AddressingMode::Smart, &empty)
+                .reason,
+            "numeric_or_math"
+        );
+        assert_eq!(
+            scorer
+                .classify("scroll down", AddressingMode::Smart, &empty)
+                .reason,
+            "instant_command"
+        );
+        assert_eq!(
+            scorer
+                .classify("zoom in", AddressingMode::Smart, &empty)
+                .reason,
+            "instant_command"
+        );
+
+        // Malay / European / Hindi short commands
+        assert_eq!(
+            scorer
+                .classify("buka Chrome", AddressingMode::Smart, &chrome_ctx)
+                .reason,
+            "screen_grounded"
+        );
+        for short_cmd in [
+            "buka kalkulator",
+            "abre la calculadora",
+            "ouvre la calculatrice",
+            "öffne den taschenrechner",
+            "कैलकुलेटर खोलो",
+            "tolong buka kalkulator untuk saya",
+        ] {
+            assert_eq!(
+                scorer
+                    .classify(short_cmd, AddressingMode::Smart, &empty)
+                    .reason,
+                "complete_utterance",
+                "expected complete_utterance for: {short_cmd}"
+            );
+        }
+
+        // Japanese
+        assert!(
+            scorer
+                .classify("電卓を開いて計算して", AddressingMode::Smart, &empty)
+                .addressed
+        );
+        assert_eq!(
+            scorer
+                .classify("Chromeを開いて", AddressingMode::Smart, &chrome_ctx)
+                .reason,
+            "screen_grounded"
+        );
+
+        // Chinese
+        assert!(
+            scorer
+                .classify("打开计算器算一下", AddressingMode::Smart, &empty)
+                .addressed
+        );
+        assert_eq!(
+            scorer
+                .classify("屏幕上是啥？", AddressingMode::Smart, &empty)
+                .reason,
+            "question"
+        );
+
+        // Spanish
+        assert!(
+            scorer
+                .classify(
+                    "abre la calculadora por favor",
+                    AddressingMode::Smart,
+                    &empty
+                )
+                .addressed
+        );
+        assert_eq!(
+            scorer
+                .classify("¿qué hay en mi pantalla?", AddressingMode::Smart, &empty)
+                .reason,
+            "question"
+        );
+
+        // Arabic
+        assert!(
+            scorer
+                .classify("افتح الآلة الحاسبة من فضلك", AddressingMode::Smart, &empty)
+                .addressed
+        );
+        assert_eq!(
+            scorer
+                .classify("ما هذا؟", AddressingMode::Smart, &empty)
+                .reason,
+            "question"
+        );
+    }
+
+    #[test]
+    fn structural_scorer_rejects_fragments_and_side_talk_and_accepts_engaged() {
+        let scorer = StructuralAddressingScorer;
+        let standby = AddressingContext::default();
+        let engaged = AddressingContext {
+            screen_terms: &[],
+            engaged: true,
+        };
+
+        let frag = scorer.classify("small", AddressingMode::Smart, &standby);
+        assert!(!frag.addressed);
+        assert_eq!(frag.reason, "short_ungrounded_fragment");
+
+        for side_talk in [
+            "He said we should meet tomorrow",
+            "Never mind",
+            "You know what I mean",
+        ] {
+            let narr = scorer.classify(side_talk, AddressingMode::Smart, &standby);
+            assert!(!narr.addressed, "expected side_talk reject: {side_talk}");
+            assert_eq!(narr.reason, "side_talk_narration");
+        }
+
+        for short in ["188", "do it", "faster"] {
+            let dec = scorer.classify(short, AddressingMode::Smart, &engaged);
+            assert!(dec.addressed, "expected engaged follow-up accept: {short}");
+            assert_eq!(dec.reason, "engaged_followup");
+        }
+        assert!(
+            !scorer
+                .classify("faster", AddressingMode::Smart, &standby)
+                .addressed
+        );
+
+        // Non-ASCII word boundaries & 2-char CJK screen terms.
+        let buro_terms = vec!["Büro".to_string()];
+        assert!(!is_screen_grounded("bürokrati", &buro_terms));
+        let wechat_terms = vec!["微信".to_string()];
+        assert!(is_screen_grounded("打开微信", &wechat_terms));
     }
 }
