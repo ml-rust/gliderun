@@ -836,14 +836,12 @@ async fn execute_run(
     } else {
         crate::runner::ExecutionScope::FullDesktop
     };
-    let is_bg_window = matches!(
-        scope,
-        crate::runner::ExecutionScope::BackgroundWindow { .. }
-    );
+    let (scope, monitor_id) = crate::runner::normalize_scope_and_monitor(scope, params.monitor_id);
+    let hub_eligible = crate::runner::is_single_monitor_hub_eligible(&scope, monitor_id.as_deref());
     let defaults = RunConfig::default();
     let config = RunConfig {
         max_turns: params.max_turns.unwrap_or(defaults.max_turns),
-        monitor_id: params.monitor_id,
+        monitor_id,
         scope,
         fallback_provider,
         l2_thinking_override,
@@ -861,10 +859,10 @@ async fn execute_run(
         }
         taken
     };
-    let screen_hub = if is_bg_window {
-        None
-    } else {
+    let screen_hub = if hub_eligible {
         state.screen_hub_for_backend(params.backend_kind)
+    } else {
+        None
     };
     // `auto_yes` is intentionally ignored here: `Confirm`-risk actions always
     // require explicit user approval via `gliderun.confirm`.
@@ -1190,6 +1188,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "properties": {
                     "backend": { "type": "string", "enum": ["demo", "auto", "linux", "macos", "windows"] },
                     "window_id": { "type": "string" },
+                    "monitor_id": { "type": "string" },
                     "include_ocr": { "type": "boolean" },
                     "include_screenshot": { "type": "boolean" }
                 },
@@ -1202,6 +1201,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     struct ObserveArgs {
                         backend: Option<String>,
                         window_id: Option<String>,
+                        monitor_id: Option<String>,
                         #[serde(default)]
                         include_ocr: bool,
                         #[serde(default)]
@@ -1240,7 +1240,15 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     let backend = DesktopBackend::resolve(backend_kind)
                         .map_err(|e| axp_exec_err(e.to_string()))?;
                     let is_demo = matches!(backend, DesktopBackend::Demo);
-                    let hub = if is_demo || parsed.window_id.is_some() {
+                    let is_all_monitors = parsed.monitor_id.as_deref().is_some_and(|m| {
+                        let t = m.trim();
+                        t.eq_ignore_ascii_case(crate::runner::ALL_MONITORS_SENTINEL)
+                            || t.eq_ignore_ascii_case("all")
+                    });
+                    let hub = if is_demo
+                        || parsed.window_id.is_some()
+                        || parsed.monitor_id.is_some()
+                    {
                         None
                     } else {
                         state.screen_hub_for_backend(backend_kind)
@@ -1315,31 +1323,33 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     let modal_detected = scene.modal_detected;
                     let mut masked_frame_for_ocr: Option<axp_cu::RawFrame> = None;
                     let screenshot_base64 = if parsed.include_screenshot {
+                        let (focused_node, focused_probe_ok) = if is_demo {
+                            (None, false)
+                        } else if parsed.window_id.is_some() {
+                            (
+                                raw_a11y.as_ref().and_then(|a| a.focused_node().cloned()),
+                                raw_a11y.is_some(),
+                            )
+                        } else if cfg!(target_os = "linux") && raw_a11y.is_some() {
+                            (
+                                raw_a11y.as_ref().and_then(|a| a.focused_node().cloned()),
+                                true,
+                            )
+                        } else {
+                            match tokio::time::timeout(
+                                std::time::Duration::from_millis(500),
+                                backend.focused_node(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(node)) => (node, true),
+                                _ => (None, false),
+                            }
+                        };
                         if !is_demo
                             && privacy.mask_secure_fields
                             && privacy.fail_closed_remote_frames
                         {
-                            let (focused_node, focused_probe_ok) = if parsed.window_id.is_some() {
-                                (
-                                    raw_a11y.as_ref().and_then(|a| a.focused_node().cloned()),
-                                    raw_a11y.is_some(),
-                                )
-                            } else if cfg!(target_os = "linux") && raw_a11y.is_some() {
-                                (
-                                    raw_a11y.as_ref().and_then(|a| a.focused_node().cloned()),
-                                    true,
-                                )
-                            } else {
-                                match tokio::time::timeout(
-                                    std::time::Duration::from_millis(500),
-                                    backend.focused_node(),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(node)) => (node, true),
-                                    _ => (None, false),
-                                }
-                            };
                             let decision = crate::secure_mask::evaluate_truncation_fail_closed(
                                 &crate::secure_mask::TruncationContext {
                                     raw_a11y_present: raw_a11y.is_some(),
@@ -1365,23 +1375,43 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                                 )));
                             }
                         }
+                        let mut composite_layout: Option<
+                            crate::perception::CompositeMonitorLayout,
+                        > = None;
                         let raw_shot_res = if let Some(win_id) = &parsed.window_id {
                             backend.capture_window_raw(win_id).await
+                        } else if is_all_monitors {
+                            match crate::runner::capture_all_monitors_composite(&backend, 2560).await
+                            {
+                                Ok((frame, layout)) => {
+                                    composite_layout = Some(layout);
+                                    Ok(Some(frame))
+                                }
+                                Err(e) => Err(axp_cu::CuError::Backend(e.to_string())),
+                            }
+                        } else if let Some(mon_id) = parsed.monitor_id.as_deref() {
+                            backend.capture_monitor_raw(mon_id).await
                         } else {
                             backend.capture_raw().await
                         };
                         match raw_shot_res {
                             Ok(Some(mut raw)) => {
-                                if let Some(a11y) = raw_a11y.as_ref()
-                                    && privacy.mask_secure_fields
-                                {
-                                    let rects = crate::secure_mask::collect_secure_rects_px(
-                                        None,
-                                        Some(a11y),
-                                        &[],
-                                        raw.display.as_ref(),
-                                        Some((raw.width, raw.height)),
-                                    );
+                                if privacy.mask_secure_fields {
+                                    let rects = if let Some(layout) = composite_layout.as_ref() {
+                                        crate::secure_mask::collect_secure_rects_composite(
+                                            layout,
+                                            focused_node.as_ref(),
+                                            raw_a11y.as_ref(),
+                                        )
+                                    } else {
+                                        crate::secure_mask::collect_secure_rects_px(
+                                            focused_node.as_ref(),
+                                            raw_a11y.as_ref(),
+                                            &[],
+                                            raw.display.as_ref(),
+                                            Some((raw.width, raw.height)),
+                                        )
+                                    };
                                     if !rects.is_empty() {
                                         let _ = crate::secure_mask::mask_raw_frame_rects(
                                             &mut raw,
@@ -1548,14 +1578,12 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     } else {
                         crate::runner::ExecutionScope::FullDesktop
                     };
-                    let is_bg_window = matches!(
-                        scope,
-                        crate::runner::ExecutionScope::BackgroundWindow { .. }
-                    );
-                    let screen_hub = if is_bg_window {
-                        None
-                    } else {
+                    let hub_eligible =
+                        crate::runner::is_single_monitor_hub_eligible(&scope, None);
+                    let screen_hub = if hub_eligible {
                         state.screen_hub_for_backend(backend_kind)
+                    } else {
+                        None
                     };
                     let spec = crate::task_runtime::ActionBatchSpec {
                         actions: parsed.actions,

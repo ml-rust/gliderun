@@ -26,7 +26,8 @@ use crate::config::{ActionSpeed, CdpConfig, System1Config};
 use crate::error::{GlideError, GlideResult};
 use crate::memory::{TrajectoryLogger, candidate_to_actions_for_display};
 use crate::perception::{
-    CoordTransform, compute_structural_hash, resolve_target_info_with_ocr_and_focused,
+    CompositeMonitorLayout, CoordTransform, compute_structural_hash,
+    decode_screenshot_to_raw_frame, resolve_target_info_with_ocr_and_focused, stitch_monitors,
 };
 use crate::provider::{Observation, PlanContext, PlannerRegistry, ProviderSpec};
 use crate::router::{RouteTier, classify_intent};
@@ -124,13 +125,20 @@ pub trait AskUserHandler: Send + Sync {
     fn on_timeout(&self, _id: &str) {}
 }
 
-/// Execution scope controlling whether the runner operates on the full desktop
-/// or is pinned to a single background window.
+/// Sentinel monitor ID indicating all monitors stitched into a composite frame.
+pub const ALL_MONITORS_SENTINEL: &str = "__all__";
+
+/// Execution scope controlling whether the runner operates on the full desktop,
+/// all stitched monitors, a specific monitor, or a pinned background window.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ExecutionScope {
     /// Default full-desktop foreground execution.
     #[default]
     FullDesktop,
+    /// All monitors stitched into a single composite frame.
+    AllMonitors,
+    /// Execution scoped to a single named monitor.
+    Monitor { monitor_id: String },
     /// Pinned background window execution with strict identity verification.
     BackgroundWindow {
         window_id: String,
@@ -138,6 +146,137 @@ pub enum ExecutionScope {
         process_start_time_ms: Option<u64>,
         allow_focus_fallback: bool,
     },
+}
+
+/// Normalizes `(scope, monitor_id)` so `ALL_MONITORS_SENTINEL` / `"all"` map to
+/// [`ExecutionScope::AllMonitors`] and explicit monitor IDs stay consistent with scope.
+#[must_use]
+pub fn normalize_scope_and_monitor(
+    scope: ExecutionScope,
+    monitor_id: Option<String>,
+) -> (ExecutionScope, Option<String>) {
+    let trimmed = monitor_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match scope {
+        ExecutionScope::BackgroundWindow { .. } => (scope, None),
+        ExecutionScope::AllMonitors => (ExecutionScope::AllMonitors, None),
+        ExecutionScope::Monitor { monitor_id: mid } => {
+            if mid.eq_ignore_ascii_case(ALL_MONITORS_SENTINEL) || mid.eq_ignore_ascii_case("all") {
+                (ExecutionScope::AllMonitors, None)
+            } else {
+                (
+                    ExecutionScope::Monitor {
+                        monitor_id: mid.clone(),
+                    },
+                    Some(mid),
+                )
+            }
+        }
+        ExecutionScope::FullDesktop => match trimmed {
+            Some(mid)
+                if mid.eq_ignore_ascii_case(ALL_MONITORS_SENTINEL)
+                    || mid.eq_ignore_ascii_case("all") =>
+            {
+                (ExecutionScope::AllMonitors, None)
+            }
+            Some(mid) => (
+                ExecutionScope::Monitor {
+                    monitor_id: mid.clone(),
+                },
+                Some(mid),
+            ),
+            None => (ExecutionScope::FullDesktop, None),
+        },
+    }
+}
+
+/// Returns `true` when the single-monitor [`WarmScreenHub`] may be used for this scope/monitor.
+#[must_use]
+pub fn is_single_monitor_hub_eligible(scope: &ExecutionScope, monitor_id: Option<&str>) -> bool {
+    matches!(scope, ExecutionScope::FullDesktop) && monitor_id.is_none_or(|s| s.trim().is_empty())
+}
+
+/// Captures every monitor in `backend.list_monitors()` and stitches them into a composite frame.
+/// Tries `capture_monitor_raw` first and falls back to `capture_monitor` + PNG decoding.
+pub async fn capture_all_monitors_composite(
+    backend: &DesktopBackend,
+    max_dim: u32,
+) -> GlideResult<(RawFrame, CompositeMonitorLayout)> {
+    let monitors = backend.list_monitors().await.map_err(|e| {
+        GlideError::Backend(axp_cu::CuError::Backend(format!(
+            "failed to list monitors: {e}"
+        )))
+    })?;
+    if monitors.is_empty() {
+        return Err(GlideError::Provider("no monitors to stitch".into()));
+    }
+    let mut frames = Vec::with_capacity(monitors.len());
+    for mon in monitors {
+        let raw = match backend.capture_monitor_raw(&mon.id).await {
+            Ok(Some(frame)) => frame,
+            _ => {
+                let shot = backend.capture_monitor(&mon.id).await.map_err(|e| {
+                    GlideError::Backend(axp_cu::CuError::Backend(format!(
+                        "failed to capture monitor `{}`: {e}",
+                        mon.id
+                    )))
+                })?;
+                decode_screenshot_to_raw_frame(&shot)?
+            }
+        };
+        frames.push((mon, raw));
+    }
+    stitch_monitors(&frames, max_dim)
+}
+
+fn translate_action_from_composite(layout: &CompositeMonitorLayout, action: Action) -> Action {
+    match action {
+        Action::Click {
+            x,
+            y,
+            button,
+            double,
+        } => {
+            let (dx, dy) = layout.composite_px_to_desktop_input(f64::from(x), f64::from(y));
+            Action::Click {
+                x: dx,
+                y: dy,
+                button,
+                double,
+            }
+        }
+        Action::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            button,
+            duration_ms,
+        } => {
+            let (fx, fy) =
+                layout.composite_px_to_desktop_input(f64::from(from_x), f64::from(from_y));
+            let (tx, ty) = layout.composite_px_to_desktop_input(f64::from(to_x), f64::from(to_y));
+            Action::Drag {
+                from_x: fx,
+                from_y: fy,
+                to_x: tx,
+                to_y: ty,
+                button,
+                duration_ms,
+            }
+        }
+        Action::Scroll { x, y, clicks } => {
+            let (dx, dy) = layout.composite_px_to_desktop_input(f64::from(x), f64::from(y));
+            Action::Scroll {
+                x: dx,
+                y: dy,
+                clicks,
+            }
+        }
+        Action::Annotate { .. } => layout.composite_annotate_to_desktop_input(&action),
+        other => other,
+    }
 }
 
 /// Resolves a `window_id` via `backend.list_windows()` into a pinned [`ExecutionScope::BackgroundWindow`].
@@ -1018,14 +1157,22 @@ impl GlideRunner {
                 ))),
             );
         }
-        self.config = config;
+        let (scope, monitor_id) = normalize_scope_and_monitor(config.scope, config.monitor_id);
+        self.config = RunConfig {
+            scope,
+            monitor_id,
+            ..config
+        };
         self
     }
 
-    /// Overrides the [`ExecutionScope`] (`FullDesktop` or pinned `BackgroundWindow`).
+    /// Overrides the [`ExecutionScope`] (`FullDesktop`, `AllMonitors`, `Monitor`, or pinned `BackgroundWindow`).
     #[must_use]
     pub fn with_scope(mut self, scope: ExecutionScope) -> Self {
-        self.config.scope = scope;
+        let (norm_scope, norm_monitor) =
+            normalize_scope_and_monitor(scope, self.config.monitor_id.take());
+        self.config.scope = norm_scope;
+        self.config.monitor_id = norm_monitor;
         self
     }
 
@@ -1049,7 +1196,9 @@ impl GlideRunner {
                 *process_start_time_ms,
                 *allow_focus_fallback,
             )),
-            ExecutionScope::FullDesktop => None,
+            ExecutionScope::FullDesktop
+            | ExecutionScope::AllMonitors
+            | ExecutionScope::Monitor { .. } => None,
         }
     }
 
@@ -1678,6 +1827,7 @@ impl GlideRunner {
                 mut active_win,
                 resolved_monitor_id,
                 observed_watch,
+                composite_layout,
             ) = tokio::select! {
                 biased;
                 _ = self.cancel_signal.cancelled() => {
@@ -1686,6 +1836,7 @@ impl GlideRunner {
                 }
                 res = self.observe(turn, &history, last_frame_hash, last_mutation_at, pinned_win) => res,
             };
+            let is_all_monitors = composite_layout.is_some();
 
             let turn_display = raw_frame.as_ref().and_then(|r| r.display);
             let display_for_a11y = turn_display
@@ -1695,6 +1846,26 @@ impl GlideRunner {
                 .as_ref()
                 .map(|snap| candidates_from_a11y(snap, display_for_a11y))
                 .unwrap_or_default();
+            if let Some(layout) = composite_layout.as_ref() {
+                for cand in &mut candidates {
+                    if let Some(b) = cand.bbox {
+                        let mapped = layout.desktop_a11y_rect_to_composite_rects(
+                            b.x.round() as i32,
+                            b.y.round() as i32,
+                            b.width.round() as i32,
+                            b.height.round() as i32,
+                        );
+                        if let Some(r) = mapped.first() {
+                            cand.bbox = Some(axp_cu::reactive::BoundingBox {
+                                x: r.x as f32,
+                                y: r.y as f32,
+                                width: r.width as f32,
+                                height: r.height as f32,
+                            });
+                        }
+                    }
+                }
+            }
 
             let mut cursor_st = None;
             if raw_frame.is_some() || !candidates.is_empty() || self.config.cdp.enabled {
@@ -1709,7 +1880,8 @@ impl GlideRunner {
             // Run CDP extraction BEFORE masking, OCR, and JPEG encoding so password rects are included.
             let mut cdp_secure_rects: Vec<axp_cu::Rect> = Vec::new();
             let mut cdp_inspected = false;
-            if self.config.cdp.enabled
+            if !is_all_monitors
+                && self.config.cdp.enabled
                 && let Some(win) = active_win.as_ref()
                 && let Some(cdp) = crate::cdp::try_extract_cdp_candidates(
                     &self.config.cdp,
@@ -1757,13 +1929,21 @@ impl GlideRunner {
                 .map(|r| (r.width, r.height))
                 .or_else(|| fallback_frame.as_ref().and_then(|f| f.width.zip(f.height)));
             let secure_rects_px = if self.config.privacy.mask_secure_fields {
-                crate::secure_mask::collect_secure_rects_px(
-                    focused_node.as_ref(),
-                    raw_a11y.as_ref(),
-                    &cdp_secure_rects,
-                    turn_display.as_ref(),
-                    raw_dims,
-                )
+                if let Some(layout) = composite_layout.as_ref() {
+                    crate::secure_mask::collect_secure_rects_composite(
+                        layout,
+                        focused_node.as_ref(),
+                        raw_a11y.as_ref(),
+                    )
+                } else {
+                    crate::secure_mask::collect_secure_rects_px(
+                        focused_node.as_ref(),
+                        raw_a11y.as_ref(),
+                        &cdp_secure_rects,
+                        turn_display.as_ref(),
+                        raw_dims,
+                    )
+                }
             } else {
                 Vec::new()
             };
@@ -1911,11 +2091,53 @@ impl GlideRunner {
             }
             let mut foreground_modal_bounds = None;
             let mut modal_text_context = String::new();
+            if let Some(layout) = composite_layout.as_ref() {
+                let summary = layout.composite_prompt_summary();
+                match observation.a11y_json.as_mut() {
+                    Some(existing) if !existing.is_empty() => {
+                        existing.push('\n');
+                        existing.push_str(&summary);
+                    }
+                    _ => {
+                        observation.a11y_json = Some(summary);
+                    }
+                }
+            }
             if raw_frame.is_some() || !candidates.is_empty() {
+                let scene_active_win = match (composite_layout.as_ref(), active_win.as_ref()) {
+                    (Some(layout), Some(w)) => {
+                        let mut mapped_win = w.clone();
+                        if let Some(b) = w.bounds {
+                            mapped_win.bounds = layout
+                                .desktop_a11y_rect_to_composite_rects(
+                                    b.x,
+                                    b.y,
+                                    b.width as i32,
+                                    b.height as i32,
+                                )
+                                .into_iter()
+                                .next();
+                        }
+                        Some(mapped_win)
+                    }
+                    (_, w) => w.cloned(),
+                };
+                let scene_cursor =
+                    match (composite_layout.as_ref(), cursor_st.as_ref()) {
+                        (Some(layout), Some(c)) => layout
+                            .desktop_point_to_composite_px(c.x, c.y)
+                            .map(|(cx, cy)| {
+                                let mut mapped_c = *c;
+                                mapped_c.x = cx.round() as i32;
+                                mapped_c.y = cy.round() as i32;
+                                mapped_c
+                            }),
+                        (_, c) => c.cloned(),
+                    };
                 let scene_input = SceneInput {
                     frame: raw_frame.as_ref(),
-                    active_window: active_win.as_ref(),
-                    cursor: cursor_st.as_ref(),
+                    active_window: scene_active_win.as_ref(),
+                    cursor: scene_cursor.as_ref(),
                     dirty_rects: &[],
                 };
                 let scene = analyze_scene(&scene_input, candidates, &SceneConfig::default());
@@ -2020,7 +2242,8 @@ impl GlideRunner {
                             };
                             if !mapped.is_empty() {
                                 let mut drifted = false;
-                                if (self.backend.is_native_os() || self.screen_hub.is_some())
+                                if !is_all_monitors
+                                    && (self.backend.is_native_os() || self.screen_hub.is_some())
                                     && !matches!(
                                         self.mode,
                                         ExecutionMode::DryRun | ExecutionMode::Guide
@@ -2252,6 +2475,10 @@ impl GlideRunner {
                         break;
                     }
 
+                    let action = match composite_layout.as_ref() {
+                        Some(layout) => translate_action_from_composite(layout, action),
+                        None => action,
+                    };
                     let step_started = Instant::now();
                     let needs_pre = action_needs_pre_frame(&action);
                     let exec = match self
@@ -2596,6 +2823,7 @@ impl GlideRunner {
                     axp_cu::LumaGrid::from_raw(&rf.bytes, rf.width, rf.height, rf.format).ok()
                 });
                 let mut watch_armed = !self.is_background_window()
+                    && !is_all_monitors
                     && self.screen_hub.is_some()
                     && !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide)
                     && consecutive_stale_aborts < 3;
@@ -2834,6 +3062,10 @@ impl GlideRunner {
                             // Disarm replan_watch across our own action + settle so self-inflicted
                             // screen mutations never trigger a false StalePlanAborted.
                             watch_armed = false;
+                            let action = match composite_layout.as_ref() {
+                                Some(layout) => translate_action_from_composite(layout, action),
+                                None => action,
+                            };
                             let exec = self
                                 .run_step(
                                     turn,
@@ -3222,6 +3454,7 @@ impl GlideRunner {
                                     hrx.mark_unchanged();
                                 }
                                 watch_armed = !self.is_background_window()
+                                    && !is_all_monitors
                                     && !matches!(
                                         self.mode,
                                         ExecutionMode::DryRun | ExecutionMode::Guide
@@ -3428,8 +3661,10 @@ impl GlideRunner {
     }
 
     async fn resolve_active_monitor_id(&self) -> Option<String> {
-        if matches!(self.config.scope, ExecutionScope::BackgroundWindow { .. }) {
-            return None;
+        match &self.config.scope {
+            ExecutionScope::BackgroundWindow { .. } | ExecutionScope::AllMonitors => return None,
+            ExecutionScope::Monitor { monitor_id } => return Some(monitor_id.clone()),
+            ExecutionScope::FullDesktop => {}
         }
         if let Some(id) = self.config.monitor_id.as_ref() {
             return Some(id.clone());
@@ -3488,6 +3723,7 @@ impl GlideRunner {
         Option<WindowInfo>,
         Option<String>,
         (Option<String>, u64),
+        Option<CompositeMonitorLayout>,
     ) {
         let mut a11y_json = None;
         let mut a11y_count = 0;
@@ -3496,11 +3732,13 @@ impl GlideRunner {
         let mut a11y_read_ok = false;
         let need_a11y = self.config.observe_a11y || self.config.privacy.mask_secure_fields;
         let bg_scope = self.background_scope();
+        let all_monitors_scope = matches!(self.config.scope, ExecutionScope::AllMonitors);
         let resolved_monitor_id = self.resolve_active_monitor_id().await;
         let monitor_id = resolved_monitor_id.as_deref();
+        let mut composite_layout: Option<CompositeMonitorLayout> = None;
         let mut used_warm_a11y = false;
         let try_warm_a11y = || -> Option<axp_cu::A11ySnapshot> {
-            if bg_scope.is_some() || monitor_id.is_some() || turn != 1 {
+            if bg_scope.is_some() || all_monitors_scope || monitor_id.is_some() || turn != 1 {
                 return None;
             }
             let hub = self.screen_hub.as_ref()?;
@@ -3517,7 +3755,14 @@ impl GlideRunner {
             });
             Some(snap.raw_a11y)
         };
-        let (raw_a11y_res, prefetched_raw) = if let Some((wid, _pid, _, _)) = bg_scope {
+        let (raw_a11y_res, prefetched_raw) = if all_monitors_scope {
+            let a11y_res = if need_a11y {
+                Some(self.backend.read_a11y().await)
+            } else {
+                None
+            };
+            (a11y_res, None)
+        } else if let Some((wid, _pid, _, _)) = bg_scope {
             if need_a11y && self.config.observe_screen && !(self.config.a11y_first && turn == 1) {
                 let (a11y_res, raw_res) = tokio::join!(
                     self.backend.read_a11y_for_window(wid),
@@ -3644,48 +3889,62 @@ impl GlideRunner {
         let mut fallback_frame: Option<FallbackFrame> = None;
         let mut observed_watch: (Option<String>, u64) = (None, 0);
         if self.config.observe_screen && !skip_vision {
-            let raw_res = match prefetched_raw {
-                Some(res) => res,
-                None => self.guarded_capture_raw(monitor_id).await,
-            };
-            if let Ok(Some(raw)) = raw_res {
-                observed_watch = self
-                    .screen_hub
-                    .as_ref()
-                    .map(|h| {
-                        let st = h.latest();
-                        (st.active_window_id, st.frame_seq)
-                    })
-                    .unwrap_or((None, 0));
-                raw_frame = Some(raw);
-            } else if monitor_id.is_none()
-                && let Ok(encoded) = axp_cu::capture_jpeg(self.backend.as_ref(), 1280, 75).await
-                && !encoded.bytes.is_empty()
-            {
-                fallback_frame = Some(FallbackFrame {
-                    bytes: encoded.bytes,
-                    mime_type: encoded.mime_type,
-                    width: Some(encoded.source_width),
-                    height: Some(encoded.source_height),
-                });
-            } else if let Ok(shot) = match monitor_id {
-                Some(id) => self.backend.capture_monitor(id).await,
-                None => self.backend.capture_screen().await,
-            } && !shot.bytes.is_empty()
-            {
-                let (w, h) = match (shot.width, shot.height) {
-                    (Some(w), Some(h)) => (Some(w), Some(h)),
-                    _ => match image_dimensions(&shot.bytes) {
-                        Some((w, h)) => (Some(w), Some(h)),
-                        None => (None, None),
-                    },
+            if all_monitors_scope {
+                if let Some(guard) = &self.capture_guard {
+                    guard.before_observation_capture().await;
+                }
+                let comp_res = capture_all_monitors_composite(&self.backend, 2560).await;
+                if let Some(guard) = &self.capture_guard {
+                    guard.after_observation_capture().await;
+                }
+                if let Ok((comp_frame, layout)) = comp_res {
+                    raw_frame = Some(comp_frame);
+                    composite_layout = Some(layout);
+                }
+            } else {
+                let raw_res = match prefetched_raw {
+                    Some(res) => res,
+                    None => self.guarded_capture_raw(monitor_id).await,
                 };
-                fallback_frame = Some(FallbackFrame {
-                    bytes: shot.bytes,
-                    mime_type: shot.mime_type,
-                    width: w,
-                    height: h,
-                });
+                if let Ok(Some(raw)) = raw_res {
+                    observed_watch = self
+                        .screen_hub
+                        .as_ref()
+                        .map(|h| {
+                            let st = h.latest();
+                            (st.active_window_id, st.frame_seq)
+                        })
+                        .unwrap_or((None, 0));
+                    raw_frame = Some(raw);
+                } else if monitor_id.is_none()
+                    && let Ok(encoded) = axp_cu::capture_jpeg(self.backend.as_ref(), 1280, 75).await
+                    && !encoded.bytes.is_empty()
+                {
+                    fallback_frame = Some(FallbackFrame {
+                        bytes: encoded.bytes,
+                        mime_type: encoded.mime_type,
+                        width: Some(encoded.source_width),
+                        height: Some(encoded.source_height),
+                    });
+                } else if let Ok(shot) = match monitor_id {
+                    Some(id) => self.backend.capture_monitor(id).await,
+                    None => self.backend.capture_screen().await,
+                } && !shot.bytes.is_empty()
+                {
+                    let (w, h) = match (shot.width, shot.height) {
+                        (Some(w), Some(h)) => (Some(w), Some(h)),
+                        _ => match image_dimensions(&shot.bytes) {
+                            Some((w, h)) => (Some(w), Some(h)),
+                            None => (None, None),
+                        },
+                    };
+                    fallback_frame = Some(FallbackFrame {
+                        bytes: shot.bytes,
+                        mime_type: shot.mime_type,
+                        width: w,
+                        height: h,
+                    });
+                }
             }
         }
 
@@ -3714,6 +3973,7 @@ impl GlideRunner {
             active_win,
             resolved_monitor_id,
             observed_watch,
+            composite_layout,
         )
     }
 
@@ -3998,7 +4258,9 @@ impl GlideRunner {
             monitor_id: safety_input.monitor_id,
             window_id: match &self.config.scope {
                 ExecutionScope::BackgroundWindow { window_id, .. } => Some(window_id.as_str()),
-                ExecutionScope::FullDesktop => None,
+                ExecutionScope::FullDesktop
+                | ExecutionScope::AllMonitors
+                | ExecutionScope::Monitor { .. } => None,
             },
         };
         let needs_pre_frame =

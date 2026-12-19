@@ -155,6 +155,10 @@ enum Commands {
         #[arg(long)]
         window: Option<String>,
 
+        /// Scope execution to a monitor ID, or `all`/`__all__` for all monitors stitched
+        #[arg(long)]
+        monitor: Option<String>,
+
         /// Allow falling back to focusing the pinned window if background delivery is unsupported
         #[arg(long, default_value_t = false)]
         allow_focus_fallback: bool,
@@ -756,6 +760,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             trace_file,
             no_system1,
             window,
+            monitor,
             allow_focus_fallback,
             speed,
         } => {
@@ -767,7 +772,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             let action_speed = speed.map(Into::into).unwrap_or(runtime_cfg.execution.speed);
             let spec = ProviderSpec::parse(&provider)?;
             let resolved_backend = DesktopBackend::resolve(backend.into())?;
-            let scope = if let Some(win_id) = &window {
+            let raw_scope = if let Some(win_id) = &window {
                 gliderun_core::resolve_background_window_scope(
                     &resolved_backend,
                     win_id,
@@ -777,10 +782,13 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 gliderun_core::ExecutionScope::FullDesktop
             };
+            let (scope, monitor_id) =
+                gliderun_core::normalize_scope_and_monitor(raw_scope, monitor);
             let mut runner = GlideRunner::new(resolved_backend, spec, mode.into())
-                .with_scope(scope)
                 .with_config(RunConfig {
                     max_turns,
+                    monitor_id,
+                    scope,
                     system1,
                     action_speed,
                     cdp: runtime_cfg.cdp,

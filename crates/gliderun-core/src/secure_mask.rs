@@ -3,6 +3,7 @@
 use axp_cu::{A11yNode, A11ySnapshot, DisplayGeometry, PixelFormat, RawFrame, Rect};
 
 use crate::config::{ProviderApi, ProvidersConfig};
+use crate::perception::CompositeMonitorLayout;
 use crate::provider::ProviderSpec;
 
 const SECURE_ROLES: &[&str] = &[
@@ -353,6 +354,42 @@ pub fn collect_secure_rects_px(
                 frame_dims,
             ) {
                 out.push(px);
+            }
+        }
+    }
+    out
+}
+
+/// Collects composite-pixel-space bounding rects of all secure fields across `focused` and `a11y`.
+#[must_use]
+pub fn collect_secure_rects_composite(
+    layout: &CompositeMonitorLayout,
+    focused: Option<&A11yNode>,
+    a11y: Option<&A11ySnapshot>,
+) -> Vec<Rect> {
+    let mut out = Vec::new();
+    if let Some(node) = focused
+        && is_secure_a11y_node(node)
+        && let Some(r) = node_rect(node)
+    {
+        out.extend(layout.desktop_a11y_rect_to_composite_rects(
+            r.x,
+            r.y,
+            r.width as i32,
+            r.height as i32,
+        ));
+    }
+    if let Some(snap) = a11y {
+        for node in &snap.nodes {
+            if is_secure_a11y_node(node)
+                && let Some(r) = node_rect(node)
+            {
+                out.extend(layout.desktop_a11y_rect_to_composite_rects(
+                    r.x,
+                    r.y,
+                    r.width as i32,
+                    r.height as i32,
+                ));
             }
         }
     }
@@ -855,5 +892,64 @@ mod tests {
             }),
             TruncationDecision::FailClosed("a11y_truncated_focus_probe_failed")
         );
+    }
+
+    #[test]
+    fn collect_secure_rects_composite_masks_monitor_two_password_field() {
+        let make_mon = |id: &str, ox: i32, primary: bool| axp_cu::MonitorInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            is_primary: primary,
+            geometry: DisplayGeometry {
+                origin_x: ox,
+                origin_y: 0,
+                width_pt: 1920,
+                height_pt: 1080,
+                scale_factor: 1.0,
+                physical_origin_x: ox,
+                physical_origin_y: 0,
+                physical_width: 1920,
+                physical_height: 1080,
+                input_space: axp_cu::InputCoordSpace::PhysicalPixels,
+            },
+        };
+        let blank = RawFrame {
+            bytes: vec![0u8; 16 * 9 * 4],
+            width: 16,
+            height: 9,
+            format: PixelFormat::Rgba8,
+            display: None,
+        };
+        let (_comp, layout) = crate::perception::stitch_monitors(
+            &[
+                (make_mon("m1", 0, true), blank.clone()),
+                (make_mon("m2", 1920, false), blank),
+            ],
+            2560,
+        )
+        .unwrap();
+        let pw = node(
+            "password",
+            "Password",
+            "secret",
+            true,
+            Rect {
+                x: 2400,
+                y: 540,
+                width: 300,
+                height: 60,
+            },
+        );
+        let rects = collect_secure_rects_composite(&layout, Some(&pw), None);
+        assert_eq!(rects.len(), 1);
+        assert!(
+            rects[0].x >= 1280,
+            "expected right half of 2560w canvas, got {}",
+            rects[0].x
+        );
+        assert_eq!(rects[0].x, 1600);
+        assert_eq!(rects[0].y, 360);
+        assert_eq!(rects[0].width, 200);
+        assert_eq!(rects[0].height, 40);
     }
 }

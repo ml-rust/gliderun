@@ -3,8 +3,10 @@ use axp_cu::reactive::{
 };
 use axp_cu::{
     A11ySnapshot, CompactA11ySnapshot, CoordSpace, DisplayGeometry, InputCoordSpace, LumaGrid,
-    RawFrame, WindowInfo,
+    MonitorInfo, PixelFormat, RawFrame, Rect, Screenshot, WindowInfo,
 };
+
+use crate::error::{GlideError, GlideResult};
 
 /// Detects the bounding box of any foreground modal dialog from a raw frame and candidates.
 pub fn detect_foreground_modal_bounds(
@@ -395,6 +397,461 @@ pub fn resolve_target_info_with_ocr_and_focused(
     resolve_target_info(action, raw_a11y, compact)
 }
 
+/// Decodes PNG screenshot bytes into an RGBA8 [`RawFrame`] (`display: None`).
+pub fn decode_screenshot_to_raw_frame(shot: &Screenshot) -> GlideResult<RawFrame> {
+    let img = image::load_from_memory_with_format(&shot.bytes, image::ImageFormat::Png)
+        .map_err(|e| GlideError::Provider(format!("failed to decode PNG screenshot: {e}")))?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(RawFrame {
+        bytes: rgba.into_raw(),
+        width,
+        height,
+        format: PixelFormat::Rgba8,
+        display: None,
+    })
+}
+
+/// Placement of a single monitor inside a stitched composite RGBA frame.
+#[derive(Debug, Clone)]
+pub struct CompositeMonitorPlacement {
+    pub monitor: MonitorInfo,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub dst_w: u32,
+    pub dst_h: u32,
+    pub scale_x: f64,
+    pub scale_y: f64,
+}
+
+/// Layout mapping between a stitched composite frame and desktop input coordinates.
+#[derive(Debug, Clone)]
+pub struct CompositeMonitorLayout {
+    pub placements: Vec<CompositeMonitorPlacement>,
+    pub virtual_origin_x: i64,
+    pub virtual_origin_y: i64,
+    pub composite_width: u32,
+    pub composite_height: u32,
+}
+
+/// Stitches per-monitor [`RawFrame`]s onto a single dark `#0b0f17` RGBA canvas bounded by `max_dim`.
+pub fn stitch_monitors(
+    frames: &[(MonitorInfo, RawFrame)],
+    max_dim: u32,
+) -> GlideResult<(RawFrame, CompositeMonitorLayout)> {
+    if frames.is_empty() {
+        return Err(GlideError::Provider("no monitors to stitch".into()));
+    }
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    for (mon, _) in frames {
+        let g = &mon.geometry;
+        let ox = i64::from(g.physical_origin_x);
+        let oy = i64::from(g.physical_origin_y);
+        let ex = ox + i64::from(g.physical_width.max(1));
+        let ey = oy + i64::from(g.physical_height.max(1));
+        min_x = min_x.min(ox);
+        min_y = min_y.min(oy);
+        max_x = max_x.max(ex);
+        max_y = max_y.max(ey);
+    }
+    let total_w = (max_x - min_x).max(1) as u64;
+    let total_h = (max_y - min_y).max(1) as u64;
+    let total_max = total_w.max(total_h);
+    let s = if max_dim == 0 {
+        1.0
+    } else {
+        (f64::from(max_dim) / total_max as f64).min(1.0)
+    };
+    let composite_w = ((total_w as f64 * s).round() as u32).max(1);
+    let composite_h = ((total_h as f64 * s).round() as u32).max(1);
+
+    let pixel_count = (composite_w as usize).saturating_mul(composite_h as usize);
+    let mut canvas = vec![0u8; pixel_count.saturating_mul(4)];
+    for px in canvas.as_chunks_mut::<4>().0 {
+        px[0] = 0x0b;
+        px[1] = 0x0f;
+        px[2] = 0x17;
+        px[3] = 0xff;
+    }
+
+    let mut placements = Vec::with_capacity(frames.len());
+    for (mon, frame) in frames {
+        let g = &mon.geometry;
+        let phys_w = g.physical_width.max(1);
+        let phys_h = g.physical_height.max(1);
+        let rel_x = (i64::from(g.physical_origin_x) - min_x) as f64;
+        let rel_y = (i64::from(g.physical_origin_y) - min_y) as f64;
+        let dst_x = ((rel_x * s).round() as u32).min(composite_w.saturating_sub(1));
+        let dst_y = ((rel_y * s).round() as u32).min(composite_h.saturating_sub(1));
+        let dst_w = ((f64::from(phys_w) * s).round() as u32)
+            .max(1)
+            .min(composite_w.saturating_sub(dst_x));
+        let dst_h = ((f64::from(phys_h) * s).round() as u32)
+            .max(1)
+            .min(composite_h.saturating_sub(dst_y));
+        let scale_x = f64::from(dst_w) / f64::from(phys_w);
+        let scale_y = f64::from(dst_h) / f64::from(phys_h);
+
+        let src_w = frame.width;
+        let src_h = frame.height;
+        let bpp = match frame.format {
+            PixelFormat::Rgba8 | PixelFormat::Bgra8 => 4usize,
+            PixelFormat::Rgb8 => 3usize,
+        };
+        if bpp > 0 && src_w > 0 && src_h > 0 {
+            for dy in 0..dst_h {
+                let sy = ((u64::from(dy) * u64::from(src_h)) / u64::from(dst_h))
+                    .min(u64::from(src_h - 1)) as usize;
+                let cy = (dst_y + dy) as usize;
+                let dst_row = cy * (composite_w as usize) * 4;
+                let src_row = sy * (src_w as usize) * bpp;
+                for dx in 0..dst_w {
+                    let sx = ((u64::from(dx) * u64::from(src_w)) / u64::from(dst_w))
+                        .min(u64::from(src_w - 1)) as usize;
+                    let si = src_row + sx * bpp;
+                    if si + bpp > frame.bytes.len() {
+                        continue;
+                    }
+                    let di = dst_row + (dst_x + dx) as usize * 4;
+                    if di + 4 > canvas.len() {
+                        continue;
+                    }
+                    match frame.format {
+                        PixelFormat::Rgba8 => {
+                            canvas[di] = frame.bytes[si];
+                            canvas[di + 1] = frame.bytes[si + 1];
+                            canvas[di + 2] = frame.bytes[si + 2];
+                            canvas[di + 3] = frame.bytes[si + 3];
+                        }
+                        PixelFormat::Bgra8 => {
+                            canvas[di] = frame.bytes[si + 2];
+                            canvas[di + 1] = frame.bytes[si + 1];
+                            canvas[di + 2] = frame.bytes[si];
+                            canvas[di + 3] = frame.bytes[si + 3];
+                        }
+                        PixelFormat::Rgb8 => {
+                            canvas[di] = frame.bytes[si];
+                            canvas[di + 1] = frame.bytes[si + 1];
+                            canvas[di + 2] = frame.bytes[si + 2];
+                            canvas[di + 3] = 0xff;
+                        }
+                    }
+                }
+            }
+        }
+
+        placements.push(CompositeMonitorPlacement {
+            monitor: mon.clone(),
+            dst_x,
+            dst_y,
+            dst_w,
+            dst_h,
+            scale_x,
+            scale_y,
+        });
+    }
+
+    let layout = CompositeMonitorLayout {
+        placements,
+        virtual_origin_x: min_x,
+        virtual_origin_y: min_y,
+        composite_width: composite_w,
+        composite_height: composite_h,
+    };
+    let composite_frame = RawFrame {
+        bytes: canvas,
+        width: composite_w,
+        height: composite_h,
+        format: PixelFormat::Rgba8,
+        display: None,
+    };
+    Ok((composite_frame, layout))
+}
+
+impl CompositeMonitorLayout {
+    fn safe_scale(scale_factor: f32) -> f64 {
+        let s = f64::from(scale_factor);
+        if s.is_finite() && s > 0.0 { s } else { 1.0 }
+    }
+
+    /// Maps composite frame pixel coordinates `(cx, cy)` to desktop input coordinates.
+    #[must_use]
+    pub fn composite_px_to_desktop_input(&self, cx: f64, cy: f64) -> (i32, i32) {
+        let Some(p) = self
+            .placements
+            .iter()
+            .find(|p| {
+                let x0 = f64::from(p.dst_x);
+                let y0 = f64::from(p.dst_y);
+                let x1 = x0 + f64::from(p.dst_w);
+                let y1 = y0 + f64::from(p.dst_h);
+                cx >= x0 && cx < x1 && cy >= y0 && cy < y1
+            })
+            .or_else(|| {
+                self.placements.iter().min_by(|a, b| {
+                    let da = Self::dist_sq_to_placement(a, cx, cy);
+                    let db = Self::dist_sq_to_placement(b, cx, cy);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+            })
+        else {
+            return (cx.round() as i32, cy.round() as i32);
+        };
+
+        let local_x = (cx - f64::from(p.dst_x)).clamp(0.0, f64::from(p.dst_w));
+        let local_y = (cy - f64::from(p.dst_y)).clamp(0.0, f64::from(p.dst_h));
+        let phys_local_x = if p.scale_x > 0.0 {
+            local_x / p.scale_x
+        } else {
+            local_x
+        };
+        let phys_local_y = if p.scale_y > 0.0 {
+            local_y / p.scale_y
+        } else {
+            local_y
+        };
+        let g = &p.monitor.geometry;
+        match g.input_space {
+            InputCoordSpace::LogicalPoints => {
+                let sf = Self::safe_scale(g.scale_factor);
+                let x = f64::from(g.origin_x) + phys_local_x / sf;
+                let y = f64::from(g.origin_y) + phys_local_y / sf;
+                (x.round() as i32, y.round() as i32)
+            }
+            InputCoordSpace::PhysicalPixels => {
+                let x = f64::from(g.physical_origin_x) + phys_local_x;
+                let y = f64::from(g.physical_origin_y) + phys_local_y;
+                (x.round() as i32, y.round() as i32)
+            }
+        }
+    }
+
+    fn dist_sq_to_placement(p: &CompositeMonitorPlacement, cx: f64, cy: f64) -> f64 {
+        let x0 = f64::from(p.dst_x);
+        let y0 = f64::from(p.dst_y);
+        let x1 = x0 + f64::from(p.dst_w);
+        let y1 = y0 + f64::from(p.dst_h);
+        let nx = cx.clamp(x0, x1);
+        let ny = cy.clamp(y0, y1);
+        let dx = cx - nx;
+        let dy = cy - ny;
+        dx * dx + dy * dy
+    }
+
+    /// Maps a desktop A11y rectangle into one or more composite pixel rectangles by intersecting
+    /// against every overlapping monitor placement.
+    #[must_use]
+    pub fn desktop_a11y_rect_to_composite_rects(
+        &self,
+        rx: i32,
+        ry: i32,
+        rw: i32,
+        rh: i32,
+    ) -> Vec<Rect> {
+        if rw <= 0 || rh <= 0 {
+            return Vec::new();
+        }
+        let max_w = self.composite_width as f64;
+        let max_h = self.composite_height as f64;
+        let r_x0 = f64::from(rx);
+        let r_y0 = f64::from(ry);
+        let r_x1 = r_x0 + f64::from(rw);
+        let r_y1 = r_y0 + f64::from(rh);
+        let mut out = Vec::new();
+
+        for p in &self.placements {
+            let g = &p.monitor.geometry;
+            let (m_x0, m_y0, m_x1, m_y1, to_phys_scale) = match g.input_space {
+                InputCoordSpace::LogicalPoints => {
+                    let sf = Self::safe_scale(g.scale_factor);
+                    (
+                        f64::from(g.origin_x),
+                        f64::from(g.origin_y),
+                        f64::from(g.origin_x) + f64::from(g.width_pt.max(1)),
+                        f64::from(g.origin_y) + f64::from(g.height_pt.max(1)),
+                        sf,
+                    )
+                }
+                InputCoordSpace::PhysicalPixels => (
+                    f64::from(g.physical_origin_x),
+                    f64::from(g.physical_origin_y),
+                    f64::from(g.physical_origin_x) + f64::from(g.physical_width.max(1)),
+                    f64::from(g.physical_origin_y) + f64::from(g.physical_height.max(1)),
+                    1.0,
+                ),
+            };
+            let ix0 = r_x0.max(m_x0);
+            let iy0 = r_y0.max(m_y0);
+            let ix1 = r_x1.min(m_x1);
+            let iy1 = r_y1.min(m_y1);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                continue;
+            }
+            let cx0 =
+                (f64::from(p.dst_x) + (ix0 - m_x0) * to_phys_scale * p.scale_x).clamp(0.0, max_w);
+            let cy0 =
+                (f64::from(p.dst_y) + (iy0 - m_y0) * to_phys_scale * p.scale_y).clamp(0.0, max_h);
+            let cx1 =
+                (f64::from(p.dst_x) + (ix1 - m_x0) * to_phys_scale * p.scale_x).clamp(0.0, max_w);
+            let cy1 =
+                (f64::from(p.dst_y) + (iy1 - m_y0) * to_phys_scale * p.scale_y).clamp(0.0, max_h);
+            let x0 = cx0.floor().max(0.0) as i32;
+            let y0 = cy0.floor().max(0.0) as i32;
+            let x1 = cx1.ceil().min(max_w) as i32;
+            let y1 = cy1.ceil().min(max_h) as i32;
+            if x1 > x0 && y1 > y0 {
+                out.push(Rect {
+                    x: x0,
+                    y: y0,
+                    width: (x1 - x0) as u32,
+                    height: (y1 - y0) as u32,
+                });
+            }
+        }
+        out
+    }
+
+    /// Maps a desktop input-space point `(x, y)` into composite pixel coordinates, if contained
+    /// on any placed monitor.
+    #[must_use]
+    pub fn desktop_point_to_composite_px(&self, x: i32, y: i32) -> Option<(f64, f64)> {
+        let px = f64::from(x);
+        let py = f64::from(y);
+        for p in &self.placements {
+            let g = &p.monitor.geometry;
+            let (m_x0, m_y0, m_x1, m_y1, to_phys_scale) = match g.input_space {
+                InputCoordSpace::LogicalPoints => {
+                    let sf = Self::safe_scale(g.scale_factor);
+                    (
+                        f64::from(g.origin_x),
+                        f64::from(g.origin_y),
+                        f64::from(g.origin_x) + f64::from(g.width_pt.max(1)),
+                        f64::from(g.origin_y) + f64::from(g.height_pt.max(1)),
+                        sf,
+                    )
+                }
+                InputCoordSpace::PhysicalPixels => (
+                    f64::from(g.physical_origin_x),
+                    f64::from(g.physical_origin_y),
+                    f64::from(g.physical_origin_x) + f64::from(g.physical_width.max(1)),
+                    f64::from(g.physical_origin_y) + f64::from(g.physical_height.max(1)),
+                    1.0,
+                ),
+            };
+            if px >= m_x0 && px < m_x1 && py >= m_y0 && py < m_y1 {
+                let cx = f64::from(p.dst_x) + (px - m_x0) * to_phys_scale * p.scale_x;
+                let cy = f64::from(p.dst_y) + (py - m_y0) * to_phys_scale * p.scale_y;
+                return Some((cx, cy));
+            }
+        }
+        None
+    }
+
+    /// Translates an [`Action::Annotate`] from composite pixel coordinates to desktop input space.
+    #[must_use]
+    pub fn composite_annotate_to_desktop_input(&self, action: &Action) -> Action {
+        let Action::Annotate {
+            id,
+            shape,
+            x,
+            y,
+            width,
+            height,
+            to_x,
+            to_y,
+            label,
+            step_number,
+            ttl_ms,
+        } = action
+        else {
+            return action.clone();
+        };
+        let (dx, dy) = self.composite_px_to_desktop_input(f64::from(*x), f64::from(*y));
+        let (mapped_w, mapped_h) = match (*width, *height) {
+            (Some(w), Some(h)) => {
+                let (dx2, dy2) =
+                    self.composite_px_to_desktop_input(f64::from(*x + w), f64::from(*y + h));
+                (Some((dx2 - dx).abs().max(1)), Some((dy2 - dy).abs().max(1)))
+            }
+            (Some(w), None) => {
+                let (dx2, _) = self.composite_px_to_desktop_input(f64::from(*x + w), f64::from(*y));
+                (Some((dx2 - dx).abs().max(1)), None)
+            }
+            (None, Some(h)) => {
+                let (_, dy2) = self.composite_px_to_desktop_input(f64::from(*x), f64::from(*y + h));
+                (None, Some((dy2 - dy).abs().max(1)))
+            }
+            (None, None) => (None, None),
+        };
+        let (mapped_to_x, mapped_to_y) = match (*to_x, *to_y) {
+            (Some(tx), Some(ty)) => {
+                let (m_tx, m_ty) = self.composite_px_to_desktop_input(f64::from(tx), f64::from(ty));
+                (Some(m_tx), Some(m_ty))
+            }
+            (Some(tx), None) => {
+                let (m_tx, _) = self.composite_px_to_desktop_input(f64::from(tx), f64::from(*y));
+                (Some(m_tx), None)
+            }
+            (None, Some(ty)) => {
+                let (_, m_ty) = self.composite_px_to_desktop_input(f64::from(*x), f64::from(ty));
+                (None, Some(m_ty))
+            }
+            (None, None) => (None, None),
+        };
+        Action::Annotate {
+            id: id.clone(),
+            shape: *shape,
+            x: dx,
+            y: dy,
+            width: mapped_w,
+            height: mapped_h,
+            to_x: mapped_to_x,
+            to_y: mapped_to_y,
+            label: label.clone(),
+            step_number: *step_number,
+            ttl_ms: *ttl_ms,
+        }
+    }
+
+    /// Concise human-readable summary of the composite monitor layout for planner context.
+    #[must_use]
+    pub fn composite_prompt_summary(&self) -> String {
+        let mut lines = Vec::with_capacity(self.placements.len() + 1);
+        lines.push(format!(
+            "Composite monitor view: {}x{} px ({} monitors; coordinates in this image are automatically mapped to desktop input)",
+            self.composite_width,
+            self.composite_height,
+            self.placements.len()
+        ));
+        for p in &self.placements {
+            let g = &p.monitor.geometry;
+            let primary = if p.monitor.is_primary {
+                " [primary]"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "- {}{}: canvas=({}, {}) {}x{}, phys=({}, {}) {}x{}, scale={:.2}",
+                p.monitor.name,
+                primary,
+                p.dst_x,
+                p.dst_y,
+                p.dst_w,
+                p.dst_h,
+                g.physical_origin_x,
+                g.physical_origin_y,
+                g.physical_width,
+                g.physical_height,
+                g.scale_factor
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
 /// Computes a structural state hash ignoring top/bottom chrome bars, mixed with window & a11y metadata.
 #[must_use]
 pub fn compute_structural_hash(
@@ -764,5 +1221,195 @@ mod tests {
         };
         let t_phys = CoordTransform::new(Some(d_phys), (1200, 900));
         assert_eq!(t_phys.window_frame_to_desktop_input(120, 90), (570, 390));
+    }
+
+    fn make_solid_frame(w: u32, h: u32, r: u8, g: u8, b: u8) -> RawFrame {
+        let mut bytes = vec![0u8; (w * h * 4) as usize];
+        for px in bytes.as_chunks_mut::<4>().0 {
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
+            px[3] = 255;
+        }
+        RawFrame {
+            bytes,
+            width: w,
+            height: h,
+            format: PixelFormat::Rgba8,
+            display: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_monitor(
+        id: &str,
+        origin_x: i32,
+        origin_y: i32,
+        width_pt: u32,
+        height_pt: u32,
+        scale_factor: f32,
+        physical_origin_x: i32,
+        physical_origin_y: i32,
+        physical_width: u32,
+        physical_height: u32,
+        input_space: InputCoordSpace,
+        is_primary: bool,
+    ) -> MonitorInfo {
+        MonitorInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            is_primary,
+            geometry: DisplayGeometry {
+                origin_x,
+                origin_y,
+                width_pt,
+                height_pt,
+                scale_factor,
+                physical_origin_x,
+                physical_origin_y,
+                physical_width,
+                physical_height,
+                input_space,
+            },
+        }
+    }
+
+    #[test]
+    fn stitch_monitors_two_horizontal_1080p_downscaled_to_2560x720() {
+        let m1 = make_monitor(
+            "m1",
+            0,
+            0,
+            1920,
+            1080,
+            1.0,
+            0,
+            0,
+            1920,
+            1080,
+            InputCoordSpace::PhysicalPixels,
+            true,
+        );
+        let m2 = make_monitor(
+            "m2",
+            1920,
+            0,
+            1920,
+            1080,
+            1.0,
+            1920,
+            0,
+            1920,
+            1080,
+            InputCoordSpace::PhysicalPixels,
+            false,
+        );
+        let f1 = make_solid_frame(1920, 1080, 255, 0, 0);
+        let f2 = make_solid_frame(1920, 1080, 0, 255, 0);
+
+        let (comp, layout) = stitch_monitors(&[(m1, f1), (m2, f2)], 2560).unwrap();
+        assert_eq!(comp.width, 2560);
+        assert_eq!(comp.height, 720);
+        assert!(comp.display.is_none());
+        assert_eq!(layout.placements.len(), 2);
+        assert_eq!(
+            layout.composite_px_to_desktop_input(640.0, 360.0),
+            (960, 540)
+        );
+        assert_eq!(
+            layout.composite_px_to_desktop_input(1920.0, 360.0),
+            (2880, 540)
+        );
+        assert_eq!(
+            layout.desktop_point_to_composite_px(2880, 540),
+            Some((1920.0, 360.0))
+        );
+    }
+
+    #[test]
+    fn stitch_monitors_negative_origin_and_mixed_dpi_logical_points() {
+        let left = make_monitor(
+            "left",
+            -1440,
+            0,
+            1440,
+            900,
+            2.0,
+            -2880,
+            0,
+            2880,
+            1800,
+            InputCoordSpace::LogicalPoints,
+            false,
+        );
+        let right = make_monitor(
+            "right",
+            0,
+            0,
+            1920,
+            1080,
+            1.0,
+            0,
+            0,
+            1920,
+            1080,
+            InputCoordSpace::LogicalPoints,
+            true,
+        );
+        let f_left = make_solid_frame(2880, 1800, 10, 20, 30);
+        let f_right = make_solid_frame(1920, 1080, 40, 50, 60);
+
+        let (_comp, layout) = stitch_monitors(&[(left, f_left), (right, f_right)], 4800).unwrap();
+        assert_eq!(layout.virtual_origin_x, -2880);
+        assert_eq!(layout.composite_width, 4800);
+        assert_eq!(layout.composite_height, 1800);
+        assert_eq!(
+            layout.composite_px_to_desktop_input(1440.0, 900.0),
+            (-720, 450)
+        );
+        assert_eq!(
+            layout.composite_px_to_desktop_input(3840.0, 540.0),
+            (960, 540)
+        );
+    }
+
+    #[test]
+    fn desktop_a11y_rect_to_composite_rects_straddles_monitors() {
+        let m1 = make_monitor(
+            "m1",
+            0,
+            0,
+            1920,
+            1080,
+            1.0,
+            0,
+            0,
+            1920,
+            1080,
+            InputCoordSpace::PhysicalPixels,
+            true,
+        );
+        let m2 = make_monitor(
+            "m2",
+            1920,
+            0,
+            1920,
+            1080,
+            1.0,
+            1920,
+            0,
+            1920,
+            1080,
+            InputCoordSpace::PhysicalPixels,
+            false,
+        );
+        let f1 = make_solid_frame(16, 9, 0, 0, 0);
+        let f2 = make_solid_frame(16, 9, 0, 0, 0);
+        let (_comp, layout) = stitch_monitors(&[(m1, f1), (m2, f2)], 2560).unwrap();
+
+        let rects = layout.desktop_a11y_rect_to_composite_rects(1800, 100, 300, 200);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].x + rects[0].width as i32, 1280);
+        assert_eq!(rects[1].x, 1280);
     }
 }

@@ -635,6 +635,10 @@ impl TaskSupervisor {
                         if let Some(policy) = spec.trust_policy {
                             config.trust_policy = policy;
                         }
+                        let hub_eligible = crate::runner::is_single_monitor_hub_eligible(
+                            &spec.scope,
+                            config.monitor_id.as_deref(),
+                        );
                         let planners = spec
                             .custom_planners
                             .unwrap_or_else(|| Arc::new(PlannerRegistry::with_defaults()));
@@ -678,10 +682,6 @@ impl TaskSupervisor {
                         if let Some(ocr) = spec.cached_ocr {
                             runner = runner.with_cached_ocr(ocr);
                         }
-                        let is_background = matches!(
-                            spec.scope,
-                            crate::runner::ExecutionScope::BackgroundWindow { .. }
-                        );
                         runner = runner.with_scope(spec.scope);
                         struct CadenceGuard(Arc<crate::screen_hub::WarmScreenHub>);
                         impl Drop for CadenceGuard {
@@ -689,7 +689,7 @@ impl TaskSupervisor {
                                 self.0.set_cadence(crate::screen_hub::HubCadence::Idle);
                             }
                         }
-                        let effective_hub = if is_background { None } else { spec.screen_hub };
+                        let effective_hub = if hub_eligible { spec.screen_hub } else { None };
                         let _cadence_guard = effective_hub.as_ref().map(|hub| {
                             hub.set_cadence(crate::screen_hub::HubCadence::Active);
                             CadenceGuard(Arc::clone(hub))

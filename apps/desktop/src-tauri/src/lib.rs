@@ -3080,12 +3080,12 @@ async fn run_prompt_inner(
     } else {
         gliderun_core::ExecutionScope::FullDesktop
     };
-    let is_bg_window = matches!(
-        scope,
-        gliderun_core::ExecutionScope::BackgroundWindow { .. }
-    );
+    let (scope, monitor_id) =
+        gliderun_core::normalize_scope_and_monitor(scope, monitor_id);
+    let hub_eligible =
+        gliderun_core::is_single_monitor_hub_eligible(&scope, monitor_id.as_deref());
     let mut prompt = prompt;
-    if !is_bg_window
+    if hub_eligible
         && source == gliderun_core::InputSource::Voice
         && let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>()
         && let Some(reconciliation) = spec_ctrl.reconcile_final(&prompt)
@@ -3168,7 +3168,7 @@ async fn run_prompt_inner(
         voice: Some(warm.voice_snapshot()),
         cached_ocr: Some(warm.ocr_snapshot().await),
         trace_bus: Some(trace_bus),
-        screen_hub: if use_demo_backend || is_bg_window { None } else { shared_hub },
+        screen_hub: if use_demo_backend || !hub_eligible { None } else { shared_hub },
         capture_guard: Some(Arc::new(TauriCaptureVisibilityGuard::new(app.clone()))),
     };
     let handle = supervisor
