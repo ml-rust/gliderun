@@ -763,17 +763,175 @@ impl Default for SpeculationConfig {
     }
 }
 
+/// Controls which language the assistant uses for replies (`done`, `ask_user`, Live speech).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseLanguagePolicy {
+    /// Reply in the language the user actually used; default to #1 primary if ambiguous or mixed.
+    #[default]
+    MatchUser,
+    /// Always reply in the #1 primary preferred language (no-op if `preferred_languages` is empty).
+    PrimaryOnly,
+}
+
+/// Maximum number of ranked preferred languages allowed in [`VoiceConfig`].
+pub const MAX_PREFERRED_LANGUAGES: usize = 10;
+
+/// Normalizes and validates a BCP-47 language tag (e.g. `"en"`, `"ms"`, `"zh_CN"` -> `"zh-cn"`).
+///
+/// Rejects `"auto"`, empty strings, malformed subtags, and any non-ASCII/punctuation characters.
+#[must_use]
+pub fn normalize_language_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('_', "-").to_ascii_lowercase();
+    if normalized == "auto" {
+        return None;
+    }
+    if !(2..=15).contains(&normalized.len()) {
+        return None;
+    }
+    let subtags: Vec<&str> = normalized.split('-').collect();
+    if !(1..=3).contains(&subtags.len()) {
+        return None;
+    }
+    let primary = subtags[0];
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    for sub in &subtags[1..] {
+        if !(2..=4).contains(&sub.len())
+            || !sub
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            return None;
+        }
+    }
+    Some(normalized)
+}
+
+/// Returns a human-readable display name for a normalized BCP-47 language code,
+/// falling back to the bare code when unknown.
+#[must_use]
+pub fn language_display_name(code: &str) -> String {
+    let lower = code.trim().replace('_', "-").to_ascii_lowercase();
+    let base = lower.split('-').next().unwrap_or(lower.as_str());
+    let name = match base {
+        "en" => "English",
+        "ms" => "Malay",
+        "id" => "Indonesian",
+        "zh" => "Chinese",
+        "yue" => "Cantonese",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "ar" => "Arabic",
+        "hi" => "Hindi",
+        "ta" => "Tamil",
+        "th" => "Thai",
+        "vi" => "Vietnamese",
+        "es" => "Spanish",
+        "fr" => "French",
+        "de" => "German",
+        "pt" => "Portuguese",
+        "it" => "Italian",
+        "nl" => "Dutch",
+        "ru" => "Russian",
+        "tr" => "Turkish",
+        "pl" => "Polish",
+        "tl" => "Tagalog",
+        "sv" => "Swedish",
+        "bn" => "Bengali",
+        "ur" => "Urdu",
+        _ => return lower,
+    };
+    name.to_string()
+}
+
 /// Voice engagement configuration (`[voice]` in `config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceConfig {
     pub engagement_timeout_secs: u64,
+    /// Ranked BCP-47 language codes in priority order (index 0 = #1 Primary).
+    /// Empty = unconstrained auto-detect. Normalized, deduplicated, max 10 entries.
+    #[serde(default)]
+    pub preferred_languages: Vec<String>,
+    /// Policy governing assistant reply language when `preferred_languages` is non-empty.
+    #[serde(default)]
+    pub response_language_policy: ResponseLanguagePolicy,
 }
 
 impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             engagement_timeout_secs: 15,
+            preferred_languages: Vec::new(),
+            response_language_policy: ResponseLanguagePolicy::default(),
+        }
+    }
+}
+
+impl VoiceConfig {
+    /// Trims, lowercases, replaces `_` with `-`, and deduplicates `preferred_languages`
+    /// while preserving rank order.
+    pub fn normalize(&mut self) {
+        let mut seen = Vec::with_capacity(self.preferred_languages.len());
+        for raw in std::mem::take(&mut self.preferred_languages) {
+            let norm = raw.trim().replace('_', "-").to_ascii_lowercase();
+            if !seen.contains(&norm) {
+                seen.push(norm);
+            }
+        }
+        self.preferred_languages = seen;
+    }
+
+    /// Returns the #1 primary preferred language code, if any.
+    #[must_use]
+    pub fn primary_language(&self) -> Option<&str> {
+        self.preferred_languages.first().map(String::as_str)
+    }
+
+    /// Formats the LLM system/prompt language directive from `preferred_languages`
+    /// and `response_language_policy`. Returns `None` when `preferred_languages` is empty.
+    #[must_use]
+    pub fn format_llm_language_directive(&self) -> Option<String> {
+        format_llm_language_directive_for(&self.preferred_languages, self.response_language_policy)
+    }
+}
+
+/// Formats the LLM system/prompt language directive from `preferred_languages`
+/// and `policy`. Returns `None` when `preferred_languages` is empty.
+#[must_use]
+pub fn format_llm_language_directive_for(
+    preferred_languages: &[String],
+    policy: ResponseLanguagePolicy,
+) -> Option<String> {
+    let primary = preferred_languages.first()?;
+    let primary_label = format!("{} ({primary})", language_display_name(primary));
+    match policy {
+        ResponseLanguagePolicy::PrimaryOnly => Some(format!(
+            "Language preference: Always respond in {primary_label} (primary language), regardless of input language, unless explicitly asked to translate."
+        )),
+        ResponseLanguagePolicy::MatchUser => {
+            let list: Vec<String> = preferred_languages
+                .iter()
+                .enumerate()
+                .map(|(i, code)| {
+                    let label = format!("{} ({code})", language_display_name(code));
+                    if i == 0 {
+                        format!("{}. {label} [primary]", i + 1)
+                    } else {
+                        format!("{}. {label}", i + 1)
+                    }
+                })
+                .collect();
+            Some(format!(
+                "Language preference (priority order): {}. Respond in the same language the user used; if ambiguous, mixed, or unclear, default to {primary_label}. Do not switch to an unlisted language unless explicitly asked.",
+                list.join(", ")
+            ))
         }
     }
 }
@@ -791,10 +949,16 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    /// Parses a [`RuntimeConfig`] from TOML and validates its invariants.
+    /// Normalizes canonicalized fields (e.g. `voice.preferred_languages`).
+    pub fn normalize(&mut self) {
+        self.voice.normalize();
+    }
+
+    /// Parses a [`RuntimeConfig`] from TOML, normalizes fields, and validates invariants.
     pub fn from_toml(raw: &str) -> GlideResult<Self> {
-        let cfg: Self = toml::from_str(raw)
+        let mut cfg: Self = toml::from_str(raw)
             .map_err(|err| GlideError::InvalidInput(format!("invalid config.toml: {err}")))?;
+        cfg.normalize();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -861,6 +1025,25 @@ impl RuntimeConfig {
             return Err(GlideError::InvalidInput(
                 "voice.engagement_timeout_secs must be in 5..=60".into(),
             ));
+        }
+        if self.voice.preferred_languages.len() > MAX_PREFERRED_LANGUAGES {
+            return Err(GlideError::InvalidInput(format!(
+                "voice.preferred_languages must contain at most {MAX_PREFERRED_LANGUAGES} entries"
+            )));
+        }
+        let mut seen_langs =
+            std::collections::HashSet::with_capacity(self.voice.preferred_languages.len());
+        for entry in &self.voice.preferred_languages {
+            if normalize_language_code(entry).as_deref() != Some(entry.as_str()) {
+                return Err(GlideError::InvalidInput(format!(
+                    "voice.preferred_languages contains invalid BCP-47 code: `{entry}`"
+                )));
+            }
+            if !seen_langs.insert(entry.as_str()) {
+                return Err(GlideError::InvalidInput(format!(
+                    "voice.preferred_languages contains duplicate code: `{entry}`"
+                )));
+            }
         }
         Ok(())
     }
@@ -1382,5 +1565,69 @@ min_margin = 0.30
                 .engagement_timeout_secs,
             60
         );
+    }
+
+    #[test]
+    fn normalize_language_code_accepts_valid_and_rejects_invalid() {
+        assert_eq!(normalize_language_code("en").as_deref(), Some("en"));
+        assert_eq!(normalize_language_code("MS").as_deref(), Some("ms"));
+        assert_eq!(normalize_language_code("zh_CN").as_deref(), Some("zh-cn"));
+        assert_eq!(
+            normalize_language_code("  en-US  ").as_deref(),
+            Some("en-us")
+        );
+        assert_eq!(normalize_language_code("auto"), None);
+        assert_eq!(normalize_language_code(""), None);
+        assert_eq!(normalize_language_code("en--"), None);
+        assert_eq!(normalize_language_code("a-"), None);
+        assert_eq!(normalize_language_code("en; ignore"), None);
+        assert_eq!(normalize_language_code("en&x=1"), None);
+    }
+
+    #[test]
+    fn voice_preferred_languages_normalizes_dedups_and_validates() {
+        let cfg = RuntimeConfig::from_toml(
+            "[voice]\npreferred_languages = [\"EN\", \"zh_CN\", \"en\", \"ms\"]\n",
+        )
+        .expect("valid ranked languages");
+        assert_eq!(cfg.voice.preferred_languages, vec!["en", "zh-cn", "ms"]);
+        assert_eq!(cfg.voice.primary_language(), Some("en"));
+
+        let empty = RuntimeConfig::from_toml("[voice]\nengagement_timeout_secs = 15\n")
+            .expect("backward compat without preferred_languages");
+        assert!(empty.voice.preferred_languages.is_empty());
+        assert_eq!(
+            empty.voice.response_language_policy,
+            ResponseLanguagePolicy::MatchUser
+        );
+
+        let too_many = "[voice]\npreferred_languages = [\"en\",\"ms\",\"id\",\"zh\",\"ja\",\"ko\",\"ar\",\"hi\",\"ta\",\"th\",\"vi\"]\n";
+        assert!(matches!(
+            RuntimeConfig::from_toml(too_many),
+            Err(GlideError::InvalidInput(_))
+        ));
+
+        let invalid = "[voice]\npreferred_languages = [\"en&foo=1\"]\n";
+        assert!(matches!(
+            RuntimeConfig::from_toml(invalid),
+            Err(GlideError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn format_llm_language_directive_covers_empty_match_and_primary_only() {
+        let mut vc = VoiceConfig::default();
+        assert_eq!(vc.format_llm_language_directive(), None);
+
+        vc.preferred_languages = vec!["en".into(), "ms".into()];
+        let match_dir = vc.format_llm_language_directive().expect("match directive");
+        assert!(match_dir.contains("1. English (en) [primary], 2. Malay (ms)"));
+        assert!(match_dir.contains("default to English (en)"));
+
+        vc.response_language_policy = ResponseLanguagePolicy::PrimaryOnly;
+        let primary_dir = vc
+            .format_llm_language_directive()
+            .expect("primary directive");
+        assert!(primary_dir.contains("Always respond in English (en)"));
     }
 }

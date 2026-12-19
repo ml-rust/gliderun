@@ -962,6 +962,12 @@ pub struct RunConfig {
     /// Multi-display capture strategy when multiple displays are selected.
     #[serde(default)]
     pub all_displays_mode: crate::config::AllDisplaysMode,
+    /// Ranked BCP-47 preferred languages copied from `RuntimeConfig.voice`.
+    #[serde(default)]
+    pub preferred_languages: Vec<String>,
+    /// Assistant reply language policy copied from `RuntimeConfig.voice`.
+    #[serde(default)]
+    pub response_language_policy: crate::config::ResponseLanguagePolicy,
 }
 
 struct FallbackFrame {
@@ -1004,6 +1010,8 @@ impl Default for RunConfig {
             privacy: crate::config::PrivacyConfig::default(),
             scope: ExecutionScope::FullDesktop,
             all_displays_mode: crate::config::AllDisplaysMode::default(),
+            preferred_languages: Vec::new(),
+            response_language_policy: crate::config::ResponseLanguagePolicy::default(),
         }
     }
 }
@@ -3534,6 +3542,8 @@ impl GlideRunner {
                         .session
                         .as_ref()
                         .and_then(|s| s.lock().ok().map(|guard| guard.session_id().to_string())),
+                    preferred_languages: self.config.preferred_languages.clone(),
+                    response_language_policy: self.config.response_language_policy,
                 };
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
                 let started = std::time::Instant::now();
@@ -7122,6 +7132,8 @@ mod tests {
             thinking_override: None,
             input_source: crate::session::InputSource::Typed,
             session_id: None,
+            preferred_languages: Vec::new(),
+            response_language_policy: crate::config::ResponseLanguagePolicy::default(),
         };
         let rendered = ctx.render_user_text();
         assert!(rendered.contains("Foreground modal detected"));
@@ -7406,6 +7418,7 @@ mod tests {
                     audio_path: "dummy.wav".into(),
                     model_dir: None,
                     language: None,
+                    preferred_languages: Vec::new(),
                 },
             )
             .await

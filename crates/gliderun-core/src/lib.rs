@@ -63,10 +63,12 @@ pub use cdp::{
 };
 pub use config::{
     ActionSpeed, AllDisplaysMode, CdpConfig, CustomProviderEntry, CustomVoiceConfig,
-    ExecutionConfig, PrivacyConfig, ProviderApi, ProvidersConfig, RoutingProfile, RuntimeConfig,
-    SpeculationConfig, System1Config, VoiceConfig, default_config_path, default_credentials_path,
-    default_runtime_config_path, load_credentials_map, load_providers_config, load_runtime_config,
-    sample_providers_toml, save_credential, save_providers_config, save_runtime_config,
+    ExecutionConfig, PrivacyConfig, ProviderApi, ProvidersConfig, ResponseLanguagePolicy,
+    RoutingProfile, RuntimeConfig, SpeculationConfig, System1Config, VoiceConfig,
+    default_config_path, default_credentials_path, default_runtime_config_path,
+    language_display_name, load_credentials_map, load_providers_config, load_runtime_config,
+    normalize_language_code, sample_providers_toml, save_credential, save_providers_config,
+    save_runtime_config,
 };
 pub use doctor::{
     CheckStatus, DoctorCheck, DoctorReport, run_doctor, run_doctor_async_with_registry,
@@ -176,6 +178,7 @@ pub use voice::{
     TranscribeRequest, TranscribeResult, VoiceInfo, VoiceProvider, VoiceRegistry, VoiceStatus,
     WhisperHttpVoiceProvider, clear_voice_caches, clear_voice_caches_async, detect_voice_engines,
     f32_samples_to_pcm16_wav, is_bare_domain_hallucination, transcribe_local_wav_bytes,
+    transcribe_local_wav_bytes_with_prefs,
 };
 pub use voice_pipeline::{
     PipelineCaptureState, PipelineVadEvent, RAW_TURN_RING_MAX_SAMPLES, RawTurnRing,

@@ -845,6 +845,11 @@ async fn execute_run(
         .flatten()
         .map(|cfg| cfg.execution.max_turns)
         .unwrap_or(defaults.max_turns);
+    let runtime_voice = crate::config::load_runtime_config(None)
+        .ok()
+        .flatten()
+        .map(|cfg| cfg.voice)
+        .unwrap_or_default();
     let config = RunConfig {
         max_turns: params.max_turns.unwrap_or(runtime_max_turns),
         monitor_id,
@@ -852,6 +857,8 @@ async fn execute_run(
         fallback_provider,
         l2_thinking_override,
         ask_user_timeout_ms: params.ask_user_timeout_ms.or(defaults.ask_user_timeout_ms),
+        preferred_languages: runtime_voice.preferred_languages,
+        response_language_policy: runtime_voice.response_language_policy,
         ..defaults
     };
     let effective_policy = params.trust_policy.unwrap_or_else(|| {
@@ -1613,10 +1620,19 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         screen_hub,
                         capture_guard: None,
                         trace_bus: None,
-                        config: RunConfig {
-                            scope,
-                            trust_policy: crate::safety::TrustPolicy::load_default(),
-                            ..RunConfig::default()
+                        config: {
+                            let rv = crate::config::load_runtime_config(None)
+                                .ok()
+                                .flatten()
+                                .map(|cfg| cfg.voice)
+                                .unwrap_or_default();
+                            RunConfig {
+                                scope,
+                                trust_policy: crate::safety::TrustPolicy::load_default(),
+                                preferred_languages: rv.preferred_languages,
+                                response_language_policy: rv.response_language_policy,
+                                ..RunConfig::default()
+                            }
                         },
                     };
                     let handle = state
@@ -2548,10 +2564,16 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         }
                     }
                     let _temp_guard = temp_path.map(TempFileGuard);
+                    let runtime_voice = crate::config::load_runtime_config(None)
+                        .ok()
+                        .flatten()
+                        .map(|cfg| cfg.voice)
+                        .unwrap_or_default();
                     let req = TranscribeRequest {
                         audio_path: resolved_audio_path,
                         model_dir: parsed.model_dir,
                         language: parsed.language,
+                        preferred_languages: runtime_voice.preferred_languages.clone(),
                     };
                     let voice_reg = VoiceRegistry::with_defaults();
                     let engine = match parsed.voice_engine.as_deref() {
@@ -2614,6 +2636,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     });
                     let config = RunConfig {
                         monitor_id: parsed.monitor_id,
+                        preferred_languages: runtime_voice.preferred_languages,
+                        response_language_policy: runtime_voice.response_language_policy,
                         ..Default::default()
                     };
                     let screen_hub = state.screen_hub_for_backend(backend_kind);
@@ -2796,11 +2820,19 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         let provider = reg
                             .resolve(provider_id)
                             .map_err(|e| axp_exec_err(e.to_string()))?;
+                        let runtime_voice = crate::config::load_runtime_config(None)
+                            .ok()
+                            .flatten()
+                            .map(|cfg| cfg.voice)
+                            .unwrap_or_default();
                         let cfg = LiveSessionConfig {
                             model: parsed
                                 .model
                                 .unwrap_or_else(|| provider.default_model().to_string()),
-                            system_prompt: parsed.system_prompt,
+                            system_prompt: crate::live::append_language_directive(
+                                parsed.system_prompt,
+                                &runtime_voice,
+                            ),
                             speak_replies: false,
                             sample_rate_hz: parsed.sample_rate_hz.unwrap_or(16000),
                         };

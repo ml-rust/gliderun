@@ -38,6 +38,24 @@ pub struct LiveSessionConfig {
     pub sample_rate_hz: u32,
 }
 
+/// Appends the configured ranked language directive from `voice_cfg` onto an optional
+/// Live session `system_prompt`.
+#[must_use]
+pub fn append_language_directive(
+    base: Option<String>,
+    voice_cfg: &crate::config::VoiceConfig,
+) -> Option<String> {
+    let Some(directive) = voice_cfg.format_llm_language_directive() else {
+        return base;
+    };
+    match base {
+        Some(existing) if !existing.trim().is_empty() => {
+            Some(format!("{}\n\n{directive}", existing.trim_end()))
+        }
+        _ => Some(directive),
+    }
+}
+
 /// Events produced by a realtime [`LiveSession`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1597,5 +1615,19 @@ mod tests {
         assert_eq!(received[1]["type"], "input_audio_buffer.append");
         assert_eq!(received[2]["type"], "conversation.item.create");
         assert_eq!(received[2]["item"]["id"], "frame-2");
+    }
+
+    #[test]
+    fn append_language_directive_appends_only_when_configured() {
+        let mut vc = crate::config::VoiceConfig::default();
+        assert_eq!(
+            append_language_directive(Some("Base prompt.".into()), &vc).as_deref(),
+            Some("Base prompt.")
+        );
+        vc.preferred_languages = vec!["en".into(), "ms".into()];
+        let out = append_language_directive(Some("Base prompt.".into()), &vc)
+            .expect("directive appended");
+        assert!(out.starts_with("Base prompt.\n\nLanguage preference (priority order):"));
+        assert!(out.contains("1. English (en) [primary], 2. Malay (ms)"));
     }
 }

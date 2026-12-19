@@ -506,6 +506,11 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                         audio_path: path,
                         model_dir,
                         language,
+                        preferred_languages: gliderun_core::load_runtime_config(None)
+                            .ok()
+                            .flatten()
+                            .map(|c| c.voice.preferred_languages)
+                            .unwrap_or_default(),
                     })
                     .await?;
                 if json {
@@ -806,6 +811,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 Some("foveated") => gliderun_core::AllDisplaysMode::Foveated,
                 _ => runtime_cfg.execution.all_displays_mode,
             };
+            let voice_preferred_languages = runtime_cfg.voice.preferred_languages.clone();
             let mut runner = GlideRunner::new(resolved_backend, spec, mode.into())
                 .with_config(RunConfig {
                     max_turns: resolved_max_turns,
@@ -815,6 +821,8 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     action_speed,
                     cdp: runtime_cfg.cdp,
                     all_displays_mode: resolved_all_displays_mode,
+                    preferred_languages: runtime_cfg.voice.preferred_languages,
+                    response_language_policy: runtime_cfg.voice.response_language_policy,
                     ..RunConfig::default()
                 })
                 .with_confirm_handler(std::sync::Arc::new(CliConfirmHandler { auto_yes: yes }))
@@ -840,6 +848,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                             audio_path,
                             model_dir: voice_model_dir,
                             language: voice_language,
+                            preferred_languages: voice_preferred_languages,
                         },
                     )
                     .await?

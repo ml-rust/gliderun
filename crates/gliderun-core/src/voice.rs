@@ -19,6 +19,69 @@ pub struct TranscribeRequest {
     pub audio_path: String,
     pub model_dir: Option<String>,
     pub language: Option<String>,
+    #[serde(default)]
+    pub preferred_languages: Vec<String>,
+}
+
+/// Resolves the effective single STT language hint from an explicit per-request override
+/// and the user's ranked `preferred_languages`.
+///
+/// Treats `None`, empty/whitespace, and `"auto"` (case-insensitive) as no explicit override.
+/// When no explicit override is set, returns the single preferred language if `preferred.len() == 1`,
+/// or `None` when empty or 2+ languages are configured.
+#[must_use]
+pub fn effective_stt_language(language: Option<&str>, preferred: &[String]) -> Option<String> {
+    if let Some(raw) = language.map(str::trim).filter(|s| !s.is_empty())
+        && !raw.eq_ignore_ascii_case("auto")
+    {
+        return crate::config::normalize_language_code(raw);
+    }
+    if preferred.len() == 1 {
+        return crate::config::normalize_language_code(&preferred[0]);
+    }
+    None
+}
+
+fn build_gemini_transcribe_prompt(
+    language: Option<&str>,
+    preferred_languages: &[String],
+) -> String {
+    let explicit = language
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .and_then(crate::config::normalize_language_code);
+    if let Some(lang) = explicit {
+        return format!(
+            "Transcribe this spoken command for Gliderun verbatim in language `{lang}`. Return ONLY the transcript text, no quotes or commentary."
+        );
+    }
+    if preferred_languages.len() >= 2 {
+        let list: Vec<String> = preferred_languages
+            .iter()
+            .filter_map(|c| crate::config::normalize_language_code(c))
+            .enumerate()
+            .map(|(i, code)| {
+                let label = format!("{} ({code})", crate::config::language_display_name(&code));
+                if i == 0 {
+                    format!("{}. {label} [primary]", i + 1)
+                } else {
+                    format!("{}. {label}", i + 1)
+                }
+            })
+            .collect();
+        if !list.is_empty() {
+            return format!(
+                "Transcribe this spoken command for Gliderun verbatim. The speaker only uses these languages (in priority order): {}. Prefer the primary language when ambiguous. Return ONLY the transcript text, no quotes or commentary.",
+                list.join(", ")
+            );
+        }
+    }
+    if let Some(lang) = effective_stt_language(language, preferred_languages) {
+        return format!(
+            "Transcribe this spoken command for Gliderun verbatim in language `{lang}`. Return ONLY the transcript text, no quotes or commentary."
+        );
+    }
+    "Transcribe this spoken command for Gliderun verbatim. Return ONLY the transcript text, no quotes or commentary.".to_string()
 }
 
 /// Output produced by a [`VoiceProvider`].
@@ -446,6 +509,7 @@ impl VoiceProvider for GeminiVoiceProvider {
         );
         let path = req.audio_path.clone();
         let language = req.language.clone();
+        let preferred_languages = req.preferred_languages.clone();
 
         Box::pin(async move {
             let api_key = crate::config::resolve_secret("GEMINI_API_KEY")
@@ -458,13 +522,7 @@ impl VoiceProvider for GeminiVoiceProvider {
                 GlideError::InvalidInput(format!("failed to read audio file `{path}`: {err}"))
             })?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            let prompt = match language {
-                Some(lang) if !lang.trim().is_empty() => format!(
-                    "Transcribe this spoken command for Gliderun verbatim in language `{}`. Return ONLY the transcript text, no quotes or commentary.",
-                    lang.trim()
-                ),
-                _ => "Transcribe this spoken command for Gliderun verbatim. Return ONLY the transcript text, no quotes or commentary.".to_string(),
-            };
+            let prompt = build_gemini_transcribe_prompt(language.as_deref(), &preferred_languages);
 
             let body = serde_json::json!({
                 "contents": [{
@@ -755,6 +813,7 @@ pub fn is_ambient_filler(raw: &str) -> bool {
             | "all right"
             | "sure"
             | "right"
+            | "you"
     )
 }
 
@@ -890,7 +949,7 @@ impl VoiceProvider for WhisperHttpVoiceProvider {
     ) -> BoxFuture<'a, GlideResult<TranscribeResult>> {
         let url = self.endpoint_url.clone();
         let path = req.audio_path.clone();
-        let language = req.language.clone();
+        let language = effective_stt_language(req.language.as_deref(), &req.preferred_languages);
 
         Box::pin(async move {
             if !Self::is_loopback_url(&url) {
@@ -906,11 +965,11 @@ impl VoiceProvider for WhisperHttpVoiceProvider {
             let client = loopback_http_client()?;
 
             let target_url = match language {
-                Some(lang) if !lang.trim().is_empty() => {
+                Some(lang) => {
                     let sep = if url.contains('?') { '&' } else { '?' };
-                    format!("{url}{sep}language={}", lang.trim())
+                    format!("{url}{sep}language={lang}")
                 }
-                _ => url.clone(),
+                None => url.clone(),
             };
             let request = client
                 .post(&target_url)
@@ -1036,7 +1095,7 @@ impl VoiceProvider for AxpVoicePluginProvider {
                 crate::whisper_install::default_whisper_models_dir()
                     .map(|p| p.display().to_string())
             });
-        let language = req.language.clone();
+        let language = effective_stt_language(req.language.as_deref(), &req.preferred_languages);
 
         Box::pin(async move {
             let mut args = serde_json::json!({ "path": path });
@@ -1097,6 +1156,20 @@ pub fn transcribe_local_wav_bytes(
     model_dir: Option<&std::path::Path>,
     language: Option<&str>,
 ) -> Option<GlideResult<String>> {
+    transcribe_local_wav_bytes_with_prefs(wav_bytes, model_dir, language, &[])
+}
+
+/// Transcribes a standard 16 kHz mono 16-bit PCM WAV buffer in memory using the user's
+/// ranked `preferred_languages`.
+///
+/// Returns `None` if `plugin-voice-whisper` is disabled, no Whisper model is resolved,
+/// or `wav_bytes` is not a standard 16 kHz mono PCM16 WAV.
+pub fn transcribe_local_wav_bytes_with_prefs(
+    wav_bytes: &[u8],
+    model_dir: Option<&std::path::Path>,
+    language: Option<&str>,
+    preferred_languages: &[String],
+) -> Option<GlideResult<String>> {
     #[cfg(feature = "plugin-voice-whisper")]
     {
         let pcm_bytes = crate::vad_gate::parse_wav_pcm16_16k_mono(wav_bytes)?;
@@ -1111,15 +1184,20 @@ pub fn transcribe_local_wav_bytes(
             samples.push(f32::from(sample) / 32768.0);
         }
 
-        let lang = language.map(str::trim).filter(|s| !s.is_empty());
+        let lang = effective_stt_language(language, preferred_languages);
         Some(
-            axp_cu_plugin_voice::transcribe_pcm_f32(&resolved_dir, &samples, 16_000, lang)
-                .map_err(GlideError::from),
+            axp_cu_plugin_voice::transcribe_pcm_f32(
+                &resolved_dir,
+                &samples,
+                16_000,
+                lang.as_deref(),
+            )
+            .map_err(GlideError::from),
         )
     }
     #[cfg(not(feature = "plugin-voice-whisper"))]
     {
-        let _ = (wav_bytes, model_dir, language);
+        let _ = (wav_bytes, model_dir, language, preferred_languages);
         None
     }
 }
@@ -1525,7 +1603,7 @@ impl VoiceProvider for OpenAiCompatibleVoiceProvider {
         let model = self.stt_model.clone();
         let api_key = self.resolve_api_key();
         let audio_path = req.audio_path.clone();
-        let language = req.language.clone();
+        let language = effective_stt_language(req.language.as_deref(), &req.preferred_languages);
         let id = self.id.clone();
 
         Box::pin(async move {
@@ -1707,6 +1785,7 @@ mod tests {
                 audio_path: "sample.wav".into(),
                 model_dir: None,
                 language: Some("en".into()),
+                preferred_languages: Vec::new(),
             })
             .await
             .expect("transcribe");
@@ -1722,6 +1801,7 @@ mod tests {
                 audio_path: "sample.wav".into(),
                 model_dir: None,
                 language: None,
+                preferred_languages: Vec::new(),
             })
             .await
             .expect_err("must block non-loopback");
@@ -1914,5 +1994,33 @@ mod tests {
         assert!(is_ambient_filler("Uh-huh."));
         assert!(is_ambient_filler("Mmm."));
         assert!(is_ambient_filler("thats good"));
+        assert!(is_ambient_filler("you"));
+        assert!(is_ambient_filler("You."));
+    }
+
+    #[test]
+    fn effective_stt_language_respects_override_and_ranked_prefs() {
+        assert_eq!(
+            effective_stt_language(Some("auto"), &["en".into()]).as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            effective_stt_language(Some("ms"), &["en".into()]).as_deref(),
+            Some("ms")
+        );
+        assert_eq!(
+            effective_stt_language(None, &["en".into(), "ms".into()]),
+            None
+        );
+        assert_eq!(effective_stt_language(None, &[]), None);
+        assert_eq!(effective_stt_language(Some("en&bad=1"), &[]), None);
+    }
+
+    #[test]
+    fn gemini_transcribe_prompt_lists_ranked_languages() {
+        let p = build_gemini_transcribe_prompt(None, &["en".into(), "ms".into()]);
+        assert!(p.contains("1. English (en) [primary], 2. Malay (ms)"));
+        let pinned = build_gemini_transcribe_prompt(Some("ms"), &["en".into(), "ms".into()]);
+        assert!(pinned.contains("in language `ms`"));
     }
 }

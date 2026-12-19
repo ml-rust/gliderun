@@ -108,6 +108,7 @@ pub struct SpeculationContext {
     pub mode: ExecutionMode,
     pub listen_mode: VoiceListenMode,
     pub language: Option<String>,
+    pub preferred_languages: Vec<String>,
     pub window_id: Option<String>,
 }
 
@@ -117,9 +118,29 @@ impl Default for SpeculationContext {
             mode: ExecutionMode::Confirm,
             listen_mode: VoiceListenMode::Full,
             language: None,
+            preferred_languages: Vec::new(),
             window_id: None,
         }
     }
+}
+
+/// Returns `true` if English speculation is eligible given an optional explicit STT language
+/// override and the user's ranked `preferred_languages`.
+#[must_use]
+pub fn is_english_eligible(language: Option<&str>, preferred_languages: &[String]) -> bool {
+    if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = lang.to_ascii_lowercase();
+        if lower != "auto" {
+            return lower == "en" || lower.starts_with("en-");
+        }
+    }
+    if !preferred_languages.is_empty() {
+        return preferred_languages.iter().any(|c| {
+            let lower = c.trim().to_ascii_lowercase();
+            lower == "en" || lower.starts_with("en-")
+        });
+    }
+    true
 }
 
 /// Tracks a speculatively executed prefix with TTL expiration.
@@ -270,8 +291,13 @@ impl IncrementalSpeculator {
                 reason: "background_window_scope",
             };
         }
-        let lang = ctx.language.as_deref().unwrap_or("auto");
-        self.evaluate_partial(partial, elapsed_ms, ctx.mode, lang)
+        self.evaluate_partial_inner(
+            partial,
+            elapsed_ms,
+            ctx.mode,
+            ctx.language.as_deref(),
+            &ctx.preferred_languages,
+        )
     }
 
     /// Evaluates a partial utterance in foreground `Full` listen mode.
@@ -282,13 +308,23 @@ impl IncrementalSpeculator {
         mode: ExecutionMode,
         language: &str,
     ) -> SpeculationDecision {
+        self.evaluate_partial_inner(partial, elapsed_ms, mode, Some(language), &[])
+    }
+
+    fn evaluate_partial_inner(
+        &mut self,
+        partial: &str,
+        elapsed_ms: u64,
+        mode: ExecutionMode,
+        language: Option<&str>,
+        preferred_languages: &[String],
+    ) -> SpeculationDecision {
         if mode == ExecutionMode::DryRun {
             return SpeculationDecision::NotYet {
                 reason: "dry_run_mode",
             };
         }
-        let lang_lower = language.trim().to_ascii_lowercase();
-        if !lang_lower.is_empty() && lang_lower != "auto" && !lang_lower.starts_with("en") {
+        if !is_english_eligible(language, preferred_languages) {
             return SpeculationDecision::NotYet {
                 reason: "non_english_language",
             };
@@ -1891,6 +1927,7 @@ pub fn run_speculation_benchmark() -> SpeculationBenchReport {
             mode: s.mode,
             listen_mode: s.listen_mode,
             language: Some(s.language.to_string()),
+            preferred_languages: Vec::new(),
             window_id: None,
         };
 
@@ -2228,6 +2265,52 @@ mod tests {
             ),
             TailReconciliation::RunTail {
                 tail: "search for no country for old men".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn is_english_eligible_respects_preferred_languages() {
+        assert!(is_english_eligible(None, &[]));
+        assert!(is_english_eligible(Some("auto"), &[]));
+        assert!(!is_english_eligible(None, &["ms".into()]));
+        assert!(is_english_eligible(None, &["ms".into(), "en".into()]));
+        assert!(is_english_eligible(None, &["en".into()]));
+        assert!(is_english_eligible(Some("en-us"), &["ms".into()]));
+        assert!(!is_english_eligible(Some("ms"), &["en".into()]));
+    }
+
+    #[test]
+    fn evaluate_partial_with_context_respects_preferred_languages() {
+        let mut spec = IncrementalSpeculator::new(
+            SpeculationConfig::default(),
+            DEFAULT_SAFE_GUI_APPS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        );
+        let non_en_ctx = SpeculationContext {
+            listen_mode: VoiceListenMode::Full,
+            mode: ExecutionMode::Live,
+            window_id: None,
+            language: None,
+            preferred_languages: vec!["ms".into()],
+        };
+        assert_eq!(
+            spec.evaluate_partial_with_context("open Spotify", 600, &non_en_ctx),
+            SpeculationDecision::NotYet {
+                reason: "non_english_language",
+            }
+        );
+
+        let mixed_ctx = SpeculationContext {
+            preferred_languages: vec!["ms".into(), "en".into()],
+            ..non_en_ctx
+        };
+        assert_ne!(
+            spec.evaluate_partial_with_context("open Spotify", 600, &mixed_ctx),
+            SpeculationDecision::NotYet {
+                reason: "non_english_language",
             }
         );
     }

@@ -140,6 +140,10 @@ pub struct PlanContext {
     pub input_source: crate::session::InputSource,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub preferred_languages: Vec<String>,
+    #[serde(default)]
+    pub response_language_policy: crate::config::ResponseLanguagePolicy,
 }
 
 impl PlanContext {
@@ -155,6 +159,8 @@ impl PlanContext {
             thinking_override: None,
             input_source: crate::session::InputSource::Typed,
             session_id: None,
+            preferred_languages: Vec::new(),
+            response_language_policy: crate::config::ResponseLanguagePolicy::default(),
         }
     }
 
@@ -178,6 +184,14 @@ pub fn build_planner_user_prompt_with_topology(
     normalized_coords: bool,
 ) -> String {
     let mut out = String::new();
+    if let Some(directive) = crate::config::format_llm_language_directive_for(
+        &ctx.preferred_languages,
+        ctx.response_language_policy,
+    ) {
+        out.push_str("Language policy:\n");
+        out.push_str(&directive);
+        out.push_str("\n\n");
+    }
     if !ctx.conversation_history.is_empty() {
         out.push_str("Recent conversation (this session):\n");
         for turn in &ctx.conversation_history {
@@ -2975,6 +2989,8 @@ mod tests {
             thinking_override: None,
             input_source: crate::session::InputSource::Typed,
             session_id: None,
+            preferred_languages: Vec::new(),
+            response_language_policy: crate::config::ResponseLanguagePolicy::default(),
         };
         let med =
             build_anthropic_payload_with_thinking("claude-sonnet-4-5", &ctx, ThinkingLevel::Medium);
@@ -3133,6 +3149,8 @@ mod tests {
             thinking_override: None,
             input_source: crate::session::InputSource::Typed,
             session_id: None,
+            preferred_languages: Vec::new(),
+            response_language_policy: crate::config::ResponseLanguagePolicy::default(),
         };
 
         let openai = build_openai_payload("gpt-5-mini", &ctx);
@@ -3371,6 +3389,8 @@ mod tests {
             thinking_override: None,
             input_source: crate::session::InputSource::Typed,
             session_id: None,
+            preferred_languages: Vec::new(),
+            response_language_policy: crate::config::ResponseLanguagePolicy::default(),
         };
 
         let prompt = build_planner_user_prompt(&ctx);
@@ -3401,6 +3421,8 @@ mod tests {
             thinking_override: None,
             input_source: crate::session::InputSource::Typed,
             session_id: None,
+            preferred_languages: Vec::new(),
+            response_language_policy: crate::config::ResponseLanguagePolicy::default(),
         };
 
         let prompt = build_planner_user_prompt(&ctx);
@@ -3564,6 +3586,8 @@ mod tests {
             thinking_override: None,
             input_source: crate::session::InputSource::Typed,
             session_id: None,
+            preferred_languages: Vec::new(),
+            response_language_policy: crate::config::ResponseLanguagePolicy::default(),
         }
     }
 
@@ -3719,5 +3743,19 @@ mod tests {
         let planner = CodexPlanner::new();
         planner.prewarm();
         assert!(planner.app_server.get().is_none());
+    }
+
+    #[test]
+    fn build_planner_user_prompt_emits_language_policy_before_goal() {
+        let mut ctx = PlanContext::text_only("open notes");
+        assert!(!build_planner_user_prompt(&ctx).contains("Language policy:"));
+
+        ctx.preferred_languages = vec!["en".into(), "ms".into()];
+        let prompt = build_planner_user_prompt(&ctx);
+        assert!(prompt.contains("Language policy:\n"));
+        assert!(prompt.contains("1. English (en) [primary], 2. Malay (ms)"));
+        let pol_idx = prompt.find("Language policy:\n").unwrap();
+        let goal_idx = prompt.find("Goal: open notes").unwrap();
+        assert!(pol_idx < goal_idx);
     }
 }
