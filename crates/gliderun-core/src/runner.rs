@@ -4220,12 +4220,21 @@ impl GlideRunner {
             let is_active = i == 0;
             let raw_opt = match self.guarded_capture_raw(Some(&mon.id)).await {
                 Ok(Some(raw)) => Some(raw),
-                _ => match self.backend.capture_monitor(&mon.id).await {
-                    Ok(shot) if !shot.bytes.is_empty() => {
-                        decode_screenshot_to_raw_frame(&shot).ok()
+                _ => {
+                    if let Some(guard) = &self.capture_guard {
+                        guard.before_observation_capture().await;
                     }
-                    _ => None,
-                },
+                    let shot_res = self.backend.capture_monitor(&mon.id).await;
+                    if let Some(guard) = &self.capture_guard {
+                        guard.after_observation_capture().await;
+                    }
+                    match shot_res {
+                        Ok(shot) if !shot.bytes.is_empty() => {
+                            decode_screenshot_to_raw_frame(&shot).ok()
+                        }
+                        _ => None,
+                    }
+                }
             };
             let Some(mut raw) = raw_opt else {
                 continue;
@@ -4498,14 +4507,30 @@ impl GlideRunner {
             let os_id = win.window_id.clone().unwrap_or_else(|| alias.clone());
 
             let (raw_opt, used_fallback_crop) = if let Some(wid) = win.window_id.as_deref() {
-                match self.backend.capture_window_raw(wid).await {
+                if let Some(guard) = &self.capture_guard {
+                    guard.before_observation_capture().await;
+                }
+                let raw_res = self.backend.capture_window_raw(wid).await;
+                if let Some(guard) = &self.capture_guard {
+                    guard.after_observation_capture().await;
+                }
+                match raw_res {
                     Ok(Some(raw)) => (Some(raw), false),
-                    _ => match self.backend.capture_window(wid).await {
-                        Ok(shot) if !shot.bytes.is_empty() => {
-                            (decode_screenshot_to_raw_frame(&shot).ok(), true)
+                    _ => {
+                        if let Some(guard) = &self.capture_guard {
+                            guard.before_observation_capture().await;
                         }
-                        _ => (None, true),
-                    },
+                        let shot_res = self.backend.capture_window(wid).await;
+                        if let Some(guard) = &self.capture_guard {
+                            guard.after_observation_capture().await;
+                        }
+                        match shot_res {
+                            Ok(shot) if !shot.bytes.is_empty() => {
+                                (decode_screenshot_to_raw_frame(&shot).ok(), true)
+                            }
+                            _ => (None, true),
+                        }
+                    }
                 }
             } else {
                 (None, false)
@@ -4803,7 +4828,16 @@ impl GlideRunner {
             if need_a11y && self.config.observe_screen && !(self.config.a11y_first && turn == 1) {
                 let (a11y_res, raw_res) = tokio::join!(
                     tokio::time::timeout(A11Y_READ_TIMEOUT, self.backend.read_a11y_for_window(wid)),
-                    self.backend.capture_window_raw(wid)
+                    async {
+                        if let Some(guard) = &self.capture_guard {
+                            guard.before_observation_capture().await;
+                        }
+                        let res = self.backend.capture_window_raw(wid).await;
+                        if let Some(guard) = &self.capture_guard {
+                            guard.after_observation_capture().await;
+                        }
+                        res
+                    }
                 );
                 (a11y_res.ok(), Some(raw_res))
             } else {

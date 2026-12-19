@@ -180,6 +180,12 @@ impl gliderun_core::CaptureVisibilityGuard for TauriCaptureVisibilityGuard {
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
         Box::pin(async move {
+            let still_visible = app
+                .try_state::<AnnotationsVisible>()
+                .is_some_and(|s| s.0.load(Ordering::Acquire));
+            if !still_visible {
+                return;
+            }
             for label in to_restore {
                 if let Some(win) = app.get_webview_window(&label)
                     && win.show().is_ok()
@@ -873,6 +879,32 @@ fn clear_annotations_inner(app: &tauri::AppHandle) {
     }
 }
 
+fn input_to_monitor_clamped_logical(
+    x: i32,
+    y: i32,
+    mon: &gliderun_core::MonitorInfo,
+) -> (f64, f64) {
+    let scale = f64::from(mon.geometry.scale_factor);
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let (ox, oy) = match mon.geometry.input_space {
+        gliderun_core::InputCoordSpace::PhysicalPixels => (
+            f64::from(x - mon.geometry.physical_origin_x) / scale,
+            f64::from(y - mon.geometry.physical_origin_y) / scale,
+        ),
+        gliderun_core::InputCoordSpace::LogicalPoints => (
+            f64::from(x - mon.geometry.origin_x),
+            f64::from(y - mon.geometry.origin_y),
+        ),
+    };
+    let max_w = f64::from(mon.geometry.width_pt);
+    let max_h = f64::from(mon.geometry.height_pt);
+    (ox.clamp(0.0, max_w), oy.clamp(0.0, max_h))
+}
+
 async fn emit_annotation_for_action(
     app: &tauri::AppHandle,
     backend: Option<&DesktopBackend>,
@@ -947,7 +979,13 @@ async fn emit_annotation_for_action(
             .cloned()
             .or_else(|| monitors.into_iter().next());
     }
-    let (lx, ly) = mapped_xy.unwrap_or((f64::from(*x), f64::from(*y)));
+    let (lx, ly) = mapped_xy.unwrap_or_else(|| {
+        if let Some(mon) = matched_monitor.as_ref() {
+            input_to_monitor_clamped_logical(*x, *y, mon)
+        } else {
+            (f64::from(*x), f64::from(*y))
+        }
+    });
     let scale = matched_monitor
         .as_ref()
         .map(|m| f64::from(m.geometry.scale_factor))
@@ -972,8 +1010,17 @@ async fn emit_annotation_for_action(
             if let Some((ox, oy)) = tf.input_to_overlay_logical(*tx, *ty, mon) {
                 (Some(ox), Some(oy))
             } else {
-                (Some(scale_dim(*tx)), Some(scale_dim(*ty)))
+                let (cx, cy) = input_to_monitor_clamped_logical(*tx, *ty, mon);
+                (Some(cx), Some(cy))
             }
+        }
+        (Some(tx), None, Some(mon)) => {
+            let (cx, _) = input_to_monitor_clamped_logical(*tx, *y, mon);
+            (Some(cx), None)
+        }
+        (None, Some(ty), Some(mon)) => {
+            let (_, cy) = input_to_monitor_clamped_logical(*x, *ty, mon);
+            (None, Some(cy))
         }
         (Some(tx), Some(ty), None) => (Some(f64::from(*tx)), Some(f64::from(*ty))),
         (tx, ty, _) => (tx.map(f64::from), ty.map(f64::from)),
@@ -2051,10 +2098,13 @@ async fn start_live_session(
             ticker.tick().await;
             match &frames_scope {
                 gliderun_core::ExecutionScope::AllMonitors => {
-                    let Ok((mut raw, layout)) =
+                    let guard = TauriCaptureVisibilityGuard::new(app_frames.clone());
+                    gliderun_core::CaptureVisibilityGuard::before_observation_capture(&guard).await;
+                    let capture_res =
                         gliderun_core::capture_all_monitors_composite(backend_frames.as_ref(), 1280)
-                            .await
-                    else {
+                            .await;
+                    gliderun_core::CaptureVisibilityGuard::after_observation_capture(&guard).await;
+                    let Ok((mut raw, layout)) = capture_res else {
                         continue;
                     };
                     let hash = gliderun_core::hash_frame(&raw.bytes);
@@ -2595,7 +2645,10 @@ async fn start_live_session(
                 }
                 gliderun_core::ExecutionScope::FullDesktop => {}
             }
-            if let Some(hub) = &live_hub {
+            let live_guard = TauriCaptureVisibilityGuard::new(app_frames.clone());
+            let use_live_hub =
+                !gliderun_core::CaptureVisibilityGuard::should_bypass_warm_cache(&live_guard);
+            if let Some(hub) = live_hub.as_ref().filter(|_| use_live_hub) {
                 let st = hub.latest();
                 if let Some(stream_frame) = st.frame {
                     if last_seq == Some(stream_frame.seq)
@@ -2729,9 +2782,14 @@ async fn start_live_session(
                 if st.raw_capture_supported {
                     continue;
                 }
-            } else if let Ok(Some(mut raw)) =
-                gliderun_core::ScreenCapture::capture_raw(backend_frames.as_ref()).await
-            {
+            } else if let Ok(Some(mut raw)) = {
+                gliderun_core::CaptureVisibilityGuard::before_observation_capture(&live_guard)
+                    .await;
+                let capture_res =
+                    gliderun_core::ScreenCapture::capture_raw(backend_frames.as_ref()).await;
+                gliderun_core::CaptureVisibilityGuard::after_observation_capture(&live_guard).await;
+                capture_res
+            } {
                 let hash = gliderun_core::hash_frame(&raw.bytes);
                 if last_hash == Some(hash) {
                     continue;
@@ -3014,19 +3072,34 @@ async fn start_live_session(
                                     .lock()
                                     .ok()
                                     .and_then(|g| g.clone());
-                                let raw_a11y =
+                                let raw_a11y = tokio::time::timeout(
+                                    gliderun_core::A11Y_READ_TIMEOUT,
                                     gliderun_core::A11yReader::read_a11y_for_window(
                                         backend_reader.as_ref(),
                                         window_id,
-                                    )
-                                    .await
-                                    .ok();
+                                    ),
+                                )
+                                .await
+                                .ok()
+                                .and_then(Result::ok);
                                 (win_info, raw_a11y)
                             }
                             _ => {
-                                let active_window =
-                                    backend_reader.active_window().await.ok().flatten();
-                                let raw_a11y = backend_reader.read_a11y().await.ok();
+                                let active_window = tokio::time::timeout(
+                                    gliderun_core::FOCUSED_NODE_TIMEOUT,
+                                    backend_reader.active_window(),
+                                )
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .flatten();
+                                let raw_a11y = tokio::time::timeout(
+                                    gliderun_core::A11Y_READ_TIMEOUT,
+                                    backend_reader.read_a11y(),
+                                )
+                                .await
+                                .ok()
+                                .and_then(Result::ok);
                                 (active_window, raw_a11y)
                             }
                         };
@@ -4177,7 +4250,9 @@ async fn probe_foreground_a11y_for_preview(
                 _ => (None, false),
             },
         };
-    let active_win = if need_active_window && raw_a11y.as_ref().is_some_and(|a| a.truncated) {
+    let active_win = if need_active_window
+        && (raw_a11y.is_none() || raw_a11y.as_ref().is_some_and(|a| a.truncated))
+    {
         tokio::time::timeout(
             std::time::Duration::from_millis(150),
             backend.active_window(),
@@ -4194,6 +4269,7 @@ async fn probe_foreground_a11y_for_preview(
 
 #[tauri::command]
 async fn capture_target_preview(
+    app: tauri::AppHandle,
     kind: String,
     id: Option<String>,
     backend: State<'_, SharedBackend>,
@@ -4224,9 +4300,12 @@ async fn capture_target_preview(
 
     let (frame, masked) = match kind_norm.as_str() {
         "all" => {
-            let Ok((mut frame, layout)) =
-                gliderun_core::capture_all_monitors_composite(backend.as_ref(), 640).await
-            else {
+            let guard = TauriCaptureVisibilityGuard::new(app.clone());
+            gliderun_core::CaptureVisibilityGuard::before_observation_capture(&guard).await;
+            let capture_res =
+                gliderun_core::capture_all_monitors_composite(backend.as_ref(), 640).await;
+            gliderun_core::CaptureVisibilityGuard::after_observation_capture(&guard).await;
+            let Ok((mut frame, layout)) = capture_res else {
                 return Ok(unavailable_preview("Preview unavailable"));
             };
             let (raw_a11y, focused, focused_probe_ok, active_win) =
@@ -4274,18 +4353,22 @@ async fn capture_target_preview(
             let Some(mon_id) = target_id else {
                 return Ok(unavailable_preview("Preview unavailable"));
             };
-            let mut frame = match backend.capture_monitor_raw(mon_id).await {
-                Ok(Some(f)) => f,
-                Ok(None) => {
-                    let Ok(shot) = backend.capture_monitor(mon_id).await else {
-                        return Ok(unavailable_preview("Preview unavailable"));
-                    };
-                    let Ok(f) = gliderun_core::decode_screenshot_to_raw_frame(&shot) else {
-                        return Ok(unavailable_preview("Preview unavailable"));
-                    };
-                    f
+            let guard = TauriCaptureVisibilityGuard::new(app.clone());
+            gliderun_core::CaptureVisibilityGuard::before_observation_capture(&guard).await;
+            let capture_res = async {
+                match backend.capture_monitor_raw(mon_id).await {
+                    Ok(Some(f)) => Ok(f),
+                    Ok(None) => {
+                        let shot = backend.capture_monitor(mon_id).await.map_err(|_| ())?;
+                        gliderun_core::decode_screenshot_to_raw_frame(&shot).map_err(|_| ())
+                    }
+                    Err(_) => Err(()),
                 }
-                Err(_) => return Ok(unavailable_preview("Preview unavailable")),
+            }
+            .await;
+            gliderun_core::CaptureVisibilityGuard::after_observation_capture(&guard).await;
+            let Ok(mut frame) = capture_res else {
+                return Ok(unavailable_preview("Preview unavailable"));
             };
             let (raw_a11y, focused, focused_probe_ok, active_win) =
                 probe_foreground_a11y_for_preview(backend.as_ref(), enforce_fail_closed).await;
@@ -4343,18 +4426,22 @@ async fn capture_target_preview(
             (frame, masked)
         }
         "auto" => {
-            let mut frame = match backend.capture_raw().await {
-                Ok(Some(f)) => f,
-                Ok(None) => {
-                    let Ok(shot) = backend.capture_screen().await else {
-                        return Ok(unavailable_preview("Preview unavailable"));
-                    };
-                    let Ok(f) = gliderun_core::decode_screenshot_to_raw_frame(&shot) else {
-                        return Ok(unavailable_preview("Preview unavailable"));
-                    };
-                    f
+            let guard = TauriCaptureVisibilityGuard::new(app.clone());
+            gliderun_core::CaptureVisibilityGuard::before_observation_capture(&guard).await;
+            let capture_res = async {
+                match backend.capture_raw().await {
+                    Ok(Some(f)) => Ok(f),
+                    Ok(None) => {
+                        let shot = backend.capture_screen().await.map_err(|_| ())?;
+                        gliderun_core::decode_screenshot_to_raw_frame(&shot).map_err(|_| ())
+                    }
+                    Err(_) => Err(()),
                 }
-                Err(_) => return Ok(unavailable_preview("Preview unavailable")),
+            }
+            .await;
+            gliderun_core::CaptureVisibilityGuard::after_observation_capture(&guard).await;
+            let Ok(mut frame) = capture_res else {
+                return Ok(unavailable_preview("Preview unavailable"));
             };
             let (raw_a11y, focused, focused_probe_ok, active_win) =
                 probe_foreground_a11y_for_preview(backend.as_ref(), enforce_fail_closed).await;
@@ -4403,18 +4490,22 @@ async fn capture_target_preview(
             let Some(win_id) = target_id else {
                 return Ok(unavailable_preview("Preview unavailable"));
             };
-            let mut frame = match backend.capture_window_raw(win_id).await {
-                Ok(Some(f)) => f,
-                Ok(None) => {
-                    let Ok(shot) = backend.capture_window(win_id).await else {
-                        return Ok(unavailable_preview("Preview unavailable"));
-                    };
-                    let Ok(f) = gliderun_core::decode_screenshot_to_raw_frame(&shot) else {
-                        return Ok(unavailable_preview("Preview unavailable"));
-                    };
-                    f
+            let guard = TauriCaptureVisibilityGuard::new(app.clone());
+            gliderun_core::CaptureVisibilityGuard::before_observation_capture(&guard).await;
+            let capture_res = async {
+                match backend.capture_window_raw(win_id).await {
+                    Ok(Some(f)) => Ok(f),
+                    Ok(None) => {
+                        let shot = backend.capture_window(win_id).await.map_err(|_| ())?;
+                        gliderun_core::decode_screenshot_to_raw_frame(&shot).map_err(|_| ())
+                    }
+                    Err(_) => Err(()),
                 }
-                Err(_) => return Ok(unavailable_preview("Preview unavailable")),
+            }
+            .await;
+            gliderun_core::CaptureVisibilityGuard::after_observation_capture(&guard).await;
+            let Ok(mut frame) = capture_res else {
+                return Ok(unavailable_preview("Preview unavailable"));
             };
             let (raw_a11y_res, wins_res) = tokio::join!(
                 tokio::time::timeout(
@@ -7008,11 +7099,21 @@ pub fn run() {
             {
                 let label = window.label();
                 let app = window.app_handle();
-                if let Some(sync) = app.try_state::<SharedAnnotationsSync>()
+                let all_empty = if let Some(sync) = app.try_state::<SharedAnnotationsSync>()
                     && let Ok(mut guard) = sync.0.lock()
                 {
                     guard.ready.remove(label);
+                    guard.visible_windows.remove(label);
                     guard.pending.retain(|(target_label, _)| target_label != label);
+                    guard.visible_windows.is_empty() && guard.pending.is_empty()
+                } else {
+                    false
+                };
+                if all_empty {
+                    if let Some(visible) = app.try_state::<AnnotationsVisible>() {
+                        visible.0.store(false, Ordering::Release);
+                    }
+                    let _ = app.emit_to("main", "gliderun://annotations-clear", serde_json::json!({}));
                 }
                 if let Some(tracked) = app.try_state::<SharedAnnotationWindows>()
                     && let Ok(mut guard) = tracked.0.lock()

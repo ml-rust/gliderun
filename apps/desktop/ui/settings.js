@@ -420,7 +420,8 @@ const executionMaxTurnsEl = byId("execution-max-turns");
 if (executionMaxTurnsEl) {
   executionMaxTurnsEl.value = get("maxTurns") || "30";
   executionMaxTurnsEl.onchange = () => {
-    const parsed = Math.min(200, Math.max(1, Math.round(Number(executionMaxTurnsEl.value) || 30)));
+    const n = Number(executionMaxTurnsEl.value);
+    const parsed = Number.isFinite(n) ? Math.min(200, Math.max(1, Math.round(n))) : 30;
     executionMaxTurnsEl.value = String(parsed);
     save("maxTurns", String(parsed));
     if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
@@ -911,6 +912,8 @@ function syncAllDisplaysCardPreview() {
     const cached = captureThumbCache.get(captureTargetKey("all", null));
     if (cached && img && placeholder) {
       applyPreviewResult(img, placeholder, cached, "No preview");
+    } else if (placeholder) {
+      placeholder.hidden = false;
     }
     return;
   }

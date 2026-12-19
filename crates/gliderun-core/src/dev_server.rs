@@ -1350,7 +1350,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                             )
                         } else {
                             match tokio::time::timeout(
-                                std::time::Duration::from_millis(500),
+                                crate::runner::FOCUSED_NODE_TIMEOUT,
                                 backend.focused_node(),
                             )
                             .await

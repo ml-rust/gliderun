@@ -177,14 +177,23 @@ pub fn is_active_window_safe_for_degraded_a11y(active_win: Option<&WindowInfo>) 
     let Some(win) = active_win else {
         return false;
     };
-    let app = win.app_name.as_deref().unwrap_or("");
+    let Some(app) = win
+        .app_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
     if contains_sensitive_surface_token(&win.title) || contains_sensitive_surface_token(app) {
         return false;
     }
     let app_lower = app.to_ascii_lowercase();
-    !UNSAFE_DEGRADED_A11Y_APP_TOKENS
-        .iter()
-        .any(|t| contains_word_boundary_token(&app_lower, t))
+    let title_lower = win.title.to_ascii_lowercase();
+    !UNSAFE_DEGRADED_A11Y_APP_TOKENS.iter().any(|t| {
+        contains_word_boundary_token(&app_lower, t)
+            || contains_word_boundary_token(&title_lower, t)
+    })
 }
 
 /// Evaluates whether a frame should be withheld (fail-closed) when the A11y tree is missing
@@ -1034,6 +1043,28 @@ mod tests {
             TruncationDecision::FailClosed("a11y_unavailable_fail_closed")
         );
 
+        // Missing app_name -> FailClosed.
+        let no_app = WindowInfo {
+            window_id: Some("w1".into()),
+            app_name: None,
+            title: "Calculator".into(),
+            bounds: None,
+            pid: None,
+            focused: true,
+            coord_space: axp_cu::InputCoordSpace::PhysicalPixels,
+            process_start_time_ms: None,
+        };
+        assert!(!is_active_window_safe_for_degraded_a11y(Some(&no_app)));
+
+        // Empty/whitespace app_name -> FailClosed.
+        let empty_app = make_win("", "Calculator");
+        assert!(!is_active_window_safe_for_degraded_a11y(Some(&empty_app)));
+
+        // Browser/terminal token in title -> FailClosed.
+        let title_browser = make_win("App", "Google Chrome - Docs");
+        assert!(!is_active_window_safe_for_degraded_a11y(Some(&title_browser)));
+        let title_term = make_win("App", "PowerShell");
+        assert!(!is_active_window_safe_for_degraded_a11y(Some(&title_term)));
         // Terminal -> FailClosed.
         let wt = make_win("WindowsTerminal", "PowerShell");
         assert_eq!(
