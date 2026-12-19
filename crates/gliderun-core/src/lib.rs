@@ -85,7 +85,7 @@ pub use perception::{
     CompositeMonitorLayout, CompositeMonitorPlacement, CoordTransform, MultiSurfaceEntry,
     MultiSurfaceLayout, SurfaceKind, compute_structural_hash, decode_screenshot_to_raw_frame,
     detect_foreground_modal_bounds, display_geometry_from_window, format_window_display_title,
-    is_shell_noise_window, resolve_target_info, stitch_monitors,
+    is_shell_noise_window, normalize_app_name, resolve_target_info, stitch_monitors,
     translate_action_from_multi_surface,
 };
 pub use provider::{

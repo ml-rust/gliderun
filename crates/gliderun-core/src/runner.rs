@@ -1173,6 +1173,7 @@ pub struct GlideRunner {
     initial_run_state: Option<RunState>,
     semantic_judge: Option<Arc<dyn SemanticSafetyJudge>>,
     run_id_override: Option<u64>,
+    scope_override: Option<Arc<std::sync::RwLock<ExecutionScope>>>,
 }
 
 impl GlideRunner {
@@ -1242,6 +1243,7 @@ impl GlideRunner {
             trace_bus: None,
             initial_run_state: None,
             run_id_override: None,
+            scope_override: None,
         }
     }
 
@@ -1384,18 +1386,30 @@ impl GlideRunner {
         self
     }
 
-    /// Returns `true` when this runner is pinned to a background window scope (single or multi).
-    pub fn is_background_window(&self) -> bool {
+    /// Attaches a live [`ExecutionScope`] handle snapshotted once at the start of each turn.
+    #[must_use]
+    pub fn with_scope_override(mut self, scope: Arc<std::sync::RwLock<ExecutionScope>>) -> Self {
+        self.scope_override = Some(scope);
+        self
+    }
+
+    fn resolve_current_scope(&self) -> ExecutionScope {
+        if let Some(handle) = &self.scope_override {
+            handle.read().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            self.config.scope.clone()
+        }
+    }
+
+    fn is_background_window_for(scope: &ExecutionScope) -> bool {
         matches!(
-            self.config.scope,
+            scope,
             ExecutionScope::BackgroundWindow { .. } | ExecutionScope::Windows { .. }
         )
     }
 
-    /// Returns `(window_id, pid, process_start_time_ms, allow_focus_fallback)` when pinned
-    /// to a single or multi-window scope (for `Windows`, returns the first pinned target).
-    pub fn background_scope(&self) -> Option<(&str, u32, Option<u64>, bool)> {
-        match &self.config.scope {
+    fn background_scope_for(scope: &ExecutionScope) -> Option<(&str, u32, Option<u64>, bool)> {
+        match scope {
             ExecutionScope::BackgroundWindow {
                 window_id,
                 pid,
@@ -1423,6 +1437,17 @@ impl GlideRunner {
             | ExecutionScope::Monitor { .. }
             | ExecutionScope::Monitors { .. } => None,
         }
+    }
+
+    /// Returns `true` when this runner is pinned to a background window scope (single or multi).
+    pub fn is_background_window(&self) -> bool {
+        Self::is_background_window_for(&self.config.scope)
+    }
+
+    /// Returns `(window_id, pid, process_start_time_ms, allow_focus_fallback)` when pinned
+    /// to a single or multi-window scope (for `Windows`, returns the first pinned target).
+    pub fn background_scope(&self) -> Option<(&str, u32, Option<u64>, bool)> {
+        Self::background_scope_for(&self.config.scope)
     }
 
     /// Attaches a shared [`WarmScreenHub`] to reuse fresh captured frames during `observe`.
@@ -1598,6 +1623,7 @@ impl GlideRunner {
         let mut steps: Vec<StepReport> = Vec::with_capacity(actions.len());
         let batch_len = actions.len();
 
+        let batch_scope = self.resolve_current_scope();
         let active_window = if matches!(*self.backend, DesktopBackend::Demo) {
             None
         } else {
@@ -1618,6 +1644,7 @@ impl GlideRunner {
                     &mut expected_cursor,
                     &takeover,
                     &mut last_targeted_editable_node_id,
+                    &batch_scope,
                     StepSafetyInput {
                         step: turn,
                         skip_settle: idx + 1 == batch_len,
@@ -1633,7 +1660,11 @@ impl GlideRunner {
                         reused_pre_frame: reused_pre_frame.take(),
                         ocr_candidates: &[],
                         display: None,
-                        monitor_id: self.config.monitor_id.as_deref(),
+                        monitor_id: if self.scope_override.is_none() {
+                            self.config.monitor_id.as_deref()
+                        } else {
+                            None
+                        },
                     },
                 )
                 .await?;
@@ -1835,9 +1866,10 @@ impl GlideRunner {
             return Err(GlideError::Cancelled);
         }
 
+        let initial_scope = self.resolve_current_scope();
         // Tier-0 deterministic intent classification (<1ms, zero LLM).
         let route = classify_intent(trimmed);
-        if !self.is_background_window()
+        if !Self::is_background_window_for(&initial_scope)
             && route.tier == RouteTier::Rule
             && let Some(instant_action) = route.instant_action
             && !(self.mode == ExecutionMode::Guide && is_mutating_action(&instant_action))
@@ -1880,6 +1912,7 @@ impl GlideRunner {
                     &mut expected_cursor,
                     &takeover,
                     &mut last_targeted_editable_node_id,
+                    &initial_scope,
                     StepSafetyInput {
                         step: 1,
                         skip_settle: false,
@@ -1895,7 +1928,11 @@ impl GlideRunner {
                         reused_pre_frame: None,
                         ocr_candidates: &[],
                         display: None,
-                        monitor_id: self.config.monitor_id.as_deref(),
+                        monitor_id: if self.scope_override.is_none() {
+                            self.config.monitor_id.as_deref()
+                        } else {
+                            None
+                        },
                     },
                 )
                 .await?;
@@ -1985,17 +2022,17 @@ impl GlideRunner {
         let mut cached_a11y_window_id: Option<String> = None;
         let mut last_mutation_at: Option<Instant> = None;
         let approve_all = AtomicBool::new(false);
-        let allow_focus_fallback = self
-            .background_scope()
+        let allow_focus_fallback = Self::background_scope_for(&initial_scope)
             .map(|(_, _, _, allow)| allow)
             .unwrap_or(false);
-        let monitor = if self.backend.is_native_os()
-            && !(self.is_background_window() && !allow_focus_fallback)
+        let mut monitor = if self.backend.is_native_os()
+            && !(Self::is_background_window_for(&initial_scope) && !allow_focus_fallback)
         {
             UserTakeoverMonitor::start(Arc::clone(&self.backend), TakeoverConfig::default()).ok()
         } else {
             None
         };
+        let mut last_turn_scope: Option<ExecutionScope> = Some(initial_scope);
         let mut repeat_obs_hash: u64 = 1;
         let mut recent_copy_window: Option<String> = None;
         let mut last_targeted_editable_node_id: Option<String> = None;
@@ -2024,17 +2061,43 @@ impl GlideRunner {
                 return Err(GlideError::Cancelled);
             }
 
+            let turn_scope = self.resolve_current_scope();
+            if last_turn_scope.as_ref() != Some(&turn_scope) {
+                last_frame_hash = None;
+                last_acted_surface_id = None;
+                cached_a11y_window_id = None;
+                last_targeted_editable_node_id = None;
+                last_structural_hash = None;
+                let allow_focus_fallback = Self::background_scope_for(&turn_scope)
+                    .map(|(_, _, _, allow)| allow)
+                    .unwrap_or(false);
+                let want_monitor = self.backend.is_native_os()
+                    && !(Self::is_background_window_for(&turn_scope) && !allow_focus_fallback);
+                if want_monitor != monitor.is_some() {
+                    monitor = if want_monitor {
+                        UserTakeoverMonitor::start(
+                            Arc::clone(&self.backend),
+                            TakeoverConfig::default(),
+                        )
+                        .ok()
+                    } else {
+                        None
+                    };
+                }
+                last_turn_scope = Some(turn_scope.clone());
+            }
+
             run_state.begin_turn(turn);
             run_state.phase = RunPhase::Planning;
             if turn == 1
-                && !self.is_background_window()
+                && !Self::is_background_window_for(&turn_scope)
                 && !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide)
             {
                 let _ = self.ensure_non_gliderun_focus(&prompt_lower).await;
                 last_mutation_at = Some(Instant::now());
             }
-            let pinned_win = if self.is_background_window() {
-                verify_pinned_window(&self.backend, &self.config.scope).await?
+            let pinned_win = if Self::is_background_window_for(&turn_scope) {
+                verify_pinned_window(&self.backend, &turn_scope).await?
             } else {
                 None
             };
@@ -2068,9 +2131,10 @@ impl GlideRunner {
                     last_mutation_at,
                     pinned_win,
                     last_acted_surface_id.as_deref(),
+                    &turn_scope,
                 ) => res,
             };
-            if matches!(self.config.scope, ExecutionScope::Windows { .. })
+            if matches!(turn_scope, ExecutionScope::Windows { .. })
                 && let Some(first) = multi_surface_layout
                     .as_ref()
                     .and_then(|l| l.entries.first())
@@ -2333,7 +2397,7 @@ impl GlideRunner {
             if let Some(m) = monitor.as_ref() {
                 m.disarm_cursor_drift();
             }
-            if !self.is_background_window()
+            if !Self::is_background_window_for(&turn_scope)
                 && !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide)
             {
                 let _ = self.ensure_non_gliderun_focus(&prompt_lower).await;
@@ -2511,7 +2575,7 @@ impl GlideRunner {
                                         .map(|f| f.frame.as_ref().clone())
                                     {
                                         Some(f) => Some(f),
-                                        None => match &self.config.scope {
+                                        None => match &turn_scope {
                                             ExecutionScope::BackgroundWindow {
                                                 window_id: wid,
                                                 ..
@@ -2698,7 +2762,7 @@ impl GlideRunner {
                                         | Action::A11yInvoke { .. }
                                         | Action::A11ySetValue { .. }
                                 ) && matches!(
-                                    &self.config.scope,
+                                    &turn_scope,
                                     ExecutionScope::Windows {
                                         allow_focus_fallback: false,
                                         ..
@@ -2786,6 +2850,7 @@ impl GlideRunner {
                             &mut expected_cursor,
                             &takeover,
                             &mut last_targeted_editable_node_id,
+                            &turn_scope,
                             StepSafetyInput {
                                 step: step_counter,
                                 prompt_context: trimmed,
@@ -3119,7 +3184,7 @@ impl GlideRunner {
                 let observed_luma = raw_frame.as_ref().and_then(|rf| {
                     axp_cu::LumaGrid::from_raw(&rf.bytes, rf.width, rf.height, rf.format).ok()
                 });
-                let mut watch_armed = !self.is_background_window()
+                let mut watch_armed = !Self::is_background_window_for(&turn_scope)
                     && !is_multi_surface
                     && self.screen_hub.is_some()
                     && !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide)
@@ -3377,7 +3442,7 @@ impl GlideRunner {
                                             | Action::A11yInvoke { .. }
                                             | Action::A11ySetValue { .. }
                                     ) && matches!(
-                                        &self.config.scope,
+                                        &turn_scope,
                                         ExecutionScope::Windows {
                                             allow_focus_fallback: false,
                                             ..
@@ -3412,6 +3477,7 @@ impl GlideRunner {
                                     &mut expected_cursor,
                                     &takeover,
                                     &mut last_targeted_editable_node_id,
+                                    &turn_scope,
                                     StepSafetyInput {
                                         step: step_counter,
                                         skip_settle,
@@ -3791,7 +3857,7 @@ impl GlideRunner {
                                 if let Some(hrx) = hub_rx.as_mut() {
                                     hrx.mark_unchanged();
                                 }
-                                watch_armed = !self.is_background_window()
+                                watch_armed = !Self::is_background_window_for(&turn_scope)
                                     && !is_multi_surface
                                     && !matches!(
                                         self.mode,
@@ -3998,8 +4064,8 @@ impl GlideRunner {
         }
     }
 
-    async fn resolve_active_monitor_id(&self) -> Option<String> {
-        match &self.config.scope {
+    async fn resolve_active_monitor_id_for(&self, turn_scope: &ExecutionScope) -> Option<String> {
+        match turn_scope {
             ExecutionScope::BackgroundWindow { .. }
             | ExecutionScope::Windows { .. }
             | ExecutionScope::AllMonitors
@@ -4007,7 +4073,9 @@ impl GlideRunner {
             ExecutionScope::Monitor { monitor_id } => return Some(monitor_id.clone()),
             ExecutionScope::FullDesktop => {}
         }
-        if let Some(id) = self.config.monitor_id.as_ref() {
+        if self.scope_override.is_none()
+            && let Some(id) = self.config.monitor_id.as_ref()
+        {
             return Some(id.clone());
         }
         let active_win = self.backend.active_window().await.ok().flatten()?;
@@ -4126,20 +4194,30 @@ impl GlideRunner {
                 guard.after_observation_capture().await;
             }
             let (comp_frame, layout) = comp_res.ok()?;
+            let (
+                a11y_json,
+                a11y_count,
+                raw_a11y_out,
+                compact_a11y,
+                focused_node,
+                focused_probe_ok,
+                a11y_tree_ok,
+            ) = self.read_foreground_a11y_and_focus(None).await;
             return Some((
                 Observation {
                     turn,
                     history: history.to_vec(),
+                    a11y_json,
                     ..Observation::default()
                 },
-                0,
-                None,
-                None,
+                a11y_count,
+                raw_a11y_out,
+                compact_a11y,
                 Some(comp_frame),
                 None,
-                None,
-                false,
-                !self.backend.is_native_os(),
+                focused_node,
+                focused_probe_ok,
+                a11y_tree_ok,
                 None,
                 None,
                 (None, 0),
@@ -4229,9 +4307,58 @@ impl GlideRunner {
                         guard.after_observation_capture().await;
                     }
                     match shot_res {
-                        Ok(shot) if !shot.bytes.is_empty() => {
-                            decode_screenshot_to_raw_frame(&shot).ok()
-                        }
+                        Ok(shot) if !shot.bytes.is_empty() => decode_screenshot_to_raw_frame(&shot)
+                            .ok()
+                            .map(|mut decoded| {
+                                let g = mon.geometry;
+                                decoded.display = Some(
+                                    if decoded.width == g.physical_width
+                                        && decoded.height == g.physical_height
+                                    {
+                                        g
+                                    } else {
+                                        let sx = if g.width_pt > 0 {
+                                            f64::from(decoded.width) / f64::from(g.width_pt)
+                                        } else {
+                                            f64::from(g.scale_factor)
+                                        };
+                                        let sy = if g.height_pt > 0 {
+                                            f64::from(decoded.height) / f64::from(g.height_pt)
+                                        } else {
+                                            f64::from(g.scale_factor)
+                                        };
+                                        let scale_x = if g.physical_width > 0 {
+                                            f64::from(decoded.width) / f64::from(g.physical_width)
+                                        } else {
+                                            1.0
+                                        };
+                                        let scale_y = if g.physical_height > 0 {
+                                            f64::from(decoded.height) / f64::from(g.physical_height)
+                                        } else {
+                                            1.0
+                                        };
+                                        axp_cu::DisplayGeometry {
+                                            origin_x: g.origin_x,
+                                            origin_y: g.origin_y,
+                                            width_pt: g.width_pt,
+                                            height_pt: g.height_pt,
+                                            physical_origin_x: (f64::from(g.physical_origin_x)
+                                                * scale_x)
+                                                .round()
+                                                as i32,
+                                            physical_origin_y: (f64::from(g.physical_origin_y)
+                                                * scale_y)
+                                                .round()
+                                                as i32,
+                                            physical_width: decoded.width,
+                                            physical_height: decoded.height,
+                                            scale_factor: ((sx + sy) * 0.5) as f32,
+                                            input_space: g.input_space,
+                                        }
+                                    },
+                                );
+                                decoded
+                            }),
                         _ => None,
                     }
                 }
@@ -4349,12 +4476,22 @@ impl GlideRunner {
         if entries.is_empty() {
             return None;
         }
+        let (
+            a11y_json,
+            a11y_count,
+            raw_a11y_out,
+            compact_a11y,
+            focused_node,
+            focused_probe_ok,
+            a11y_tree_ok,
+        ) = self.read_foreground_a11y_and_focus(None).await;
         let primary_entry = &entries[0];
         let obs = Observation {
             turn,
             screen_width: Some(primary_entry.image_width),
             screen_height: Some(primary_entry.image_height),
             history: history.to_vec(),
+            a11y_json,
             primary_surface_id: Some(primary_entry.alias.clone()),
             primary_surface_label: Some(format!(
                 "{} ({}, Primary)",
@@ -4371,20 +4508,111 @@ impl GlideRunner {
         };
         Some((
             obs,
-            0,
-            None,
-            None,
+            a11y_count,
+            raw_a11y_out,
+            compact_a11y,
             primary_raw,
             None,
-            None,
-            false,
-            !self.backend.is_native_os(),
+            focused_node,
+            focused_probe_ok,
+            a11y_tree_ok,
             active_win,
             None,
             (None, 0),
             None,
             Some(layout),
         ))
+    }
+
+    async fn read_foreground_a11y_and_focus(
+        &self,
+        pin_bounds: Option<axp_cu::Rect>,
+    ) -> (
+        Option<String>,
+        usize,
+        Option<A11ySnapshot>,
+        Option<CompactA11ySnapshot>,
+        Option<axp_cu::A11yNode>,
+        bool,
+        bool,
+    ) {
+        let need_a11y = self.config.observe_a11y || self.config.privacy.mask_secure_fields;
+        if !need_a11y {
+            return (
+                None,
+                0,
+                None,
+                None,
+                None,
+                false,
+                !self.backend.is_native_os(),
+            );
+        }
+        let mut raw_a11y_out =
+            match tokio::time::timeout(A11Y_READ_TIMEOUT, self.backend.read_a11y()).await {
+                Ok(Ok(snap)) => Some(snap),
+                _ => None,
+            };
+        let a11y_read_ok = raw_a11y_out.is_some();
+        let from_a11y = raw_a11y_out
+            .as_ref()
+            .and_then(|s| s.focused_node().cloned());
+        let (focused_node, focused_probe_ok) = if from_a11y.is_some() {
+            (from_a11y, true)
+        } else {
+            match tokio::time::timeout(FOCUSED_NODE_TIMEOUT, self.backend.focused_node()).await {
+                Ok(Ok(node)) => (node, true),
+                _ => (None, false),
+            }
+        };
+        if let Some(snap) = raw_a11y_out.as_mut()
+            && self.config.privacy.mask_secure_fields
+        {
+            let _ = crate::secure_mask::redact_secure_a11y_snapshot(snap);
+        }
+        let mut a11y_json = None;
+        let mut a11y_count = 0;
+        let mut compact_a11y = None;
+        if self.config.observe_a11y
+            && let Some(raw_a11y) = raw_a11y_out.as_ref()
+        {
+            let compact = compact_a11y_snapshot(
+                raw_a11y,
+                A11yFilter {
+                    interactive_only: true,
+                    drop_empty_labels: true,
+                    max_text_len: 120,
+                    max_nodes: Some(self.config.max_a11y_nodes),
+                },
+            );
+            a11y_count = compact.nodes.len();
+            if a11y_count > 0 {
+                let serialized = if let Some(win_bounds) = pin_bounds {
+                    let mut rel = compact.clone();
+                    for node in &mut rel.nodes {
+                        node.bounds[0] -= win_bounds.x;
+                        node.bounds[1] -= win_bounds.y;
+                    }
+                    serde_json::to_string(&rel)
+                } else {
+                    serde_json::to_string(&compact)
+                };
+                if let Ok(serialized) = serialized {
+                    a11y_json = Some(serialized);
+                }
+            }
+            compact_a11y = Some(compact);
+        }
+        let a11y_tree_ok = a11y_read_ok || !self.backend.is_native_os();
+        (
+            a11y_json,
+            a11y_count,
+            raw_a11y_out,
+            compact_a11y,
+            focused_node,
+            focused_probe_ok,
+            a11y_tree_ok,
+        )
     }
 
     async fn observe_multi_windows(
@@ -4438,7 +4666,7 @@ impl GlideRunner {
 
         // Read A11y ONLY for entries[0].
         let need_a11y = self.config.observe_a11y || self.config.privacy.mask_secure_fields;
-        let (raw_a11y_out, a11y_tree_ok) = if need_a11y {
+        let (mut raw_a11y_out, a11y_read_ok) = if need_a11y {
             if let Some(wid) = ordered[0].window_id.as_deref() {
                 match tokio::time::timeout(
                     A11Y_READ_TIMEOUT,
@@ -4453,20 +4681,53 @@ impl GlideRunner {
                 (None, false)
             }
         } else {
-            (None, !self.backend.is_native_os())
+            (None, false)
         };
-        let a11y_count = raw_a11y_out.as_ref().map(|s| s.nodes.len()).unwrap_or(0);
-        let compact_a11y = raw_a11y_out.as_ref().map(|s| {
-            compact_a11y_snapshot(
-                s,
+        // Match observe()'s bg_scope branch: never call system-wide focused_node() for a
+        // background window target, since A11yNode carries no window_id/pid.
+        let focused_node = raw_a11y_out
+            .as_ref()
+            .and_then(|s| s.focused_node().cloned());
+        let focused_probe_ok = raw_a11y_out.is_some();
+        if let Some(snap) = raw_a11y_out.as_mut()
+            && self.config.privacy.mask_secure_fields
+        {
+            let _ = crate::secure_mask::redact_secure_a11y_snapshot(snap);
+        }
+        let mut a11y_json = None;
+        let mut a11y_count = 0;
+        let mut compact_a11y = None;
+        if self.config.observe_a11y
+            && let Some(raw_a11y) = raw_a11y_out.as_ref()
+        {
+            let compact = compact_a11y_snapshot(
+                raw_a11y,
                 A11yFilter {
                     interactive_only: true,
                     drop_empty_labels: true,
                     max_text_len: 120,
                     max_nodes: Some(self.config.max_a11y_nodes),
                 },
-            )
-        });
+            );
+            a11y_count = compact.nodes.len();
+            if a11y_count > 0 {
+                let serialized = if let Some(win_bounds) = anchor_win.bounds {
+                    let mut rel = compact.clone();
+                    for node in &mut rel.nodes {
+                        node.bounds[0] -= win_bounds.x;
+                        node.bounds[1] -= win_bounds.y;
+                    }
+                    serde_json::to_string(&rel)
+                } else {
+                    serde_json::to_string(&compact)
+                };
+                if let Ok(serialized) = serialized {
+                    a11y_json = Some(serialized);
+                }
+            }
+            compact_a11y = Some(compact);
+        }
+        let a11y_tree_ok = a11y_read_ok || !self.backend.is_native_os();
 
         let anchor_mon = anchor_win
             .bounds
@@ -4694,6 +4955,7 @@ impl GlideRunner {
             screen_width: Some(primary_entry.image_width),
             screen_height: Some(primary_entry.image_height),
             history: history.to_vec(),
+            a11y_json,
             primary_surface_id: Some(primary_entry.alias.clone()),
             primary_surface_label: Some(primary_label),
             surface_topology: Some(topo_lines.join("\n")),
@@ -4712,8 +4974,8 @@ impl GlideRunner {
             compact_a11y,
             primary_raw,
             None,
-            None,
-            false,
+            focused_node,
+            focused_probe_ok,
             a11y_tree_ok,
             Some(anchor_win),
             None,
@@ -4723,6 +4985,7 @@ impl GlideRunner {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn observe(
         &self,
         turn: usize,
@@ -4731,6 +4994,7 @@ impl GlideRunner {
         min_frame_at: Option<Instant>,
         pinned_win: Option<WindowInfo>,
         _last_acted_surface_id: Option<&str>,
+        turn_scope: &ExecutionScope,
     ) -> (
         Observation,
         usize,
@@ -4753,13 +5017,15 @@ impl GlideRunner {
         let mut raw_a11y_out = None;
         let mut compact_a11y = None;
         let mut a11y_read_ok = false;
-        match &self.config.scope {
+        match turn_scope {
             ExecutionScope::AllMonitors => {
                 if let Some((o, c, ra, ca, rf, ff, fn_, fpo, ato, aw, rmid, ow, cl, msl)) = self
                     .observe_multi_monitors(turn, history, None, _last_acted_surface_id)
                     .await
                 {
-                    return (o, c, ra, ca, rf, ff, fn_, fpo, ato, aw, rmid, ow, cl, msl, None);
+                    return (
+                        o, c, ra, ca, rf, ff, fn_, fpo, ato, aw, rmid, ow, cl, msl, None,
+                    );
                 }
             }
             ExecutionScope::Monitors { monitor_ids } => {
@@ -4772,7 +5038,9 @@ impl GlideRunner {
                     )
                     .await
                 {
-                    return (o, c, ra, ca, rf, ff, fn_, fpo, ato, aw, rmid, ow, cl, msl, None);
+                    return (
+                        o, c, ra, ca, rf, ff, fn_, fpo, ato, aw, rmid, ow, cl, msl, None,
+                    );
                 }
             }
             ExecutionScope::Windows { windows, .. } => {
@@ -4780,15 +5048,17 @@ impl GlideRunner {
                     .observe_multi_windows(turn, history, windows, _last_acted_surface_id)
                     .await
                 {
-                    return (o, c, ra, ca, rf, ff, fn_, fpo, ato, aw, rmid, ow, cl, msl, None);
+                    return (
+                        o, c, ra, ca, rf, ff, fn_, fpo, ato, aw, rmid, ow, cl, msl, None,
+                    );
                 }
             }
             _ => {}
         }
         let need_a11y = self.config.observe_a11y || self.config.privacy.mask_secure_fields;
-        let bg_scope = self.background_scope();
-        let all_monitors_scope = matches!(self.config.scope, ExecutionScope::AllMonitors);
-        let resolved_monitor_id = self.resolve_active_monitor_id().await;
+        let bg_scope = Self::background_scope_for(turn_scope);
+        let all_monitors_scope = matches!(turn_scope, ExecutionScope::AllMonitors);
+        let resolved_monitor_id = self.resolve_active_monitor_id_for(turn_scope).await;
         let monitor_id = resolved_monitor_id.as_deref();
         let mut composite_layout: Option<CompositeMonitorLayout> = None;
         let multi_surface_layout: Option<MultiSurfaceLayout> = None;
@@ -5099,11 +5369,11 @@ impl GlideRunner {
         expected_cursor: &mut Option<(i32, i32)>,
         takeover: &AtomicBool,
         last_targeted_editable_node_id: &mut Option<String>,
+        turn_scope: &ExecutionScope,
         safety_input: StepSafetyInput<'_>,
     ) -> GlideResult<StepExec> {
-        if self.is_background_window() {
-            let allow_focus_fallback = self
-                .background_scope()
+        if Self::is_background_window_for(turn_scope) {
+            let allow_focus_fallback = Self::background_scope_for(turn_scope)
                 .map(|(_, _, _, allow)| allow)
                 .unwrap_or(false);
             let original_action = action.clone();
@@ -5373,7 +5643,7 @@ impl GlideRunner {
         let scoped_capture = ScopeCapture {
             inner: &self.backend,
             monitor_id: safety_input.monitor_id,
-            window_id: match &self.config.scope {
+            window_id: match turn_scope {
                 ExecutionScope::BackgroundWindow { window_id, .. } => Some(window_id.as_str()),
                 ExecutionScope::Windows { windows, .. } => {
                     windows.first().map(|w| w.window_id.as_str())
@@ -5399,7 +5669,7 @@ impl GlideRunner {
             post_action_check_for(
                 &action,
                 safety_input.display.map(|d| d.input_space),
-                self.is_background_window(),
+                Self::is_background_window_for(turn_scope),
             )
         } else {
             None
@@ -5444,7 +5714,11 @@ impl GlideRunner {
             }
         }
         let exec_res = self
-            .execute_action(&action, &safety_input.prompt_context.to_ascii_lowercase())
+            .execute_action(
+                &action,
+                &safety_input.prompt_context.to_ascii_lowercase(),
+                turn_scope,
+            )
             .await;
         if let Some(m) = safety_input.monitor {
             if is_escape_hotkey {
@@ -5706,9 +5980,16 @@ impl GlideRunner {
         Ok(())
     }
 
-    async fn execute_action(&self, action: &Action, prompt_lower: &str) -> GlideResult<String> {
-        if let Some((window_id, _, _, allow_focus_fallback)) = self.background_scope() {
-            verify_pinned_window(&self.backend, &self.config.scope).await?;
+    async fn execute_action(
+        &self,
+        action: &Action,
+        prompt_lower: &str,
+        turn_scope: &ExecutionScope,
+    ) -> GlideResult<String> {
+        if let Some((window_id, _, _, allow_focus_fallback)) =
+            Self::background_scope_for(turn_scope)
+        {
+            verify_pinned_window(&self.backend, turn_scope).await?;
             let needs_focus = matches!(
                 action,
                 Action::Click { .. }
@@ -5734,7 +6015,7 @@ impl GlideRunner {
                 double,
                 ..
             } => {
-                if !self.is_background_window()
+                if !Self::is_background_window_for(turn_scope)
                     && !prompt_lower.contains("gliderun")
                     && let Ok(windows) = self.backend.list_windows().await
                     && windows.iter().any(|w| {
@@ -5766,7 +6047,7 @@ impl GlideRunner {
                 duration_ms,
                 ..
             } => {
-                if !self.is_background_window()
+                if !Self::is_background_window_for(turn_scope)
                     && !prompt_lower.contains("gliderun")
                     && let Ok(windows) = self.backend.list_windows().await
                     && windows.iter().any(|w| {
@@ -5803,7 +6084,7 @@ impl GlideRunner {
                 Ok(res.output)
             }
             Action::TypeText { text, press_enter } => {
-                if !self.is_background_window()
+                if !Self::is_background_window_for(turn_scope)
                     && !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide)
                 {
                     self.ensure_non_gliderun_focus(prompt_lower).await?;
@@ -5812,7 +6093,7 @@ impl GlideRunner {
                 Ok(res.output)
             }
             Action::Hotkey { keys } => {
-                if !self.is_background_window()
+                if !Self::is_background_window_for(turn_scope)
                     && !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide)
                 {
                     self.ensure_non_gliderun_focus(prompt_lower).await?;
@@ -5822,7 +6103,7 @@ impl GlideRunner {
                 Ok(res.output)
             }
             Action::Scroll { x, y, clicks, .. } => {
-                if !self.is_background_window()
+                if !Self::is_background_window_for(turn_scope)
                     && !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide)
                 {
                     self.ensure_non_gliderun_focus(prompt_lower).await?;
@@ -7257,6 +7538,7 @@ mod tests {
                 &mut expected_cursor,
                 &takeover,
                 &mut None,
+                &runner.config.scope,
                 StepSafetyInput {
                     step: 0,
                     skip_settle: false,
@@ -7466,6 +7748,7 @@ mod tests {
                     &mut expected_cursor,
                     &takeover,
                     &mut None,
+                    &runner.config.scope,
                     StepSafetyInput {
                         step: 0,
                         skip_settle: false,
@@ -7542,6 +7825,7 @@ mod tests {
                 &mut expected_cursor,
                 &takeover,
                 &mut None,
+                &runner.config.scope,
                 StepSafetyInput {
                     step: 0,
                     skip_settle: false,
@@ -7983,6 +8267,7 @@ mod tests {
                 &mut expected_cursor,
                 &takeover,
                 &mut None,
+                &runner.config.scope,
                 StepSafetyInput {
                     step: 0,
                     skip_settle: false,
@@ -8026,6 +8311,7 @@ mod tests {
                 &mut expected_cursor,
                 &takeover,
                 &mut None,
+                &runner.config.scope,
                 StepSafetyInput {
                     step: 0,
                     skip_settle: false,
@@ -10516,8 +10802,12 @@ mod tests {
             surface,
             to_surface,
             ..
-        } = translate_single_monitor_annotate(make_annotate(900, 300, Some(1000), Some(400)), &mon_pos, 1920, 1080)
-        {
+        } = translate_single_monitor_annotate(
+            make_annotate(900, 300, Some(1000), Some(400)),
+            &mon_pos,
+            1920,
+            1080,
+        ) {
             assert_eq!(surface.as_deref(), Some("monitor:2"));
             assert_eq!(to_surface.as_deref(), Some("monitor:2"));
             assert_eq!((x, y), (2820, 300));
@@ -10529,9 +10819,12 @@ mod tests {
             panic!("expected Annotate");
         }
 
-        if let Action::Annotate { x, y, surface, .. } =
-            translate_single_monitor_annotate(make_annotate(600, 200, None, None), &mon_pos, 1280, 720)
-        {
+        if let Action::Annotate { x, y, surface, .. } = translate_single_monitor_annotate(
+            make_annotate(600, 200, None, None),
+            &mon_pos,
+            1280,
+            720,
+        ) {
             assert_eq!(surface.as_deref(), Some("monitor:2"));
             assert_eq!((x, y), (2820, 300));
             let (lx, ly) = tf_pos
@@ -10562,9 +10855,12 @@ mod tests {
         };
         let tf_neg = CoordTransform::new(Some(mon_neg.geometry), (1920, 1080));
 
-        if let Action::Annotate { x, y, surface, .. } =
-            translate_single_monitor_annotate(make_annotate(900, 300, None, None), &mon_neg, 1920, 1080)
-        {
+        if let Action::Annotate { x, y, surface, .. } = translate_single_monitor_annotate(
+            make_annotate(900, 300, None, None),
+            &mon_neg,
+            1920,
+            1080,
+        ) {
             assert_eq!(surface.as_deref(), Some("monitor:2"));
             let (lx, ly) = tf_neg
                 .input_to_overlay_logical(x, y, &mon_neg)
@@ -10574,9 +10870,12 @@ mod tests {
             panic!("expected Annotate");
         }
 
-        if let Action::Annotate { x, y, surface, .. } =
-            translate_single_monitor_annotate(make_annotate(600, 200, None, None), &mon_neg, 1280, 720)
-        {
+        if let Action::Annotate { x, y, surface, .. } = translate_single_monitor_annotate(
+            make_annotate(600, 200, None, None),
+            &mon_neg,
+            1280,
+            720,
+        ) {
             assert_eq!(surface.as_deref(), Some("monitor:2"));
             let (lx, ly) = tf_neg
                 .input_to_overlay_logical(x, y, &mon_neg)
@@ -10687,5 +10986,594 @@ mod tests {
         } else {
             panic!("expected Annotate");
         }
+    }
+
+    struct MultiMonitorMockBackend {
+        monitors: Vec<axp_cu::MonitorInfo>,
+        active_win: Option<WindowInfo>,
+        a11y_snapshot: A11ySnapshot,
+        frame_fill: u8,
+        a11y_calls: AtomicUsize,
+        focused_calls: AtomicUsize,
+    }
+
+    impl MultiMonitorMockBackend {
+        fn frame_for(&self, mon: &axp_cu::MonitorInfo) -> axp_cu::RawFrame {
+            let w = mon.geometry.physical_width;
+            let h = mon.geometry.physical_height;
+            axp_cu::RawFrame {
+                width: w,
+                height: h,
+                format: axp_cu::PixelFormat::Rgba8,
+                bytes: vec![self.frame_fill; (w * h * 4) as usize],
+                display: Some(mon.geometry),
+            }
+        }
+    }
+
+    impl axp_cu::ScreenCapture for MultiMonitorMockBackend {
+        fn capture_screen(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::Screenshot>> {
+            Box::pin(async {
+                Ok(axp_cu::Screenshot {
+                    bytes: Vec::new(),
+                    mime_type: "image/jpeg".to_string(),
+                    width: Some(200),
+                    height: Some(100),
+                })
+            })
+        }
+
+        fn capture_raw(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<axp_cu::RawFrame>>> {
+            let frame = self.monitors.first().map(|m| self.frame_for(m));
+            Box::pin(async move { Ok(frame) })
+        }
+
+        fn list_monitors(
+            &self,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Vec<axp_cu::MonitorInfo>>> {
+            let mons = self.monitors.clone();
+            Box::pin(async move { Ok(mons) })
+        }
+
+        fn capture_monitor<'a>(
+            &'a self,
+            _monitor_id: &'a str,
+        ) -> axp_cu::BoxFuture<'a, axp_cu::CuResult<axp_cu::Screenshot>> {
+            self.capture_screen()
+        }
+
+        fn active_window(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<WindowInfo>>> {
+            let win = self.active_win.clone();
+            Box::pin(async move { Ok(win) })
+        }
+
+        fn capture_monitor_raw<'a>(
+            &'a self,
+            monitor_id: &'a str,
+        ) -> axp_cu::BoxFuture<'a, axp_cu::CuResult<Option<axp_cu::RawFrame>>> {
+            let frame = self
+                .monitors
+                .iter()
+                .find(|m| m.id == monitor_id)
+                .map(|m| self.frame_for(m));
+            Box::pin(async move { Ok(frame) })
+        }
+    }
+
+    impl axp_cu::InputInjector for MultiMonitorMockBackend {
+        fn click(
+            &self,
+            x: i32,
+            y: i32,
+            _button: axp_cu::ClickButton,
+            _double: bool,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async move {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: format!("mock: click ({x}, {y})"),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn type_text(
+            &self,
+            _text: &str,
+            _press_enter: bool,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn hotkey(
+            &self,
+            _keys: &[String],
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn scroll(
+            &self,
+            _x: i32,
+            _y: i32,
+            _clicks: i32,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::A11yReader for MultiMonitorMockBackend {
+        fn read_a11y(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<A11ySnapshot>> {
+            self.a11y_calls.fetch_add(1, Ordering::Relaxed);
+            let snap = self.a11y_snapshot.clone();
+            Box::pin(async move { Ok(snap) })
+        }
+
+        fn focused_node(
+            &self,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<axp_cu::A11yNode>>> {
+            self.focused_calls.fetch_add(1, Ordering::Relaxed);
+            let node = self.a11y_snapshot.focused_node().cloned();
+            Box::pin(async move { Ok(node) })
+        }
+    }
+
+    impl axp_cu::ShellExecutor for MultiMonitorMockBackend {
+        fn exec_shell(
+            &self,
+            _command: &str,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".to_string(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::Clipboard for MultiMonitorMockBackend {
+        fn read_clipboard(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<String>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn write_clipboard(&self, _text: &str) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl axp_cu::WindowManager for MultiMonitorMockBackend {
+        fn list_windows(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Vec<WindowInfo>>> {
+            let wins = self.active_win.clone().into_iter().collect();
+            Box::pin(async move { Ok(wins) })
+        }
+
+        fn focus_window<'a>(
+            &'a self,
+            _id_or_title: &'a str,
+        ) -> axp_cu::BoxFuture<'a, axp_cu::CuResult<WindowInfo>> {
+            Box::pin(async { Err(axp_cu::CuError::Unsupported("mock".into())) })
+        }
+    }
+
+    fn test_dual_monitors() -> (axp_cu::MonitorInfo, axp_cu::MonitorInfo) {
+        let primary = axp_cu::MonitorInfo {
+            id: "mon-primary".into(),
+            name: "Primary".into(),
+            is_primary: true,
+            geometry: axp_cu::DisplayGeometry {
+                origin_x: 0,
+                origin_y: 0,
+                width_pt: 200,
+                height_pt: 100,
+                physical_origin_x: 0,
+                physical_origin_y: 0,
+                physical_width: 200,
+                physical_height: 100,
+                scale_factor: 1.0,
+                input_space: axp_cu::InputCoordSpace::LogicalPoints,
+            },
+        };
+        let left = axp_cu::MonitorInfo {
+            id: "mon-left".into(),
+            name: "Left".into(),
+            is_primary: false,
+            geometry: axp_cu::DisplayGeometry {
+                origin_x: -200,
+                origin_y: 0,
+                width_pt: 200,
+                height_pt: 100,
+                physical_origin_x: -200,
+                physical_origin_y: 0,
+                physical_width: 200,
+                physical_height: 100,
+                scale_factor: 1.0,
+                input_space: axp_cu::InputCoordSpace::LogicalPoints,
+            },
+        };
+        (primary, left)
+    }
+
+    #[tokio::test]
+    async fn test_observe_multi_monitors_reads_a11y_and_does_not_fail_closed_on_clean_screen() {
+        let (primary, left) = test_dual_monitors();
+        let backend_impl = Arc::new(MultiMonitorMockBackend {
+            monitors: vec![primary, left],
+            active_win: Some(WindowInfo {
+                title: "Notes".into(),
+                bounds: Some(axp_cu::Rect {
+                    x: 20,
+                    y: 10,
+                    width: 140,
+                    height: 80,
+                }),
+                focused: true,
+                coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+                window_id: Some("w1".into()),
+                app_name: Some("Notes".into()),
+                pid: Some(10),
+                process_start_time_ms: None,
+            }),
+            a11y_snapshot: A11ySnapshot {
+                nodes: vec![axp_cu::A11yNode {
+                    role: "button".into(),
+                    name: "Save".into(),
+                    text: String::new(),
+                    x: 40,
+                    y: 20,
+                    w: 60,
+                    h: 24,
+                    editable: false,
+                    focused: false,
+                }],
+                truncated: false,
+            },
+            frame_fill: 240,
+            a11y_calls: AtomicUsize::new(0),
+            focused_calls: AtomicUsize::new(0),
+        });
+        let trace_bus = TraceBus::new(64);
+        let mut rx = trace_bus.subscribe();
+        for mode in [
+            crate::config::AllDisplaysMode::Foveated,
+            crate::config::AllDisplaysMode::StitchedComposite,
+        ] {
+            let mut planners = PlannerRegistry::new();
+            planners.register(Arc::new(ScriptedPlanner::new(vec![vec![Action::Done {
+                summary: "ok".into(),
+            }]])));
+            let calls_before = backend_impl.a11y_calls.load(Ordering::Relaxed);
+            let runner = GlideRunner::with_registries(
+                DesktopBackend::Mock(
+                    Arc::clone(&backend_impl) as Arc<dyn crate::backend::MockBackend>
+                ),
+                ProviderSpec::parse("scripted:test").unwrap(),
+                ExecutionMode::Live,
+                Arc::new(planners),
+                Arc::new(VoiceRegistry::new()),
+            )
+            .with_config(RunConfig {
+                observe_a11y: true,
+                observe_screen: true,
+                all_displays_mode: mode,
+                ..RunConfig::default()
+            })
+            .with_scope(ExecutionScope::AllMonitors)
+            .with_trace_bus(trace_bus.clone());
+
+            let (obs, count, raw_a11y, compact_a11y, _raw, _ff, _fn, _fpo, a11y_tree_ok, ..) =
+                runner
+                    .observe(1, &[], None, None, None, None, &ExecutionScope::AllMonitors)
+                    .await;
+            assert!(a11y_tree_ok, "expected a11y_tree_ok for {mode:?}");
+            assert!(
+                backend_impl.a11y_calls.load(Ordering::Relaxed) > calls_before,
+                "expected read_a11y() to be called for {mode:?}"
+            );
+            assert!(raw_a11y.is_some());
+            assert!(compact_a11y.is_some());
+            assert_eq!(count, 1);
+            assert!(obs.a11y_json.as_deref().unwrap_or("").contains("Save"));
+
+            let outcome = runner.run("check screen").await.expect("run succeeds");
+            assert_eq!(outcome.done_summary.as_deref(), Some("ok"));
+            while let Ok(ev) = rx.try_recv() {
+                if let TraceEvent::SecureFieldMasked { held_frame, .. } = ev {
+                    assert!(!held_frame, "clean screen must not fail closed");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_observe_multi_monitors_masks_secure_field_on_negative_origin_active_monitor() {
+        let (primary, left) = test_dual_monitors();
+        let backend_impl = Arc::new(MultiMonitorMockBackend {
+            monitors: vec![primary, left],
+            active_win: Some(WindowInfo {
+                title: "Sign In".into(),
+                bounds: Some(axp_cu::Rect {
+                    x: -180,
+                    y: 10,
+                    width: 160,
+                    height: 80,
+                }),
+                focused: true,
+                coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+                window_id: Some("w-left".into()),
+                app_name: Some("Browser".into()),
+                pid: Some(20),
+                process_start_time_ms: None,
+            }),
+            a11y_snapshot: A11ySnapshot {
+                nodes: vec![axp_cu::A11yNode {
+                    role: "password".into(),
+                    name: "Password".into(),
+                    text: "hunter2secret".into(),
+                    x: -150,
+                    y: 30,
+                    w: 60,
+                    h: 20,
+                    editable: true,
+                    focused: true,
+                }],
+                truncated: false,
+            },
+            frame_fill: 255,
+            a11y_calls: AtomicUsize::new(0),
+            focused_calls: AtomicUsize::new(0),
+        });
+        let trace_bus = TraceBus::new(64);
+        let mut rx = trace_bus.subscribe();
+        let mut planners = PlannerRegistry::new();
+        planners.register(Arc::new(ScriptedPlanner::new(vec![vec![Action::Done {
+            summary: "ok".into(),
+        }]])));
+        let runner = GlideRunner::with_registries(
+            DesktopBackend::Mock(Arc::clone(&backend_impl) as Arc<dyn crate::backend::MockBackend>),
+            ProviderSpec::parse("scripted:test").unwrap(),
+            ExecutionMode::Live,
+            Arc::new(planners),
+            Arc::new(VoiceRegistry::new()),
+        )
+        .with_config(RunConfig {
+            observe_a11y: true,
+            observe_screen: true,
+            all_displays_mode: crate::config::AllDisplaysMode::Foveated,
+            ..RunConfig::default()
+        })
+        .with_scope(ExecutionScope::AllMonitors)
+        .with_trace_bus(trace_bus);
+
+        let (
+            obs,
+            _count,
+            raw_a11y,
+            compact_a11y,
+            raw_frame,
+            _ff,
+            focused_node,
+            focused_probe_ok,
+            a11y_tree_ok,
+            ..,
+        ) = runner
+            .observe(1, &[], None, None, None, None, &ExecutionScope::AllMonitors)
+            .await;
+        assert!(a11y_tree_ok);
+        assert!(focused_probe_ok);
+        assert!(
+            !obs.a11y_json
+                .as_deref()
+                .unwrap_or("")
+                .contains("hunter2secret")
+        );
+        let compact_json = serde_json::to_string(&compact_a11y).unwrap_or_default();
+        assert!(!compact_json.contains("hunter2secret"));
+        let raw = raw_frame.expect("active negative-origin monitor frame");
+        assert_eq!(raw.display.map(|d| d.origin_x), Some(-200));
+        let rects = crate::secure_mask::collect_secure_rects_px(
+            focused_node.as_ref(),
+            raw_a11y.as_ref(),
+            &[],
+            raw.display.as_ref(),
+            Some((raw.width, raw.height)),
+        );
+        assert!(!rects.is_empty());
+        assert!(
+            rects.iter().all(|r| *r
+                == axp_cu::Rect {
+                    x: 50,
+                    y: 30,
+                    width: 60,
+                    height: 20,
+                }),
+            "must subtract origin (-200) exactly once: -150 - (-200) = 50, got {rects:?}"
+        );
+        assert_eq!(
+            backend_impl.focused_calls.load(Ordering::Relaxed),
+            0,
+            "must reuse focused node from snapshot without extra RPC"
+        );
+
+        let _ = runner.run("inspect login").await.expect("run succeeds");
+        let mut saw_mask = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let TraceEvent::SecureFieldMasked {
+                masked_rects,
+                held_frame,
+                ..
+            } = ev
+            {
+                assert!(!held_frame);
+                if masked_rects >= 1 {
+                    saw_mask = true;
+                }
+            }
+        }
+        assert!(saw_mask, "expected SecureFieldMasked trace event");
+    }
+
+    #[tokio::test]
+    async fn test_live_scope_override_takes_effect_after_ask_user() {
+        type SeenScopes = Arc<std::sync::Mutex<Vec<(Option<String>, usize)>>>;
+        struct RecordingPlanner {
+            seen: SeenScopes,
+            turn: AtomicUsize,
+        }
+
+        impl crate::provider::Planner for RecordingPlanner {
+            fn id(&self) -> &'static str {
+                "recording"
+            }
+
+            fn default_model(&self) -> &str {
+                "test"
+            }
+
+            fn status(&self) -> ProviderStatus {
+                ProviderStatus {
+                    id: "recording".into(),
+                    aliases: vec![],
+                    default_model: "test".into(),
+                    available: true,
+                    source: "test".into(),
+                    kind: "local".into(),
+                }
+            }
+
+            fn plan<'a>(
+                &'a self,
+                _model: &'a str,
+                ctx: &'a PlanContext,
+            ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+                let idx = self.turn.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut guard) = self.seen.lock() {
+                    guard.push((
+                        ctx.observation.primary_surface_id.clone(),
+                        ctx.observation.extra_frames.len(),
+                    ));
+                }
+                let actions = if idx == 0 {
+                    vec![Action::AskUser {
+                        question: "Switch to all monitors?".into(),
+                    }]
+                } else {
+                    vec![Action::Done {
+                        summary: "switched".into(),
+                    }]
+                };
+                Box::pin(async move { Ok(actions) })
+            }
+        }
+
+        struct ScopeMutatingAskUser {
+            scope: Arc<std::sync::RwLock<ExecutionScope>>,
+        }
+
+        impl AskUserHandler for ScopeMutatingAskUser {
+            fn ask_user<'a>(
+                &'a self,
+                _req: &'a AskUserRequest,
+            ) -> axp_cu::BoxFuture<'a, GlideResult<AskUserReply>> {
+                *self.scope.write().unwrap() = ExecutionScope::AllMonitors;
+                Box::pin(async { Ok(AskUserReply::Reply { text: "yes".into() }) })
+            }
+        }
+
+        let (primary, left) = test_dual_monitors();
+        let backend_impl = Arc::new(MultiMonitorMockBackend {
+            monitors: vec![primary, left],
+            active_win: Some(WindowInfo {
+                title: "Notes".into(),
+                bounds: Some(axp_cu::Rect {
+                    x: 20,
+                    y: 10,
+                    width: 140,
+                    height: 80,
+                }),
+                focused: true,
+                coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+                window_id: Some("w1".into()),
+                app_name: Some("Notes".into()),
+                pid: Some(10),
+                process_start_time_ms: None,
+            }),
+            a11y_snapshot: A11ySnapshot {
+                nodes: Vec::new(),
+                truncated: false,
+            },
+            frame_fill: 200,
+            a11y_calls: AtomicUsize::new(0),
+            focused_calls: AtomicUsize::new(0),
+        });
+        let scope_override = Arc::new(std::sync::RwLock::new(ExecutionScope::Monitor {
+            monitor_id: "mon-primary".into(),
+        }));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut planners = PlannerRegistry::new();
+        planners.register(Arc::new(RecordingPlanner {
+            seen: Arc::clone(&seen),
+            turn: AtomicUsize::new(0),
+        }));
+        let runner = GlideRunner::with_registries(
+            DesktopBackend::Mock(backend_impl as Arc<dyn crate::backend::MockBackend>),
+            ProviderSpec::parse("recording:test").unwrap(),
+            ExecutionMode::Live,
+            Arc::new(planners),
+            Arc::new(VoiceRegistry::new()),
+        )
+        .with_config(RunConfig {
+            observe_a11y: true,
+            observe_screen: true,
+            all_displays_mode: crate::config::AllDisplaysMode::Foveated,
+            monitor_id: Some("mon-primary".into()),
+            ..RunConfig::default()
+        })
+        .with_scope(ExecutionScope::Monitor {
+            monitor_id: "mon-primary".into(),
+        })
+        .with_scope_override(Arc::clone(&scope_override))
+        .with_ask_user_handler(Arc::new(ScopeMutatingAskUser {
+            scope: Arc::clone(&scope_override),
+        }));
+
+        assert_eq!(
+            runner
+                .resolve_active_monitor_id_for(&ExecutionScope::FullDesktop)
+                .await,
+            None,
+            "scope_override must not fall back to stale config.monitor_id on FullDesktop"
+        );
+
+        let outcome = runner.run("switch scope").await.expect("run succeeds");
+        assert_eq!(outcome.done_summary.as_deref(), Some("switched"));
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], (None, 0));
+        assert_eq!(recorded[1], (Some("display_1".to_string()), 1));
     }
 }

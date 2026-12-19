@@ -104,6 +104,7 @@ pub struct RunSpec {
     pub trust_policy: Option<TrustPolicy>,
     pub target_window: Option<String>,
     pub scope: crate::runner::ExecutionScope,
+    pub scope_override: Option<Arc<std::sync::RwLock<crate::runner::ExecutionScope>>>,
     pub use_session: bool,
     pub initial_run_state: Option<RunState>,
     pub semantic_judge: Option<Arc<dyn SemanticSafetyJudge>>,
@@ -684,6 +685,9 @@ impl TaskSupervisor {
                             runner = runner.with_cached_ocr(ocr);
                         }
                         runner = runner.with_scope(spec.scope);
+                        if let Some(scope_override) = spec.scope_override {
+                            runner = runner.with_scope_override(scope_override);
+                        }
                         struct CadenceGuard(Arc<crate::screen_hub::WarmScreenHub>);
                         impl Drop for CadenceGuard {
                             fn drop(&mut self) {
@@ -1479,6 +1483,7 @@ mod tests {
             trust_policy: None,
             target_window: None,
             scope: crate::runner::ExecutionScope::FullDesktop,
+            scope_override: None,
             use_session: false,
             initial_run_state: None,
             semantic_judge: None,

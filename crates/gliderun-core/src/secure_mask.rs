@@ -191,8 +191,7 @@ pub fn is_active_window_safe_for_degraded_a11y(active_win: Option<&WindowInfo>) 
     let app_lower = app.to_ascii_lowercase();
     let title_lower = win.title.to_ascii_lowercase();
     !UNSAFE_DEGRADED_A11Y_APP_TOKENS.iter().any(|t| {
-        contains_word_boundary_token(&app_lower, t)
-            || contains_word_boundary_token(&title_lower, t)
+        contains_word_boundary_token(&app_lower, t) || contains_word_boundary_token(&title_lower, t)
     })
 }
 
@@ -1062,7 +1061,9 @@ mod tests {
 
         // Browser/terminal token in title -> FailClosed.
         let title_browser = make_win("App", "Google Chrome - Docs");
-        assert!(!is_active_window_safe_for_degraded_a11y(Some(&title_browser)));
+        assert!(!is_active_window_safe_for_degraded_a11y(Some(
+            &title_browser
+        )));
         let title_term = make_win("App", "PowerShell");
         assert!(!is_active_window_safe_for_degraded_a11y(Some(&title_term)));
         // Terminal -> FailClosed.

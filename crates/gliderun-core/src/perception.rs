@@ -303,24 +303,131 @@ pub fn is_shell_noise_window(w: &WindowInfo) -> bool {
     title_lower.is_empty() && (app_lower == "windows explorer" || app_lower.is_empty())
 }
 
-/// Splits a window's raw `app_name` and `title` into `(display_app, subtitle)`,
-/// stripping a redundant trailing ` - <app>`, ` — <app>`, or ` | <app>` suffix.
+fn extract_app_stem(trimmed: &str) -> &str {
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let base_lower = base.to_ascii_lowercase();
+    if base_lower.ends_with(".exe") || base_lower.ends_with(".app") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    }
+    .trim()
+}
+
+fn app_title_aliases(stem_lower: &str) -> &'static [&'static str] {
+    match stem_lower {
+        "code" => &["Visual Studio Code"],
+        "explorer" => &["Explorer"],
+        "winword" => &["Microsoft Word"],
+        "excel" => &["Microsoft Excel"],
+        _ => &[],
+    }
+}
+
+/// Normalizes a raw OS application name or executable path into a friendly display label.
 #[must_use]
-pub fn format_window_display_title(app_name: &str, title: &str) -> (String, String) {
-    let clean_app = app_name.trim().to_string();
-    let mut clean_subtitle = title.trim();
-    if !clean_app.is_empty() {
-        let app_lower = clean_app.to_ascii_lowercase();
-        let title_lower = clean_subtitle.to_ascii_lowercase();
-        for sep in [" - ", " — ", " | "] {
-            if let Some(prefix_lower) = title_lower.strip_suffix(&app_lower)
-                && let Some(stripped_lower) = prefix_lower.strip_suffix(sep)
-            {
-                clean_subtitle = clean_subtitle[..stripped_lower.len()].trim();
-                break;
+pub fn normalize_app_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower_trimmed = trimmed.to_ascii_lowercase();
+    let had_path_or_ext = trimmed.contains('\\')
+        || trimmed.contains('/')
+        || lower_trimmed.ends_with(".exe")
+        || lower_trimmed.ends_with(".app");
+    let stem = extract_app_stem(trimmed);
+    if stem.is_empty() {
+        return String::new();
+    }
+    if had_path_or_ext {
+        let stem_lower = stem.to_ascii_lowercase();
+        let mapped = match stem_lower.as_str() {
+            "notepad" => Some("Notepad"),
+            "chrome" => Some("Google Chrome"),
+            "msedge" => Some("Microsoft Edge"),
+            "firefox" => Some("Firefox"),
+            "code" => Some("VS Code"),
+            "windowsterminal" | "wt" => Some("Windows Terminal"),
+            "explorer" => Some("File Explorer"),
+            "calc" | "calculatorapp" => Some("Calculator"),
+            "mspaint" => Some("Paint"),
+            "cmd" => Some("Command Prompt"),
+            "powershell" | "pwsh" => Some("PowerShell"),
+            "winword" => Some("Word"),
+            "excel" => Some("Excel"),
+            "slack" => Some("Slack"),
+            "discord" => Some("Discord"),
+            "spotify" => Some("Spotify"),
+            "wezterm-gui" => Some("WezTerm"),
+            "alacritty" => Some("Alacritty"),
+            _ => None,
+        };
+        if let Some(friendly) = mapped {
+            return friendly.to_string();
+        }
+        if stem.bytes().all(|b| b.is_ascii_lowercase()) {
+            let mut chars = stem.chars();
+            if let Some(first) = chars.next() {
+                let mut out = String::with_capacity(stem.len());
+                out.push(first.to_ascii_uppercase());
+                out.push_str(chars.as_str());
+                return out;
             }
         }
-        if clean_subtitle.eq_ignore_ascii_case(&clean_app) {
+        return stem.to_string();
+    }
+    if let Some((prefix, rest)) = stem.split_once('_')
+        && let Some((_, app_part)) = prefix.rsplit_once('.')
+        && !app_part.is_empty()
+        && (rest.contains("__")
+            || rest.starts_with(|c: char| c.is_ascii_digit())
+            || rest.len() >= 10)
+    {
+        return app_part.to_string();
+    }
+    stem.to_string()
+}
+
+/// Splits a window's raw `app_name` and `title` into `(display_app, subtitle)`,
+/// normalizing executable paths and stripping a redundant trailing ` - <app>`,
+/// ` — <app>`, or ` | <app>` suffix.
+#[must_use]
+pub fn format_window_display_title(app_name: &str, title: &str) -> (String, String) {
+    let raw_trimmed = app_name.trim();
+    let raw_stem = extract_app_stem(raw_trimmed);
+    let clean_app = normalize_app_name(raw_trimmed);
+    let mut clean_subtitle = title.trim();
+    if !clean_app.is_empty() {
+        let mut candidates: Vec<String> = Vec::with_capacity(4);
+        candidates.push(clean_app.to_ascii_lowercase());
+        if !raw_stem.is_empty() {
+            let stem_lower = raw_stem.to_ascii_lowercase();
+            if !candidates.contains(&stem_lower) {
+                candidates.push(stem_lower.clone());
+            }
+            for &alias in app_title_aliases(&stem_lower) {
+                let alias_lower = alias.to_ascii_lowercase();
+                if !candidates.contains(&alias_lower) {
+                    candidates.push(alias_lower);
+                }
+            }
+        }
+        let title_lower = clean_subtitle.to_ascii_lowercase();
+        'strip: for cand in &candidates {
+            for sep in [" - ", " — ", " | "] {
+                if let Some(prefix_lower) = title_lower.strip_suffix(cand.as_str())
+                    && let Some(stripped_lower) = prefix_lower.strip_suffix(sep)
+                {
+                    clean_subtitle = clean_subtitle[..stripped_lower.len()].trim();
+                    break 'strip;
+                }
+            }
+        }
+        if candidates
+            .iter()
+            .any(|cand| clean_subtitle.eq_ignore_ascii_case(cand))
+        {
             return (clean_app, String::new());
         }
     }
@@ -1675,6 +1782,55 @@ mod tests {
         assert_eq!(
             super::format_window_display_title("Google Chrome", "Google Chrome - Google Chrome"),
             ("Google Chrome".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn normalize_app_name_handles_paths_msix_and_bare_names() {
+        assert_eq!(
+            super::normalize_app_name(
+                r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.2609.11.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe"
+            ),
+            "Notepad"
+        );
+        assert_eq!(
+            super::normalize_app_name(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            "Google Chrome"
+        );
+        assert_eq!(
+            super::normalize_app_name(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+            "VS Code"
+        );
+        assert_eq!(super::normalize_app_name("Code"), "Code");
+        assert_eq!(super::normalize_app_name("/usr/bin/firefox"), "Firefox");
+        assert_eq!(super::normalize_app_name("/usr/bin/mytool"), "Mytool");
+        assert_eq!(super::normalize_app_name("Logi Overlay"), "Logi Overlay");
+        assert_eq!(super::normalize_app_name("iTerm2"), "iTerm2");
+        assert_eq!(
+            super::normalize_app_name("Microsoft.WindowsNotepad_11.2609.11.0_x64__8wekyb3d8bbwe"),
+            "WindowsNotepad"
+        );
+        assert_eq!(super::normalize_app_name("   "), "");
+        assert_eq!(
+            super::format_window_display_title(
+                r"C:\Program Files\Microsoft VS Code\Code.exe",
+                "main.rs - Visual Studio Code"
+            ),
+            ("VS Code".to_string(), "main.rs".to_string())
+        );
+        assert_eq!(
+            super::format_window_display_title(
+                r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.2609.11.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe",
+                "notes.txt - Notepad"
+            ),
+            ("Notepad".to_string(), "notes.txt".to_string())
+        );
+        assert_eq!(
+            super::format_window_display_title(
+                r"C:\Program Files\Microsoft VS Code\Code.exe",
+                "main.rs | Code"
+            ),
+            ("VS Code".to_string(), "main.rs".to_string())
         );
     }
 
