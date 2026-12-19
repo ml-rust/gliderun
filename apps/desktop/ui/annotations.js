@@ -270,11 +270,21 @@
   }
 
   if (listen) {
-    listen("gliderun://annotation", (event) => {
-      renderAnnotation(event?.payload);
-    }).catch(() => {});
-    listen("gliderun://annotations-clear", () => {
-      clearAnnotations();
-    }).catch(() => {});
+    Promise.all([
+      listen("gliderun://annotation", (event) => {
+        renderAnnotation(event?.payload);
+      }),
+      listen("gliderun://annotations-clear", () => {
+        clearAnnotations();
+      }),
+    ])
+      .then(() => {
+        window.__TAURI__?.core?.invoke?.("annotations_ready")?.catch((err) => {
+          console.error("[gliderun:annotations] ready failed:", err);
+        });
+      })
+      .catch((err) => {
+        console.error("[gliderun:annotations] listen failed:", err);
+      });
   }
 })();

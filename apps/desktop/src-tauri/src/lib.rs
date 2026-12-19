@@ -42,7 +42,13 @@ struct HudCaptionsEnabled(AtomicBool);
 
 struct HideFromCapture(AtomicBool);
 
-struct AnnotationsReady(AtomicBool);
+#[derive(Default)]
+struct AnnotationsSyncState {
+    ready: std::collections::HashSet<String>,
+    pending: Vec<(String, AnnotationPayload)>,
+}
+
+struct SharedAnnotationsSync(std::sync::Mutex<AnnotationsSyncState>);
 
 struct AnnotationsContentProtected(AtomicBool);
 
@@ -76,8 +82,6 @@ fn reset_tts_cancel(app: &tauri::AppHandle) -> Arc<AtomicBool> {
 struct PendingOverlayPayload(std::sync::Mutex<Option<serde_json::Value>>);
 
 struct PendingHudPayload(std::sync::Mutex<Option<serde_json::Value>>);
-
-struct PendingAnnotations(std::sync::Mutex<Vec<(String, AnnotationPayload)>>);
 
 #[derive(Debug, Clone, Serialize)]
 struct AnnotationPayload {
@@ -472,8 +476,10 @@ fn ensure_annotations_window(
     if let Some(win) = app.get_webview_window(label) {
         return Ok(win);
     }
-    if let Some(ready) = app.try_state::<AnnotationsReady>() {
-        ready.0.store(false, Ordering::Relaxed);
+    if let Some(sync) = app.try_state::<SharedAnnotationsSync>()
+        && let Ok(mut guard) = sync.0.lock()
+    {
+        guard.ready.remove(label);
     }
     let builder = WebviewWindowBuilder::new(
         app,
@@ -494,27 +500,7 @@ fn ensure_annotations_window(
     .initialization_script(INIT_DISABLE_CONTEXT_MENU_JS);
     #[cfg(target_os = "windows")]
     let builder = builder.additional_browser_args(WIN_WEBVIEW2_ARGS);
-    let win = builder
-        .on_page_load(|window, payload| {
-            if !matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
-                return;
-            }
-            if let Some(ready) = window.app_handle().try_state::<AnnotationsReady>() {
-                ready.0.store(true, Ordering::Relaxed);
-            }
-            let pending = window
-                .app_handle()
-                .try_state::<PendingAnnotations>()
-                .and_then(|s| s.0.lock().ok().map(|mut g| std::mem::take(&mut *g)))
-                .unwrap_or_default();
-            for (target_label, item) in pending {
-                let _ = window
-                    .app_handle()
-                    .emit_to(&target_label, "gliderun://annotation", item);
-            }
-        })
-        .build()
-        .map_err(|err| err.to_string())?;
+    let win = builder.build().map_err(|err| err.to_string())?;
     if let Some(tracked) = app.try_state::<SharedAnnotationWindows>()
         && let Ok(mut guard) = tracked.0.lock()
         && !guard.iter().any(|l| l == label)
@@ -596,29 +582,70 @@ fn emit_annotation(
         return;
     };
     position_annotations_window(&win, target_mon.as_ref());
-    if win.show().is_ok() {
-        let _ = win.set_ignore_cursor_events(true);
-    }
     let _ = app.emit_to("main", "gliderun://annotation", payload.clone());
     let is_ready = app
-        .try_state::<AnnotationsReady>()
-        .is_some_and(|s| s.0.load(Ordering::Relaxed));
-    if !is_ready {
-        if let Some(pending) = app.try_state::<PendingAnnotations>()
-            && let Ok(mut guard) = pending.0.lock()
-        {
-            guard.push((label, payload));
+        .try_state::<SharedAnnotationsSync>()
+        .and_then(|s| {
+            s.0.lock().ok().map(|mut guard| {
+                if guard.ready.contains(&label) {
+                    true
+                } else {
+                    if guard.pending.len() >= 64 {
+                        guard.pending.remove(0);
+                        eprintln!(
+                            "gliderun: PendingAnnotations cap (64) reached; dropping oldest annotation"
+                        );
+                    }
+                    guard.pending.push((label.clone(), payload.clone()));
+                    false
+                }
+            })
+        })
+        .unwrap_or(false);
+    if is_ready {
+        if win.show().is_ok() {
+            let _ = win.set_ignore_cursor_events(true);
         }
-    } else {
         let _ = app.emit_to(&label, "gliderun://annotation", payload);
     }
 }
 
+#[tauri::command]
+fn annotations_ready(app: tauri::AppHandle, window: tauri::WebviewWindow) {
+    let label = window.label().to_string();
+    let drained: Vec<AnnotationPayload> = app
+        .try_state::<SharedAnnotationsSync>()
+        .and_then(|s| {
+            s.0.lock().ok().map(|mut guard| {
+                guard.ready.insert(label.clone());
+                let mut ready_items = Vec::new();
+                let mut remaining = Vec::with_capacity(guard.pending.len());
+                for (target_label, item) in guard.pending.drain(..) {
+                    if target_label == label {
+                        ready_items.push(item);
+                    } else {
+                        remaining.push((target_label, item));
+                    }
+                }
+                guard.pending = remaining;
+                ready_items
+            })
+        })
+        .unwrap_or_default();
+    if !drained.is_empty() {
+        let _ = window.show();
+        let _ = window.set_ignore_cursor_events(true);
+        for item in drained {
+            let _ = app.emit_to(&label, "gliderun://annotation", item);
+        }
+    }
+}
+
 fn clear_annotations_inner(app: &tauri::AppHandle) {
-    if let Some(pending) = app.try_state::<PendingAnnotations>()
-        && let Ok(mut guard) = pending.0.lock()
+    if let Some(sync) = app.try_state::<SharedAnnotationsSync>()
+        && let Ok(mut guard) = sync.0.lock()
     {
-        guard.clear();
+        guard.pending.clear();
     }
     let _ = app.emit_to("main", "gliderun://annotations-clear", serde_json::json!({}));
     let labels: Vec<String> = app
@@ -4833,12 +4860,13 @@ pub fn run() {
         .manage(HudEpoch(AtomicU64::new(0)))
         .manage(HudCaptionsEnabled(AtomicBool::new(true)))
         .manage(HideFromCapture(AtomicBool::new(false)))
-        .manage(AnnotationsReady(AtomicBool::new(false)))
+        .manage(SharedAnnotationsSync(std::sync::Mutex::new(
+            AnnotationsSyncState::default(),
+        )))
         .manage(AnnotationsContentProtected(AtomicBool::new(false)))
         .manage(SharedAnnotationWindows(std::sync::Mutex::new(Vec::new())))
         .manage(PendingOverlayPayload(std::sync::Mutex::new(None)))
         .manage(PendingHudPayload(std::sync::Mutex::new(None)))
-        .manage(PendingAnnotations(std::sync::Mutex::new(Vec::new())))
         .manage(PendingOpenUpdates(AtomicBool::new(false)))
         .manage(LastTargetWindow(std::sync::Mutex::new(None)))
         .manage(shared_backend)
@@ -5146,8 +5174,26 @@ pub fn run() {
                 let _ = main.show();
                 let _ = main.set_focus();
             }
+            if window.label().starts_with("annotations-")
+                && let tauri::WindowEvent::Destroyed = event
+            {
+                let label = window.label();
+                let app = window.app_handle();
+                if let Some(sync) = app.try_state::<SharedAnnotationsSync>()
+                    && let Ok(mut guard) = sync.0.lock()
+                {
+                    guard.ready.remove(label);
+                    guard.pending.retain(|(target_label, _)| target_label != label);
+                }
+                if let Some(tracked) = app.try_state::<SharedAnnotationWindows>()
+                    && let Ok(mut guard) = tracked.0.lock()
+                {
+                    guard.retain(|l| l != label);
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
+            annotations_ready,
             doctor,
             providers,
             voice_engines,

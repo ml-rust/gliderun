@@ -8,6 +8,7 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_DIR = path.resolve(SCRIPT_DIR, "..");
 const UI_DIR = path.join(DESKTOP_DIR, "ui");
 const LIB_RS = path.join(DESKTOP_DIR, "src-tauri", "src", "lib.rs");
+const CAPABILITIES_DEFAULT = path.join(DESKTOP_DIR, "src-tauri", "capabilities", "default.json");
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 function readText(filePath) {
@@ -150,7 +151,16 @@ function checkTauriIpcContracts() {
   return `${summaries.join(", ")} -> ${registered.size} registered (${totalUnique.size} unique used)`;
 }
 
-function checkAnnotationsSandbox() {
+function checkCapabilities() {
+  const caps = JSON.parse(readText(CAPABILITIES_DEFAULT));
+  assert.ok(
+    Array.isArray(caps.windows) && caps.windows.includes("annotations-*"),
+    "capabilities/default.json windows must include \"annotations-*\""
+  );
+  return "annotations-* capability present";
+}
+
+async function checkAnnotationsSandbox() {
   const source = readText(path.join(UI_DIR, "annotations.js"));
   let innerHtmlWrites = 0;
   let nextTimerId = 1;
@@ -218,13 +228,31 @@ function checkAnnotationsSandbox() {
     },
   };
 
+  let resolveListenAnnotation;
+  let resolveListenClear;
+  const invokeCalls = [];
   const mockWindow = {
     __TAURI__: {
+      core: {
+        invoke(cmd) {
+          invokeCalls.push({ cmd });
+          return Promise.resolve();
+        },
+      },
       event: {
         listen(eventName, handler) {
           listeners.set(eventName, handler);
-          return Promise.resolve(() => {
-            listeners.delete(eventName);
+          return new Promise((resolve) => {
+            const unlisten = () => {
+              listeners.delete(eventName);
+            };
+            if (eventName === "gliderun://annotation") {
+              resolveListenAnnotation = () => resolve(unlisten);
+            } else if (eventName === "gliderun://annotations-clear") {
+              resolveListenClear = () => resolve(unlisten);
+            } else {
+              resolve(unlisten);
+            }
           });
         },
       },
@@ -234,6 +262,8 @@ function checkAnnotationsSandbox() {
   const sandbox = {
     document: mockDocument,
     window: mockWindow,
+    console,
+    Promise,
     setTimeout(fn, delay) {
       const id = nextTimerId++;
       activeTimers.set(id, { fn, delay });
@@ -258,6 +288,23 @@ function checkAnnotationsSandbox() {
     listeners.has("gliderun://annotations-clear"),
     "Missing listener for gliderun://annotations-clear"
   );
+  assert.equal(
+    invokeCalls.length,
+    0,
+    "annotations_ready must not be invoked before both listen calls resolve"
+  );
+  resolveListenAnnotation();
+  await Promise.resolve();
+  assert.equal(
+    invokeCalls.length,
+    0,
+    "annotations_ready must not be invoked before gliderun://annotations-clear resolves"
+  );
+  resolveListenClear();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(invokeCalls.length, 1, "Expected exactly 1 invoke call after both listeners resolve");
+  assert.equal(invokeCalls[0].cmd, "annotations_ready", "Expected annotations_ready invoke call");
 
   const emitAnnotation = (payload) => listeners.get("gliderun://annotation")({ payload });
   const emitClear = () => listeners.get("gliderun://annotations-clear")({});
@@ -434,9 +481,11 @@ function checkAnnotationsSandbox() {
 try {
   const domSummary = checkDomIdContracts();
   const ipcSummary = checkTauriIpcContracts();
-  const svgSummary = checkAnnotationsSandbox();
+  const capsSummary = checkCapabilities();
+  const svgSummary = await checkAnnotationsSandbox();
   console.log(`PASS [DOM IDs]: ${domSummary}`);
   console.log(`PASS [Tauri IPC]: ${ipcSummary}`);
+  console.log(`PASS [Capabilities]: ${capsSummary}`);
   console.log(`PASS [annotations.js SVG]: ${svgSummary}`);
 } catch (err) {
   console.error(`FAIL: ${err?.message || err}`);
