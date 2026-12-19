@@ -590,11 +590,26 @@ impl Default for System1Config {
     }
 }
 
+/// Strategy for capturing multiple selected displays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllDisplaysMode {
+    /// Full-res active display + 1024px peripheral previews of other selected displays (~1.25x tokens).
+    #[default]
+    Foveated,
+    /// Full-resolution image per selected display (~Nx tokens, highest sharpness).
+    FullPerMonitor,
+    /// Single 2560px stitched composite (1x tokens; Live WS uses 1280px composite fallback).
+    StitchedComposite,
+}
+
 /// Execution pacing configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExecutionConfig {
     pub speed: ActionSpeed,
+    #[serde(default)]
+    pub all_displays_mode: AllDisplaysMode,
 }
 
 /// Optional Chrome DevTools Protocol (CDP) bridge configuration.
@@ -1153,5 +1168,27 @@ min_margin = 0.30
         let mut bad = RuntimeConfig::default();
         bad.speculation.min_margin = 0.01;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn all_displays_mode_serde_default_and_variants() {
+        let cfg = RuntimeConfig::default();
+        assert_eq!(cfg.execution.all_displays_mode, AllDisplaysMode::Foveated);
+
+        let parsed =
+            RuntimeConfig::from_toml("[execution]\nall_displays_mode = \"full_per_monitor\"\n")
+                .expect("parse full_per_monitor");
+        assert_eq!(
+            parsed.execution.all_displays_mode,
+            AllDisplaysMode::FullPerMonitor
+        );
+
+        let stitched =
+            RuntimeConfig::from_toml("[execution]\nall_displays_mode = \"stitched_composite\"\n")
+                .expect("parse stitched_composite");
+        assert_eq!(
+            stitched.execution.all_displays_mode,
+            AllDisplaysMode::StitchedComposite
+        );
     }
 }

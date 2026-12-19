@@ -124,7 +124,7 @@ const SENSITIVE_WORD_TOKENS: &[&str] = &[
     "api token",
 ];
 
-fn contains_sensitive_surface_token(text: &str) -> bool {
+pub(crate) fn contains_sensitive_surface_token(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if SENSITIVE_SUBSTRINGS.iter().any(|t| lower.contains(t)) {
         return true;

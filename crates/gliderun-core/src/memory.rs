@@ -167,6 +167,7 @@ pub fn candidate_to_actions_for_display(
                 y: iy,
                 button: "left".to_string(),
                 double: false,
+                surface: None,
             }]
         }
         CandidateAction::Type { x, y, text } => {
@@ -196,6 +197,7 @@ pub fn candidate_to_actions_for_display(
                         y: iy,
                         button: "left".to_string(),
                         double: false,
+                        surface: None,
                     },
                     Action::TypeText {
                         text: resolved_text.to_string(),
@@ -211,6 +213,7 @@ pub fn candidate_to_actions_for_display(
                 x: ix,
                 y: iy,
                 clicks: *dy,
+                surface: None,
             }]
         }
         CandidateAction::Drag {
@@ -228,6 +231,8 @@ pub fn candidate_to_actions_for_display(
                 to_y: ty,
                 button: "left".to_string(),
                 duration_ms: 250,
+                from_surface: None,
+                to_surface: None,
             }]
         }
         CandidateAction::Semantic { .. } => Vec::new(),
@@ -250,6 +255,7 @@ pub fn candidate_to_action_for_display(
                 y: iy,
                 button: "left".to_string(),
                 double: false,
+                surface: None,
             })
         }
         CandidateAction::Type { text, .. } => {
@@ -266,6 +272,7 @@ pub fn candidate_to_action_for_display(
                 x: ix,
                 y: iy,
                 clicks: *dy,
+                surface: None,
             })
         }
         CandidateAction::Drag {
@@ -283,6 +290,8 @@ pub fn candidate_to_action_for_display(
                 to_y: ty,
                 button: "left".to_string(),
                 duration_ms: 250,
+                from_surface: None,
+                to_surface: None,
             })
         }
         CandidateAction::Semantic { .. } => None,
@@ -337,6 +346,7 @@ mod tests {
                 y: 200,
                 button: "left".to_string(),
                 double: false,
+                surface: None,
             })
         );
 
@@ -359,6 +369,7 @@ mod tests {
                 y: 400,
                 button: "left".to_string(),
                 double: false,
+                surface: None,
             })
         );
     }
@@ -418,6 +429,7 @@ mod tests {
                 y: 98,
                 button: "left".into(),
                 double: false,
+                surface: None,
             })
         );
     }
@@ -511,6 +523,7 @@ mod tests {
                     y: 200,
                     button: "left".into(),
                     double: false,
+                    surface: None,
                 },
                 Action::TypeText {
                     text: "hello".into(),

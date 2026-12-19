@@ -26,10 +26,11 @@ use crate::config::{ActionSpeed, CdpConfig, System1Config};
 use crate::error::{GlideError, GlideResult};
 use crate::memory::{TrajectoryLogger, candidate_to_actions_for_display};
 use crate::perception::{
-    CompositeMonitorLayout, CoordTransform, compute_structural_hash,
-    decode_screenshot_to_raw_frame, resolve_target_info_with_ocr_and_focused, stitch_monitors,
+    CompositeMonitorLayout, CoordTransform, MultiSurfaceEntry, MultiSurfaceLayout, SurfaceKind,
+    classify_relative_position, compute_structural_hash, decode_screenshot_to_raw_frame,
+    resolve_target_info_with_ocr_and_focused, stitch_monitors, translate_action_from_multi_surface,
 };
-use crate::provider::{Observation, PlanContext, PlannerRegistry, ProviderSpec};
+use crate::provider::{Observation, ObservationFrame, PlanContext, PlannerRegistry, ProviderSpec};
 use crate::router::{RouteTier, classify_intent};
 use crate::safety::{
     RiskLevel, SafetyBlockKind, SafetyContext, SafetyDecision, SemanticJudgeVerdict,
@@ -139,6 +140,8 @@ pub enum ExecutionScope {
     AllMonitors,
     /// Execution scoped to a single named monitor.
     Monitor { monitor_id: String },
+    /// Execution scoped to an explicit subset of `2..N` monitors.
+    Monitors { monitor_ids: Vec<String> },
     /// Pinned background window execution with strict identity verification.
     BackgroundWindow {
         window_id: String,
@@ -146,10 +149,25 @@ pub enum ExecutionScope {
         process_start_time_ms: Option<u64>,
         allow_focus_fallback: bool,
     },
+    /// Pinned multi-window execution across `2..K` selected windows.
+    Windows {
+        windows: Vec<PinnedWindowTarget>,
+        allow_focus_fallback: bool,
+    },
+}
+
+/// Identity-pinned window target inside [`ExecutionScope::Windows`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedWindowTarget {
+    pub window_id: String,
+    pub pid: u32,
+    #[serde(default)]
+    pub process_start_time_ms: Option<u64>,
 }
 
 /// Normalizes `(scope, monitor_id)` so `ALL_MONITORS_SENTINEL` / `"all"` map to
-/// [`ExecutionScope::AllMonitors`] and explicit monitor IDs stay consistent with scope.
+/// [`ExecutionScope::AllMonitors`], explicit monitor IDs stay consistent with scope, and
+/// `Monitors`/`Windows` are deduplicated preserving order before `0`/`1` checks.
 #[must_use]
 pub fn normalize_scope_and_monitor(
     scope: ExecutionScope,
@@ -171,6 +189,84 @@ pub fn normalize_scope_and_monitor(
                     },
                     Some(mid),
                 )
+            }
+        }
+        ExecutionScope::Monitors { monitor_ids } => {
+            let mut deduped: Vec<String> = Vec::new();
+            for raw in monitor_ids {
+                let id = raw.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                if id.eq_ignore_ascii_case(ALL_MONITORS_SENTINEL) || id.eq_ignore_ascii_case("all")
+                {
+                    return (ExecutionScope::AllMonitors, None);
+                }
+                if !deduped.iter().any(|existing| existing == id) {
+                    deduped.push(id.to_string());
+                }
+            }
+            match deduped.len() {
+                0 => (ExecutionScope::FullDesktop, None),
+                1 => {
+                    let only = deduped.pop().unwrap_or_default();
+                    (
+                        ExecutionScope::Monitor {
+                            monitor_id: only.clone(),
+                        },
+                        Some(only),
+                    )
+                }
+                _ => (
+                    ExecutionScope::Monitors {
+                        monitor_ids: deduped,
+                    },
+                    None,
+                ),
+            }
+        }
+        ExecutionScope::Windows {
+            windows,
+            allow_focus_fallback,
+        } => {
+            let mut deduped: Vec<PinnedWindowTarget> = Vec::new();
+            for w in windows {
+                let wid = w.window_id.trim();
+                if wid.is_empty() {
+                    continue;
+                }
+                if !deduped
+                    .iter()
+                    .any(|existing| existing.window_id.eq_ignore_ascii_case(wid))
+                {
+                    deduped.push(PinnedWindowTarget {
+                        window_id: wid.to_string(),
+                        pid: w.pid,
+                        process_start_time_ms: w.process_start_time_ms,
+                    });
+                }
+            }
+            match deduped.len() {
+                0 => (ExecutionScope::FullDesktop, None),
+                1 => {
+                    let only = deduped.pop().expect("len == 1");
+                    (
+                        ExecutionScope::BackgroundWindow {
+                            window_id: only.window_id,
+                            pid: only.pid,
+                            process_start_time_ms: only.process_start_time_ms,
+                            allow_focus_fallback,
+                        },
+                        None,
+                    )
+                }
+                _ => (
+                    ExecutionScope::Windows {
+                        windows: deduped,
+                        allow_focus_fallback,
+                    },
+                    None,
+                ),
             }
         }
         ExecutionScope::FullDesktop => match trimmed {
@@ -197,17 +293,13 @@ pub fn is_single_monitor_hub_eligible(scope: &ExecutionScope, monitor_id: Option
     matches!(scope, ExecutionScope::FullDesktop) && monitor_id.is_none_or(|s| s.trim().is_empty())
 }
 
-/// Captures every monitor in `backend.list_monitors()` and stitches them into a composite frame.
+/// Captures a selected subset of monitors and stitches them into a composite frame.
 /// Tries `capture_monitor_raw` first and falls back to `capture_monitor` + PNG decoding.
-pub async fn capture_all_monitors_composite(
+pub async fn capture_monitors_subset_composite(
     backend: &DesktopBackend,
+    monitors: &[axp_cu::MonitorInfo],
     max_dim: u32,
 ) -> GlideResult<(RawFrame, CompositeMonitorLayout)> {
-    let monitors = backend.list_monitors().await.map_err(|e| {
-        GlideError::Backend(axp_cu::CuError::Backend(format!(
-            "failed to list monitors: {e}"
-        )))
-    })?;
     if monitors.is_empty() {
         return Err(GlideError::Provider("no monitors to stitch".into()));
     }
@@ -225,9 +317,33 @@ pub async fn capture_all_monitors_composite(
                 decode_screenshot_to_raw_frame(&shot)?
             }
         };
-        frames.push((mon, raw));
+        frames.push((mon.clone(), raw));
     }
     stitch_monitors(&frames, max_dim)
+}
+
+/// Captures every monitor in `backend.list_monitors()` and stitches them into a composite frame.
+/// Tries `capture_monitor_raw` first and falls back to `capture_monitor` + PNG decoding.
+pub async fn capture_all_monitors_composite(
+    backend: &DesktopBackend,
+    max_dim: u32,
+) -> GlideResult<(RawFrame, CompositeMonitorLayout)> {
+    let monitors = backend.list_monitors().await.map_err(|e| {
+        GlideError::Backend(axp_cu::CuError::Backend(format!(
+            "failed to list monitors: {e}"
+        )))
+    })?;
+    capture_monitors_subset_composite(backend, &monitors, max_dim).await
+}
+
+fn extract_action_surface_ref(action: &Action) -> Option<&str> {
+    match action {
+        Action::Click { surface, .. }
+        | Action::Scroll { surface, .. }
+        | Action::Annotate { surface, .. } => surface.as_deref(),
+        Action::Drag { from_surface, .. } => from_surface.as_deref(),
+        _ => None,
+    }
 }
 
 fn translate_action_from_composite(layout: &CompositeMonitorLayout, action: Action) -> Action {
@@ -237,6 +353,7 @@ fn translate_action_from_composite(layout: &CompositeMonitorLayout, action: Acti
             y,
             button,
             double,
+            ..
         } => {
             let (dx, dy) = layout.composite_px_to_desktop_input(f64::from(x), f64::from(y));
             Action::Click {
@@ -244,6 +361,7 @@ fn translate_action_from_composite(layout: &CompositeMonitorLayout, action: Acti
                 y: dy,
                 button,
                 double,
+                surface: None,
             }
         }
         Action::Drag {
@@ -253,6 +371,7 @@ fn translate_action_from_composite(layout: &CompositeMonitorLayout, action: Acti
             to_y,
             button,
             duration_ms,
+            ..
         } => {
             let (fx, fy) =
                 layout.composite_px_to_desktop_input(f64::from(from_x), f64::from(from_y));
@@ -264,14 +383,17 @@ fn translate_action_from_composite(layout: &CompositeMonitorLayout, action: Acti
                 to_y: ty,
                 button,
                 duration_ms,
+                from_surface: None,
+                to_surface: None,
             }
         }
-        Action::Scroll { x, y, clicks } => {
+        Action::Scroll { x, y, clicks, .. } => {
             let (dx, dy) = layout.composite_px_to_desktop_input(f64::from(x), f64::from(y));
             Action::Scroll {
                 x: dx,
                 y: dy,
                 clicks,
+                surface: None,
             }
         }
         Action::Annotate { .. } => layout.composite_annotate_to_desktop_input(&action),
@@ -364,6 +486,39 @@ pub async fn verify_pinned_window(
     Ok(Some(matched))
 }
 
+/// Verifies every target in [`ExecutionScope::Windows`] against live `list_windows()`.
+/// Closed or PID-reused windows are skipped; returns an error only if all selected windows disappeared.
+pub async fn verify_pinned_windows(
+    backend: &DesktopBackend,
+    targets: &[PinnedWindowTarget],
+) -> GlideResult<Vec<WindowInfo>> {
+    let windows = backend.list_windows().await.map_err(|e| {
+        GlideError::Backend(axp_cu::CuError::Backend(format!(
+            "failed to list windows while verifying pins: {e}"
+        )))
+    })?;
+    let mut alive = Vec::new();
+    for target in targets {
+        if let Some(matched) = windows.iter().find(|w| {
+            w.window_id
+                .as_deref()
+                .is_some_and(|id| axp_cu::window_id_matches(id, &target.window_id))
+                && w.pid == Some(target.pid)
+                && target
+                    .process_start_time_ms
+                    .is_none_or(|exp| w.process_start_time_ms == Some(exp))
+        }) {
+            alive.push(matched.clone());
+        }
+    }
+    if alive.is_empty() {
+        return Err(GlideError::Backend(axp_cu::CuError::Backend(
+            "all pinned windows are no longer present".to_string(),
+        )));
+    }
+    Ok(alive)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BackgroundActionTranslation {
     Execute(Action),
@@ -415,6 +570,7 @@ fn translate_action_for_background_window(
             y,
             button,
             double,
+            surface,
         } => {
             let (gx, gy) = translate_pt(x, y);
             Action::Click {
@@ -422,6 +578,7 @@ fn translate_action_for_background_window(
                 y: gy,
                 button,
                 double,
+                surface,
             }
         }
         Action::Drag {
@@ -431,6 +588,8 @@ fn translate_action_for_background_window(
             to_y,
             button,
             duration_ms,
+            from_surface,
+            to_surface,
         } => {
             let (gfx, gfy) = translate_pt(from_x, from_y);
             let (gtx, gty) = translate_pt(to_x, to_y);
@@ -441,14 +600,22 @@ fn translate_action_for_background_window(
                 to_y: gty,
                 button,
                 duration_ms,
+                from_surface,
+                to_surface,
             }
         }
-        Action::Scroll { x, y, clicks } => {
+        Action::Scroll {
+            x,
+            y,
+            clicks,
+            surface,
+        } => {
             let (gx, gy) = translate_pt(x, y);
             Action::Scroll {
                 x: gx,
                 y: gy,
                 clicks,
+                surface,
             }
         }
         Action::Annotate {
@@ -463,6 +630,8 @@ fn translate_action_for_background_window(
             label,
             step_number,
             ttl_ms,
+            surface,
+            to_surface,
         } => {
             let (gx, gy) = translate_pt(x, y);
             let (gto_x, gto_y) = match (to_x, to_y) {
@@ -484,6 +653,8 @@ fn translate_action_for_background_window(
                 label,
                 step_number,
                 ttl_ms,
+                surface,
+                to_surface,
             }
         }
         other => other,
@@ -506,6 +677,8 @@ fn translate_action_for_background_window(
                 label: None,
                 step_number: None,
                 ttl_ms: None,
+                surface: None,
+                to_surface: None,
             }),
             other => BackgroundActionTranslation::Execute(other),
         };
@@ -537,6 +710,8 @@ fn translate_action_for_background_window(
             label,
             step_number,
             ttl_ms,
+            surface,
+            to_surface,
         } => BackgroundActionTranslation::Execute(Action::Annotate {
             id,
             shape,
@@ -549,12 +724,15 @@ fn translate_action_for_background_window(
             label,
             step_number,
             ttl_ms,
+            surface,
+            to_surface,
         }),
         Action::Click {
             x,
             y,
             button,
             double,
+            surface,
         } => {
             let is_left_single = button.eq_ignore_ascii_case("left") && !double;
             let (hx, hy) = match display {
@@ -603,6 +781,7 @@ fn translate_action_for_background_window(
                     y,
                     button,
                     double,
+                    surface,
                 })
             } else {
                 let reason = if !is_left_single {
@@ -648,9 +827,19 @@ fn translate_action_for_background_window(
                 }
             }
         }
-        Action::Scroll { x, y, clicks } => {
+        Action::Scroll {
+            x,
+            y,
+            clicks,
+            surface,
+        } => {
             if allow_focus_fallback {
-                BackgroundActionTranslation::Execute(Action::Scroll { x, y, clicks })
+                BackgroundActionTranslation::Execute(Action::Scroll {
+                    x,
+                    y,
+                    clicks,
+                    surface,
+                })
             } else {
                 BackgroundActionTranslation::Blocked {
                     action: "scroll".to_string(),
@@ -665,6 +854,8 @@ fn translate_action_for_background_window(
             to_y,
             button,
             duration_ms,
+            from_surface,
+            to_surface,
         } => {
             if allow_focus_fallback {
                 BackgroundActionTranslation::Execute(Action::Drag {
@@ -674,6 +865,8 @@ fn translate_action_for_background_window(
                     to_y,
                     button,
                     duration_ms,
+                    from_surface,
+                    to_surface,
                 })
             } else {
                 BackgroundActionTranslation::Blocked {
@@ -745,9 +938,12 @@ pub struct RunConfig {
     /// Privacy and secure-field masking settings.
     #[serde(default)]
     pub privacy: crate::config::PrivacyConfig,
-    /// Execution scope (`FullDesktop` or pinned `BackgroundWindow`).
+    /// Execution scope (`FullDesktop`, `AllMonitors`, `Monitor`, `Monitors`, `BackgroundWindow`, or `Windows`).
     #[serde(default)]
     pub scope: ExecutionScope,
+    /// Multi-display capture strategy when multiple displays are selected.
+    #[serde(default)]
+    pub all_displays_mode: crate::config::AllDisplaysMode,
 }
 
 struct FallbackFrame {
@@ -783,6 +979,7 @@ impl Default for RunConfig {
             cdp: CdpConfig::default(),
             privacy: crate::config::PrivacyConfig::default(),
             scope: ExecutionScope::FullDesktop,
+            all_displays_mode: crate::config::AllDisplaysMode::default(),
         }
     }
 }
@@ -1176,13 +1373,16 @@ impl GlideRunner {
         self
     }
 
-    /// Returns `true` when this runner is pinned to a background window scope.
+    /// Returns `true` when this runner is pinned to a background window scope (single or multi).
     pub fn is_background_window(&self) -> bool {
-        matches!(self.config.scope, ExecutionScope::BackgroundWindow { .. })
+        matches!(
+            self.config.scope,
+            ExecutionScope::BackgroundWindow { .. } | ExecutionScope::Windows { .. }
+        )
     }
 
     /// Returns `(window_id, pid, process_start_time_ms, allow_focus_fallback)` when pinned
-    /// to a background window scope.
+    /// to a single or multi-window scope (for `Windows`, returns the first pinned target).
     pub fn background_scope(&self) -> Option<(&str, u32, Option<u64>, bool)> {
         match &self.config.scope {
             ExecutionScope::BackgroundWindow {
@@ -1196,9 +1396,21 @@ impl GlideRunner {
                 *process_start_time_ms,
                 *allow_focus_fallback,
             )),
+            ExecutionScope::Windows {
+                windows,
+                allow_focus_fallback,
+            } => windows.first().map(|w| {
+                (
+                    w.window_id.as_str(),
+                    w.pid,
+                    w.process_start_time_ms,
+                    *allow_focus_fallback,
+                )
+            }),
             ExecutionScope::FullDesktop
             | ExecutionScope::AllMonitors
-            | ExecutionScope::Monitor { .. } => None,
+            | ExecutionScope::Monitor { .. }
+            | ExecutionScope::Monitors { .. } => None,
         }
     }
 
@@ -1758,6 +1970,8 @@ impl GlideRunner {
         let mut expected_cursor: Option<(i32, i32)> = None;
         let takeover = AtomicBool::new(false);
         let mut last_frame_hash: Option<u64> = None;
+        let mut last_acted_surface_id: Option<String> = None;
+        let mut cached_a11y_window_id: Option<String> = None;
         let mut last_mutation_at: Option<Instant> = None;
         let approve_all = AtomicBool::new(false);
         let allow_focus_fallback = self
@@ -1828,15 +2042,32 @@ impl GlideRunner {
                 resolved_monitor_id,
                 observed_watch,
                 composite_layout,
+                multi_surface_layout,
             ) = tokio::select! {
                 biased;
                 _ = self.cancel_signal.cancelled() => {
                     let _ = self.backend.release_all_inputs().await;
                     return Err(GlideError::Cancelled);
                 }
-                res = self.observe(turn, &history, last_frame_hash, last_mutation_at, pinned_win) => res,
+                res = self.observe(
+                    turn,
+                    &history,
+                    last_frame_hash,
+                    last_mutation_at,
+                    pinned_win,
+                    last_acted_surface_id.as_deref(),
+                ) => res,
             };
-            let is_all_monitors = composite_layout.is_some();
+            if matches!(self.config.scope, ExecutionScope::Windows { .. })
+                && let Some(first) = multi_surface_layout
+                    .as_ref()
+                    .and_then(|l| l.entries.first())
+                && matches!(first.kind, SurfaceKind::Window { .. })
+            {
+                cached_a11y_window_id = Some(first.os_id.clone());
+            }
+            let is_multi_surface = composite_layout.is_some() || multi_surface_layout.is_some();
+            let is_all_monitors = is_multi_surface;
 
             let turn_display = raw_frame.as_ref().and_then(|r| r.display);
             let display_for_a11y = turn_display
@@ -2438,13 +2669,36 @@ impl GlideRunner {
                         let _ = self.backend.release_all_inputs().await;
                         return Err(GlideError::Cancelled);
                     }
-                    let action = if !matches!(
-                        action,
-                        Action::Done { .. } | Action::AskUser { .. }
-                    ) {
-                        match composite_layout.as_ref() {
-                            Some(layout) => translate_action_from_composite(layout, action),
-                            None => action,
+                    let action = if !matches!(action, Action::Done { .. } | Action::AskUser { .. })
+                    {
+                        if let Some(layout) = multi_surface_layout.as_ref() {
+                            if let Some(sref) = extract_action_surface_ref(&action)
+                                && let Some(entry) = layout.resolve(Some(sref))
+                            {
+                                last_acted_surface_id = Some(entry.os_id.clone());
+                                if matches!(
+                                    action,
+                                    Action::Click { .. }
+                                        | Action::A11yInvoke { .. }
+                                        | Action::A11ySetValue { .. }
+                                ) && matches!(
+                                    &self.config.scope,
+                                    ExecutionScope::Windows {
+                                        allow_focus_fallback: false,
+                                        ..
+                                    }
+                                ) && cached_a11y_window_id.as_deref()
+                                    != Some(entry.os_id.as_str())
+                                {
+                                    let _ = self.backend.read_a11y_for_window(&entry.os_id).await;
+                                    cached_a11y_window_id = Some(entry.os_id.clone());
+                                }
+                            }
+                            translate_action_from_multi_surface(layout, action)
+                        } else if let Some(layout) = composite_layout.as_ref() {
+                            translate_action_from_composite(layout, action)
+                        } else {
+                            action
                         }
                     } else {
                         action
@@ -2832,7 +3086,7 @@ impl GlideRunner {
                     axp_cu::LumaGrid::from_raw(&rf.bytes, rf.width, rf.height, rf.format).ok()
                 });
                 let mut watch_armed = !self.is_background_window()
-                    && !is_all_monitors
+                    && !is_multi_surface
                     && self.screen_hub.is_some()
                     && !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide)
                     && consecutive_stale_aborts < 3;
@@ -3071,9 +3325,35 @@ impl GlideRunner {
                             // Disarm replan_watch across our own action + settle so self-inflicted
                             // screen mutations never trigger a false StalePlanAborted.
                             watch_armed = false;
-                            let action = match composite_layout.as_ref() {
-                                Some(layout) => translate_action_from_composite(layout, action),
-                                None => action,
+                            let action = if let Some(layout) = multi_surface_layout.as_ref() {
+                                if let Some(sref) = extract_action_surface_ref(&action)
+                                    && let Some(entry) = layout.resolve(Some(sref))
+                                {
+                                    last_acted_surface_id = Some(entry.os_id.clone());
+                                    if matches!(
+                                        action,
+                                        Action::Click { .. }
+                                            | Action::A11yInvoke { .. }
+                                            | Action::A11ySetValue { .. }
+                                    ) && matches!(
+                                        &self.config.scope,
+                                        ExecutionScope::Windows {
+                                            allow_focus_fallback: false,
+                                            ..
+                                        }
+                                    ) && cached_a11y_window_id.as_deref()
+                                        != Some(entry.os_id.as_str())
+                                    {
+                                        let _ =
+                                            self.backend.read_a11y_for_window(&entry.os_id).await;
+                                        cached_a11y_window_id = Some(entry.os_id.clone());
+                                    }
+                                }
+                                translate_action_from_multi_surface(layout, action)
+                            } else if let Some(layout) = composite_layout.as_ref() {
+                                translate_action_from_composite(layout, action)
+                            } else {
+                                action
                             };
                             let exec = self
                                 .run_step(
@@ -3463,7 +3743,7 @@ impl GlideRunner {
                                     hrx.mark_unchanged();
                                 }
                                 watch_armed = !self.is_background_window()
-                                    && !is_all_monitors
+                                    && !is_multi_surface
                                     && !matches!(
                                         self.mode,
                                         ExecutionMode::DryRun | ExecutionMode::Guide
@@ -3671,7 +3951,10 @@ impl GlideRunner {
 
     async fn resolve_active_monitor_id(&self) -> Option<String> {
         match &self.config.scope {
-            ExecutionScope::BackgroundWindow { .. } | ExecutionScope::AllMonitors => return None,
+            ExecutionScope::BackgroundWindow { .. }
+            | ExecutionScope::Windows { .. }
+            | ExecutionScope::AllMonitors
+            | ExecutionScope::Monitors { .. } => return None,
             ExecutionScope::Monitor { monitor_id } => return Some(monitor_id.clone()),
             ExecutionScope::FullDesktop => {}
         }
@@ -3712,6 +3995,655 @@ impl GlideRunner {
         res
     }
 
+    fn encode_b64_jpeg(raw: &RawFrame, max_dim: u32, quality: u8) -> Option<(String, u32, u32)> {
+        let encoded = axp_cu::encode_resized_jpeg(raw, max_dim, quality).ok()?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&encoded.bytes);
+        Some((b64, encoded.width, encoded.height))
+    }
+
+    fn is_sensitive_window(win: &axp_cu::WindowInfo) -> bool {
+        crate::secure_mask::contains_sensitive_surface_token(&win.title)
+            || win
+                .app_name
+                .as_deref()
+                .is_some_and(crate::secure_mask::contains_sensitive_surface_token)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rect_intersection(
+        ax: i32,
+        ay: i32,
+        aw: i32,
+        ah: i32,
+        bx: i32,
+        by: i32,
+        bw: i32,
+        bh: i32,
+    ) -> Option<(i32, i32, i32, i32)> {
+        let x0 = ax.max(bx);
+        let y0 = ay.max(by);
+        let x1 = (ax + aw).min(bx + bw);
+        let y1 = (ay + ah).min(by + bh);
+        if x1 > x0 && y1 > y0 {
+            Some((x0, y0, x1 - x0, y1 - y0))
+        } else {
+            None
+        }
+    }
+
+    async fn observe_multi_monitors(
+        &self,
+        turn: usize,
+        history: &[String],
+        filter_ids: Option<&[String]>,
+        last_acted_surface_id: Option<&str>,
+    ) -> Option<(
+        Observation,
+        usize,
+        Option<A11ySnapshot>,
+        Option<CompactA11ySnapshot>,
+        Option<RawFrame>,
+        Option<FallbackFrame>,
+        Option<axp_cu::A11yNode>,
+        bool,
+        bool,
+        Option<WindowInfo>,
+        Option<String>,
+        (Option<String>, u64),
+        Option<CompositeMonitorLayout>,
+        Option<MultiSurfaceLayout>,
+    )> {
+        let all_monitors = self.backend.list_monitors().await.ok()?;
+        let mut selected: Vec<axp_cu::MonitorInfo> = if let Some(ids) = filter_ids {
+            ids.iter()
+                .filter_map(|id| all_monitors.iter().find(|m| &m.id == id).cloned())
+                .collect()
+        } else {
+            all_monitors
+        };
+        if selected.len() <= 1 {
+            return None;
+        }
+        if self.config.all_displays_mode == crate::config::AllDisplaysMode::StitchedComposite {
+            if let Some(guard) = &self.capture_guard {
+                guard.before_observation_capture().await;
+            }
+            let comp_res = if filter_ids.is_some() {
+                capture_monitors_subset_composite(&self.backend, &selected, 2560).await
+            } else {
+                capture_all_monitors_composite(&self.backend, 2560).await
+            };
+            if let Some(guard) = &self.capture_guard {
+                guard.after_observation_capture().await;
+            }
+            let (comp_frame, layout) = comp_res.ok()?;
+            return Some((
+                Observation {
+                    turn,
+                    history: history.to_vec(),
+                    ..Observation::default()
+                },
+                0,
+                None,
+                None,
+                Some(comp_frame),
+                None,
+                None,
+                false,
+                !self.backend.is_native_os(),
+                None,
+                None,
+                (None, 0),
+                Some(layout),
+                None,
+            ));
+        }
+
+        // Foveated or FullPerMonitor: pick active monitor for index 0.
+        let active_win = self.backend.active_window().await.ok().flatten();
+        let active_idx = active_win
+            .as_ref()
+            .and_then(|w| w.bounds.map(|b| (w.coord_space, b)))
+            .and_then(|(cs, b)| {
+                let cx = b.x + (b.width / 2) as i32;
+                let cy = b.y + (b.height / 2) as i32;
+                selected.iter().position(|mon| {
+                    let (mx, my, mw, mh) = Self::monitor_bounds_in_coord_space(mon, cs);
+                    cx >= mx && cx < mx + mw && cy >= my && cy < my + mh
+                })
+            })
+            .or_else(|| {
+                last_acted_surface_id.and_then(|id| selected.iter().position(|m| m.id == id))
+            })
+            .or_else(|| selected.iter().position(|m| m.is_primary))
+            .unwrap_or(0);
+        let anchor = selected.remove(active_idx);
+        selected.sort_by(|a, b| {
+            (a.geometry.origin_x, a.geometry.origin_y, a.id.as_str()).cmp(&(
+                b.geometry.origin_x,
+                b.geometry.origin_y,
+                b.id.as_str(),
+            ))
+        });
+        let mut ordered = Vec::with_capacity(1 + selected.len());
+        ordered.push(anchor);
+        ordered.extend(selected);
+
+        let all_windows = self.backend.list_windows().await.unwrap_or_default();
+        let any_remote = crate::secure_mask::is_remote_provider(&self.provider, None)
+            || self
+                .config
+                .fallback_provider
+                .as_ref()
+                .is_some_and(|s| crate::secure_mask::is_remote_provider(s, None))
+            || self.config.system1_provider.as_deref().is_some_and(|p| {
+                ProviderSpec::parse(p)
+                    .map(|s| crate::secure_mask::is_remote_provider(&s, None))
+                    .unwrap_or(true)
+            });
+        let is_native_os = self.backend.is_native_os();
+        let peripheral_max_dim =
+            if self.config.all_displays_mode == crate::config::AllDisplaysMode::Foveated {
+                1024
+            } else {
+                1280
+            };
+        let peripheral_quality =
+            if self.config.all_displays_mode == crate::config::AllDisplaysMode::Foveated {
+                70
+            } else {
+                75
+            };
+
+        let mut primary_raw: Option<RawFrame> = None;
+        let mut extra_frames = Vec::new();
+        let mut entries = Vec::with_capacity(ordered.len());
+        let mut topo_lines = Vec::with_capacity(ordered.len());
+        let mut topo_norm_lines = Vec::with_capacity(ordered.len());
+        let anchor_mon = ordered[0].clone();
+        let coord_space = active_win
+            .as_ref()
+            .map(|w| w.coord_space)
+            .unwrap_or(axp_cu::InputCoordSpace::LogicalPoints);
+
+        for (i, mon) in ordered.iter().enumerate() {
+            let alias = format!("display_{}", i + 1);
+            let is_active = i == 0;
+            let raw_opt = match self.guarded_capture_raw(Some(&mon.id)).await {
+                Ok(Some(raw)) => Some(raw),
+                _ => match self.backend.capture_monitor(&mon.id).await {
+                    Ok(shot) if !shot.bytes.is_empty() => {
+                        decode_screenshot_to_raw_frame(&shot).ok()
+                    }
+                    _ => None,
+                },
+            };
+            let Some(mut raw) = raw_opt else {
+                continue;
+            };
+            let mut withheld = false;
+            if !is_active && any_remote && is_native_os && self.config.privacy.mask_secure_fields {
+                let (mx, my, mw, mh) = Self::monitor_bounds_in_coord_space(mon, coord_space);
+                let mut mask_rects = Vec::new();
+                for w in &all_windows {
+                    let Some(b) = w.bounds else {
+                        continue;
+                    };
+                    if let Some((ix, iy, iw, ih)) = Self::rect_intersection(
+                        mx,
+                        my,
+                        mw,
+                        mh,
+                        b.x,
+                        b.y,
+                        b.width as i32,
+                        b.height as i32,
+                    ) && Self::is_sensitive_window(w)
+                    {
+                        if self.config.privacy.fail_closed_remote_frames {
+                            withheld = true;
+                            break;
+                        }
+                        let sx = if mw > 0 {
+                            f64::from(raw.width) / f64::from(mw)
+                        } else {
+                            1.0
+                        };
+                        let sy = if mh > 0 {
+                            f64::from(raw.height) / f64::from(mh)
+                        } else {
+                            1.0
+                        };
+                        mask_rects.push(axp_cu::Rect {
+                            x: ((ix - mx) as f64 * sx).round().max(0.0) as i32,
+                            y: ((iy - my) as f64 * sy).round().max(0.0) as i32,
+                            width: (iw as f64 * sx).round().max(1.0) as u32,
+                            height: (ih as f64 * sy).round().max(1.0) as u32,
+                        });
+                    }
+                }
+                if !withheld && !mask_rects.is_empty() {
+                    let count = crate::secure_mask::mask_raw_frame_rects(&mut raw, &mask_rects, 2);
+                    if count > 0 {
+                        self.emit_trace(TraceEvent::SecureFieldMasked {
+                            turn,
+                            masked_rects: count,
+                            held_frame: false,
+                            reason: "peripheral_monitor".into(),
+                            timestamp_ms: now_timestamp_ms(),
+                        });
+                    }
+                }
+            }
+            if withheld {
+                continue;
+            }
+            let rel = if is_active {
+                "Primary".to_string()
+            } else {
+                classify_relative_position(&anchor_mon, mon).to_string()
+            };
+            let label = format!("{alias} ({}, {rel})", mon.name);
+            let (enc_w, enc_h, b64_opt) = if is_active {
+                let w = raw.width;
+                let h = raw.height;
+                let (ew, eh) = if w > 1280 || h > 1280 {
+                    let scale = 1280.0 / f64::from(w.max(h));
+                    (
+                        (f64::from(w) * scale).round().max(1.0) as u32,
+                        (f64::from(h) * scale).round().max(1.0) as u32,
+                    )
+                } else {
+                    (w, h)
+                };
+                (ew, eh, None)
+            } else {
+                let Some((b64, ew, eh)) =
+                    Self::encode_b64_jpeg(&raw, peripheral_max_dim, peripheral_quality)
+                else {
+                    continue;
+                };
+                (ew, eh, Some(b64))
+            };
+            topo_lines.push(format!("- {label}: {enc_w}x{enc_h}"));
+            topo_norm_lines.push(format!("- {label}"));
+            entries.push(MultiSurfaceEntry {
+                alias: alias.clone(),
+                os_id: mon.id.clone(),
+                kind: SurfaceKind::Monitor(mon.clone()),
+                image_width: enc_w,
+                image_height: enc_h,
+                is_active,
+            });
+            if is_active {
+                primary_raw = Some(raw);
+            } else if let Some(b64) = b64_opt {
+                extra_frames.push(ObservationFrame {
+                    surface_id: alias,
+                    label,
+                    width: enc_w,
+                    height: enc_h,
+                    mime: "image/jpeg".to_string(),
+                    base64: b64,
+                });
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        let primary_entry = &entries[0];
+        let obs = Observation {
+            turn,
+            screen_width: Some(primary_entry.image_width),
+            screen_height: Some(primary_entry.image_height),
+            history: history.to_vec(),
+            primary_surface_id: Some(primary_entry.alias.clone()),
+            primary_surface_label: Some(format!(
+                "{} ({}, Primary)",
+                primary_entry.alias, anchor_mon.name
+            )),
+            surface_topology: Some(topo_lines.join("\n")),
+            surface_topology_normalized: Some(topo_norm_lines.join("\n")),
+            extra_frames,
+            ..Observation::default()
+        };
+        let layout = MultiSurfaceLayout {
+            entries,
+            coord_space,
+        };
+        Some((
+            obs,
+            0,
+            None,
+            None,
+            primary_raw,
+            None,
+            None,
+            false,
+            !self.backend.is_native_os(),
+            active_win,
+            None,
+            (None, 0),
+            None,
+            Some(layout),
+        ))
+    }
+
+    async fn observe_multi_windows(
+        &self,
+        turn: usize,
+        history: &[String],
+        scoped_windows: &[PinnedWindowTarget],
+        last_acted_surface_id: Option<&str>,
+    ) -> Option<(
+        Observation,
+        usize,
+        Option<A11ySnapshot>,
+        Option<CompactA11ySnapshot>,
+        Option<RawFrame>,
+        Option<FallbackFrame>,
+        Option<axp_cu::A11yNode>,
+        bool,
+        bool,
+        Option<WindowInfo>,
+        Option<String>,
+        (Option<String>, u64),
+        Option<CompositeMonitorLayout>,
+        Option<MultiSurfaceLayout>,
+    )> {
+        if scoped_windows.len() < 2 {
+            return None;
+        }
+        let all_windows = self.backend.list_windows().await.unwrap_or_default();
+        let all_monitors = self.backend.list_monitors().await.unwrap_or_default();
+
+        // Filter to surviving windows (verifying window_id, pid, and process_start_time_ms).
+        let mut surviving = verify_pinned_windows(&self.backend, scoped_windows)
+            .await
+            .ok()?;
+        if surviving.len() < 2 {
+            return None;
+        }
+
+        // Sort focused or last_acted_surface_id first as window_1.
+        let anchor_idx = surviving
+            .iter()
+            .position(|w| {
+                last_acted_surface_id.is_some() && w.window_id.as_deref() == last_acted_surface_id
+            })
+            .or_else(|| surviving.iter().position(|w| w.focused))
+            .unwrap_or(0);
+        let anchor_win = surviving.remove(anchor_idx);
+        let mut ordered = Vec::with_capacity(1 + surviving.len());
+        ordered.push(anchor_win.clone());
+        ordered.extend(surviving);
+
+        // Read A11y ONLY for entries[0].
+        let need_a11y = self.config.observe_a11y || self.config.privacy.mask_secure_fields;
+        let (raw_a11y_out, a11y_tree_ok) = if need_a11y {
+            if let Some(wid) = ordered[0].window_id.as_deref() {
+                match self.backend.read_a11y_for_window(wid).await {
+                    Ok(snap) => (Some(snap), true),
+                    Err(_) => (None, false),
+                }
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, !self.backend.is_native_os())
+        };
+        let a11y_count = raw_a11y_out.as_ref().map(|s| s.nodes.len()).unwrap_or(0);
+        let compact_a11y = raw_a11y_out.as_ref().map(|s| {
+            compact_a11y_snapshot(
+                s,
+                A11yFilter {
+                    interactive_only: true,
+                    drop_empty_labels: true,
+                    max_text_len: 120,
+                    max_nodes: Some(self.config.max_a11y_nodes),
+                },
+            )
+        });
+
+        let anchor_mon = anchor_win
+            .bounds
+            .and_then(|b| {
+                let cx = b.x + (b.width / 2) as i32;
+                let cy = b.y + (b.height / 2) as i32;
+                all_monitors.iter().find(|mon| {
+                    let (mx, my, mw, mh) =
+                        Self::monitor_bounds_in_coord_space(mon, anchor_win.coord_space);
+                    cx >= mx && cx < mx + mw && cy >= my && cy < my + mh
+                })
+            })
+            .or_else(|| all_monitors.iter().find(|m| m.is_primary))
+            .or_else(|| all_monitors.first());
+
+        let any_remote = crate::secure_mask::is_remote_provider(&self.provider, None)
+            || self
+                .config
+                .fallback_provider
+                .as_ref()
+                .is_some_and(|s| crate::secure_mask::is_remote_provider(s, None))
+            || self.config.system1_provider.as_deref().is_some_and(|p| {
+                ProviderSpec::parse(p)
+                    .map(|s| crate::secure_mask::is_remote_provider(&s, None))
+                    .unwrap_or(true)
+            });
+        let is_native_os = self.backend.is_native_os();
+
+        let mut primary_raw: Option<RawFrame> = None;
+        let mut extra_frames = Vec::new();
+        let mut entries = Vec::with_capacity(ordered.len());
+        let mut topo_lines = Vec::with_capacity(ordered.len());
+        let mut topo_norm_lines = Vec::with_capacity(ordered.len());
+
+        for (i, win) in ordered.iter().enumerate() {
+            let alias = format!("window_{}", i + 1);
+            let is_active = i == 0;
+            let os_id = win.window_id.clone().unwrap_or_else(|| alias.clone());
+
+            let (raw_opt, used_fallback_crop) = if let Some(wid) = win.window_id.as_deref() {
+                match self.backend.capture_window_raw(wid).await {
+                    Ok(Some(raw)) => (Some(raw), false),
+                    _ => match self.backend.capture_window(wid).await {
+                        Ok(shot) if !shot.bytes.is_empty() => {
+                            (decode_screenshot_to_raw_frame(&shot).ok(), true)
+                        }
+                        _ => (None, true),
+                    },
+                }
+            } else {
+                (None, false)
+            };
+            let Some(mut raw) = raw_opt else {
+                continue;
+            };
+
+            let mut withheld = false;
+            if any_remote && is_native_os && self.config.privacy.mask_secure_fields {
+                if Self::is_sensitive_window(win) {
+                    if self.config.privacy.fail_closed_remote_frames {
+                        withheld = true;
+                    } else {
+                        let full = axp_cu::Rect {
+                            x: 0,
+                            y: 0,
+                            width: raw.width,
+                            height: raw.height,
+                        };
+                        let count = crate::secure_mask::mask_raw_frame_rects(&mut raw, &[full], 0);
+                        if count > 0 {
+                            self.emit_trace(TraceEvent::SecureFieldMasked {
+                                turn,
+                                masked_rects: count,
+                                held_frame: false,
+                                reason: "sensitive_window".into(),
+                                timestamp_ms: now_timestamp_ms(),
+                            });
+                        }
+                    }
+                } else if used_fallback_crop && let Some(wb) = win.bounds {
+                    let mut mask_rects = Vec::new();
+                    for other in &all_windows {
+                        if other.window_id == win.window_id || !Self::is_sensitive_window(other) {
+                            continue;
+                        }
+                        let Some(ob) = other.bounds else {
+                            continue;
+                        };
+                        if let Some((ix, iy, iw, ih)) = Self::rect_intersection(
+                            wb.x,
+                            wb.y,
+                            wb.width as i32,
+                            wb.height as i32,
+                            ob.x,
+                            ob.y,
+                            ob.width as i32,
+                            ob.height as i32,
+                        ) {
+                            if self.config.privacy.fail_closed_remote_frames {
+                                withheld = true;
+                                break;
+                            }
+                            let sx = if wb.width > 0 {
+                                f64::from(raw.width) / f64::from(wb.width)
+                            } else {
+                                1.0
+                            };
+                            let sy = if wb.height > 0 {
+                                f64::from(raw.height) / f64::from(wb.height)
+                            } else {
+                                1.0
+                            };
+                            mask_rects.push(axp_cu::Rect {
+                                x: ((ix - wb.x) as f64 * sx).round().max(0.0) as i32,
+                                y: ((iy - wb.y) as f64 * sy).round().max(0.0) as i32,
+                                width: (iw as f64 * sx).round().max(1.0) as u32,
+                                height: (ih as f64 * sy).round().max(1.0) as u32,
+                            });
+                        }
+                    }
+                    if !withheld && !mask_rects.is_empty() {
+                        let count =
+                            crate::secure_mask::mask_raw_frame_rects(&mut raw, &mask_rects, 2);
+                        if count > 0 {
+                            self.emit_trace(TraceEvent::SecureFieldMasked {
+                                turn,
+                                masked_rects: count,
+                                held_frame: false,
+                                reason: "overlapping_sensitive_window".into(),
+                                timestamp_ms: now_timestamp_ms(),
+                            });
+                        }
+                    }
+                }
+            }
+            if withheld {
+                continue;
+            }
+
+            let Some((b64, enc_w, enc_h)) = Self::encode_b64_jpeg(&raw, 1280, 75) else {
+                continue;
+            };
+            let mon_label = win.bounds.and_then(|b| {
+                let cx = b.x + (b.width / 2) as i32;
+                let cy = b.y + (b.height / 2) as i32;
+                let mon = all_monitors.iter().find(|mon| {
+                    let (mx, my, mw, mh) =
+                        Self::monitor_bounds_in_coord_space(mon, win.coord_space);
+                    cx >= mx && cx < mx + mw && cy >= my && cy < my + mh
+                })?;
+                let rel = match anchor_mon {
+                    Some(am) if am.id == mon.id => "Primary",
+                    Some(am) => classify_relative_position(am, mon),
+                    None => "Primary",
+                };
+                Some(format!("{}, {rel}", mon.name))
+            });
+            let title_label = if win.title.is_empty() {
+                os_id.clone()
+            } else {
+                win.title.clone()
+            };
+            let label = match &mon_label {
+                Some(ml) => format!("{alias} ({title_label}, {ml})"),
+                None => format!("{alias} ({title_label})"),
+            };
+            topo_lines.push(format!("- {label}: {enc_w}x{enc_h}"));
+            topo_norm_lines.push(format!("- {label}"));
+            entries.push(MultiSurfaceEntry {
+                alias: alias.clone(),
+                os_id,
+                kind: SurfaceKind::Window {
+                    window: win.clone(),
+                    frame_display: raw.display,
+                    monitor_label: mon_label,
+                },
+                image_width: enc_w,
+                image_height: enc_h,
+                is_active,
+            });
+            if is_active {
+                primary_raw = Some(raw);
+            } else {
+                extra_frames.push(ObservationFrame {
+                    surface_id: alias,
+                    label,
+                    width: enc_w,
+                    height: enc_h,
+                    mime: "image/jpeg".to_string(),
+                    base64: b64,
+                });
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        let primary_entry = &entries[0];
+        let primary_label = format!(
+            "{} ({}, Primary)",
+            primary_entry.alias,
+            if anchor_win.title.is_empty() {
+                primary_entry.os_id.as_str()
+            } else {
+                anchor_win.title.as_str()
+            }
+        );
+        let obs = Observation {
+            turn,
+            screen_width: Some(primary_entry.image_width),
+            screen_height: Some(primary_entry.image_height),
+            history: history.to_vec(),
+            primary_surface_id: Some(primary_entry.alias.clone()),
+            primary_surface_label: Some(primary_label),
+            surface_topology: Some(topo_lines.join("\n")),
+            surface_topology_normalized: Some(topo_norm_lines.join("\n")),
+            extra_frames,
+            ..Observation::default()
+        };
+        let layout = MultiSurfaceLayout {
+            entries,
+            coord_space: anchor_win.coord_space,
+        };
+        Some((
+            obs,
+            a11y_count,
+            raw_a11y_out,
+            compact_a11y,
+            primary_raw,
+            None,
+            None,
+            false,
+            a11y_tree_ok,
+            Some(anchor_win),
+            None,
+            (None, 0),
+            None,
+            Some(layout),
+        ))
+    }
+
     async fn observe(
         &self,
         turn: usize,
@@ -3719,6 +4651,7 @@ impl GlideRunner {
         _prev_frame_hash: Option<u64>,
         min_frame_at: Option<Instant>,
         pinned_win: Option<WindowInfo>,
+        _last_acted_surface_id: Option<&str>,
     ) -> (
         Observation,
         usize,
@@ -3733,18 +4666,52 @@ impl GlideRunner {
         Option<String>,
         (Option<String>, u64),
         Option<CompositeMonitorLayout>,
+        Option<MultiSurfaceLayout>,
     ) {
         let mut a11y_json = None;
         let mut a11y_count = 0;
         let mut raw_a11y_out = None;
         let mut compact_a11y = None;
         let mut a11y_read_ok = false;
+        match &self.config.scope {
+            ExecutionScope::AllMonitors => {
+                if let Some(res) = self
+                    .observe_multi_monitors(turn, history, None, _last_acted_surface_id)
+                    .await
+                {
+                    return res;
+                }
+            }
+            ExecutionScope::Monitors { monitor_ids } => {
+                if let Some(res) = self
+                    .observe_multi_monitors(
+                        turn,
+                        history,
+                        Some(monitor_ids.as_slice()),
+                        _last_acted_surface_id,
+                    )
+                    .await
+                {
+                    return res;
+                }
+            }
+            ExecutionScope::Windows { windows, .. } => {
+                if let Some(res) = self
+                    .observe_multi_windows(turn, history, windows, _last_acted_surface_id)
+                    .await
+                {
+                    return res;
+                }
+            }
+            _ => {}
+        }
         let need_a11y = self.config.observe_a11y || self.config.privacy.mask_secure_fields;
         let bg_scope = self.background_scope();
         let all_monitors_scope = matches!(self.config.scope, ExecutionScope::AllMonitors);
         let resolved_monitor_id = self.resolve_active_monitor_id().await;
         let monitor_id = resolved_monitor_id.as_deref();
         let mut composite_layout: Option<CompositeMonitorLayout> = None;
+        let multi_surface_layout: Option<MultiSurfaceLayout> = None;
         let mut used_warm_a11y = false;
         let try_warm_a11y = || -> Option<axp_cu::A11ySnapshot> {
             if bg_scope.is_some() || all_monitors_scope || monitor_id.is_some() || turn != 1 {
@@ -3960,16 +4927,9 @@ impl GlideRunner {
         (
             Observation {
                 turn,
-                screen_width: None,
-                screen_height: None,
-                screen_mime: None,
-                screen_base64: None,
                 a11y_json,
-                scene_lines: None,
-                modal_detected: false,
                 history: history.to_vec(),
-                screen_unchanged: false,
-                working_memory: None,
+                ..Observation::default()
             },
             a11y_count,
             raw_a11y_out,
@@ -3983,6 +4943,7 @@ impl GlideRunner {
             resolved_monitor_id,
             observed_watch,
             composite_layout,
+            multi_surface_layout,
         )
     }
 
@@ -4267,9 +5228,13 @@ impl GlideRunner {
             monitor_id: safety_input.monitor_id,
             window_id: match &self.config.scope {
                 ExecutionScope::BackgroundWindow { window_id, .. } => Some(window_id.as_str()),
+                ExecutionScope::Windows { windows, .. } => {
+                    windows.first().map(|w| w.window_id.as_str())
+                }
                 ExecutionScope::FullDesktop
                 | ExecutionScope::AllMonitors
-                | ExecutionScope::Monitor { .. } => None,
+                | ExecutionScope::Monitor { .. }
+                | ExecutionScope::Monitors { .. } => None,
             },
         };
         let needs_pre_frame =
@@ -4620,6 +5585,7 @@ impl GlideRunner {
                 y,
                 button,
                 double,
+                ..
             } => {
                 if !self.is_background_window()
                     && !prompt_lower.contains("gliderun")
@@ -4651,6 +5617,7 @@ impl GlideRunner {
                 to_y,
                 button,
                 duration_ms,
+                ..
             } => {
                 if !self.is_background_window()
                     && !prompt_lower.contains("gliderun")
@@ -4707,7 +5674,7 @@ impl GlideRunner {
                 let res = self.backend.hotkey(keys).await?;
                 Ok(res.output)
             }
-            Action::Scroll { x, y, clicks } => {
+            Action::Scroll { x, y, clicks, .. } => {
                 if !self.is_background_window()
                     && !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide)
                 {
@@ -4898,7 +5865,7 @@ pub(crate) fn action_to_candidate(action: &Action) -> Option<ActionCandidate> {
             text: Some(text.clone()),
         },
         Action::Hotkey { keys } => CandidateAction::Hotkey { keys: keys.clone() },
-        Action::Scroll { x, y, clicks } => CandidateAction::Scroll {
+        Action::Scroll { x, y, clicks, .. } => CandidateAction::Scroll {
             x: *x as f32,
             y: *y as f32,
             dx: 0,
@@ -4994,6 +5961,8 @@ fn convert_tier1_for_guide(
                     label: candidate.label.clone(),
                     step_number: None,
                     ttl_ms: Some(8000),
+                    surface: None,
+                    to_surface: None,
                 });
             }
             Action::Annotate { .. }
@@ -5018,6 +5987,8 @@ fn convert_tier1_for_guide(
                     label: candidate.label.clone(),
                     step_number: None,
                     ttl_ms: Some(8000),
+                    surface: None,
+                    to_surface: None,
                 });
             }
             Action::TypeText { .. }
@@ -5307,6 +6278,7 @@ mod tests {
                         y: 200,
                         button: "left".into(),
                         double: false,
+                        surface: None,
                     }])
                 } else {
                     Ok(vec![Action::Done {
@@ -5558,6 +6530,7 @@ mod tests {
                     x: 0,
                     y: 0,
                     clicks: -1,
+                    surface: None,
                 };
                 on_action(a1.clone());
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -5937,12 +6910,14 @@ mod tests {
                     y: 100,
                     button: "left".to_string(),
                     double: false,
+                    surface: None,
                 },
                 Action::Click {
                     x: 200,
                     y: 200,
                     button: "left".to_string(),
                     double: false,
+                    surface: None,
                 },
             ]],
         );
@@ -5989,6 +6964,7 @@ mod tests {
                     y: 100,
                     button: "left".to_string(),
                     double: false,
+                    surface: None,
                 }],
                 vec![Action::Done {
                     summary: "done".into(),
@@ -6022,6 +6998,7 @@ mod tests {
                     y: 100,
                     button: "left".to_string(),
                     double: false,
+                    surface: None,
                 }],
                 vec![Action::Done {
                     summary: "done".into(),
@@ -6059,6 +7036,8 @@ mod tests {
                     to_y: 200,
                     button: "left".to_string(),
                     duration_ms: 250,
+                    from_surface: None,
+                    to_surface: None,
                 },
                 &approve_all,
                 &mut expected_cursor,
@@ -6166,6 +7145,7 @@ mod tests {
             y: 100,
             button: "left".into(),
             double: false,
+            surface: None,
         };
         let mut runner = runner_with_scripted(backend, vec![vec![click; 5]; 4]);
         runner.config.max_turns = 6;
@@ -6186,6 +7166,7 @@ mod tests {
             x: 200,
             y: 200,
             clicks: 3,
+            surface: None,
         })
         .expect("scroll candidate");
         for obs in 1..=5_u64 {
@@ -6341,6 +7322,7 @@ mod tests {
                     y: 120,
                     button: "left".to_string(),
                     double: false,
+                    surface: None,
                 },
                 &approve_all,
                 &mut expected_cursor,
@@ -6602,6 +7584,7 @@ mod tests {
                         y: 100,
                         button: "left".to_string(),
                         double: false,
+                        surface: None,
                     }])
                 })
             }
@@ -6617,6 +7600,7 @@ mod tests {
                     y: 100,
                     button: "left".to_string(),
                     double: false,
+                    surface: None,
                 };
                 on_action(act.clone());
                 Box::pin(async move { Ok(vec![act]) })
@@ -6724,6 +7708,7 @@ mod tests {
             y: 100,
             button: "left".to_string(),
             double: false,
+            surface: None,
         }]])));
         let prompted = Arc::new(AtomicBool::new(false));
         let runner = GlideRunner::from_shared_backend(
@@ -7646,12 +8631,14 @@ mod tests {
                 y: 24,
                 button: "left".to_string(),
                 double: false,
+                surface: None,
             },
             Action::Click {
                 x: 50,
                 y: 24,
                 button: "left".to_string(),
                 double: false,
+                surface: None,
             },
             Action::Done {
                 summary: "done".into(),
@@ -7751,6 +8738,7 @@ mod tests {
                     y: 25,
                     button: "left".into(),
                     double: false,
+                    surface: None,
                 },
                 Action::Drag {
                     from_x: 12,
@@ -7759,11 +8747,14 @@ mod tests {
                     to_y: 90,
                     button: "left".into(),
                     duration_ms: 200,
+                    from_surface: None,
+                    to_surface: None,
                 },
                 Action::Scroll {
                     x: 50,
                     y: 60,
                     clicks: -2,
+                    surface: None,
                 },
             ],
             &cand,
@@ -7880,6 +8871,7 @@ mod tests {
                 y: 25,
                 button: "left".into(),
                 double: false,
+                surface: None,
             }],
             vec![
                 Action::Annotate {
@@ -7894,6 +8886,8 @@ mod tests {
                     label: Some("Save".into()),
                     step_number: Some(1),
                     ttl_ms: Some(5000),
+                    surface: None,
+                    to_surface: None,
                 },
                 Action::Done {
                     summary: "guided ok".into(),
@@ -7963,24 +8957,28 @@ mod tests {
                 y: 10,
                 button: "left".into(),
                 double: false,
+                surface: None,
             }],
             vec![Action::Click {
                 x: 10,
                 y: 10,
                 button: "left".into(),
                 double: false,
+                surface: None,
             }],
             vec![Action::Click {
                 x: 10,
                 y: 10,
                 button: "left".into(),
                 double: false,
+                surface: None,
             }],
             vec![Action::Click {
                 x: 10,
                 y: 10,
                 button: "left".into(),
                 double: false,
+                surface: None,
             }],
         ])));
         let runner2 = GlideRunner::from_shared_backend(
@@ -8348,6 +9346,7 @@ mod tests {
                 y: 8,
                 button: "left".into(),
                 double: false,
+                surface: None,
             },
             Action::Done {
                 summary: "ok".into(),
@@ -8598,6 +9597,7 @@ mod tests {
                 y: 55,
                 button: "left".to_string(),
                 double: false,
+                surface: None,
             },
             ExecutionMode::Live,
             false,
@@ -8654,6 +9654,7 @@ mod tests {
                 y: 110,
                 button: "left".to_string(),
                 double: false,
+                surface: None,
             },
             ExecutionMode::Live,
             false,
@@ -8709,6 +9710,7 @@ mod tests {
                 y: 20,
                 button: "left".to_string(),
                 double: false,
+                surface: None,
             },
             ExecutionMode::Live,
             false,
@@ -8768,6 +9770,7 @@ mod tests {
                 y: 20,
                 button: "left".to_string(),
                 double: true,
+                surface: None,
             },
             ExecutionMode::Live,
             false,
@@ -8786,6 +9789,7 @@ mod tests {
                 y: 20,
                 button: "right".to_string(),
                 double: false,
+                surface: None,
             },
             ExecutionMode::Live,
             false,
@@ -8805,6 +9809,7 @@ mod tests {
                 y: 20,
                 button: "left".to_string(),
                 double: false,
+                surface: None,
             },
             ExecutionMode::Guide,
             false,
@@ -9039,5 +10044,73 @@ mod tests {
         assert!(cap.is_ok());
         let a11y = backend.read_a11y_for_window("demo-win-1").await;
         assert!(a11y.is_ok());
+    }
+
+    #[test]
+    fn normalize_scope_and_monitor_deduplicates_monitors_and_windows() {
+        let (scope, mid) = normalize_scope_and_monitor(
+            ExecutionScope::Monitors {
+                monitor_ids: vec!["m1".into(), "m1".into(), " ".into()],
+            },
+            None,
+        );
+        assert_eq!(
+            scope,
+            ExecutionScope::Monitor {
+                monitor_id: "m1".into()
+            }
+        );
+        assert_eq!(mid.as_deref(), Some("m1"));
+
+        let (scope, mid) = normalize_scope_and_monitor(
+            ExecutionScope::Monitors {
+                monitor_ids: vec!["m2".into(), "m1".into(), "m2".into()],
+            },
+            None,
+        );
+        assert_eq!(
+            scope,
+            ExecutionScope::Monitors {
+                monitor_ids: vec!["m2".into(), "m1".into()],
+            }
+        );
+        assert!(mid.is_none());
+
+        let (scope, _) = normalize_scope_and_monitor(
+            ExecutionScope::Windows {
+                windows: vec![
+                    PinnedWindowTarget {
+                        window_id: "w1".into(),
+                        pid: 100,
+                        process_start_time_ms: None,
+                    },
+                    PinnedWindowTarget {
+                        window_id: "W1".into(),
+                        pid: 100,
+                        process_start_time_ms: None,
+                    },
+                ],
+                allow_focus_fallback: true,
+            },
+            None,
+        );
+        assert_eq!(
+            scope,
+            ExecutionScope::BackgroundWindow {
+                window_id: "w1".into(),
+                pid: 100,
+                process_start_time_ms: None,
+                allow_focus_fallback: true,
+            }
+        );
+
+        let (scope, _) = normalize_scope_and_monitor(
+            ExecutionScope::Windows {
+                windows: vec![],
+                allow_focus_fallback: false,
+            },
+            None,
+        );
+        assert_eq!(scope, ExecutionScope::FullDesktop);
     }
 }

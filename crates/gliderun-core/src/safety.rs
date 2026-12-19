@@ -1858,6 +1858,7 @@ mod tests {
                 y: 400,
                 button: "left".into(),
                 double: false,
+                surface: None,
             },
             "click checkout and pay now",
         );
@@ -1871,6 +1872,7 @@ mod tests {
                 x: 640,
                 y: 360,
                 clicks: -5,
+                surface: None,
             },
             "scroll down",
         );
@@ -1942,6 +1944,7 @@ mod tests {
                 y: 435,
                 button: "left".into(),
                 double: false,
+                surface: None,
             },
             &SafetyContext {
                 prompt_context: "How much is the Ocean Suite?",
@@ -2012,6 +2015,7 @@ mod tests {
                 y: 300,
                 button: "left".into(),
                 double: false,
+                surface: None,
             },
             &SafetyContext {
                 prompt_context: "open settings",
@@ -2090,6 +2094,7 @@ mod tests {
                 y: 118,
                 button: "left".into(),
                 double: false,
+                surface: None,
             },
             &SafetyContext {
                 prompt_context: "check share price",
@@ -2140,6 +2145,8 @@ mod tests {
                 to_y: 400,
                 button: "left".into(),
                 duration_ms: 250,
+                from_surface: None,
+                to_surface: None,
             },
             &SafetyContext {
                 prompt_context: "organize desktop",
@@ -2182,6 +2189,8 @@ mod tests {
                 to_y: 50,
                 button: "left".into(),
                 duration_ms: 200,
+                from_surface: None,
+                to_surface: None,
             },
             &SafetyContext {
                 prompt_context: "adjust slider",
@@ -2490,6 +2499,8 @@ mod tests {
                 label: Some("Settings".into()),
                 step_number: Some(1),
                 ttl_ms: Some(5000),
+                surface: None,
+                to_surface: None,
             },
             Action::ClearAnnotations,
             Action::Label {
@@ -2515,6 +2526,7 @@ mod tests {
                 y: 60,
                 button: "left".into(),
                 double: false,
+                surface: None,
             },
             Action::Drag {
                 from_x: 10,
@@ -2523,6 +2535,8 @@ mod tests {
                 to_y: 90,
                 button: "left".into(),
                 duration_ms: 200,
+                from_surface: None,
+                to_surface: None,
             },
             Action::TypeText {
                 text: "hello".into(),
@@ -2535,6 +2549,7 @@ mod tests {
                 x: 100,
                 y: 100,
                 clicks: -3,
+                surface: None,
             },
             Action::A11yInvoke {
                 node_id: "btn1".into(),
@@ -2770,6 +2785,7 @@ mod tests {
             y: 10,
             button: "left".into(),
             double: false,
+            surface: None,
         };
         let verdict = HeuristicSemanticSafetyJudge::evaluate_sync(&click_ok, &ctx_modal_cue);
         assert!(matches!(

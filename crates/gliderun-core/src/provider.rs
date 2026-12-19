@@ -85,6 +85,21 @@ impl ThinkingLevel {
     }
 }
 
+/// An additional labeled screenshot frame attached to a multi-surface [`Observation`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservationFrame {
+    /// Stable prompt handle referenced in `Action.surface` (e.g. `"display_2"` or `"window_2"`).
+    pub surface_id: String,
+    /// Human-readable label sent right before the image block.
+    pub label: String,
+    /// Encoded image pixel width (matching the exact image sent to the model).
+    pub width: u32,
+    /// Encoded image pixel height (matching the exact image sent to the model).
+    pub height: u32,
+    pub mime: String,
+    pub base64: String,
+}
+
 /// Live desktop observation passed into a [`Planner`] on each turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observation {
@@ -100,6 +115,16 @@ pub struct Observation {
     pub screen_unchanged: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_memory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_surface_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_surface_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_topology: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_topology_normalized: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_frames: Vec<ObservationFrame>,
 }
 
 /// Complete planning input for a single turn.
@@ -2847,6 +2872,7 @@ mod tests {
                 y: 114,
                 button: "left".into(),
                 double: false,
+                surface: None,
             },
             Action::Drag {
                 from_x: 250,
@@ -2855,6 +2881,8 @@ mod tests {
                 to_y: 1000,
                 button: "left".into(),
                 duration_ms: 250,
+                from_surface: None,
+                to_surface: None,
             },
         ];
         rescale_normalized_actions(&mut actions, 1280, 720);
@@ -2865,6 +2893,7 @@ mod tests {
                 y: 82,
                 button: "left".into(),
                 double: false,
+                surface: None,
             }
         );
         assert_eq!(
@@ -2876,6 +2905,8 @@ mod tests {
                 to_y: 720,
                 button: "left".into(),
                 duration_ms: 250,
+                from_surface: None,
+                to_surface: None,
             }
         );
     }
@@ -3144,6 +3175,8 @@ mod tests {
             label: Some("Here".into()),
             step_number: Some(1),
             ttl_ms: Some(3000),
+            surface: None,
+            to_surface: None,
         }];
         rescale_normalized_actions(&mut actions, 1920, 1080);
         match &actions[0] {

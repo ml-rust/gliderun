@@ -1333,6 +1333,7 @@ mod tests {
             y: 110,
             button: "left".to_string(),
             double: false,
+            surface: None,
         });
         let mut dead_end_keys = HashSet::new();
         dead_end_keys.insert(dead_key);

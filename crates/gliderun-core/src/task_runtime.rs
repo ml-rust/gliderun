@@ -234,6 +234,7 @@ impl EventReducer {
                         y,
                         double,
                         button,
+                        ..
                     } => {
                         let v = if *double {
                             "Double-click"
@@ -1291,7 +1292,7 @@ impl TaskSupervisor {
                     .await
                     .map_err(|e| GlideError::Provider(format!("speculative a11y_invoke: {e}")))?;
             }
-            Action::Scroll { x, y, clicks } => {
+            Action::Scroll { x, y, clicks, .. } => {
                 backend
                     .scroll(x, y, clicks)
                     .await
@@ -1384,6 +1385,7 @@ mod tests {
                 y: 20,
                 button: "left".into(),
                 double: false,
+                surface: None,
             },
             description: "click".into(),
             safety: crate::safety::SafetyDecision {
@@ -1440,6 +1442,7 @@ mod tests {
                 y: 10,
                 button: Default::default(),
                 double: false,
+                surface: None,
             },
             description: "click(10, 10)".into(),
             safety: crate::safety::SafetyDecision {

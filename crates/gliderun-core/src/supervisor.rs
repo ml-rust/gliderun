@@ -281,6 +281,7 @@ mod tests {
             y: 200,
             button: "left".to_string(),
             double: false,
+            surface: None,
         };
         let outcome = engine.evaluate_step(
             &mut state,
@@ -346,6 +347,7 @@ mod tests {
             y: 100,
             button: "left".into(),
             double: false,
+            surface: None,
         };
         let cand = action_to_candidate(&action).expect("click candidate");
 
@@ -417,6 +419,7 @@ mod tests {
             x: 200,
             y: 200,
             clicks: 3,
+            surface: None,
         };
         let cand = action_to_candidate(&action).expect("scroll candidate");
 

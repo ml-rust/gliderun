@@ -34,6 +34,7 @@ pub fn parse_instant_for_os(input: &str, host_os: &str) -> Option<Action> {
                 x: DEFAULT_SCROLL_X,
                 y: DEFAULT_SCROLL_Y,
                 clicks: -DEFAULT_SCROLL_CLICKS,
+                surface: None,
             });
         }
         "scroll up" | "page up" => {
@@ -41,6 +42,7 @@ pub fn parse_instant_for_os(input: &str, host_os: &str) -> Option<Action> {
                 x: DEFAULT_SCROLL_X,
                 y: DEFAULT_SCROLL_Y,
                 clicks: DEFAULT_SCROLL_CLICKS,
+                surface: None,
             });
         }
         "next tab" => {
@@ -243,6 +245,7 @@ pub fn parse_instant_for_os(input: &str, host_os: &str) -> Option<Action> {
                 y,
                 button: "left".to_string(),
                 double: false,
+                surface: None,
             });
         }
     }
@@ -285,7 +288,8 @@ mod tests {
             Some(Action::Scroll {
                 x: 640,
                 y: 360,
-                clicks: -5
+                clicks: -5,
+                surface: None,
             })
         );
         assert_eq!(
@@ -335,7 +339,8 @@ mod tests {
                 x: 120,
                 y: 340,
                 button: "left".into(),
-                double: false
+                double: false,
+                surface: None,
             })
         );
     }

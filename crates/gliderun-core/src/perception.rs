@@ -841,6 +841,7 @@ impl CompositeMonitorLayout {
             label,
             step_number,
             ttl_ms,
+            ..
         } = action
         else {
             return action.clone();
@@ -889,6 +890,8 @@ impl CompositeMonitorLayout {
             label: label.clone(),
             step_number: *step_number,
             ttl_ms: *ttl_ms,
+            surface: None,
+            to_surface: None,
         }
     }
 
@@ -1002,6 +1005,7 @@ mod tests {
             y: 105,
             button: "left".to_string(),
             double: false,
+            surface: None,
         };
         let info =
             resolve_target_info_with_ocr(&action, None, None, Some(&display), &ocr_candidates)
@@ -1597,5 +1601,461 @@ mod tests {
             super::format_window_display_title("Google Chrome", "Google Chrome - Google Chrome"),
             ("Google Chrome".to_string(), String::new())
         );
+    }
+
+    #[test]
+    fn multi_surface_layout_mixed_dpi_negative_origin_and_cross_surface_drag() {
+        let primary = axp_cu::MonitorInfo {
+            id: "mon-primary".into(),
+            name: "Main 4K".into(),
+            is_primary: true,
+            geometry: axp_cu::DisplayGeometry {
+                origin_x: 0,
+                origin_y: 0,
+                width_pt: 1920,
+                height_pt: 1080,
+                physical_origin_x: 0,
+                physical_origin_y: 0,
+                physical_width: 3840,
+                physical_height: 2160,
+                scale_factor: 2.0,
+                input_space: axp_cu::InputCoordSpace::PhysicalPixels,
+            },
+        };
+        let left = axp_cu::MonitorInfo {
+            id: "mon-left".into(),
+            name: "Left 1080p".into(),
+            is_primary: false,
+            geometry: axp_cu::DisplayGeometry {
+                origin_x: -1920,
+                origin_y: 0,
+                width_pt: 1920,
+                height_pt: 1080,
+                physical_origin_x: -1920,
+                physical_origin_y: 0,
+                physical_width: 1920,
+                physical_height: 1080,
+                scale_factor: 1.0,
+                input_space: axp_cu::InputCoordSpace::PhysicalPixels,
+            },
+        };
+        let layout = MultiSurfaceLayout {
+            entries: vec![
+                MultiSurfaceEntry {
+                    alias: "display_1".into(),
+                    os_id: primary.id.clone(),
+                    kind: SurfaceKind::Monitor(primary.clone()),
+                    image_width: 1280,
+                    image_height: 720,
+                    is_active: true,
+                },
+                MultiSurfaceEntry {
+                    alias: "display_2".into(),
+                    os_id: left.id.clone(),
+                    kind: SurfaceKind::Monitor(left.clone()),
+                    image_width: 1024,
+                    image_height: 576,
+                    is_active: false,
+                },
+            ],
+            coord_space: axp_cu::InputCoordSpace::PhysicalPixels,
+        };
+
+        assert_eq!(classify_relative_position(&primary, &left), "Left");
+        assert_eq!(
+            layout.surface_px_to_desktop(Some("display_1"), 640, 360),
+            (1920, 1080)
+        );
+        assert_eq!(
+            layout.surface_px_to_desktop(Some("display_2"), 512, 288),
+            (-960, 540)
+        );
+        assert_eq!(layout.surface_px_to_desktop(Some("2"), 0, 0), (-1920, 0));
+
+        let drag = Action::Drag {
+            from_x: 640,
+            from_y: 360,
+            to_x: 512,
+            to_y: 288,
+            button: "left".into(),
+            duration_ms: 250,
+            from_surface: Some("display_1".into()),
+            to_surface: Some("display_2".into()),
+        };
+        let translated_drag = translate_action_from_multi_surface(&layout, drag);
+        assert_eq!(
+            translated_drag,
+            Action::Drag {
+                from_x: 1920,
+                from_y: 1080,
+                to_x: -960,
+                to_y: 540,
+                button: "left".into(),
+                duration_ms: 250,
+                from_surface: None,
+                to_surface: None,
+            }
+        );
+
+        let ann = Action::Annotate {
+            id: Some("a1".into()),
+            shape: crate::action::AnnotationShape::Box,
+            x: 100,
+            y: 100,
+            width: Some(128),
+            height: Some(72),
+            to_x: Some(512),
+            to_y: Some(288),
+            label: None,
+            step_number: None,
+            ttl_ms: None,
+            surface: Some("display_1".into()),
+            to_surface: Some("display_2".into()),
+        };
+        let translated_ann = translate_action_from_multi_surface(&layout, ann);
+        assert_eq!(
+            translated_ann,
+            Action::Annotate {
+                id: Some("a1".into()),
+                shape: crate::action::AnnotationShape::Box,
+                x: 300,
+                y: 300,
+                width: Some(384),
+                height: Some(216),
+                to_x: Some(-960),
+                to_y: Some(540),
+                label: None,
+                step_number: None,
+                ttl_ms: None,
+                surface: None,
+                to_surface: None,
+            }
+        );
+    }
+
+    #[test]
+    fn multi_surface_layout_prefers_frame_display_over_window_bounds() {
+        let win = axp_cu::WindowInfo {
+            window_id: Some("w1".into()),
+            title: "Editor".into(),
+            app_name: Some("Code".into()),
+            pid: Some(42),
+            process_start_time_ms: None,
+            bounds: Some(axp_cu::Rect {
+                x: 100,
+                y: 100,
+                width: 800,
+                height: 600,
+            }),
+            coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+            focused: true,
+        };
+        let frame_display = axp_cu::DisplayGeometry {
+            origin_x: 80,
+            origin_y: 80,
+            width_pt: 840,
+            height_pt: 640,
+            physical_origin_x: 160,
+            physical_origin_y: 160,
+            physical_width: 1680,
+            physical_height: 1280,
+            scale_factor: 2.0,
+            input_space: axp_cu::InputCoordSpace::LogicalPoints,
+        };
+        let layout = MultiSurfaceLayout {
+            entries: vec![MultiSurfaceEntry {
+                alias: "window_1".into(),
+                os_id: "w1".into(),
+                kind: SurfaceKind::Window {
+                    window: win,
+                    frame_display: Some(frame_display),
+                    monitor_label: Some("Main, Primary".into()),
+                },
+                image_width: 840,
+                image_height: 640,
+                is_active: true,
+            }],
+            coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+        };
+        assert_eq!(
+            layout.surface_px_to_desktop(Some("window_1"), 420, 320),
+            (500, 400)
+        );
+    }
+}
+
+/// Kind of surface captured in a [`MultiSurfaceLayout`].
+#[derive(Debug, Clone)]
+pub enum SurfaceKind {
+    Monitor(MonitorInfo),
+    Window {
+        window: WindowInfo,
+        /// Captured `RawFrame.display` geometry when available (prevents macOS `xcap` shadow-padding drift vs `WindowInfo.bounds`).
+        frame_display: Option<axp_cu::DisplayGeometry>,
+        /// Monitor name/side tag for prompt clarity (e.g. `"HP E222, Left"`).
+        monitor_label: Option<String>,
+    },
+}
+
+/// One captured image surface inside a [`MultiSurfaceLayout`].
+#[derive(Debug, Clone)]
+pub struct MultiSurfaceEntry {
+    pub alias: String,
+    pub os_id: String,
+    pub kind: SurfaceKind,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub is_active: bool,
+}
+
+/// Unified coordinate-mapping layout for multi-monitor (`Foveated`/`FullPerMonitor`) and
+/// multi-window (`Windows`) observations. `entries[0]` is always Image 1.
+#[derive(Debug, Clone)]
+pub struct MultiSurfaceLayout {
+    pub entries: Vec<MultiSurfaceEntry>,
+    pub coord_space: InputCoordSpace,
+}
+
+/// Classifies `other`'s spatial position relative to `anchor` using monitor center deltas.
+#[must_use]
+pub fn classify_relative_position(anchor: &MonitorInfo, other: &MonitorInfo) -> &'static str {
+    let ag = &anchor.geometry;
+    let og = &other.geometry;
+    let ax = f64::from(ag.origin_x) + f64::from(ag.width_pt.max(1)) * 0.5;
+    let ay = f64::from(ag.origin_y) + f64::from(ag.height_pt.max(1)) * 0.5;
+    let ox = f64::from(og.origin_x) + f64::from(og.width_pt.max(1)) * 0.5;
+    let oy = f64::from(og.origin_y) + f64::from(og.height_pt.max(1)) * 0.5;
+    let dx = ox - ax;
+    let dy = oy - ay;
+    if dx.abs() >= dy.abs() {
+        if dx < 0.0 { "Left" } else { "Right" }
+    } else if dy < 0.0 {
+        "Above"
+    } else {
+        "Below"
+    }
+}
+
+impl MultiSurfaceLayout {
+    /// Resolves a surface reference (`None` -> `entries[0]`; case-insensitive match on `alias`,
+    /// numeric suffix like `"2"`, or `os_id`; fallback `entries[0]`).
+    #[must_use]
+    pub fn resolve(&self, surface_ref: Option<&str>) -> Option<&MultiSurfaceEntry> {
+        let first = self.entries.first()?;
+        let Some(raw) = surface_ref.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Some(first);
+        };
+        let lower = raw.to_ascii_lowercase();
+        if let Some(found) = self
+            .entries
+            .iter()
+            .find(|e| e.alias.eq_ignore_ascii_case(raw) || e.os_id.eq_ignore_ascii_case(raw))
+        {
+            return Some(found);
+        }
+        if let Ok(idx_1based) = lower.parse::<usize>()
+            && idx_1based >= 1
+            && let Some(found) = self.entries.get(idx_1based - 1)
+        {
+            return Some(found);
+        }
+        Some(first)
+    }
+
+    /// Resolves `surface_ref` and reports whether an unmatched non-empty ref fell back to `entries[0]`.
+    #[must_use]
+    pub fn resolve_checked(&self, surface_ref: Option<&str>) -> Option<(&MultiSurfaceEntry, bool)> {
+        let first = self.entries.first()?;
+        let Some(raw) = surface_ref.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Some((first, false));
+        };
+        let lower = raw.to_ascii_lowercase();
+        if let Some(found) = self
+            .entries
+            .iter()
+            .find(|e| e.alias.eq_ignore_ascii_case(raw) || e.os_id.eq_ignore_ascii_case(raw))
+        {
+            return Some((found, false));
+        }
+        if let Ok(idx_1based) = lower.parse::<usize>()
+            && idx_1based >= 1
+            && let Some(found) = self.entries.get(idx_1based - 1)
+        {
+            return Some((found, false));
+        }
+        Some((first, true))
+    }
+
+    /// Maps image-local pixel coordinates `(x, y)` on `surface_ref` into real desktop input
+    /// coordinates matching `self.coord_space`.
+    #[must_use]
+    pub fn surface_px_to_desktop(&self, surface_ref: Option<&str>, x: i32, y: i32) -> (i32, i32) {
+        let Some(entry) = self.resolve(surface_ref) else {
+            return (x, y);
+        };
+        let iw = f64::from(entry.image_width.max(1));
+        let ih = f64::from(entry.image_height.max(1));
+        let nx = (f64::from(x) / iw).clamp(0.0, 1.0);
+        let ny = (f64::from(y) / ih).clamp(0.0, 1.0);
+        let map_display = |g: &axp_cu::DisplayGeometry| -> (i32, i32) {
+            match self.coord_space {
+                InputCoordSpace::PhysicalPixels => {
+                    let dx =
+                        f64::from(g.physical_origin_x) + nx * f64::from(g.physical_width.max(1));
+                    let dy =
+                        f64::from(g.physical_origin_y) + ny * f64::from(g.physical_height.max(1));
+                    (dx.round() as i32, dy.round() as i32)
+                }
+                InputCoordSpace::LogicalPoints => {
+                    let dx = f64::from(g.origin_x) + nx * f64::from(g.width_pt.max(1));
+                    let dy = f64::from(g.origin_y) + ny * f64::from(g.height_pt.max(1));
+                    (dx.round() as i32, dy.round() as i32)
+                }
+            }
+        };
+        match &entry.kind {
+            SurfaceKind::Monitor(mon) => map_display(&mon.geometry),
+            SurfaceKind::Window {
+                window,
+                frame_display,
+                ..
+            } => {
+                if let Some(fd) = frame_display {
+                    map_display(fd)
+                } else if let Some(b) = window.bounds {
+                    let dx = f64::from(b.x) + nx * f64::from(b.width.max(1));
+                    let dy = f64::from(b.y) + ny * f64::from(b.height.max(1));
+                    (dx.round() as i32, dy.round() as i32)
+                } else {
+                    (x, y)
+                }
+            }
+        }
+    }
+}
+
+/// Translates an [`Action`] emitted in per-surface image coordinates into real desktop
+/// coordinates and clears `surface` / `from_surface` / `to_surface`.
+#[must_use]
+pub fn translate_action_from_multi_surface(layout: &MultiSurfaceLayout, action: Action) -> Action {
+    match action {
+        Action::Click {
+            x,
+            y,
+            button,
+            double,
+            surface,
+        } => {
+            let (dx, dy) = layout.surface_px_to_desktop(surface.as_deref(), x, y);
+            Action::Click {
+                x: dx,
+                y: dy,
+                button,
+                double,
+                surface: None,
+            }
+        }
+        Action::Scroll {
+            x,
+            y,
+            clicks,
+            surface,
+        } => {
+            let (dx, dy) = layout.surface_px_to_desktop(surface.as_deref(), x, y);
+            Action::Scroll {
+                x: dx,
+                y: dy,
+                clicks,
+                surface: None,
+            }
+        }
+        Action::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            button,
+            duration_ms,
+            from_surface,
+            to_surface,
+        } => {
+            let (fx, fy) = layout.surface_px_to_desktop(from_surface.as_deref(), from_x, from_y);
+            let (tx, ty) = layout.surface_px_to_desktop(to_surface.as_deref(), to_x, to_y);
+            Action::Drag {
+                from_x: fx,
+                from_y: fy,
+                to_x: tx,
+                to_y: ty,
+                button,
+                duration_ms,
+                from_surface: None,
+                to_surface: None,
+            }
+        }
+        Action::Annotate {
+            id,
+            shape,
+            x,
+            y,
+            width,
+            height,
+            to_x,
+            to_y,
+            label,
+            step_number,
+            ttl_ms,
+            surface,
+            to_surface,
+        } => {
+            let src_ref = surface.as_deref();
+            let dst_ref = to_surface.as_deref().or(src_ref);
+            let (dx, dy) = layout.surface_px_to_desktop(src_ref, x, y);
+            let (mapped_w, mapped_h) = match (width, height) {
+                (Some(w), Some(h)) => {
+                    let (dx2, dy2) = layout.surface_px_to_desktop(src_ref, x + w, y + h);
+                    (Some((dx2 - dx).abs().max(1)), Some((dy2 - dy).abs().max(1)))
+                }
+                (Some(w), None) => {
+                    let (dx2, _) = layout.surface_px_to_desktop(src_ref, x + w, y);
+                    (Some((dx2 - dx).abs().max(1)), None)
+                }
+                (None, Some(h)) => {
+                    let (_, dy2) = layout.surface_px_to_desktop(src_ref, x, y + h);
+                    (None, Some((dy2 - dy).abs().max(1)))
+                }
+                (None, None) => (None, None),
+            };
+            let (mapped_to_x, mapped_to_y) = match (to_x, to_y) {
+                (Some(tx), Some(ty)) => {
+                    let (mtx, mty) = layout.surface_px_to_desktop(dst_ref, tx, ty);
+                    (Some(mtx), Some(mty))
+                }
+                (Some(tx), None) => {
+                    let (mtx, _) = layout.surface_px_to_desktop(dst_ref, tx, y);
+                    (Some(mtx), None)
+                }
+                (None, Some(ty)) => {
+                    let (_, mty) = layout.surface_px_to_desktop(dst_ref, x, ty);
+                    (None, Some(mty))
+                }
+                (None, None) => (None, None),
+            };
+            Action::Annotate {
+                id,
+                shape,
+                x: dx,
+                y: dy,
+                width: mapped_w,
+                height: mapped_h,
+                to_x: mapped_to_x,
+                to_y: mapped_to_y,
+                label,
+                step_number,
+                ttl_ms,
+                surface: None,
+                to_surface: None,
+            }
+        }
+        other => other,
     }
 }

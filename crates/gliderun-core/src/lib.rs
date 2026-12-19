@@ -61,9 +61,9 @@ pub use cdp::{
     validate_loopback_ws_url,
 };
 pub use config::{
-    ActionSpeed, CdpConfig, CustomProviderEntry, CustomVoiceConfig, ExecutionConfig, PrivacyConfig,
-    ProviderApi, ProvidersConfig, RuntimeConfig, SpeculationConfig, System1Config,
-    default_config_path, default_credentials_path, default_runtime_config_path,
+    ActionSpeed, AllDisplaysMode, CdpConfig, CustomProviderEntry, CustomVoiceConfig,
+    ExecutionConfig, PrivacyConfig, ProviderApi, ProvidersConfig, RuntimeConfig, SpeculationConfig,
+    System1Config, default_config_path, default_credentials_path, default_runtime_config_path,
     load_credentials_map, load_providers_config, load_runtime_config, sample_providers_toml,
     save_credential, save_providers_config, save_runtime_config,
 };
@@ -82,12 +82,14 @@ pub use memory::{
 };
 pub use ocr_install::{install_ocr_dir, install_tiny_ocr_models};
 pub use perception::{
-    CompositeMonitorLayout, CompositeMonitorPlacement, CoordTransform, compute_structural_hash,
-    decode_screenshot_to_raw_frame, detect_foreground_modal_bounds, display_geometry_from_window,
-    format_window_display_title, is_shell_noise_window, resolve_target_info, stitch_monitors,
+    CompositeMonitorLayout, CompositeMonitorPlacement, CoordTransform, MultiSurfaceEntry,
+    MultiSurfaceLayout, SurfaceKind, compute_structural_hash, decode_screenshot_to_raw_frame,
+    detect_foreground_modal_bounds, display_geometry_from_window, format_window_display_title,
+    is_shell_noise_window, resolve_target_info, stitch_monitors,
+    translate_action_from_multi_surface,
 };
 pub use provider::{
-    AnthropicPlanner, CodexPlanner, DemoPlanner, GeminiPlanner, Observation,
+    AnthropicPlanner, CodexPlanner, DemoPlanner, GeminiPlanner, Observation, ObservationFrame,
     OpenAiCompatiblePlanner, PlanContext, Planner, PlannerRegistry, ProviderSpec, ProviderStatus,
     ThinkingLevel, detect_providers, fetch_openai_models, normalize_models_base_url,
     parse_action_plan, probe_local_openai_endpoint,

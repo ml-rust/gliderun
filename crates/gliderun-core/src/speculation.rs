@@ -393,6 +393,7 @@ impl IncrementalSpeculator {
                     x: 640,
                     y: 360,
                     clicks,
+                    surface: None,
                 };
                 if verify_action_safe(&action, None, &self.active_window_title) {
                     return Some(SpeculationDecision::ActNow {
@@ -580,6 +581,8 @@ impl IncrementalSpeculator {
                 label: cand.label.clone(),
                 step_number: None,
                 ttl_ms: Some(4000),
+                surface: None,
+                to_surface: None,
             };
             return Some(SpeculationDecision::ActNow {
                 action,

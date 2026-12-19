@@ -259,12 +259,17 @@ pub fn format_action_dsl(action: &Action) -> String {
             y,
             button,
             double,
+            surface,
         } => {
             let safe_btn = sanitize_untrusted_text(button, 16);
-            if *double {
+            let base = if *double {
                 format!("dblclick({x}, {y}, {safe_btn})")
             } else {
                 format!("click({x}, {y}, {safe_btn})")
+            };
+            match surface.as_deref().filter(|s| !s.is_empty()) {
+                Some(s) => format!("{base}@{s}"),
+                None => base,
             }
         }
         Action::Drag {
@@ -272,8 +277,21 @@ pub fn format_action_dsl(action: &Action) -> String {
             from_y,
             to_x,
             to_y,
+            from_surface,
+            to_surface,
             ..
-        } => format!("drag({from_x}, {from_y} -> {to_x}, {to_y})"),
+        } => {
+            let base = format!("drag({from_x}, {from_y} -> {to_x}, {to_y})");
+            match (
+                from_surface.as_deref().filter(|s| !s.is_empty()),
+                to_surface.as_deref().filter(|s| !s.is_empty()),
+            ) {
+                (Some(f), Some(t)) => format!("{base}@{f}->{t}"),
+                (Some(f), None) => format!("{base}@{f}"),
+                (None, Some(t)) => format!("{base}->@{t}"),
+                (None, None) => base,
+            }
+        }
         Action::TypeText { text, press_enter } => {
             let safe = sanitize_untrusted_text(text, 40);
             if *press_enter {
@@ -286,7 +304,18 @@ pub fn format_action_dsl(action: &Action) -> String {
             let safe_keys = sanitize_untrusted_text(&keys.join("+"), 48);
             format!("hotkey({safe_keys})")
         }
-        Action::Scroll { x, y, clicks } => format!("scroll({x}, {y}, {clicks})"),
+        Action::Scroll {
+            x,
+            y,
+            clicks,
+            surface,
+        } => {
+            let base = format!("scroll({x}, {y}, {clicks})");
+            match surface.as_deref().filter(|s| !s.is_empty()) {
+                Some(s) => format!("{base}@{s}"),
+                None => base,
+            }
+        }
         Action::A11yInvoke { node_id } => {
             let safe_id = sanitize_untrusted_text(node_id, 48);
             format!("a11y_invoke({safe_id})")
@@ -372,17 +401,25 @@ pub fn normalized_action_key(action: &Action) -> String {
             y,
             button,
             double,
+            surface,
         } => {
             let safe_btn = sanitize_untrusted_text(button, 16);
-            format!("click:{x}:{y}:{safe_btn}:{double}")
+            let s = surface.as_deref().unwrap_or("");
+            format!("click:{x}:{y}:{safe_btn}:{double}:{s}")
         }
         Action::Drag {
             from_x,
             from_y,
             to_x,
             to_y,
+            from_surface,
+            to_surface,
             ..
-        } => format!("drag:{from_x}:{from_y}:{to_x}:{to_y}"),
+        } => {
+            let fs = from_surface.as_deref().unwrap_or("");
+            let ts = to_surface.as_deref().unwrap_or("");
+            format!("drag:{from_x}:{from_y}:{to_x}:{to_y}:{fs}:{ts}")
+        }
         Action::TypeText { text, press_enter } => {
             let safe = sanitize_untrusted_text(text, 32);
             format!("type:{safe}:{press_enter}")
@@ -391,7 +428,15 @@ pub fn normalized_action_key(action: &Action) -> String {
             let safe_keys = sanitize_untrusted_text(&keys.join("+").to_lowercase(), 48);
             format!("hotkey:{safe_keys}")
         }
-        Action::Scroll { x, y, clicks } => format!("scroll:{x}:{y}:{clicks}"),
+        Action::Scroll {
+            x,
+            y,
+            clicks,
+            surface,
+        } => {
+            let s = surface.as_deref().unwrap_or("");
+            format!("scroll:{x}:{y}:{clicks}:{s}")
+        }
         Action::A11yInvoke { node_id } => {
             let safe_id = sanitize_untrusted_text(node_id, 48);
             format!("a11y_invoke:{safe_id}")
@@ -408,9 +453,16 @@ pub fn normalized_action_key(action: &Action) -> String {
             let safe = sanitize_untrusted_text(text, 48);
             format!("label:{safe}")
         }
-        Action::Annotate { shape, x, y, .. } => {
+        Action::Annotate {
+            shape,
+            x,
+            y,
+            surface,
+            ..
+        } => {
             let shape_name = format!("{shape:?}").to_ascii_lowercase();
-            format!("annotate:{shape_name}:{x}:{y}")
+            let s = surface.as_deref().unwrap_or("");
+            format!("annotate:{shape_name}:{x}:{y}:{s}")
         }
         Action::ClearAnnotations => "clear_annotations".to_string(),
         Action::Capture => "capture".to_string(),

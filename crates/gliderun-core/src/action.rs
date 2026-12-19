@@ -47,6 +47,8 @@ pub enum Action {
         button: String,
         #[serde(default)]
         double: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "monitor")]
+        surface: Option<String>,
     },
     /// Drag the pointer from `(from_x, from_y)` to `(to_x, to_y)`.
     Drag {
@@ -58,6 +60,14 @@ pub enum Action {
         button: String,
         #[serde(default = "default_drag_ms")]
         duration_ms: u32,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            alias = "from_monitor"
+        )]
+        from_surface: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "to_monitor")]
+        to_surface: Option<String>,
     },
     /// Type text into the focused control.
     TypeText {
@@ -71,7 +81,13 @@ pub enum Action {
         keys: Vec<String>,
     },
     /// Scroll at coordinates (positive = up, negative = down).
-    Scroll { x: i32, y: i32, clicks: i32 },
+    Scroll {
+        x: i32,
+        y: i32,
+        clicks: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "monitor")]
+        surface: Option<String>,
+    },
     /// Invoke the default accessibility action on a node by its a11y `node_id` (focus-free).
     A11yInvoke { node_id: String },
     /// Set the text/value of an editable accessibility node by its a11y `node_id` (focus-free).
@@ -101,6 +117,10 @@ pub enum Action {
         step_number: Option<u32>,
         #[serde(default)]
         ttl_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "monitor")]
+        surface: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "to_monitor")]
+        to_surface: Option<String>,
     },
     /// Clear all visible guide annotations from the overlay.
     ClearAnnotations,
@@ -178,11 +198,16 @@ impl Action {
                 y,
                 button,
                 double,
+                surface,
             } => {
-                if *double {
+                let base = if *double {
                     format!("double-click {button} at ({x}, {y})")
                 } else {
                     format!("click {button} at ({x}, {y})")
+                };
+                match surface.as_deref().filter(|s| !s.is_empty()) {
+                    Some(s) => format!("{base} @{s}"),
+                    None => base,
                 }
             }
             Self::Drag {
@@ -191,8 +216,21 @@ impl Action {
                 to_x,
                 to_y,
                 button,
+                from_surface,
+                to_surface,
                 ..
-            } => format!("drag {button} ({from_x}, {from_y}) -> ({to_x}, {to_y})"),
+            } => {
+                let base = format!("drag {button} ({from_x}, {from_y}) -> ({to_x}, {to_y})");
+                match (
+                    from_surface.as_deref().filter(|s| !s.is_empty()),
+                    to_surface.as_deref().filter(|s| !s.is_empty()),
+                ) {
+                    (Some(f), Some(t)) => format!("{base} @{f}->{t}"),
+                    (Some(f), None) => format!("{base} @{f}"),
+                    (None, Some(t)) => format!("{base} ->@{t}"),
+                    (None, None) => base,
+                }
+            }
             Self::TypeText { text, press_enter } => {
                 if *press_enter {
                     format!("type \"{text}\" + Enter")
@@ -201,9 +239,18 @@ impl Action {
                 }
             }
             Self::Hotkey { keys } => format!("press {}", keys.join("+")),
-            Self::Scroll { x, y, clicks } => {
+            Self::Scroll {
+                x,
+                y,
+                clicks,
+                surface,
+            } => {
                 let dir = if *clicks >= 0 { "up" } else { "down" };
-                format!("scroll {dir} {} at ({x}, {y})", clicks.unsigned_abs())
+                let base = format!("scroll {dir} {} at ({x}, {y})", clicks.unsigned_abs());
+                match surface.as_deref().filter(|s| !s.is_empty()) {
+                    Some(s) => format!("{base} @{s}"),
+                    None => base,
+                }
             }
             Self::A11yInvoke { node_id } => format!("a11y_invoke \"{node_id}\""),
             Self::A11ySetValue { node_id, text } => {
@@ -217,6 +264,7 @@ impl Action {
                 y,
                 label,
                 step_number,
+                surface,
                 ..
             } => {
                 let mut desc = format!("annotate {shape:?} at ({x}, {y})").to_ascii_lowercase();
@@ -225,6 +273,9 @@ impl Action {
                 }
                 if let Some(lbl) = label.as_deref().filter(|s| !s.is_empty()) {
                     desc.push_str(&format!(" \"{lbl}\""));
+                }
+                if let Some(s) = surface.as_deref().filter(|s| !s.is_empty()) {
+                    desc.push_str(&format!(" @{s}"));
                 }
                 desc
             }

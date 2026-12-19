@@ -147,6 +147,10 @@ enum Commands {
         #[arg(long)]
         trace_file: Option<std::path::PathBuf>,
 
+        /// Multi-display capture mode (foveated, full, stitched)
+        #[arg(long)]
+        all_displays_mode: Option<String>,
+
         /// Disable local Tier-1 System-1 policy for this run
         #[arg(long, default_value_t = false)]
         no_system1: bool,
@@ -763,6 +767,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             monitor,
             allow_focus_fallback,
             speed,
+            all_displays_mode,
         } => {
             let runtime_cfg = gliderun_core::load_runtime_config(None)?.unwrap_or_default();
             let mut system1 = runtime_cfg.system1;
@@ -784,6 +789,20 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             };
             let (scope, monitor_id) =
                 gliderun_core::normalize_scope_and_monitor(raw_scope, monitor);
+            let resolved_all_displays_mode = match all_displays_mode
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("full") | Some("full_per_monitor") => {
+                    gliderun_core::AllDisplaysMode::FullPerMonitor
+                }
+                Some("stitched") | Some("stitched_composite") => {
+                    gliderun_core::AllDisplaysMode::StitchedComposite
+                }
+                Some("foveated") => gliderun_core::AllDisplaysMode::Foveated,
+                _ => runtime_cfg.execution.all_displays_mode,
+            };
             let mut runner = GlideRunner::new(resolved_backend, spec, mode.into())
                 .with_config(RunConfig {
                     max_turns,
@@ -792,6 +811,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     system1,
                     action_speed,
                     cdp: runtime_cfg.cdp,
+                    all_displays_mode: resolved_all_displays_mode,
                     ..RunConfig::default()
                 })
                 .with_confirm_handler(std::sync::Arc::new(CliConfirmHandler { auto_yes: yes }))

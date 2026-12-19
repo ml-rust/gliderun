@@ -198,6 +198,7 @@ fn translate_scaled_action_to_desktop(action: Action, geom: LiveFrameGeometry) -
             y,
             button,
             double,
+            surface,
         } => {
             let (dx, dy) = map_pt(x, y);
             Action::Click {
@@ -205,6 +206,7 @@ fn translate_scaled_action_to_desktop(action: Action, geom: LiveFrameGeometry) -
                 y: dy,
                 button,
                 double,
+                surface,
             }
         }
         Action::Drag {
@@ -214,6 +216,8 @@ fn translate_scaled_action_to_desktop(action: Action, geom: LiveFrameGeometry) -
             to_y,
             button,
             duration_ms,
+            from_surface,
+            to_surface,
         } => {
             let (fx, fy) = map_pt(from_x, from_y);
             let (tx, ty) = map_pt(to_x, to_y);
@@ -224,14 +228,22 @@ fn translate_scaled_action_to_desktop(action: Action, geom: LiveFrameGeometry) -
                 to_y: ty,
                 button,
                 duration_ms,
+                from_surface,
+                to_surface,
             }
         }
-        Action::Scroll { x, y, clicks } => {
+        Action::Scroll {
+            x,
+            y,
+            clicks,
+            surface,
+        } => {
             let (dx, dy) = map_pt(x, y);
             Action::Scroll {
                 x: dx,
                 y: dy,
                 clicks,
+                surface,
             }
         }
         Action::Annotate {
@@ -246,6 +258,8 @@ fn translate_scaled_action_to_desktop(action: Action, geom: LiveFrameGeometry) -
             label,
             step_number,
             ttl_ms,
+            surface,
+            to_surface,
         } => {
             let (dx, dy) = map_pt(x, y);
             let input_scale = match geom.display.input_space {
@@ -276,6 +290,8 @@ fn translate_scaled_action_to_desktop(action: Action, geom: LiveFrameGeometry) -
                 label,
                 step_number,
                 ttl_ms,
+                surface,
+                to_surface,
             }
         }
         other => other,
@@ -799,6 +815,7 @@ async fn emit_annotation_for_action(
         label,
         step_number,
         ttl_ms,
+        ..
     } = action
     else {
         return;
@@ -890,6 +907,8 @@ fn confirm_highlight_action(req: &gliderun_core::ConfirmRequest) -> Option<Actio
             label: Some(req.description.clone()),
             step_number: None,
             ttl_ms: None,
+            surface: None,
+            to_surface: None,
         }),
         Action::Scroll { x, y, .. } => Some(Action::Annotate {
             id: Some(format!("confirm-{}", req.id)),
@@ -903,6 +922,8 @@ fn confirm_highlight_action(req: &gliderun_core::ConfirmRequest) -> Option<Actio
             label: Some(req.description.clone()),
             step_number: None,
             ttl_ms: None,
+            surface: None,
+            to_surface: None,
         }),
         Action::Drag {
             from_x,
@@ -927,6 +948,8 @@ fn confirm_highlight_action(req: &gliderun_core::ConfirmRequest) -> Option<Actio
                 label: Some(req.description.clone()),
                 step_number: None,
                 ttl_ms: None,
+                surface: None,
+                to_surface: None,
             })
         }
         _ => None,
@@ -1546,6 +1569,7 @@ async fn execute_live_action(
             y,
             button,
             double,
+            ..
         } => {
             let res = gliderun_core::InputInjector::click(
                 backend,
@@ -1565,6 +1589,7 @@ async fn execute_live_action(
             to_y,
             button,
             duration_ms,
+            ..
         } => {
             let res = gliderun_core::InputInjector::mouse_drag(
                 backend,
@@ -1592,7 +1617,7 @@ async fn execute_live_action(
                 .map_err(|e| e.to_string())?;
             Ok(res.output)
         }
-        Action::Scroll { x, y, clicks } => {
+        Action::Scroll { x, y, clicks, .. } => {
             let res = gliderun_core::InputInjector::scroll(backend, *x, *y, *clicks)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -2187,7 +2212,9 @@ async fn start_live_session(
                     }
                     continue;
                 }
-                gliderun_core::ExecutionScope::FullDesktop => {}
+                gliderun_core::ExecutionScope::Monitors { .. }
+                | gliderun_core::ExecutionScope::Windows { .. }
+                | gliderun_core::ExecutionScope::FullDesktop => {}
             }
             if let Some(hub) = &live_hub {
                 let st = hub.latest();
@@ -2594,6 +2621,7 @@ async fn start_live_session(
                                             y,
                                             button,
                                             double,
+                                            ..
                                         } => {
                                             let (dx, dy) = layout
                                                 .composite_px_to_desktop_input(
@@ -2605,6 +2633,7 @@ async fn start_live_session(
                                                 y: dy,
                                                 button,
                                                 double,
+                                                surface: None,
                                             }
                                         }
                                         Action::Drag {
@@ -2614,6 +2643,7 @@ async fn start_live_session(
                                             to_y,
                                             button,
                                             duration_ms,
+                                            ..
                                         } => {
                                             let (fx, fy) = layout
                                                 .composite_px_to_desktop_input(
@@ -2632,9 +2662,11 @@ async fn start_live_session(
                                                 to_y: ty,
                                                 button,
                                                 duration_ms,
+                                                from_surface: None,
+                                                to_surface: None,
                                             }
                                         }
-                                        Action::Scroll { x, y, clicks } => {
+                                        Action::Scroll { x, y, clicks, .. } => {
                                             let (sx, sy) = layout
                                                 .composite_px_to_desktop_input(
                                                     f64::from(x),
@@ -2644,6 +2676,7 @@ async fn start_live_session(
                                                 x: sx,
                                                 y: sy,
                                                 clicks,
+                                                surface: None,
                                             }
                                         }
                                         a @ Action::Annotate { .. } => {
@@ -2663,7 +2696,8 @@ async fn start_live_session(
                                     action
                                 }
                             }
-                            gliderun_core::ExecutionScope::BackgroundWindow { .. } => {
+                            gliderun_core::ExecutionScope::BackgroundWindow { .. }
+                            | gliderun_core::ExecutionScope::Windows { .. } => {
                                 let geom_opt = reader_bg_geom.lock().ok().and_then(|g| *g);
                                 if let Some(geom) = geom_opt {
                                     translate_scaled_action_to_desktop(action, geom)
@@ -2671,6 +2705,7 @@ async fn start_live_session(
                                     action
                                 }
                             }
+                            gliderun_core::ExecutionScope::Monitors { .. } => action,
                             _ => action,
                         };
                         let target = gliderun_core::resolve_target_info(
@@ -4309,6 +4344,7 @@ async fn run_prompt_inner(
             action_speed: action_speed.unwrap_or(runtime_cfg.execution.speed),
             cdp: runtime_cfg.cdp,
             privacy: runtime_cfg.privacy,
+            all_displays_mode: runtime_cfg.execution.all_displays_mode,
             ..Default::default()
         },
         trust_policy: Some(
