@@ -87,27 +87,47 @@
       </div>
     </section>
     <section id="capture" hidden>
-      <h1>Screen &amp; Capture</h1>
-      <p>Choose which display or window Gliderun captures and targets.</p>
-      <div class="capture-banner">
-        <div class="capture-banner-thumb">
-          <img id="capture-preview-img" alt="Active capture target preview" hidden>
-          <div id="capture-preview-placeholder" class="capture-thumb-placeholder">No preview</div>
-        </div>
-        <div class="capture-banner-meta">
-          <small>Currently sharing</small>
-          <b id="capture-active-label">Auto</b>
+      <div class="capture-header">
+        <div>
+          <h1>Screen &amp; Capture</h1>
+          <p>Choose what Gliderun can see and target.</p>
         </div>
         <button type="button" id="capture-refresh-btn" class="secondary-btn">Refresh</button>
       </div>
-      <h2>Displays</h2>
-      <div id="capture-monitors-grid" class="capture-grid"></div>
-      <h2>Pinned Background Window</h2>
-      <div class="capture-window-controls">
-        <input type="search" id="capture-window-search" placeholder="Filter windows..." aria-label="Filter windows">
-        <label class="checkbox-row"><input type="checkbox" id="bg-allow-focus-fallback"><span>Allow focus fallback when A11y unavailable</span></label>
+      <div class="capture-tabs" role="tablist" aria-label="Capture source type">
+        <button type="button" role="tab" class="capture-tab" id="capture-tab-displays" data-capture-tab="displays" aria-selected="true" aria-controls="capture-panel-displays">Entire Screen</button>
+        <button type="button" role="tab" class="capture-tab" id="capture-tab-windows" data-capture-tab="windows" aria-selected="false" aria-controls="capture-panel-windows">Window</button>
       </div>
-      <div id="capture-windows-grid" class="capture-grid"></div>
+      <div class="capture-stage">
+        <div id="capture-panel-displays" class="capture-panel" role="tabpanel" aria-labelledby="capture-tab-displays">
+          <div id="capture-monitors-grid" class="capture-grid capture-grid-displays"></div>
+        </div>
+        <div id="capture-panel-windows" class="capture-panel" role="tabpanel" aria-labelledby="capture-tab-windows" hidden>
+          <div class="capture-search-wrap">
+            <input type="search" id="capture-window-search" placeholder="Filter windows..." aria-label="Filter windows">
+          </div>
+          <div id="capture-windows-grid" class="capture-grid capture-grid-windows"></div>
+        </div>
+      </div>
+      <div class="capture-active-bar">
+        <div class="capture-active-thumb">
+          <img id="capture-preview-img" alt="Active capture target preview" hidden>
+          <div id="capture-preview-placeholder" class="capture-thumb-placeholder">No preview</div>
+        </div>
+        <div class="capture-preview-caption">
+          <b id="capture-active-label">Auto (Active)</b>
+          <small id="capture-preview-meta"></small>
+        </div>
+      </div>
+      <div class="capture-bottom-bar" id="capture-bottom-bar">
+        <label class="capture-bottom-toggle">
+          <span>
+            <b>Allow focus fallback when A11y unavailable</b>
+            <small>Only applies when pinned to a background window</small>
+          </span>
+          <input type="checkbox" id="bg-allow-focus-fallback">
+        </label>
+      </div>
     </section>
     <section id="connection" hidden>
       <h1>Connection</h1>

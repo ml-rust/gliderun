@@ -21,6 +21,7 @@ function show(page, focusNav = false) {
   for (const panel of document.querySelectorAll("section")) panel.hidden = panel.id !== page;
   document.querySelector("main").scrollTop = 0;
   if (page === "capture") {
+    setCaptureTab(readCaptureState().kind === "window" ? "windows" : "displays");
     void refreshCaptureTargets({ force: true });
     startCapturePolling();
   } else {
@@ -421,7 +422,13 @@ const captureSectionEl = byId("capture");
 const capturePreviewImgEl = byId("capture-preview-img");
 const capturePreviewPlaceholderEl = byId("capture-preview-placeholder");
 const captureActiveLabelEl = byId("capture-active-label");
+const capturePreviewMetaEl = byId("capture-preview-meta");
 const captureRefreshBtn = byId("capture-refresh-btn");
+const captureTabDisplaysEl = byId("capture-tab-displays");
+const captureTabWindowsEl = byId("capture-tab-windows");
+const capturePanelDisplaysEl = byId("capture-panel-displays");
+const capturePanelWindowsEl = byId("capture-panel-windows");
+const captureBottomBarEl = byId("capture-bottom-bar");
 const captureMonitorsGridEl = byId("capture-monitors-grid");
 const captureWindowsGridEl = byId("capture-windows-grid");
 const captureWindowSearchEl = byId("capture-window-search");
@@ -438,12 +445,25 @@ let captureMonitors = [];
 let captureWindows = [];
 let lastCaptureSignature = "";
 let capturePollTimer = null;
-let captureThumbObserver = null;
 let capturePreviewSeq = 0;
-const captureThumbCache = new Map();
-const captureThumbInFlight = new Map();
-const captureThumbGen = new Map();
-let capturePrevWindowKeys = new Map();
+let activeCaptureTab = "displays";
+
+function setCaptureTab(tab) {
+  activeCaptureTab = tab === "windows" ? "windows" : "displays";
+  const showWindows = activeCaptureTab === "windows";
+  if (captureTabDisplaysEl) captureTabDisplaysEl.setAttribute("aria-selected", String(!showWindows));
+  if (captureTabWindowsEl) captureTabWindowsEl.setAttribute("aria-selected", String(showWindows));
+  if (capturePanelDisplaysEl) capturePanelDisplaysEl.hidden = showWindows;
+  if (capturePanelWindowsEl) capturePanelWindowsEl.hidden = !showWindows;
+  if (captureBottomBarEl) captureBottomBarEl.classList.toggle("is-dimmed", !showWindows);
+}
+
+if (captureTabDisplaysEl) {
+  captureTabDisplaysEl.onclick = () => setCaptureTab("displays");
+}
+if (captureTabWindowsEl) {
+  captureTabWindowsEl.onclick = () => setCaptureTab("windows");
+}
 
 function readCaptureState() {
   const rawKind = get("captureKind");
@@ -481,7 +501,6 @@ function stopCapturePolling() {
     clearInterval(capturePollTimer);
     capturePollTimer = null;
   }
-  disconnectThumbObserver();
 }
 
 function startCapturePolling() {
@@ -522,46 +541,58 @@ function applyPreviewResult(imgEl, placeholderEl, res, fallbackText = "Preview u
   }
 }
 
-async function fetchCapturePreview(kind, id, { force = false } = {}) {
-  if (!invoke) return null;
-  const key = captureTargetKey(kind, id);
-  if (!force && captureThumbCache.has(key)) {
-    return captureThumbCache.get(key);
+function describeCaptureMeta(state) {
+  if (state.kind === "all") return "Entire virtual desktop (all monitors)";
+  if (state.kind === "auto") return "Follow focused display";
+  if (state.kind === "monitor") {
+    const m = captureMonitors.find((item) => item && String(item.id) === String(state.monitorId));
+    if (!m) return "Monitor";
+    const dims = (m.width && m.height) ? `${m.width}×${m.height}` : "";
+    const scale = m.scale_factor ? ` · ${m.scale_factor}×` : "";
+    return dims ? `${dims}${scale}` : "Monitor";
   }
-  if (!force && captureThumbInFlight.has(key)) {
-    return captureThumbInFlight.get(key);
+  if (state.kind === "window") {
+    const w = captureWindows.find((item) => item && String(item.window_id) === String(state.bgWindowId));
+    if (!w) return "Pinned background window";
+    const parts = [];
+    if (w.title) parts.push(String(w.title));
+    if (w.width && w.height) parts.push(`${w.width}×${w.height}`);
+    return parts.join(" · ") || "Window";
   }
-  const gen = (captureThumbGen.get(key) || 0) + 1;
-  captureThumbGen.set(key, gen);
-  const req = invoke("capture_target_preview", {
-    kind,
-    id: id == null || id === "" ? null : String(id),
-  })
-    .then((res) => {
-      if (captureThumbGen.get(key) === gen) {
-        captureThumbCache.set(key, res || null);
-      }
-      return res || null;
-    })
-    .catch(() => null)
-    .finally(() => {
-      if (captureThumbGen.get(key) === gen) {
-        captureThumbInFlight.delete(key);
-      }
-    });
-  captureThumbInFlight.set(key, req);
-  return req;
+  return "";
 }
 
-async function refreshActivePreview({ force = false } = {}) {
-  const state = readCaptureState();
+function updateCaptureCaption(state, res = null) {
   if (captureActiveLabelEl) captureActiveLabelEl.textContent = state.label;
+  if (!capturePreviewMetaEl) return;
+  const baseMeta = describeCaptureMeta(state);
+  if (res && res.hidden_reason) {
+    capturePreviewMetaEl.textContent = baseMeta ? `${baseMeta} · ${res.hidden_reason}` : String(res.hidden_reason);
+  } else {
+    capturePreviewMetaEl.textContent = baseMeta;
+  }
+}
+
+async function refreshActivePreview() {
+  const state = readCaptureState();
+  updateCaptureCaption(state);
   if (!invoke || !capturePreviewImgEl || !capturePreviewPlaceholderEl) return;
   const seq = ++capturePreviewSeq;
-  const res = await fetchCapturePreview(state.kind, captureActiveId(state), { force });
+  let res = null;
+  try {
+    res = await invoke("capture_target_preview", {
+      kind: state.kind,
+      id: captureActiveId(state),
+    });
+  } catch {
+    res = null;
+  }
   if (seq !== capturePreviewSeq) return;
   applyPreviewResult(capturePreviewImgEl, capturePreviewPlaceholderEl, res, "No preview available");
+  updateCaptureCaption(state, res);
 }
+
+const captureThumbCache = new Map();
 
 function updateActiveCardHighlight() {
   const state = readCaptureState();
@@ -582,39 +613,10 @@ function setCaptureSelection(kind, id, label) {
   save("bgWindowId", kind === "window" ? String(id || "") : "");
   save("captureLabel", label);
   updateActiveCardHighlight();
-  void refreshActivePreview({ force: true });
+  void refreshActivePreview();
 }
 
-function disconnectThumbObserver() {
-  if (captureThumbObserver) {
-    captureThumbObserver.disconnect();
-    captureThumbObserver = null;
-  }
-}
-
-function ensureThumbObserver() {
-  if (captureThumbObserver) return captureThumbObserver;
-  if (typeof IntersectionObserver !== "function") return null;
-  captureThumbObserver = new IntersectionObserver((entries, observer) => {
-    for (const entry of entries) {
-      if (!entry.isIntersecting) continue;
-      const card = entry.target;
-      observer.unobserve(card);
-      const kind = card.dataset.captureKind || "";
-      const id = card.dataset.captureId || null;
-      const imgEl = card.querySelector("img");
-      const placeholderEl = card.querySelector(".capture-thumb-placeholder");
-      if (!kind || !imgEl || !placeholderEl) continue;
-      void fetchCapturePreview(kind, id).then((res) => {
-        if (!card.isConnected) return;
-        applyPreviewResult(imgEl, placeholderEl, res, "No preview");
-      });
-    }
-  }, { root: document.querySelector("main"), rootMargin: "120px" });
-  return captureThumbObserver;
-}
-
-function createCaptureCard({ kind, id, title, subtitle, badge }) {
+function createCaptureCard({ kind, id, title, subtitle }) {
   const state = readCaptureState();
   const activeId = captureActiveId(state);
   const isMatch = kind === state.kind && (kind === "all" || kind === "auto" || String(id || "") === (activeId || ""));
@@ -633,51 +635,45 @@ function createCaptureCard({ kind, id, title, subtitle, badge }) {
   img.hidden = true;
   const placeholder = document.createElement("div");
   placeholder.className = "capture-thumb-placeholder";
-  placeholder.textContent = "Loading…";
+  placeholder.textContent = "Preview";
   thumb.appendChild(img);
   thumb.appendChild(placeholder);
   card.appendChild(thumb);
 
-  const head = document.createElement("div");
-  head.className = "capture-card-head";
-  const titleEl = document.createElement("span");
+  const meta = document.createElement("div");
+  meta.className = "capture-card-meta";
+  const titleEl = document.createElement("div");
   titleEl.className = "capture-card-title";
   titleEl.textContent = title;
-  head.appendChild(titleEl);
-  if (badge) {
-    const badgeEl = document.createElement("span");
-    badgeEl.className = "capture-badge";
-    badgeEl.textContent = badge;
-    head.appendChild(badgeEl);
-  }
-  card.appendChild(head);
-
+  meta.appendChild(titleEl);
   if (subtitle) {
     const subEl = document.createElement("div");
     subEl.className = "capture-card-sub";
     subEl.textContent = subtitle;
-    card.appendChild(subEl);
+    meta.appendChild(subEl);
   }
+  card.appendChild(meta);
 
   card.onclick = () => {
     setCaptureSelection(kind, id, title);
   };
 
-  const cached = captureThumbCache.get(captureTargetKey(kind, id));
+  const key = captureTargetKey(kind, id);
+  const cached = captureThumbCache.get(key);
   if (cached) {
     applyPreviewResult(img, placeholder, cached, "No preview");
   } else if (invoke) {
-    const obs = ensureThumbObserver();
-    if (obs) {
-      obs.observe(card);
-    } else {
-      void fetchCapturePreview(kind, id).then((res) => {
-        if (!card.isConnected) return;
+    void invoke("capture_target_preview", {
+      kind,
+      id: id == null || id === "" ? null : String(id),
+    }).then((res) => {
+      captureThumbCache.set(key, res || null);
+      if (card.isConnected) {
         applyPreviewResult(img, placeholder, res, "No preview");
-      });
-    }
-  } else {
-    placeholder.textContent = "No preview";
+      }
+    }).catch(() => {
+      if (card.isConnected) placeholder.textContent = "No preview";
+    });
   }
 
   return card;
@@ -690,28 +686,26 @@ function renderCaptureMonitorsGrid() {
     kind: "all",
     id: null,
     title: "All Displays",
-    subtitle: "Capture entire virtual desktop",
-    badge: null,
+    subtitle: "Virtual desktop",
   }));
   frag.appendChild(createCaptureCard({
     kind: "auto",
     id: null,
-    title: "Auto (Active Display)",
-    subtitle: "Follow the display with focus",
-    badge: "Default",
+    title: "Auto (Active)",
+    subtitle: "Focused display",
   }));
   for (let i = 0; i < captureMonitors.length; i += 1) {
     const m = captureMonitors[i];
     if (!m || m.id == null) continue;
-    const name = (m.name || "").trim() || `Display ${i + 1}`;
+    const rawName = (m.name || "").trim();
+    const title = rawName || `Screen ${i + 1}`;
     const dims = (m.width && m.height) ? `${m.width}×${m.height}` : "";
     const scale = m.scale_factor ? ` · ${m.scale_factor}×` : "";
     frag.appendChild(createCaptureCard({
       kind: "monitor",
       id: String(m.id),
-      title: name,
+      title,
       subtitle: dims ? `${dims}${scale}` : "Monitor",
-      badge: m.is_primary ? "Primary" : null,
     }));
   }
   captureMonitorsGridEl.replaceChildren(frag);
@@ -720,12 +714,21 @@ function renderCaptureMonitorsGrid() {
 function renderCaptureWindowsGrid() {
   if (!captureWindowsGridEl) return;
   const query = (captureWindowSearchEl?.value || "").trim().toLowerCase();
+  const seen = new Set();
+  const deduped = [];
+  for (const w of captureWindows) {
+    if (!w || w.window_id == null) continue;
+    const wid = String(w.window_id);
+    if (seen.has(wid)) continue;
+    seen.add(wid);
+    deduped.push(w);
+  }
   const filtered = query
-    ? captureWindows.filter((w) => {
+    ? deduped.filter((w) => {
       const hay = `${w.app_name || ""} ${w.title || ""} ${w.subtitle || ""}`.toLowerCase();
       return hay.includes(query);
     })
-    : captureWindows;
+    : deduped;
 
   const frag = document.createDocumentFragment();
   if (filtered.length === 0) {
@@ -735,20 +738,15 @@ function renderCaptureWindowsGrid() {
     frag.appendChild(empty);
   } else {
     for (const w of filtered) {
-      if (!w || w.window_id == null) continue;
       const app = (w.app_name || "").trim();
       const title = (w.title || "").trim();
-      const cardTitle = app || title || String(w.window_id);
-      const subParts = [];
-      if (w.subtitle) subParts.push(String(w.subtitle));
-      else if (app && title) subParts.push(title);
-      if (w.width && w.height) subParts.push(`${w.width}×${w.height}`);
+      const cardTitle = title || app || String(w.window_id);
+      const sub = title && app ? app : (w.subtitle ? String(w.subtitle) : "");
       frag.appendChild(createCaptureCard({
         kind: "window",
         id: String(w.window_id),
         title: cardTitle,
-        subtitle: subParts.join(" · ") || "Window",
-        badge: w.has_bounds === false ? "Hidden" : null,
+        subtitle: sub,
       }));
     }
   }
@@ -758,7 +756,7 @@ function renderCaptureWindowsGrid() {
 async function refreshCaptureTargets({ force = false } = {}) {
   if (!invoke) return;
   const state = readCaptureState();
-  if (captureActiveLabelEl) captureActiveLabelEl.textContent = state.label;
+  updateCaptureCaption(state);
   try {
     const res = await invoke("list_capture_targets");
     const nextMonitors = Array.isArray(res?.monitors) ? res.monitors : [];
@@ -769,43 +767,22 @@ async function refreshCaptureTargets({ force = false } = {}) {
       return;
     }
 
-    const nextWinKeys = new Map();
-    for (const w of nextWindows) {
-      if (!w || w.window_id == null) continue;
-      const wid = String(w.window_id);
-      const rKey = windowRowKey(w);
-      nextWinKeys.set(wid, rKey);
-      if (force || capturePrevWindowKeys.get(wid) !== rKey) {
-        captureThumbCache.delete(captureTargetKey("window", wid));
-      }
-    }
-    if (force) {
-      captureThumbCache.clear();
-    }
-    capturePrevWindowKeys = nextWinKeys;
     captureMonitors = nextMonitors;
     captureWindows = nextWindows;
     lastCaptureSignature = sig;
 
-    disconnectThumbObserver();
     renderCaptureMonitorsGrid();
     renderCaptureWindowsGrid();
-    void refreshActivePreview({ force });
+    void refreshActivePreview();
   } catch {
     // Keep existing capture UI on error
   }
 }
 
-if (captureActiveLabelEl) {
-  captureActiveLabelEl.textContent = readCaptureState().label;
-}
+updateCaptureCaption(readCaptureState());
+setCaptureTab(readCaptureState().kind === "window" ? "windows" : "displays");
 if (captureWindowSearchEl) {
   captureWindowSearchEl.addEventListener("input", () => {
-    if (captureThumbObserver && captureWindowsGridEl) {
-      for (const card of captureWindowsGridEl.querySelectorAll(".capture-card")) {
-        captureThumbObserver.unobserve(card);
-      }
-    }
     renderCaptureWindowsGrid();
   });
 }
