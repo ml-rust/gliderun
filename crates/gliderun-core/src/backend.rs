@@ -1,4 +1,4 @@
-//! Platform desktop backend wrapper built on `axp-cu` 0.12.
+//! Platform desktop backend wrapper built on `axp-cu` 0.17.1.
 
 use axp_cu::linux::LinuxBackend;
 use axp_cu::macos::MacOsBackend;
@@ -48,7 +48,7 @@ impl<T> MockBackend for T where
 {
 }
 
-/// Unified desktop backend delegating to `axp-cu` 0.12 or an offline demo stub.
+/// Unified desktop backend delegating to `axp-cu` 0.17.1 or an offline demo stub.
 pub enum DesktopBackend {
     Linux(LinuxBackend),
     Macos(MacOsBackend),
@@ -456,14 +456,10 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, Vec<String>)>>
             let mut cmd = std::process::Command::new("cmd");
             cmd.args(["/C", "start", ""])
                 .arg(&lnk_path)
+                .creation_flags(CREATE_NO_WINDOW)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
-            }
             cmd.spawn().map_err(|err| {
                 CuError::Backend(format!("failed to launch `{}`: {err}", lnk_path.display()))
             })?;
@@ -489,12 +485,7 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, Vec<String>)>>
                 .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
             let mut cmd = if is_batch {
                 let mut c = std::process::Command::new("cmd");
-                c.arg("/C").arg(&exe_path);
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    c.creation_flags(0x0800_0000);
-                }
+                c.arg("/C").arg(&exe_path).creation_flags(CREATE_NO_WINDOW);
                 c
             } else {
                 let mut c = std::process::Command::new(&exe_path);
@@ -516,8 +507,6 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, Vec<String>)>>
         }
 
         if !name.contains('/') && !name.contains('\\') {
-            use std::os::windows::process::CommandExt;
-
             let exe_name = if name.to_ascii_lowercase().ends_with(".exe") {
                 name.to_string()
             } else {
@@ -531,7 +520,7 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, Vec<String>)>>
                 reg_cmd
                     .args(["query", &key, "/ve"])
                     .stdin(std::process::Stdio::null())
-                    .creation_flags(0x0800_0000);
+                    .creation_flags(CREATE_NO_WINDOW);
                 if let Ok(out) = reg_cmd.output()
                     && out.status.success()
                     && let Some(exe_path) = parse_reg_sz_path(&String::from_utf8_lossy(&out.stdout))
