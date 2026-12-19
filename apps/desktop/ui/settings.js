@@ -398,6 +398,58 @@ if (saveRuntimeConfigBtn) {
   saveRuntimeConfigBtn.onclick = saveRuntimeConfig;
 }
 
+const bgWindowSelectEl = byId("bg-window-select");
+const bgWindowRefreshBtn = byId("bg-window-refresh");
+const bgAllowFocusFallbackEl = byId("bg-allow-focus-fallback");
+
+async function refreshBgWindows() {
+  if (!bgWindowSelectEl || !invoke) return;
+  const savedId = get("bgWindowId") || "";
+  try {
+    const windows = await invoke("list_windows");
+    bgWindowSelectEl.replaceChildren();
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "Full Desktop (Default)";
+    bgWindowSelectEl.appendChild(defOpt);
+    if (Array.isArray(windows)) {
+      for (const w of windows) {
+        if (!w || w.window_id == null) continue;
+        const opt = document.createElement("option");
+        opt.value = String(w.window_id);
+        const app = (w.app_name || "").trim();
+        const title = (w.title || "").trim();
+        opt.textContent = app && title ? `${app} — ${title}` : (title || app || String(w.window_id));
+        bgWindowSelectEl.appendChild(opt);
+      }
+    }
+    bgWindowSelectEl.value = savedId;
+    if (bgWindowSelectEl.value !== savedId) {
+      bgWindowSelectEl.value = "";
+    }
+  } catch {
+    // Keep existing options on error
+  }
+}
+
+if (bgWindowSelectEl) {
+  bgWindowSelectEl.onchange = () => {
+    save("bgWindowId", bgWindowSelectEl.value || "");
+  };
+}
+if (bgWindowRefreshBtn) {
+  bgWindowRefreshBtn.onclick = refreshBgWindows;
+}
+if (bgAllowFocusFallbackEl) {
+  bgAllowFocusFallbackEl.checked = get("bgAllowFocusFallback") === "true";
+  bgAllowFocusFallbackEl.onchange = () => {
+    save("bgAllowFocusFallback", bgAllowFocusFallbackEl.checked ? "true" : "false");
+  };
+}
+if (invoke && bgWindowSelectEl) {
+  refreshBgWindows();
+}
+
 const trustPresetEl = byId("trust-preset");
 const trustHostsEl = byId("trust-hosts");
 const saveTrustPolicyBtn = byId("save-trust-policy");

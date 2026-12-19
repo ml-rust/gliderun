@@ -474,6 +474,7 @@ async function speak(text) {
     if (ttsEngine === "axp-tts" && typeof AudioContext !== "undefined" && typeof listen === "function") {
       let unlisten = null;
       let streamedAny = false;
+      let ttsAudioChain = Promise.resolve();
       try {
         unlisten = await listen("gliderun://tts-chunk", (event) => {
           if (seq !== speakSeq) return;
@@ -481,17 +482,22 @@ async function speak(text) {
           if (!payload || !payload.pcm_base64) return;
           streamedAny = true;
           const rate = Number.isFinite(payload.sample_rate) ? payload.sample_rate : 24000;
-          playLiveAudio({
-            bytes: payload.pcm_base64,
-            mime_type: `audio/pcm;rate=${rate}`,
-            text,
-          }, text);
+          ttsAudioChain = ttsAudioChain
+            .then(() => {
+              if (seq !== speakSeq) return;
+              return playLiveAudio({
+                bytes: payload.pcm_base64,
+                mime_type: `audio/pcm;rate=${rate}`,
+                text,
+              }, text);
+            })
+            .catch(() => {});
         });
         await invoke("speak_reply_stream", {
           text,
           voice,
           speed,
-          ttsEngine: null,
+          ttsEngine: localStorage.getItem("gliderun.ttsEngine") || null,
         });
         if (unlisten) unlisten();
         if (seq !== speakSeq) return;
@@ -512,7 +518,7 @@ async function speak(text) {
         voice,
         style,
         speed,
-        ttsEngine: null,
+        ttsEngine: localStorage.getItem("gliderun.ttsEngine") || null,
       });
       if (seq !== speakSeq) return;
       const b64 = typeof res === "string" ? res : (res && res.wav_base64) || "";
@@ -768,11 +774,10 @@ if (listen) {
   listen("gliderun://speculation-fired", (event) => {
     const payload = event.payload || {};
     const label =
-      typeof payload.label === "string" && payload.label.trim()
-        ? payload.label.trim()
-        : typeof payload.action === "string" && payload.action.trim()
-          ? payload.action.trim()
-          : "Working ahead…";
+      (typeof payload.label === "string" && payload.label.trim()) ||
+      (typeof payload.consumed_prefix === "string" && payload.consumed_prefix.trim()) ||
+      (typeof payload.action === "string" && payload.action.trim()) ||
+      "Working ahead…";
     updateSubtitle(label);
   });
 
@@ -1027,6 +1032,8 @@ form.addEventListener("submit", async (event) => {
       useDemoBackend,
       inputSource,
       actionSpeed: null,
+      windowId: localStorage.getItem("gliderun.bgWindowId") || null,
+      allowFocusFallback: localStorage.getItem("gliderun.bgAllowFocusFallback") === "true",
     });
     if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
   } catch (err) {
@@ -1306,6 +1313,32 @@ async function enableListening() {
     }
 
     let pcm16StreamBuf = [];
+    const voicePcmQueue = [];
+    let voicePcmInFlight = false;
+    function drainVoicePcmQueue() {
+      if (voicePcmInFlight || voicePcmQueue.length === 0) return;
+      voicePcmInFlight = true;
+      const payload = voicePcmQueue.shift();
+      invoke("push_voice_pcm", payload)
+        .then((actions) => {
+          if (Array.isArray(actions)) {
+            for (const action of actions) handleVoiceTurnAction(action);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          voicePcmInFlight = false;
+          drainVoicePcmQueue();
+        });
+    }
+    function enqueueVoicePcm(payload) {
+      if (voicePcmQueue.length >= 3) {
+        // Drop oldest stale intermediate frame so latency stays bounded
+        voicePcmQueue.shift();
+      }
+      voicePcmQueue.push(payload);
+      drainVoicePcmQueue();
+    }
     let pcm16StreamSamples = 0;
 
     const isStrictStopCommand = (text) => {
@@ -1434,7 +1467,7 @@ async function enableListening() {
         const pcm16Base64 = encodePcm16B64(pcm16StreamBuf, pcm16StreamSamples);
         pcm16StreamBuf = [];
         pcm16StreamSamples = 0;
-        invoke("push_voice_pcm", {
+        enqueueVoicePcm({
           pcm16Base64,
           smartTurnEnabled: localStorage.getItem("gliderun.smartTurnEnabled") !== "false",
           mode: localStorage.getItem("gliderun.mode") || activeMode || null,
@@ -1442,13 +1475,8 @@ async function enableListening() {
           modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
           language: localStorage.getItem("gliderun.language") || null,
           addressingMode: localStorage.getItem("gliderun.addressingMode") || null,
-        })
-          .then((actions) => {
-            if (Array.isArray(actions)) {
-              for (const action of actions) handleVoiceTurnAction(action);
-            }
-          })
-          .catch(() => {});
+          windowId: localStorage.getItem("gliderun.bgWindowId") || null,
+        });
       }
 
       // Lightweight visual waveform feedback only — Rust VoiceCapturePipeline owns VAD, Smart Turn v3 & STT dispatch.

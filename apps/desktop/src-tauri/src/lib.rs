@@ -44,6 +44,31 @@ struct HideFromCapture(AtomicBool);
 
 struct AnnotationsReady(AtomicBool);
 
+struct AnnotationsContentProtected(AtomicBool);
+
+struct SharedRuntimeConfig(Arc<std::sync::RwLock<gliderun_core::RuntimeConfig>>);
+
+struct SharedTtsCancel(std::sync::Mutex<Arc<AtomicBool>>);
+
+fn cancel_active_tts(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<SharedTtsCancel>()
+        && let Ok(guard) = state.0.lock()
+    {
+        guard.store(true, Ordering::Relaxed);
+    }
+}
+
+fn reset_tts_cancel(app: &tauri::AppHandle) -> Arc<AtomicBool> {
+    let next = Arc::new(AtomicBool::new(false));
+    if let Some(state) = app.try_state::<SharedTtsCancel>()
+        && let Ok(mut guard) = state.0.lock()
+    {
+        guard.store(true, Ordering::Relaxed);
+        *guard = Arc::clone(&next);
+    }
+    next
+}
+
 struct PendingOverlayPayload(std::sync::Mutex<Option<serde_json::Value>>);
 
 struct PendingHudPayload(std::sync::Mutex<Option<serde_json::Value>>);
@@ -81,47 +106,37 @@ impl TauriCaptureVisibilityGuard {
 
 impl gliderun_core::CaptureVisibilityGuard for TauriCaptureVisibilityGuard {
     fn before_observation_capture(&self) -> gliderun_core::BoxFuture<'_, ()> {
-        #[cfg(target_os = "linux")]
-        {
-            let app = self.app.clone();
-            let was_visible = &self.was_visible;
-            Box::pin(async move {
-                if let Some(win) = app.get_webview_window("annotations")
-                    && win.is_visible().unwrap_or(false)
-                {
-                    was_visible.store(true, Ordering::Release);
-                    let _ = win.hide();
-                    tokio::time::sleep(std::time::Duration::from_millis(24)).await;
-                } else {
-                    was_visible.store(false, Ordering::Release);
-                }
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (&self.app, &self.was_visible);
-            Box::pin(async {})
-        }
+        let app = self.app.clone();
+        let was_visible = &self.was_visible;
+        Box::pin(async move {
+            let protected_ok = app
+                .try_state::<AnnotationsContentProtected>()
+                .is_some_and(|s| s.0.load(Ordering::Acquire));
+            let must_hide = cfg!(target_os = "linux") || !protected_ok;
+            if must_hide
+                && let Some(win) = app.get_webview_window("annotations")
+                && win.is_visible().unwrap_or(false)
+            {
+                was_visible.store(true, Ordering::Release);
+                let _ = win.hide();
+                tokio::time::sleep(std::time::Duration::from_millis(24)).await;
+            } else {
+                was_visible.store(false, Ordering::Release);
+            }
+        })
     }
 
     fn after_observation_capture(&self) -> gliderun_core::BoxFuture<'_, ()> {
-        #[cfg(target_os = "linux")]
-        {
-            let app = self.app.clone();
-            let restore = self.was_visible.swap(false, Ordering::AcqRel);
-            Box::pin(async move {
-                if restore
-                    && let Some(win) = app.get_webview_window("annotations")
-                    && win.show().is_ok()
-                {
-                    let _ = win.set_ignore_cursor_events(true);
-                }
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Box::pin(async {})
-        }
+        let app = self.app.clone();
+        let restore = self.was_visible.swap(false, Ordering::AcqRel);
+        Box::pin(async move {
+            if restore
+                && let Some(win) = app.get_webview_window("annotations")
+                && win.show().is_ok()
+            {
+                let _ = win.set_ignore_cursor_events(true);
+            }
+        })
     }
 }
 
@@ -148,28 +163,59 @@ struct SharedVoicePipeline(Arc<tokio::sync::Mutex<gliderun_core::VoiceCapturePip
 struct SpeculationControllerState {
     speculator: gliderun_core::IncrementalSpeculator,
     ledger: gliderun_core::ConsumedPrefixLedger,
+    allowed_gui_apps: Vec<String>,
 }
 
 #[derive(Clone)]
-struct SharedSpeculationController(Arc<std::sync::Mutex<SpeculationControllerState>>);
+struct SharedSpeculationController {
+    inner: Arc<std::sync::Mutex<SpeculationControllerState>>,
+    utterance_gen: Arc<AtomicU64>,
+}
 
 impl SharedSpeculationController {
     fn new(config: gliderun_core::SpeculationConfig) -> Self {
-        Self(Arc::new(std::sync::Mutex::new(SpeculationControllerState {
-            speculator: gliderun_core::IncrementalSpeculator::new(config, Vec::new()),
-            ledger: gliderun_core::ConsumedPrefixLedger::default(),
-        })))
+        let allowed_gui_apps: Vec<String> = gliderun_core::DEFAULT_SAFE_GUI_APPS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(SpeculationControllerState {
+                speculator: gliderun_core::IncrementalSpeculator::new(
+                    config,
+                    allowed_gui_apps.clone(),
+                ),
+                ledger: gliderun_core::ConsumedPrefixLedger::default(),
+                allowed_gui_apps,
+            })),
+            utterance_gen: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn bump_utterance_gen(&self) -> u64 {
+        self.utterance_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn utterance_gen(&self) -> u64 {
+        self.utterance_gen.load(Ordering::SeqCst)
+    }
+
+    fn set_config(&self, config: gliderun_core::SpeculationConfig) {
+        if let Ok(mut g) = self.inner.lock() {
+            let allowed = g.allowed_gui_apps.clone();
+            g.speculator = gliderun_core::IncrementalSpeculator::new(config, allowed);
+        }
     }
 
     fn reset_and_clear_ledger(&self) {
-        if let Ok(mut g) = self.0.lock() {
+        self.bump_utterance_gen();
+        if let Ok(mut g) = self.inner.lock() {
             g.speculator.reset();
             g.ledger.clear();
         }
     }
 
     fn clear_ledger(&self) {
-        if let Ok(mut g) = self.0.lock() {
+        if let Ok(mut g) = self.inner.lock() {
             g.ledger.clear();
         }
     }
@@ -178,7 +224,7 @@ impl SharedSpeculationController {
         &self,
         final_text: &str,
     ) -> Option<gliderun_core::TailReconciliation> {
-        let mut g = self.0.lock().ok()?;
+        let mut g = self.inner.lock().ok()?;
         g.ledger.reconcile(final_text, std::time::Instant::now())
     }
 }
@@ -404,9 +450,6 @@ fn ensure_annotations_window(app: &tauri::AppHandle) -> Result<WebviewWindow, St
     if let Some(ready) = app.try_state::<AnnotationsReady>() {
         ready.0.store(false, Ordering::Relaxed);
     }
-    let hide = app
-        .try_state::<HideFromCapture>()
-        .is_some_and(|s| s.0.load(Ordering::Relaxed));
     let builder = WebviewWindowBuilder::new(
         app,
         "annotations",
@@ -421,7 +464,7 @@ fn ensure_annotations_window(app: &tauri::AppHandle) -> Result<WebviewWindow, St
     .focusable(false)
     .resizable(false)
     .visible(false)
-    .content_protected(hide)
+    .content_protected(true)
     .browser_accelerator_keys(false)
     .initialization_script(INIT_DISABLE_CONTEXT_MENU_JS);
     #[cfg(target_os = "windows")]
@@ -447,7 +490,10 @@ fn ensure_annotations_window(app: &tauri::AppHandle) -> Result<WebviewWindow, St
         })
         .build()
         .map_err(|err| err.to_string())?;
-    let _ = win.set_content_protected(hide);
+    let protected_ok = win.set_content_protected(true).is_ok();
+    if let Some(protected_state) = app.try_state::<AnnotationsContentProtected>() {
+        protected_state.0.store(protected_ok, Ordering::Release);
+    }
     let _ = win.set_ignore_cursor_events(true);
     Ok(win)
 }
@@ -1108,6 +1154,7 @@ fn respond_ask_user(
 }
 
 fn stop_run_inner(app: &tauri::AppHandle, supervisor: &SharedTaskSupervisor) {
+    cancel_active_tts(app);
     supervisor.0.cancel(None);
     if let Some(spec) = app.try_state::<SharedSpeculationController>() {
         spec.clear_ledger();
@@ -1762,7 +1809,9 @@ async fn start_live_session(
                             r.contains("dialog") || r.contains("sheet") || r.contains("alert")
                         })
                     });
+                    let semantic_judge = gliderun_core::HeuristicSemanticSafetyJudge;
                     let mut approved = Vec::new();
+                    let mut tool_results = Vec::new();
                     for action in actions {
                         if batch_cancel.is_cancelled()
                             || reader_generation_id.load(Ordering::Acquire) != batch_gen
@@ -1774,29 +1823,43 @@ async fn start_live_session(
                             raw_a11y.as_ref(),
                             compact_a11y.as_ref(),
                         );
-                        let safety = gliderun_core::evaluate_action_with_context(
+                        let safety_ctx = gliderun_core::SafetyContext {
+                            prompt_context: &last_transcript,
+                            user_clarifications: &[],
+                            target: target.as_ref(),
+                            active_window_title: active_window
+                                .as_ref()
+                                .map(|w| w.title.as_str()),
+                            active_window_app: active_window
+                                .as_ref()
+                                .and_then(|w| w.app_name.as_deref()),
+                            modal_detected: modal_present,
+                            recent_copy_window: recent_copy_window.as_deref(),
+                            recent_typed_in_shell: (!recent_typed_in_shell.is_empty())
+                                .then_some(recent_typed_in_shell.as_str()),
+                            trust_policy: app
+                                .try_state::<CachedTrustPolicy>()
+                                .and_then(|c| c.0.read().ok().map(|g| g.clone()))
+                                .unwrap_or_else(gliderun_core::TrustPolicy::load_default),
+                            execution_mode: mode,
+                        };
+                        let mut safety = gliderun_core::evaluate_action_with_context(
                             &action,
-                            &gliderun_core::SafetyContext {
-                                prompt_context: &last_transcript,
-                                user_clarifications: &[],
-                                target: target.as_ref(),
-                                active_window_title: active_window
-                                    .as_ref()
-                                    .map(|w| w.title.as_str()),
-                                active_window_app: active_window
-                                    .as_ref()
-                                    .and_then(|w| w.app_name.as_deref()),
-                                modal_detected: modal_present,
-                                recent_copy_window: recent_copy_window.as_deref(),
-                                recent_typed_in_shell: (!recent_typed_in_shell.is_empty())
-                                    .then_some(recent_typed_in_shell.as_str()),
-                                trust_policy: app
-                                    .try_state::<CachedTrustPolicy>()
-                                    .and_then(|c| c.0.read().ok().map(|g| g.clone()))
-                                    .unwrap_or_else(gliderun_core::TrustPolicy::load_default),
-                                execution_mode: mode,
-                            },
+                            &safety_ctx,
                         );
+                        if safety.risk == gliderun_core::RiskLevel::Safe
+                            && gliderun_core::needs_semantic_review(&action, &safety_ctx)
+                            && let gliderun_core::SemanticJudgeVerdict::ConfirmStrict { reason } =
+                                gliderun_core::SemanticSafetyJudge::judge(
+                                    &semantic_judge,
+                                    &action,
+                                    &safety_ctx,
+                                )
+                                .await
+                        {
+                            safety.risk = gliderun_core::RiskLevel::ConfirmStrict;
+                            safety.reason = reason;
+                        }
                         if let Action::Hotkey { keys } = &action {
                             let has_mod = keys.iter().any(|k| {
                                 matches!(
@@ -1904,7 +1967,7 @@ async fn start_live_session(
                         }
                         emit_hud_overlay(&app, "Working…", "");
                         let exec_t0 = std::time::Instant::now();
-                        let (executed, _output) = if mode == ExecutionMode::DryRun {
+                        let (executed, output) = if mode == ExecutionMode::DryRun {
                             (false, "preview only".to_string())
                         } else {
                             match execute_live_action(&app, &backend_reader, &action, &desc, mode)
@@ -1914,6 +1977,11 @@ async fn start_live_session(
                                 Err(err) => (false, format!("error: {err}")),
                             }
                         };
+                        tool_results.push(serde_json::json!({
+                            "action": desc,
+                            "ok": executed,
+                            "output": output,
+                        }));
                         let exec_latency_ms =
                             u64::try_from(exec_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
                         let exec_now_ms = std::time::SystemTime::now()
@@ -1953,20 +2021,31 @@ async fn start_live_session(
                             ) {
                                 match &action {
                                     Action::TypeText { text, press_enter } => {
+                                        recent_typed_in_shell.push_str(text);
                                         if *press_enter {
-                                            recent_typed_in_shell.clear();
-                                        } else {
-                                            recent_typed_in_shell.push_str(text);
+                                            recent_typed_in_shell.push('\n');
                                         }
+                                        truncate_tail_chars(&mut recent_typed_in_shell, 256);
                                     }
                                     Action::A11ySetValue { text, .. } => {
                                         recent_typed_in_shell.push_str(text);
+                                        truncate_tail_chars(&mut recent_typed_in_shell, 256);
                                     }
                                     _ => {}
                                 }
                             }
                         }
                         approved.push(action);
+                    }
+                    if !tool_results.is_empty() {
+                        let call_id = format!("live-batch-{batch_gen}");
+                        let result_json = serde_json::json!({
+                            "results": tool_results,
+                        })
+                        .to_string();
+                        let _ = session_clone
+                            .send_tool_result(&call_id, "desktop_action", &result_json)
+                            .await;
                     }
                     if !approved.is_empty()
                         && !batch_cancel.is_cancelled()
@@ -2177,6 +2256,7 @@ async fn stop_live_session(
     live_state: State<'_, LiveSessionState>,
     vad_gate: State<'_, SharedVadGate>,
 ) -> Result<(), String> {
+    cancel_active_tts(&app);
     clear_hud_overlay(&app);
     vad_gate.0.lock().await.reset();
     let handle = live_state.0.lock().await.take();
@@ -2784,6 +2864,9 @@ async fn run_prompt_inner(
     action_speed: Option<gliderun_core::ActionSpeed>,
 ) -> Result<RunOutcome, String> {
     let _esc_guard = EscKillSwitchGuard::new(app.clone());
+    if let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>() {
+        spec_ctrl.bump_utterance_gen();
+    }
     let spec = ProviderSpec::parse(&provider).map_err(|err| err.to_string())?;
     let backend_kind = if use_demo_backend {
         BackendKind::Demo
@@ -3093,8 +3176,10 @@ async fn speak_reply_stream(
     speed: Option<f32>,
     tts_engine: Option<String>,
 ) -> Result<SpeakStreamPayload, String> {
+    let cancel = reset_tts_cancel(&app);
+    let cancel_cb = Arc::clone(&cancel);
     let app_cb = app.clone();
-    let (sample_rate, speed_applied, engine) = tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         gliderun_core::synthesize_local_tts_stream(
             text,
             gliderun_core::SpeakOptions {
@@ -3104,6 +3189,9 @@ async fn speak_reply_stream(
                 engine: tts_engine,
             },
             |samples: &[f32], sample_rate: u32| {
+                if cancel_cb.load(Ordering::Relaxed) {
+                    return Err("cancelled".to_string());
+                }
                 let wav = gliderun_core::f32_samples_to_pcm16_wav(samples, sample_rate);
                 let pcm_bytes = if wav.len() > 44 { &wav[44..] } else { &[] };
                 let pcm_base64 = base64::engine::general_purpose::STANDARD.encode(pcm_bytes);
@@ -3119,13 +3207,22 @@ async fn speak_reply_stream(
         )
     })
     .await
-    .map_err(|e| format!("tts stream task join failed: {e}"))?
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| format!("tts stream task join failed: {e}"))?;
+    let (sample_rate, speed_applied, engine) = match result {
+        Ok(v) => v,
+        Err(_) if cancel.load(Ordering::Relaxed) => return Err("cancelled".to_string()),
+        Err(e) => return Err(e.to_string()),
+    };
     Ok(SpeakStreamPayload {
         sample_rate,
         speed_applied,
         engine,
     })
+}
+
+#[tauri::command]
+fn cancel_tts_stream(app: tauri::AppHandle) {
+    cancel_active_tts(&app);
 }
 
 #[tauri::command]
@@ -3469,13 +3566,20 @@ async fn get_runtime_config() -> Result<gliderun_core::RuntimeConfig, String> {
 async fn save_runtime_config(
     app: tauri::AppHandle,
     config: gliderun_core::RuntimeConfig,
+    runtime_cfg: State<'_, SharedRuntimeConfig>,
 ) -> Result<gliderun_core::RuntimeConfig, String> {
     gliderun_core::save_runtime_config(&config, None).map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = runtime_cfg.0.write() {
+        *guard = config.clone();
+    }
     if let Some(pipeline) = app.try_state::<SharedVoicePipeline>() {
         let mut guard = pipeline.0.lock().await;
         guard.set_speculation_onset_enabled(config.speculation.prefetch_on_speech_onset);
         guard.set_speculation_partial_enabled(config.speculation.mid_utterance_enabled);
         guard.set_partial_interval_ms(config.speculation.partial_interval_ms);
+    }
+    if let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>() {
+        spec_ctrl.set_config(config.speculation.clone());
     }
     Ok(config)
 }
@@ -3679,13 +3783,15 @@ async fn push_voice_pcm(
     addressing_mode: Option<String>,
     window_id: Option<String>,
     pipeline: State<'_, SharedVoicePipeline>,
+    runtime_config: State<'_, SharedRuntimeConfig>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(pcm16_base64.trim())
         .map_err(|e| format!("invalid voice pcm base64: {e}"))?;
-    let runtime_cfg = gliderun_core::load_runtime_config(None)
-        .ok()
-        .flatten()
+    let runtime_cfg = runtime_config
+        .0
+        .read()
+        .map(|g| g.clone())
         .unwrap_or_default();
     let spec_cfg = runtime_cfg.speculation.clone();
     let pipe = Arc::clone(&pipeline.0);
@@ -3719,6 +3825,7 @@ async fn push_voice_pcm(
     for action in &actions {
         match action {
             gliderun_core::VoiceTurnAction::SpeechOnset => {
+                cancel_active_tts(&app);
                 if let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>() {
                     spec_ctrl.reset_and_clear_ledger();
                 }
@@ -3726,6 +3833,11 @@ async fn push_voice_pcm(
                     && let Some(hub) = hub_state.0.as_ref()
                 {
                     hub.trigger_a11y_prefetch();
+                }
+            }
+            gliderun_core::VoiceTurnAction::Transcribe { .. } => {
+                if let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>() {
+                    spec_ctrl.bump_utterance_gen();
                 }
             }
             gliderun_core::VoiceTurnAction::PartialAudio {
@@ -3747,6 +3859,12 @@ async fn push_voice_pcm(
                 if gate.is_disabled() {
                     continue;
                 }
+                let Some(utt_gen) = app
+                    .try_state::<SharedSpeculationController>()
+                    .map(|s| s.utterance_gen())
+                else {
+                    continue;
+                };
                 let Ok(permit) = Arc::clone(&gate.0.sem).try_acquire_owned() else {
                     continue;
                 };
@@ -3793,9 +3911,12 @@ async fn push_voice_pcm(
                         return;
                     };
                     let decision = {
-                        let Ok(mut g) = spec_ctrl.0.lock() else {
+                        let Ok(mut g) = spec_ctrl.inner.lock() else {
                             return;
                         };
+                        if spec_ctrl.utterance_gen.load(Ordering::SeqCst) != utt_gen {
+                            return;
+                        }
                         if let Some(hub_state) = app_handle.try_state::<SharedScreenHub>()
                             && let Some(hub) = hub_state.0.as_ref()
                         {
@@ -3824,33 +3945,49 @@ async fn push_voice_pcm(
                         ..
                     } = decision
                     {
+                        if spec_ctrl.utterance_gen.load(Ordering::SeqCst) != utt_gen {
+                            return;
+                        }
                         if parsed_mode == ExecutionMode::Guide {
                             let backend = app_handle
                                 .try_state::<SharedBackend>()
                                 .and_then(|b| b.0.clone());
-                                emit_annotation_for_action(&app_handle, backend.as_deref(), &action).await;
+                            emit_annotation_for_action(&app_handle, backend.as_deref(), &action)
+                                .await;
                         } else if let Some(sup) = app_handle.try_state::<SharedTaskSupervisor>()
                             && matches!(
                                 sup.0.try_execute_speculative_action(action.clone()).await,
                                 Ok(true)
                             )
                         {
-                            if let Ok(mut g) = spec_ctrl.0.lock() {
-                                g.ledger.record(
-                                    consumed_prefix.clone(),
-                                    action.clone(),
-                                    source,
-                                    std::time::Instant::now(),
+                            let action_desc = action.describe();
+                            let recorded = if let Ok(mut g) = spec_ctrl.inner.lock() {
+                                if spec_ctrl.utterance_gen.load(Ordering::SeqCst) != utt_gen {
+                                    false
+                                } else {
+                                    g.ledger.record(
+                                        consumed_prefix.clone(),
+                                        action.clone(),
+                                        source,
+                                        std::time::Instant::now(),
+                                    );
+                                    true
+                                }
+                            } else {
+                                false
+                            };
+                            if recorded {
+                                let _ = app_handle.emit(
+                                    "gliderun://speculation-fired",
+                                    serde_json::json!({
+                                        "label": action_desc,
+                                        "action": action_desc,
+                                        "consumed_prefix": consumed_prefix,
+                                        "source": source.label(),
+                                        "decode_ms": decode_ms,
+                                    }),
                                 );
                             }
-                            let _ = app_handle.emit(
-                                "gliderun://speculation-fired",
-                                serde_json::json!({
-                                    "consumed_prefix": consumed_prefix,
-                                    "source": source.label(),
-                                    "decode_ms": decode_ms,
-                                }),
-                            );
                         }
                     }
                 });
@@ -3867,6 +4004,7 @@ async fn push_voice_pcm(
 
 #[tauri::command]
 async fn poll_voice_turn_timeout(
+    app: tauri::AppHandle,
     pipeline: State<'_, SharedVoicePipeline>,
 ) -> Result<Option<serde_json::Value>, String> {
     let pipe = Arc::clone(&pipeline.0);
@@ -3876,6 +4014,13 @@ async fn poll_voice_turn_timeout(
     })
     .await
     .map_err(|e| format!("voice timeout task failed: {e}"))?;
+    if matches!(
+        action,
+        Some(gliderun_core::VoiceTurnAction::Transcribe { .. })
+    ) && let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>()
+    {
+        spec_ctrl.bump_utterance_gen();
+    }
     Ok(action.map(|a| voice_turn_action_to_json(Some(a))))
 }
 
@@ -3891,6 +4036,7 @@ async fn set_smart_turn_enabled(
 
 #[tauri::command]
 async fn set_voice_output_state(
+    app: tauri::AppHandle,
     state: String,
     text: Option<String>,
     pipeline: State<'_, SharedVoicePipeline>,
@@ -3898,8 +4044,14 @@ async fn set_voice_output_state(
     let mut guard = pipeline.0.lock().await;
     match state.trim().to_ascii_lowercase().as_str() {
         "speaking" => guard.set_output_speaking(text),
-        "cooldown" => guard.set_output_finished(),
-        "silent" => guard.set_output_silent(),
+        "cooldown" => {
+            cancel_active_tts(&app);
+            guard.set_output_finished();
+        }
+        "silent" => {
+            cancel_active_tts(&app);
+            guard.set_output_silent();
+        }
         other => return Err(format!("unknown voice output state: {other}")),
     }
     Ok(())
@@ -4559,6 +4711,12 @@ pub fn run() {
         .manage(SharedVoicePipeline(Arc::new(tokio::sync::Mutex::new(
             voice_pipeline,
         ))))
+        .manage(SharedRuntimeConfig(Arc::new(std::sync::RwLock::new(
+            startup_runtime_cfg.clone(),
+        ))))
+        .manage(SharedTtsCancel(std::sync::Mutex::new(Arc::new(
+            AtomicBool::new(false),
+        ))))
         .manage(SharedSpeculationController::new(
             startup_runtime_cfg.speculation.clone(),
         ))
@@ -4581,6 +4739,7 @@ pub fn run() {
         .manage(HudCaptionsEnabled(AtomicBool::new(true)))
         .manage(HideFromCapture(AtomicBool::new(false)))
         .manage(AnnotationsReady(AtomicBool::new(false)))
+        .manage(AnnotationsContentProtected(AtomicBool::new(false)))
         .manage(PendingOverlayPayload(std::sync::Mutex::new(None)))
         .manage(PendingHudPayload(std::sync::Mutex::new(None)))
         .manage(PendingAnnotations(std::sync::Mutex::new(Vec::new())))
@@ -4694,7 +4853,11 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             enable_linux_media_permissions(app);
             setup_tray(app);
-            spawn_loopback_ui_bridge(app.handle().clone());
+            let bridge_backend = app
+                .handle()
+                .try_state::<SharedBackend>()
+                .and_then(|b| b.0.clone());
+            spawn_loopback_ui_bridge(app.handle().clone(), bridge_backend);
             let app_events = app.handle().clone();
             let mut worker_rx = app_events.state::<SharedTaskSupervisor>().0.subscribe();
             tauri::async_runtime::spawn(async move {
@@ -4906,6 +5069,7 @@ pub fn run() {
             get_conversation_history,
             speak_reply,
             speak_reply_stream,
+            cancel_tts_stream,
             tts_voices,
             tts_status,
             install_tts_models,
@@ -5008,17 +5172,11 @@ fn generate_random_hex_token() -> String {
             }
         }
     }
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut out = String::with_capacity(64);
-    for i in 0..4u64 {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(i);
-        h.write_u32(std::process::id());
-        let val = h.finish();
-        out.push_str(&format!("{val:016x}"));
-    }
-    out
+    format!(
+        "{:x}{:x}",
+        uuid::Uuid::new_v4().as_simple(),
+        uuid::Uuid::new_v4().as_simple()
+    )
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -5032,23 +5190,74 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn truncate_tail_chars(buf: &mut String, max_chars: usize) {
+    let count = buf.chars().count();
+    if count > max_chars {
+        let drop_chars = count - max_chars;
+        if let Some((idx, _)) = buf.char_indices().nth(drop_chars) {
+            buf.drain(..idx);
+        }
+    }
+}
+
+fn ui_bridge_token_path() -> std::path::PathBuf {
+    #[cfg(unix)]
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+    {
+        let dir = std::path::PathBuf::from(runtime_dir).join("gliderun");
+        if dir.is_absolute() {
+            return dir.join("ui-bridge.token");
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    home.join(".config").join("gliderun").join("ui-bridge.token")
+}
+
 fn write_ui_bridge_token(token: &str) -> std::io::Result<()> {
     use std::io::Write;
-    let token_path = std::env::temp_dir().join("gliderun-ui-bridge.token");
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let token_path = ui_bridge_token_path();
+    let parent = token_path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("ui bridge token path has no parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".ui-bridge.token.{}.{seq}.tmp", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(&token_path)?;
+    let mut file = opts.open(&tmp_path)?;
+    if let Err(err) = file
+        .write_all(token.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(file);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
     }
-    file.write_all(token.as_bytes())?;
+    if let Err(err) = std::fs::rename(&tmp_path, &token_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -5076,121 +5285,159 @@ fn is_http_prefixed_line(trimmed: &str) -> bool {
 
 /// Loopback-only (`127.0.0.1`) newline-delimited JSON bridge so CLI/external runners
 /// can mirror live `listening` / `running` / `idle` states onto the floating pill.
-fn spawn_loopback_ui_bridge(app: tauri::AppHandle) {
+fn spawn_loopback_ui_bridge(app: tauri::AppHandle, backend: Option<Arc<DesktopBackend>>) {
     let port: u16 = std::env::var("GLIDERUN_UI_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(47891);
-    std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader, Read};
+    tauri::async_runtime::spawn(async move {
         const MAX_LINE_BYTES: usize = 64 * 1024;
-        let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
+        const MAX_CONCURRENT_CONNS: usize = 16;
+        let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await else {
             return;
         };
         let bridge_token = Arc::new(generate_random_hex_token());
         if write_ui_bridge_token(&bridge_token).is_err() {
             return;
         }
-        for stream in listener.incoming().flatten() {
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNS));
+        loop {
+            let Ok((stream, _addr)) = listener.accept().await else {
+                continue;
+            };
+            let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
             let app = app.clone();
+            let backend = backend.clone();
             let bridge_token = Arc::clone(&bridge_token);
-            std::thread::spawn(move || {
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
-                let mut reader = BufReader::new(stream);
+            tauri::async_runtime::spawn(async move {
+                let _permit = permit;
+                let mut pending = Vec::<u8>::new();
+                let mut chunk = [0u8; 4096];
                 loop {
-                    let mut buf = Vec::new();
-                    let mut limited = reader.by_ref().take((MAX_LINE_BYTES + 1) as u64);
-                    match limited.read_until(b'\n', &mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if n > MAX_LINE_BYTES && !buf.ends_with(b"\n") {
-                                break;
-                            }
-                            let Ok(line) = std::str::from_utf8(&buf) else {
-                                break;
-                            };
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            if is_http_prefixed_line(trimmed) {
-                                break;
-                            }
-                            let Ok(mut payload) =
-                                serde_json::from_str::<serde_json::Value>(trimmed)
-                            else {
-                                break;
-                            };
-                            let valid_token = payload
-                                .get("token")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|tok| {
-                                    constant_time_eq(tok.as_bytes(), bridge_token.as_bytes())
-                                });
-                            if !valid_token {
-                                break;
-                            }
-                            if let Some(obj) = payload.as_object_mut() {
-                                obj.remove("token");
-                            }
-                            if payload.get("kind").and_then(|v| v.as_str()) == Some("annotation") {
-                                if payload.get("clear").and_then(|v| v.as_bool()) == Some(true) {
-                                    clear_annotations_inner(&app);
-                                    continue;
+                    let line_bytes = loop {
+                        if let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {
+                            let line: Vec<u8> = pending.drain(..=nl_pos).collect();
+                            break Some(line);
+                        }
+                        if pending.len() > MAX_LINE_BYTES {
+                            break None;
+                        }
+                        let ready = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            stream.readable(),
+                        )
+                        .await;
+                        if !matches!(ready, Ok(Ok(()))) {
+                            break None;
+                        }
+                        match stream.try_read(&mut chunk) {
+                            Ok(0) => {
+                                if pending.is_empty() {
+                                    break None;
                                 }
-                                if let Some(actions_val) = payload.get("actions") {
-                                    if let Ok(actions) =
-                                        serde_json::from_value::<Vec<Action>>(actions_val.clone())
-                                        && (1..=16).contains(&actions.len())
-                                        && actions.iter().all(|a| {
-                                            matches!(
-                                                a,
-                                                Action::Annotate { .. } | Action::ClearAnnotations
-                                            )
-                                        })
+                                break Some(std::mem::take(&mut pending));
+                            }
+                            Ok(n) => {
+                                if pending.len() + n > MAX_LINE_BYTES + 1 {
+                                    if let Some(nl_pos) = chunk[..n].iter().position(|&b| b == b'\n')
+                                        && pending.len() + nl_pos <= MAX_LINE_BYTES
                                     {
-                                        for action in &actions {
-                                            match action {
-                                                Action::ClearAnnotations => {
-                                                    clear_annotations_inner(&app);
-                                                }
-                                                Action::Annotate { .. } => {
-                                                    tauri::async_runtime::block_on(
-                                                        emit_annotation_for_action(
-                                                            &app, None, action,
-                                                        ),
-                                                    );
-                                                }
-                                                _ => {}
-                                            }
-                                        }
+                                        pending.extend_from_slice(&chunk[..=nl_pos]);
+                                        continue;
                                     }
-                                    continue;
+                                    break None;
                                 }
-                                let action_val = payload
-                                    .get("action")
-                                    .cloned()
-                                    .unwrap_or_else(|| payload.clone());
-                                if let Ok(action) = serde_json::from_value::<Action>(action_val) {
-                                    match &action {
+                                pending.extend_from_slice(&chunk[..n]);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                            Err(_) => break None,
+                        }
+                    };
+                    let Some(buf) = line_bytes else {
+                        break;
+                    };
+                    let Ok(line) = std::str::from_utf8(&buf) else {
+                        break;
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if is_http_prefixed_line(trimmed) {
+                        break;
+                    }
+                    let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                        break;
+                    };
+                    let valid_token = payload
+                        .get("token")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|tok| {
+                            constant_time_eq(tok.as_bytes(), bridge_token.as_bytes())
+                        });
+                    if !valid_token {
+                        break;
+                    }
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.remove("token");
+                    }
+                    if payload.get("kind").and_then(|v| v.as_str()) == Some("annotation") {
+                        if payload.get("clear").and_then(|v| v.as_bool()) == Some(true) {
+                            clear_annotations_inner(&app);
+                            continue;
+                        }
+                        if let Some(actions_val) = payload.get("actions") {
+                            if let Ok(actions) =
+                                serde_json::from_value::<Vec<Action>>(actions_val.clone())
+                                && (1..=16).contains(&actions.len())
+                                && actions.iter().all(|a| {
+                                    matches!(
+                                        a,
+                                        Action::Annotate { .. } | Action::ClearAnnotations
+                                    )
+                                })
+                            {
+                                for action in &actions {
+                                    match action {
                                         Action::ClearAnnotations => {
                                             clear_annotations_inner(&app);
                                         }
                                         Action::Annotate { .. } => {
-                                            tauri::async_runtime::block_on(
-                                                emit_annotation_for_action(&app, None, &action),
-                                            );
+                                            emit_annotation_for_action(
+                                                &app,
+                                                backend.as_deref(),
+                                                action,
+                                            )
+                                            .await;
                                         }
                                         _ => {}
                                     }
                                 }
-                                continue;
                             }
-                            let _ = app.emit_to("main", "gliderun://ui-state", payload);
+                            continue;
                         }
-                        Err(_) => break,
+                        let action_val = payload
+                            .get("action")
+                            .cloned()
+                            .unwrap_or_else(|| payload.clone());
+                        if let Ok(action) = serde_json::from_value::<Action>(action_val) {
+                            match &action {
+                                Action::ClearAnnotations => {
+                                    clear_annotations_inner(&app);
+                                }
+                                Action::Annotate { .. } => {
+                                    emit_annotation_for_action(&app, backend.as_deref(), &action)
+                                        .await;
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue;
                     }
+                    let _ = app.emit_to("main", "gliderun://ui-state", payload);
                 }
             });
         }

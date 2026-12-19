@@ -2261,6 +2261,7 @@ dependencies = [
  "tauri-plugin-global-shortcut",
  "tauri-plugin-updater",
  "tokio",
+ "uuid",
  "webkit2gtk",
 ]
 

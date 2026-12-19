@@ -1543,6 +1543,22 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 let args = args.clone();
                 Box::pin(async move {
                     const MAX_ANNOTATE_LINE_BYTES: usize = 64 * 1024;
+                    fn ui_bridge_token_path() -> std::path::PathBuf {
+                        #[cfg(unix)]
+                        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+                            && !runtime_dir.is_empty()
+                        {
+                            let dir = std::path::PathBuf::from(runtime_dir).join("gliderun");
+                            if dir.is_absolute() {
+                                return dir.join("ui-bridge.token");
+                            }
+                        }
+                        let home = std::env::var_os("HOME")
+                            .or_else(|| std::env::var_os("USERPROFILE"))
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_else(|| std::path::PathBuf::from("."));
+                        home.join(".config").join("gliderun").join("ui-bridge.token")
+                    }
                     let mut obj = match args {
                         Value::Object(map) => map,
                         _ => serde_json::Map::new(),
@@ -1589,7 +1605,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                             MAX_ANNOTATE_LINE_BYTES
                         )));
                     }
-                    let token_path = std::env::temp_dir().join("gliderun-ui-bridge.token");
+                    let token_path = ui_bridge_token_path();
                     let Ok(token) = std::fs::read_to_string(&token_path) else {
                         return json_out(&json!({
                             "rendered": false,
