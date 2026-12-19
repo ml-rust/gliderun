@@ -276,6 +276,9 @@
       ttlMs !== null
         ? setTimeout(() => {
             removeAnnotation(id);
+            if (entries.size === 0) {
+              window.__TAURI__?.core?.invoke?.("annotations_empty")?.catch(() => {});
+            }
           }, ttlMs)
         : null;
 

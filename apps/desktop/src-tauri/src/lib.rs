@@ -46,12 +46,15 @@ struct HideFromCapture(AtomicBool);
 #[derive(Default)]
 struct AnnotationsSyncState {
     ready: std::collections::HashSet<String>,
+    visible_windows: std::collections::HashSet<String>,
     pending: Vec<(String, AnnotationPayload)>,
 }
 
 struct SharedAnnotationsSync(std::sync::Mutex<AnnotationsSyncState>);
 
 struct AnnotationsContentProtected(AtomicBool);
+
+struct AnnotationsVisible(AtomicBool);
 
 struct SharedAnnotationWindows(std::sync::Mutex<Vec<String>>);
 
@@ -114,10 +117,31 @@ impl TauriCaptureVisibilityGuard {
 }
 
 impl gliderun_core::CaptureVisibilityGuard for TauriCaptureVisibilityGuard {
+    fn should_bypass_warm_cache(&self) -> bool {
+        let annotations_visible = self
+            .app
+            .try_state::<AnnotationsVisible>()
+            .is_some_and(|s| s.0.load(Ordering::Acquire));
+        let protected_ok = self
+            .app
+            .try_state::<AnnotationsContentProtected>()
+            .is_some_and(|s| s.0.load(Ordering::Acquire));
+        annotations_visible && !protected_ok
+    }
+
     fn before_observation_capture(&self) -> gliderun_core::BoxFuture<'_, ()> {
         let app = self.app.clone();
         let hidden_labels = &self.hidden_labels;
         Box::pin(async move {
+            let annotations_visible = app
+                .try_state::<AnnotationsVisible>()
+                .is_some_and(|s| s.0.load(Ordering::Acquire));
+            if !annotations_visible {
+                if let Ok(mut guard) = hidden_labels.lock() {
+                    guard.clear();
+                }
+                return;
+            }
             let protected_ok = app
                 .try_state::<AnnotationsContentProtected>()
                 .is_some_and(|s| s.0.load(Ordering::Acquire));
@@ -627,6 +651,9 @@ fn ensure_annotations_window(
     {
         guard.ready.remove(label);
     }
+    let hide = app
+        .try_state::<HideFromCapture>()
+        .is_some_and(|s| s.0.load(Ordering::Acquire));
     let builder = WebviewWindowBuilder::new(
         app,
         label,
@@ -641,7 +668,7 @@ fn ensure_annotations_window(
     .focusable(false)
     .resizable(false)
     .visible(false)
-    .content_protected(true)
+    .content_protected(hide)
     .browser_accelerator_keys(false)
     .initialization_script(INIT_DISABLE_CONTEXT_MENU_JS);
     #[cfg(target_os = "windows")]
@@ -653,9 +680,14 @@ fn ensure_annotations_window(
     {
         guard.push(label.to_string());
     }
-    let protected_ok = win.set_content_protected(true).is_ok();
+    let protected_ok = if hide {
+        win.set_content_protected(true).is_ok()
+    } else {
+        let _ = win.set_content_protected(false);
+        false
+    };
     if let Some(protected_state) = app.try_state::<AnnotationsContentProtected>() {
-        protected_state.0.store(protected_ok, Ordering::Release);
+        protected_state.0.store(hide && protected_ok, Ordering::Release);
     }
     let _ = win.set_ignore_cursor_events(true);
     Ok(win)
@@ -731,11 +763,15 @@ fn emit_annotation(
         return;
     };
     position_annotations_window(&win, target_mon.as_ref());
+    if let Some(visible) = app.try_state::<AnnotationsVisible>() {
+        visible.0.store(true, Ordering::Release);
+    }
     let _ = app.emit_to("main", "gliderun://annotation", payload.clone());
     let is_ready = app
         .try_state::<SharedAnnotationsSync>()
         .and_then(|s| {
             s.0.lock().ok().map(|mut guard| {
+                guard.visible_windows.insert(label.clone());
                 if guard.ready.contains(&label) {
                     true
                 } else {
@@ -790,10 +826,34 @@ fn annotations_ready(app: tauri::AppHandle, window: tauri::WebviewWindow) {
     }
 }
 
+#[tauri::command]
+fn annotations_empty(app: tauri::AppHandle, window: tauri::WebviewWindow) {
+    let label = window.label().to_string();
+    let all_empty = app
+        .try_state::<SharedAnnotationsSync>()
+        .and_then(|s| {
+            s.0.lock().ok().map(|mut guard| {
+                guard.visible_windows.remove(&label);
+                guard.visible_windows.is_empty() && guard.pending.is_empty()
+            })
+        })
+        .unwrap_or(true);
+    if all_empty {
+        if let Some(visible) = app.try_state::<AnnotationsVisible>() {
+            visible.0.store(false, Ordering::Release);
+        }
+        let _ = app.emit_to("main", "gliderun://annotations-clear", serde_json::json!({}));
+    }
+}
+
 fn clear_annotations_inner(app: &tauri::AppHandle) {
+    if let Some(visible) = app.try_state::<AnnotationsVisible>() {
+        visible.0.store(false, Ordering::Release);
+    }
     if let Some(sync) = app.try_state::<SharedAnnotationsSync>()
         && let Ok(mut guard) = sync.0.lock()
     {
+        guard.visible_windows.clear();
         guard.pending.clear();
     }
     let _ = app.emit_to("main", "gliderun://annotations-clear", serde_json::json!({}));
@@ -1271,8 +1331,9 @@ fn record_live_turn(
     reply: &str,
     actions: &mut Vec<String>,
 ) {
+    let trimmed_prompt = user_prompt.trim();
     let trimmed_reply = reply.trim();
-    if trimmed_reply.is_empty() && actions.is_empty() {
+    if trimmed_prompt.is_empty() && trimmed_reply.is_empty() && actions.is_empty() {
         return;
     }
     let active_app = app
@@ -1294,6 +1355,7 @@ fn record_live_turn(
             active_app,
         );
     }
+    let _ = app.emit_to("main", "gliderun://session-updated", ());
 }
 
 fn clear_hud_overlay(app: &tauri::AppHandle) {
@@ -1900,6 +1962,7 @@ async fn start_live_session(
     let session_frames = Arc::clone(&session);
     let backend_reader = Arc::clone(&backend);
     let backend_frames = Arc::clone(&backend);
+    let app_frames = app.clone();
     let live_state_clone = Arc::clone(&live_state.0);
     let live_run_id = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2095,6 +2158,8 @@ async fn start_live_session(
                     continue;
                 }
                 gliderun_core::ExecutionScope::Monitor { monitor_id } => {
+                    let guard = TauriCaptureVisibilityGuard::new(app_frames.clone());
+                    gliderun_core::CaptureVisibilityGuard::before_observation_capture(&guard).await;
                     let raw_opt = match gliderun_core::ScreenCapture::capture_monitor_raw(
                         backend_frames.as_ref(),
                         monitor_id,
@@ -2114,6 +2179,7 @@ async fn start_live_session(
                             Err(_) => None,
                         },
                     };
+                    gliderun_core::CaptureVisibilityGuard::after_observation_capture(&guard).await;
                     let Some(mut raw) = raw_opt else {
                         continue;
                     };
@@ -2241,6 +2307,8 @@ async fn start_live_session(
                     continue;
                 }
                 gliderun_core::ExecutionScope::BackgroundWindow { window_id, .. } => {
+                    let guard = TauriCaptureVisibilityGuard::new(app_frames.clone());
+                    gliderun_core::CaptureVisibilityGuard::before_observation_capture(&guard).await;
                     let raw_opt = match gliderun_core::ScreenCapture::capture_window_raw(
                         backend_frames.as_ref(),
                         window_id,
@@ -2260,6 +2328,7 @@ async fn start_live_session(
                             Err(_) => None,
                         },
                     };
+                    gliderun_core::CaptureVisibilityGuard::after_observation_capture(&guard).await;
                     let Some(mut raw) = raw_opt else {
                         continue;
                     };
@@ -2381,14 +2450,16 @@ async fn start_live_session(
                     if selected.is_empty() {
                         continue;
                     }
-                    let Ok((mut raw, layout)) =
-                        gliderun_core::runner::capture_monitors_subset_composite(
-                            backend_frames.as_ref(),
-                            &selected,
-                            1280,
-                        )
-                        .await
-                    else {
+                    let guard = TauriCaptureVisibilityGuard::new(app_frames.clone());
+                    gliderun_core::CaptureVisibilityGuard::before_observation_capture(&guard).await;
+                    let cap_res = gliderun_core::runner::capture_monitors_subset_composite(
+                        backend_frames.as_ref(),
+                        &selected,
+                        1280,
+                    )
+                    .await;
+                    gliderun_core::CaptureVisibilityGuard::after_observation_capture(&guard).await;
+                    let Ok((mut raw, layout)) = cap_res else {
                         continue;
                     };
                     let hash = gliderun_core::hash_frame(&raw.bytes);
@@ -2444,6 +2515,8 @@ async fn start_live_session(
                     let Some(primary) = windows.first().map(|w| w.window_id.clone()) else {
                         continue;
                     };
+                    let guard = TauriCaptureVisibilityGuard::new(app_frames.clone());
+                    gliderun_core::CaptureVisibilityGuard::before_observation_capture(&guard).await;
                     let raw_opt = match gliderun_core::ScreenCapture::capture_window_raw(
                         backend_frames.as_ref(),
                         &primary,
@@ -2461,6 +2534,7 @@ async fn start_live_session(
                             Err(_) => None,
                         },
                     };
+                    gliderun_core::CaptureVisibilityGuard::after_observation_capture(&guard).await;
                     let Some(raw) = raw_opt else {
                         continue;
                     };
@@ -2777,9 +2851,12 @@ async fn start_live_session(
                 }
                 continue;
             }
-            let Ok(shot) =
-                gliderun_core::ScreenCapture::capture_screen(backend_frames.as_ref()).await
-            else {
+            let guard = TauriCaptureVisibilityGuard::new(app_frames.clone());
+            gliderun_core::CaptureVisibilityGuard::before_observation_capture(&guard).await;
+            let cap_res =
+                gliderun_core::ScreenCapture::capture_screen(backend_frames.as_ref()).await;
+            gliderun_core::CaptureVisibilityGuard::after_observation_capture(&guard).await;
+            let Ok(shot) = cap_res else {
                 continue;
             };
             if shot.bytes.is_empty() {
@@ -4434,6 +4511,7 @@ fn reset_session(
     desktop: State<'_, WarmRegistries>,
     session_trace: State<'_, SessionTraceState>,
 ) -> String {
+    clear_annotations_inner(&app);
     let reply = match session.lock() {
         Ok(mut guard) => guard.reset(),
         Err(poisoned) => poisoned.into_inner().reset(),
@@ -5979,6 +6057,7 @@ async fn show_pill_context_menu(
     collapsed: bool,
     running: Option<bool>,
     has_messages: Option<bool>,
+    annotations_active: Option<bool>,
 ) -> Result<(), String> {
     let toggle_label = if collapsed {
         "Expand Bar"
@@ -5993,8 +6072,17 @@ async fn show_pill_context_menu(
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
+    let clear_drawings = tauri::menu::MenuItem::with_id(
+        &app,
+        "pill-clear-annotations",
+        "Clear Drawings",
+        annotations_active.unwrap_or(false),
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let menu = MenuBuilder::new(&app)
         .item(&new_chat)
+        .item(&clear_drawings)
         .separator()
         .text("pill-hide", "Hide to Tray")
         .text("pill-toggle-collapse", toggle_label)
@@ -6482,10 +6570,18 @@ fn set_hide_from_capture(
         .try_state::<SharedAnnotationWindows>()
         .and_then(|s| s.0.lock().ok().map(|g| g.clone()))
         .unwrap_or_default();
-    for label in labels {
-        if let Some(annotations) = app.get_webview_window(&label) {
-            let _ = annotations.set_content_protected(hidden);
+    let mut all_ok = true;
+    for label in &labels {
+        if let Some(annotations) = app.get_webview_window(label)
+            && annotations.set_content_protected(hidden).is_err()
+        {
+            all_ok = false;
         }
+    }
+    if let Some(protected_state) = app.try_state::<AnnotationsContentProtected>() {
+        protected_state
+            .0
+            .store(hidden && !labels.is_empty() && all_ok, Ordering::Release);
     }
     Ok(hidden)
 }
@@ -6588,6 +6684,7 @@ pub fn run() {
             AnnotationsSyncState::default(),
         )))
         .manage(AnnotationsContentProtected(AtomicBool::new(false)))
+        .manage(AnnotationsVisible(AtomicBool::new(false)))
         .manage(SharedAnnotationWindows(std::sync::Mutex::new(Vec::new())))
         .manage(PendingOverlayPayload(std::sync::Mutex::new(None)))
         .manage(PendingHudPayload(std::sync::Mutex::new(None)))
@@ -6682,6 +6779,9 @@ pub fn run() {
             app.on_menu_event(move |app, event| match event.id().as_ref() {
                 "pill-new-chat" => {
                     let _ = app.emit("gliderun://menu-new-chat", ());
+                }
+                "pill-clear-annotations" => {
+                    clear_annotations_inner(app);
                 }
                 "pill-hide" => {
                     if let Some(main) = app.get_webview_window("main") {
@@ -6923,6 +7023,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             annotations_ready,
+            annotations_empty,
             doctor,
             providers,
             voice_engines,
@@ -7376,6 +7477,7 @@ fn setup_tray(app: &tauri::App) {
     }
     let Ok(menu) = MenuBuilder::new(app)
         .text("tray-new-chat", "New Chat")
+        .text("tray-clear-annotations", "Clear Drawings")
         .separator()
         .text("tray-toggle", "Show / Hide")
         .item(&collapse_item)
@@ -7404,6 +7506,9 @@ fn setup_tray(app: &tauri::App) {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray-new-chat" => {
                 let _ = app.emit("gliderun://menu-new-chat", ());
+            }
+            "tray-clear-annotations" => {
+                clear_annotations_inner(app);
             }
             "tray-toggle" => {
                 if let Some(win) = app.get_webview_window("main") {

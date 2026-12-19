@@ -99,6 +99,21 @@ const MODE_LABELS = {
 
 let annotationsActive = false;
 
+function syncHasMessages() {
+  const hasUiMessages = Boolean(
+    (activityList && activityList.children.length > 0) ||
+      (replyBar && !replyBar.classList.contains("hidden"))
+  );
+  document.body.dataset.hasMessages = sessionTurns > 0 || hasUiMessages ? "1" : "0";
+}
+
+function setAnnotationsActive(active) {
+  annotationsActive = Boolean(active);
+  document.body.dataset.annotationsActive = annotationsActive ? "1" : "0";
+  syncHasMessages();
+}
+
+
 const activityPanel = document.getElementById("activity-panel");
 const activityList = document.getElementById("activity-list");
 const activityExportBtn = document.getElementById("activity-export-btn");
@@ -209,7 +224,7 @@ function updateSubtitle(extra = activity) {
   modeBadge.textContent = MODE_LABELS[mode] || mode;
   modeBadge.dataset.mode = mode;
   document.body.dataset.running = running ? "1" : "0";
-  document.body.dataset.hasMessages = sessionTurns > 0 ? "1" : "0";
+  syncHasMessages();
   providerLabel.textContent = running ? runProvider : activeProvider;
   providerLabel.title = (modelsByProvider[activeProvider] || "").trim() || activeModel;
   if (sessionTurnsLabel) {
@@ -253,11 +268,13 @@ async function refreshSessionTurns() {
     // Ignore if unavailable.
   }
   updateSubtitle();
+  syncHasMessages();
 }
 
 function showReply(text) {
   replyText.textContent = text;
   replyBar.classList.remove("hidden");
+  syncHasMessages();
   replyBar.scrollTop = 0;
   if (collapsed && !running) setCollapsed(false);
   resizePill();
@@ -710,6 +727,7 @@ function appendActivityMsg(role, text) {
   div.textContent = text;
   activityList.appendChild(div);
   activityList.scrollTop = activityList.scrollHeight;
+  syncHasMessages();
   if (isActivityEnabled()) {
     activityPanel?.classList.remove("hidden");
     resizePill();
@@ -1027,6 +1045,7 @@ if (listen) {
         appendActivityMsg("user", trimmed);
         lastLiveTranscript = trimmed;
       }
+      refreshSessionTurns();
     } else if (ev.type === "reply_text" && typeof ev.text === "string") {
       liveReplyBuf += ev.text;
       if (isActivityEnabled()) {
@@ -1083,10 +1102,13 @@ if (listen) {
     if (st.reply) showReply(st.reply);
   });
   listen("gliderun://annotation", () => {
-    annotationsActive = true;
+    setAnnotationsActive(true);
   });
   listen("gliderun://annotations-clear", () => {
-    annotationsActive = false;
+    setAnnotationsActive(false);
+  });
+  listen("gliderun://session-updated", () => {
+    void refreshSessionTurns();
   });
   listen("gliderun://set-mode", (event) => {
     const next = typeof event?.payload === "string" ? event.payload : null;
@@ -1744,9 +1766,11 @@ async function startNewChat() {
   }
   sessionTurns = 0;
   liveActivityBubble = null;
+  setAnnotationsActive(false);
   replyBar.classList.add("hidden");
   if (activityList) activityList.replaceChildren();
   syncActivityPanelVisibility();
+  syncHasMessages();
   input.value = "";
   updateSubtitle("");
   resizePill();
@@ -1771,13 +1795,14 @@ if (sessionTurnsLabel) {
 
 replyClose.addEventListener("click", () => {
   replyBar.classList.add("hidden");
+  syncHasMessages();
   resizePill();
 });
 
 window.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
   if (annotationsActive && invoke) {
-    annotationsActive = false;
+    setAnnotationsActive(false);
     invoke("clear_annotations").catch(() => {});
   }
   if (running && invoke) {

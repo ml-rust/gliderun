@@ -37,6 +37,7 @@ window.addEventListener("contextmenu", (e) => {
       collapsed: document.body.classList.contains("compact"),
       running: document.body.dataset.running === "1",
       hasMessages: document.body.dataset.hasMessages === "1",
+      annotationsActive: document.body.dataset.annotationsActive === "1",
     }).catch(() => {});
   }
 });
