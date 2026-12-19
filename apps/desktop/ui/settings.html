@@ -165,6 +165,18 @@
         <button type="button" id="fetch-models-btn">Fetch Models</button>
       </div>
       <p id="model-fetch-status" class="hint-line"></p>
+      <h2><label for="thinking-effort">Thinking effort</label></h2>
+      <div class="provider-row">
+        <select id="thinking-effort">
+          <option value="">Provider default</option>
+          <option value="off">Off</option>
+          <option value="minimal">Minimal</option>
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+        </select>
+      </div>
+      <p id="thinking-effort-hint" class="hint-line"></p>
       <h2>Provider availability</h2>
       <div class="group" id="providers"></div>
       <div class="provider-list-actions">
@@ -363,6 +375,17 @@
     <section id="fastpath" hidden>
       <h1>Fast-Path</h1>
       <p>Tune System-1 routing, mid-utterance speculation, and browser CDP control.</p>
+      <h2>Routing &amp; Perception</h2>
+      <div class="group provider-form">
+        <label><b>Routing profile</b>
+          <select id="routing-profile">
+            <option value="hybrid" selected>Hybrid (Default)</option>
+            <option value="local">Local</option>
+            <option value="cloud">Cloud</option>
+          </select>
+        </label>
+        <label><div><b>Progressive perception</b><small>Check A11y/CDP before screenshot &amp; OCR</small></div><input type="checkbox" id="progressive-perception" checked></label>
+      </div>
       <h2>System-1 Fast Path</h2>
       <div class="group provider-form">
         <label><div><b>Enable System-1 fast path</b><small>Run high-confidence actions without waiting for a full turn</small></div><input type="checkbox" id="system1-enabled"></label>

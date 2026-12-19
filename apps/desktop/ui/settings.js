@@ -303,6 +303,8 @@ if (showActivityPill) {
 }
 
 let loadedRuntimeConfig = null;
+const routingProfileEl = byId("routing-profile");
+const progressivePerceptionEl = byId("progressive-perception");
 const system1EnabledEl = byId("system1-enabled");
 const system1ActThresholdEl = byId("system1-act-threshold");
 const system1MarginThresholdEl = byId("system1-margin-threshold");
@@ -326,6 +328,14 @@ function applyRuntimeConfigToUi(cfg) {
   if (cfg.execution?.max_turns != null && executionMaxTurnsEl) {
     executionMaxTurnsEl.value = String(cfg.execution.max_turns);
     save("maxTurns", String(cfg.execution.max_turns));
+  }
+  if (cfg.execution?.routing_profile && routingProfileEl) {
+    routingProfileEl.value = cfg.execution.routing_profile;
+    save("routingProfile", cfg.execution.routing_profile);
+  }
+  if (cfg.execution?.progressive_perception != null && progressivePerceptionEl) {
+    progressivePerceptionEl.checked = Boolean(cfg.execution.progressive_perception);
+    save("progressivePerception", cfg.execution.progressive_perception ? "1" : "0");
   }
   if (cfg.execution?.all_displays_mode) {
     const mode = normalizeAllDisplaysMode(cfg.execution.all_displays_mode);
@@ -383,6 +393,8 @@ async function saveRuntimeConfig() {
       speed: actionSpeedEl ? actionSpeedEl.value : loadedRuntimeConfig.execution?.speed,
       all_displays_mode: appliedCapture.allDisplaysMode || get("allDisplaysMode") || "foveated",
       max_turns: Math.min(200, Math.max(1, Math.round(parseFiniteNumber(executionMaxTurnsEl, loadedRuntimeConfig.execution?.max_turns ?? 30)))),
+      routing_profile: routingProfileEl ? routingProfileEl.value : (loadedRuntimeConfig.execution?.routing_profile ?? "hybrid"),
+      progressive_perception: progressivePerceptionEl ? progressivePerceptionEl.checked : (loadedRuntimeConfig.execution?.progressive_perception ?? true),
     },
     cdp: {
       ...loadedRuntimeConfig.cdp,
@@ -414,6 +426,21 @@ async function saveRuntimeConfig() {
   }
 }
 
+if (routingProfileEl) {
+  routingProfileEl.value = get("routingProfile") || "hybrid";
+  routingProfileEl.onchange = () => {
+    save("routingProfile", routingProfileEl.value);
+    if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
+  };
+}
+if (progressivePerceptionEl) {
+  const savedProg = get("progressivePerception");
+  progressivePerceptionEl.checked = savedProg == null ? true : savedProg === "1";
+  progressivePerceptionEl.onchange = () => {
+    save("progressivePerception", progressivePerceptionEl.checked ? "1" : "0");
+    if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
+  };
+}
 const actionSpeedEl = byId("action-speed");
 if (actionSpeedEl) {
   actionSpeedEl.value = get("actionSpeed") || "balanced";
@@ -1664,16 +1691,90 @@ function syncModelOverrideInput() {
 }
 
 const modelOverride = byId("model-override");
+const thinkingEffortEl = byId("thinking-effort");
+const thinkingEffortHintEl = byId("thinking-effort-hint");
+let thinkingReqSeq = 0;
+let thinkingDebounceTimer = null;
+
+function resolveEffectiveModel() {
+  const selectedOption = provider.selectedOptions[0];
+  return (modelOverride?.value || "").trim() || selectedOption?.dataset?.model || "";
+}
+
+async function syncThinkingEffort() {
+  if (!thinkingEffortEl) return;
+  const pid = provider.value || "";
+  const model = resolveEffectiveModel();
+  const seq = ++thinkingReqSeq;
+  if (!invoke || !pid || !model) {
+    thinkingEffortEl.value = "";
+    if (thinkingEffortHintEl) {
+      thinkingEffortHintEl.textContent = pid && model ? "Uses provider default" : "";
+    }
+    return;
+  }
+  try {
+    const level = await invoke("get_model_thinking", { provider: pid, model });
+    if (seq !== thinkingReqSeq) return;
+    const normalized = level && level !== "default" ? level : "";
+    thinkingEffortEl.value = normalized;
+    if (thinkingEffortHintEl) {
+      thinkingEffortHintEl.textContent = normalized
+        ? `Saved for ${pid} / ${model}`
+        : "Uses provider default";
+    }
+  } catch {
+    if (seq !== thinkingReqSeq) return;
+    thinkingEffortEl.value = "";
+    if (thinkingEffortHintEl) thinkingEffortHintEl.textContent = "Uses provider default";
+  }
+}
+
 if (modelOverride) {
   syncModelOverrideInput();
   modelOverride.oninput = () => {
     const pid = provider.value;
-    if (!pid) return;
-    const { modelsByProvider } = loadProviderState();
-    const val = modelOverride.value.trim();
-    if (val) modelsByProvider[pid] = val;
-    else delete modelsByProvider[pid];
-    saveModelsByProvider(modelsByProvider);
+    if (pid) {
+      const { modelsByProvider } = loadProviderState();
+      const val = modelOverride.value.trim();
+      if (val) modelsByProvider[pid] = val;
+      else delete modelsByProvider[pid];
+      saveModelsByProvider(modelsByProvider);
+    }
+    clearTimeout(thinkingDebounceTimer);
+    thinkingDebounceTimer = setTimeout(() => {
+      syncThinkingEffort();
+    }, 150);
+  };
+  modelOverride.onchange = () => {
+    clearTimeout(thinkingDebounceTimer);
+    syncThinkingEffort();
+  };
+}
+
+if (thinkingEffortEl) {
+  thinkingEffortEl.onchange = async () => {
+    thinkingReqSeq++;
+    const pid = provider.value || "";
+    const model = resolveEffectiveModel();
+    const val = thinkingEffortEl.value || "";
+    if (!invoke || !pid || !model) return;
+    try {
+      await invoke("set_model_thinking", {
+        provider: pid,
+        model,
+        thinking: val || null,
+      });
+      if (thinkingEffortHintEl) {
+        thinkingEffortHintEl.textContent = val
+          ? `Saved for ${pid} / ${model}`
+          : "Uses provider default";
+      }
+    } catch (err) {
+      if (thinkingEffortHintEl) {
+        thinkingEffortHintEl.textContent = window.formatUserError(err, "Could not save thinking effort.");
+      }
+    }
   };
 }
 
@@ -1718,6 +1819,7 @@ if (addressingMode) {
 function row(title, detail, status, ok) {
   const container = document.createElement("div");
   const text = document.createElement("div");
+  text.className = "row-text";
   const name = document.createElement("b");
   const description = document.createElement("small");
   const badge = document.createElement("em");
@@ -1756,6 +1858,7 @@ provider.onchange = () => {
   if (testStatus) testStatus.textContent = "";
   syncModelOverrideInput();
   showProvider();
+  syncThinkingEffort();
 };
 engine.onchange = () => save("engine", engine.value);
 
@@ -1803,6 +1906,7 @@ async function load() {
     }
     syncModelOverrideInput();
     showProvider();
+    syncThinkingEffort();
 
     const displayProviders = providers.map(p => ({ ...p, disabled: false }));
     const disabledIds = Array.isArray(providersCfg?.disabled_providers) ? providersCfg.disabled_providers : [];
@@ -1827,6 +1931,10 @@ async function load() {
       const badgeLabel = p.disabled ? "Disabled" : (p.available ? "Ready" : "Unavailable");
       const r = row(p.id, detail, badgeLabel, p.available);
       r.classList.add("provider-item");
+      const descEl = r.querySelector("small");
+      if (descEl) {
+        descEl.title = p.detail_hint ? `${p.detail_hint} (${p.default_model})` : detail;
+      }
       const badge = r.querySelector("em");
       const right = document.createElement("div");
       right.className = "provider-row-right";
