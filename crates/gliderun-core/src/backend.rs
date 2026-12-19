@@ -124,46 +124,197 @@ impl DesktopBackend {
             || (trimmed.len() >= 3 && trimmed.as_bytes()[1] == b':');
 
         if !is_url_or_path {
-            // If an existing window already matches this app name, focus it immediately via axp-cu 0.17 WindowManager.
-            if let Ok(win) = self.focus_window(trimmed).await {
-                return Ok(ExecResult {
-                    status: "ok".to_string(),
-                    output: format!("focused existing window `{}`", win.title),
-                    error: String::new(),
-                    returncode: 0,
-                });
-            }
-            if let Some((launched, focus_hints)) = try_launch_app_by_name(trimmed)? {
-                // Poll axp-cu 0.17 WindowManager up to ~2.4s to bring the newly launched window to the foreground.
-                'poll: for _ in 0..20 {
-                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                    if self.focus_window(trimmed).await.is_ok() {
-                        break 'poll;
-                    }
-                    for hint in &focus_hints {
-                        if self.focus_window(hint).await.is_ok() {
-                            break 'poll;
-                        }
+            let alias_hints = resolve_windows_app_alias(trimmed)
+                .map(|(_, hints)| hints)
+                .unwrap_or(&[]);
+            let mut hints = collect_target_hints(trimmed, alias_hints);
+            let pre_windows = self.list_windows().await.unwrap_or_default();
+            let pre_existing_ids: std::collections::HashSet<String> = pre_windows
+                .iter()
+                .filter_map(|w| w.window_id.clone())
+                .collect();
+            let empty_ids = std::collections::HashSet::new();
+
+            if let Some(matched) = find_matching_window(&pre_windows, &hints, &empty_ids) {
+                if let Some(active) = self.active_window().await.ok().flatten() {
+                    let same_window = matched
+                        .window_id
+                        .as_deref()
+                        .zip(active.window_id.as_deref())
+                        .is_some_and(|(a, b)| axp_cu::window_id_matches(a, b))
+                        || (matched.window_id.is_none()
+                            && active.window_id.is_none()
+                            && window_matches_hints(&active, &hints));
+                    if same_window {
+                        return Ok(exec_ok(format!("target already focused: {trimmed}")));
                     }
                 }
-                return Ok(ExecResult {
-                    status: "ok".to_string(),
-                    output: launched,
-                    error: String::new(),
-                    returncode: 0,
-                });
+                if let Ok(win) = self.focus_window(focus_target(matched)).await {
+                    return Ok(exec_ok(format!("focused existing window `{}`", win.title)));
+                }
+            }
+
+            if let Some((_launched, focus_hints)) = try_launch_app_by_name(trimmed)? {
+                let extra_refs: Vec<&str> = focus_hints.iter().map(String::as_str).collect();
+                for hint in collect_target_hints(trimmed, &extra_refs) {
+                    if !hints
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&hint))
+                    {
+                        hints.push(hint);
+                    }
+                }
+
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    if let Some(active) = self.active_window().await.ok().flatten() {
+                        let is_pre_existing = active.window_id.as_deref().is_some_and(|id| {
+                            pre_existing_ids
+                                .iter()
+                                .any(|existing| axp_cu::window_id_matches(id, existing))
+                        });
+                        if !is_pre_existing && window_matches_hints(&active, &hints) {
+                            return Ok(exec_ok(format!("opened and focused {trimmed}")));
+                        }
+                    }
+                    if let Ok(windows) = self.list_windows().await
+                        && let Some(matched) =
+                            find_matching_window(&windows, &hints, &pre_existing_ids)
+                    {
+                        let _ = self.focus_window(focus_target(matched)).await;
+                        return Ok(exec_ok(format!("opened {trimmed}")));
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                return Ok(exec_ok(format!("launched {trimmed}")));
             }
         }
 
         axp_cu::open_target(trimmed)?;
 
-        Ok(ExecResult {
-            status: "ok".to_string(),
-            output: format!("launched {trimmed} via axp-cu"),
-            error: String::new(),
-            returncode: 0,
-        })
+        Ok(exec_ok(format!("launched {trimmed} via axp-cu")))
     }
+}
+
+fn exec_ok(output: String) -> ExecResult {
+    ExecResult {
+        status: "ok".to_string(),
+        output,
+        error: String::new(),
+        returncode: 0,
+    }
+}
+
+fn focus_target(w: &WindowInfo) -> &str {
+    w.window_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(w.title.as_str())
+}
+
+fn collect_target_hints(trimmed: &str, alias_hints: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for candidate in std::iter::once(trimmed).chain(alias_hints.iter().copied()) {
+        let candidate = candidate.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(candidate))
+        {
+            out.push(candidate.to_string());
+        }
+    }
+    out
+}
+
+fn contains_word_boundary(haystack: &str, needle: &str) -> bool {
+    let haystack_lower = haystack.to_ascii_lowercase();
+    let needle_lower = needle.to_ascii_lowercase();
+    if needle_lower.is_empty() {
+        return false;
+    }
+    let mut search_from = 0;
+    while let Some(rel) = haystack_lower[search_from..].find(&needle_lower) {
+        let start = search_from + rel;
+        let end = start + needle_lower.len();
+        let before_ok = haystack_lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = haystack_lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = haystack_lower[start..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        search_from = start + step;
+    }
+    false
+}
+
+fn window_matches_hints(w: &WindowInfo, hints: &[String]) -> bool {
+    if crate::is_gliderun_window(w) {
+        return false;
+    }
+    let norm_app = w.app_name.as_deref().map(crate::normalize_app_name);
+    let app_matches = |hint: &str| {
+        norm_app
+            .as_deref()
+            .is_some_and(|app| app.eq_ignore_ascii_case(hint) || contains_word_boundary(app, hint))
+    };
+    hints.iter().any(|hint| {
+        if app_matches(hint) {
+            return true;
+        }
+        if hint.len() < 5 {
+            return false;
+        }
+        contains_word_boundary(&w.title, hint)
+    })
+}
+
+fn find_matching_window<'a>(
+    windows: &'a [WindowInfo],
+    hints: &[String],
+    exclude_ids: &std::collections::HashSet<String>,
+) -> Option<&'a WindowInfo> {
+    windows.iter().find(|w| {
+        if crate::is_gliderun_window(w) {
+            return false;
+        }
+        let excluded = w.window_id.as_deref().is_some_and(|id| {
+            exclude_ids
+                .iter()
+                .any(|ex| axp_cu::window_id_matches(id, ex))
+        });
+        if excluded {
+            return false;
+        }
+        window_matches_hints(w, hints)
+    })
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_interactive_console_exe(exe: &str) -> bool {
+    let file_name = exe
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(exe)
+        .to_ascii_lowercase();
+    matches!(
+        file_name.as_str(),
+        "cmd.exe" | "powershell.exe" | "pwsh.exe" | "wt.exe" | "conhost.exe"
+    )
 }
 
 /// Resolves common Windows built-in/UWP application display names to their launch target
@@ -267,8 +418,11 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, Vec<String>)>>
                     .map_err(|err| CuError::Backend(format!("failed to launch `{name}`: {err}")))?;
                 return Ok(Some((format!("launched `{name}` via ms-settings:"), hints)));
             }
-            std::process::Command::new(exe_or_uri)
-                .stdin(std::process::Stdio::null())
+            let mut cmd = std::process::Command::new(exe_or_uri);
+            if !is_interactive_console_exe(exe_or_uri) {
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -343,7 +497,12 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, Vec<String>)>>
                 }
                 c
             } else {
-                std::process::Command::new(&exe_path)
+                let mut c = std::process::Command::new(&exe_path);
+                let exe_str = exe_path.to_string_lossy();
+                if !is_interactive_console_exe(&exe_str) {
+                    c.creation_flags(CREATE_NO_WINDOW);
+                }
+                c
             };
             cmd.stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -382,8 +541,11 @@ fn try_launch_app_by_name(name: &str) -> CuResult<Option<(String, Vec<String>)>>
                     app_cmd
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .creation_flags(0x0800_0000);
+                        .stderr(std::process::Stdio::null());
+                    let exe_str = exe_path.to_string_lossy();
+                    if !is_interactive_console_exe(&exe_str) {
+                        app_cmd.creation_flags(CREATE_NO_WINDOW);
+                    }
                     app_cmd.spawn().map_err(|err| {
                         CuError::Backend(format!(
                             "failed to launch `{}`: {err}",
@@ -1499,5 +1661,249 @@ mod tests {
             Some(("wt.exe", &["Terminal"][..]))
         );
         assert_eq!(resolve_windows_app_alias("Firefox"), None);
+    }
+
+    #[test]
+    fn collect_target_hints_deduplicates_case_insensitively() {
+        let hints = collect_target_hints("Calculator", &["calculator", "calc", "CALC", ""]);
+        assert_eq!(hints, vec!["Calculator", "calc"]);
+    }
+
+    #[test]
+    fn window_matches_hints_rejects_calculus_and_calculate_false_positives() {
+        let hints = collect_target_hints("Calculator", &["Calculator", "calc"]);
+        let edge_win = WindowInfo {
+            title: "Calculus.pdf - Edge".to_string(),
+            bounds: None,
+            focused: false,
+            coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+            window_id: Some("w1".to_string()),
+            app_name: Some("Microsoft Edge".to_string()),
+            pid: Some(100),
+            process_start_time_ms: None,
+        };
+        let vscode_win = WindowInfo {
+            title: "calculate.rs - VS Code".to_string(),
+            bounds: None,
+            focused: false,
+            coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+            window_id: Some("w2".to_string()),
+            app_name: Some("Code".to_string()),
+            pid: Some(101),
+            process_start_time_ms: None,
+        };
+        let calc_win = WindowInfo {
+            title: "Calculator".to_string(),
+            bounds: None,
+            focused: false,
+            coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+            window_id: Some("w3".to_string()),
+            app_name: Some("ApplicationFrameHost".to_string()),
+            pid: Some(102),
+            process_start_time_ms: None,
+        };
+        assert!(!window_matches_hints(&edge_win, &hints));
+        assert!(!window_matches_hints(&vscode_win, &hints));
+        assert!(window_matches_hints(&calc_win, &hints));
+    }
+
+    #[test]
+    fn find_matching_window_matches_title_or_normalized_app_and_skips_gliderun() {
+        let hints = collect_target_hints("Notepad", &["Notepad"]);
+        let gliderun_win = WindowInfo {
+            title: "Notepad - GlideRun".to_string(),
+            bounds: None,
+            focused: false,
+            coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+            window_id: Some("g1".to_string()),
+            app_name: Some("GlideRun".to_string()),
+            pid: Some(1),
+            process_start_time_ms: None,
+        };
+        let app_match = WindowInfo {
+            title: "Untitled".to_string(),
+            bounds: None,
+            focused: false,
+            coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+            window_id: Some("n1".to_string()),
+            app_name: Some("Notepad".to_string()),
+            pid: Some(2),
+            process_start_time_ms: None,
+        };
+        let windows = vec![gliderun_win, app_match];
+        let empty = std::collections::HashSet::new();
+        let found = find_matching_window(&windows, &hints, &empty).expect("matching window");
+        assert_eq!(found.window_id.as_deref(), Some("n1"));
+
+        let mut excluded = std::collections::HashSet::new();
+        excluded.insert("N1".to_string());
+        assert!(find_matching_window(&windows, &hints, &excluded).is_none());
+    }
+
+    #[test]
+    fn is_interactive_console_exe_preserves_cmd_and_wt_but_hides_gui_helpers() {
+        for interactive in [
+            "cmd.exe",
+            "C:\\Windows\\System32\\cmd.exe",
+            "powershell.exe",
+            "pwsh.exe",
+            "wt.exe",
+            "conhost.exe",
+        ] {
+            assert!(
+                is_interactive_console_exe(interactive),
+                "expected `{interactive}` to be interactive console"
+            );
+        }
+        for gui in [
+            "calc.exe",
+            "notepad.exe",
+            "mspaint.exe",
+            "C:\\Apps\\app.exe",
+        ] {
+            assert!(
+                !is_interactive_console_exe(gui),
+                "expected `{gui}` to hide console window"
+            );
+        }
+    }
+
+    struct StubWindowBackend {
+        active: Option<WindowInfo>,
+        windows: Vec<WindowInfo>,
+        focus_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ScreenCapture for StubWindowBackend {
+        fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
+            Box::pin(async { Err(CuError::Unsupported("stub".into())) })
+        }
+        fn active_window(&self) -> BoxFuture<'_, CuResult<Option<WindowInfo>>> {
+            let active = self.active.clone();
+            Box::pin(async move { Ok(active) })
+        }
+    }
+
+    impl InputInjector for StubWindowBackend {
+        fn click(
+            &self,
+            _: i32,
+            _: i32,
+            _: ClickButton,
+            _: bool,
+        ) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { Err(CuError::Unsupported("stub".into())) })
+        }
+        fn type_text(&self, _: &str, _: bool) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { Err(CuError::Unsupported("stub".into())) })
+        }
+        fn hotkey(&self, _: &[String]) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { Err(CuError::Unsupported("stub".into())) })
+        }
+        fn scroll(&self, _: i32, _: i32, _: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { Err(CuError::Unsupported("stub".into())) })
+        }
+    }
+
+    impl A11yReader for StubWindowBackend {
+        fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>> {
+            Box::pin(async { Err(CuError::Unsupported("stub".into())) })
+        }
+    }
+
+    impl ShellExecutor for StubWindowBackend {
+        fn exec_shell(&self, _: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { Err(CuError::Unsupported("stub".into())) })
+        }
+    }
+
+    impl Clipboard for StubWindowBackend {
+        fn read_clipboard(&self) -> BoxFuture<'_, CuResult<Option<String>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn write_clipboard<'a>(&'a self, _: &'a str) -> BoxFuture<'a, CuResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl WindowManager for StubWindowBackend {
+        fn list_windows(&self) -> BoxFuture<'_, CuResult<Vec<WindowInfo>>> {
+            let windows = self.windows.clone();
+            Box::pin(async move { Ok(windows) })
+        }
+        fn focus_window<'a>(&'a self, _: &'a str) -> BoxFuture<'a, CuResult<WindowInfo>> {
+            self.focus_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let win = self.windows[0].clone();
+            Box::pin(async move { Ok(win) })
+        }
+    }
+
+    #[tokio::test]
+    async fn open_target_fast_path_skips_focus_when_active_window_already_matches() {
+        let calc = WindowInfo {
+            title: "Calculator".to_string(),
+            bounds: None,
+            focused: false,
+            coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+            window_id: Some("calc-1".to_string()),
+            app_name: Some("Calculator".to_string()),
+            pid: Some(123),
+            process_start_time_ms: None,
+        };
+        let stub = Arc::new(StubWindowBackend {
+            active: Some(calc.clone()),
+            windows: vec![calc],
+            focus_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let backend = DesktopBackend::Mock(stub.clone());
+        let res = backend
+            .open_target("Calculator")
+            .await
+            .expect("open_target");
+        assert_eq!(res.status, "ok");
+        assert!(res.output.contains("already focused"));
+        assert_eq!(
+            stub.focus_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn open_target_polls_list_windows_and_calls_focus_at_most_once() {
+        let calc = WindowInfo {
+            title: "Calculator".to_string(),
+            bounds: None,
+            focused: false,
+            coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+            window_id: Some("calc-2".to_string()),
+            app_name: Some("Calculator".to_string()),
+            pid: Some(124),
+            process_start_time_ms: None,
+        };
+        let other = WindowInfo {
+            title: "Editor".to_string(),
+            bounds: None,
+            focused: false,
+            coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+            window_id: Some("ed-1".to_string()),
+            app_name: Some("Code".to_string()),
+            pid: Some(125),
+            process_start_time_ms: None,
+        };
+        let stub = Arc::new(StubWindowBackend {
+            active: Some(other.clone()),
+            windows: vec![calc, other],
+            focus_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let backend = DesktopBackend::Mock(stub.clone());
+        let start = std::time::Instant::now();
+        let res = backend
+            .open_target("Calculator")
+            .await
+            .expect("open_target");
+        assert_eq!(res.status, "ok");
+        assert!(stub.focus_calls.load(std::sync::atomic::Ordering::SeqCst) <= 1);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 }
