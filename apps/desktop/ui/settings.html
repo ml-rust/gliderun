@@ -204,10 +204,13 @@
       <h2><label for="addressing-mode">Voice addressing</label></h2>
       <select id="addressing-mode">
         <option value="always">Always respond</option>
-        <option value="smart">Smart (ignore side-talk)</option>
+        <option value="smart" selected>Smart (ignore side-talk)</option>
         <option value="wake_word">Wake word only (Hey GlideRun / Computer)</option>
       </select>
-      <small class="hint">Smart / Wake word addressing keeps side-comments out of the active conversation thread.</small>
+      <small class="hint">Smart ignores side-talk and keeps a short follow-up window active after each turn. Wake word stays in Standby until addressed.</small>
+      <div class="group provider-form">
+        <label><b>Follow-up window (seconds)</b><input id="engagement-timeout-secs" type="number" min="5" max="60" value="15"></label>
+      </div>
       <h2><label for="voice-mode">Voice mode</label></h2>
       <select id="voice-mode">
         <option value="stt">Turn-based STT (local Whisper / Gemini)</option>

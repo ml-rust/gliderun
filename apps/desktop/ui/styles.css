@@ -142,6 +142,10 @@ button:hover { color: var(--ink); }
 }
 .busy #status-dot { background: var(--accent); }
 .speech #status-dot { width: 17px; height: 17px; border-radius: 0; background: var(--accent); -webkit-mask: url(icons/listening.svg) center / contain no-repeat; mask: url(icons/listening.svg) center / contain no-repeat; }
+.engaged #status-dot { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent); }
+@media (prefers-reduced-motion: no-preference) {
+  .engaged #status-dot { animation: pulse 1.6s ease-in-out infinite; }
+}
 @media (prefers-reduced-motion: no-preference) {
   .speech #mic-btn { animation: wave .65s ease-in-out infinite alternate; }
   @keyframes wave { to { box-shadow: 0 0 0 3px var(--accent); } }

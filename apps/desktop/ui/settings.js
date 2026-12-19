@@ -335,6 +335,7 @@ const privacyMaskSecureEl = byId("privacy-mask-secure");
 const privacyFailClosedEl = byId("privacy-fail-closed");
 const speculationPrefetchEl = byId("speculation-prefetch");
 const speculationMidUtteranceEl = byId("speculation-mid-utterance");
+const engagementTimeoutSecsEl = byId("engagement-timeout-secs");
 const saveRuntimeConfigBtn = byId("save-runtime-config");
 const runtimeConfigStatusEl = byId("runtime-config-status");
 
@@ -389,6 +390,11 @@ function applyRuntimeConfigToUi(cfg) {
     if (speculationPrefetchEl) speculationPrefetchEl.checked = Boolean(cfg.speculation.prefetch_on_speech_onset);
     if (speculationMidUtteranceEl) speculationMidUtteranceEl.checked = Boolean(cfg.speculation.mid_utterance_enabled);
   }
+  if (engagementTimeoutSecsEl) {
+    const secs = cfg.voice?.engagement_timeout_secs ?? 15;
+    engagementTimeoutSecsEl.value = String(secs);
+    save("engagementTimeoutSecs", String(secs));
+  }
 }
 
 async function saveRuntimeConfig() {
@@ -431,6 +437,10 @@ async function saveRuntimeConfig() {
       ...loadedRuntimeConfig.speculation,
       prefetch_on_speech_onset: speculationPrefetchEl ? speculationPrefetchEl.checked : loadedRuntimeConfig.speculation?.prefetch_on_speech_onset,
       mid_utterance_enabled: speculationMidUtteranceEl ? speculationMidUtteranceEl.checked : loadedRuntimeConfig.speculation?.mid_utterance_enabled,
+    },
+    voice: {
+      ...loadedRuntimeConfig.voice,
+      engagement_timeout_secs: Math.min(60, Math.max(5, Math.round(parseFiniteNumber(engagementTimeoutSecsEl, loadedRuntimeConfig.voice?.engagement_timeout_secs ?? 15)))),
     },
   };
   if (saveRuntimeConfigBtn) saveRuntimeConfigBtn.disabled = true;
@@ -478,6 +488,16 @@ if (executionMaxTurnsEl) {
     const parsed = Number.isFinite(n) ? Math.min(200, Math.max(1, Math.round(n))) : 30;
     executionMaxTurnsEl.value = String(parsed);
     save("maxTurns", String(parsed));
+    if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
+  };
+}
+if (engagementTimeoutSecsEl) {
+  engagementTimeoutSecsEl.value = get("engagementTimeoutSecs") || "15";
+  engagementTimeoutSecsEl.onchange = () => {
+    const n = Number(engagementTimeoutSecsEl.value);
+    const parsed = Number.isFinite(n) ? Math.min(60, Math.max(5, Math.round(n))) : 15;
+    engagementTimeoutSecsEl.value = String(parsed);
+    save("engagementTimeoutSecs", String(parsed));
     if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
   };
 }
@@ -1832,7 +1852,7 @@ if (liveModelOverride) {
 }
 const addressingMode = byId("addressing-mode");
 if (addressingMode) {
-  addressingMode.value = get("addressingMode") || "always";
+  addressingMode.value = get("addressingMode") || "smart";
   addressingMode.onchange = () => save("addressingMode", addressingMode.value);
 }
 

@@ -364,6 +364,85 @@ struct SharedSmartTurnState(gliderun_core::SharedSmartTurn);
 
 struct SharedVoicePipeline(Arc<tokio::sync::Mutex<gliderun_core::VoiceCapturePipeline>>);
 
+struct SharedEngagement(Arc<std::sync::Mutex<gliderun_core::ConversationEngagement>>);
+
+fn emit_engagement_state(
+    app: &tauri::AppHandle,
+    ui_state: gliderun_core::EngagementUiState,
+    remaining_ms: Option<u64>,
+) {
+    let _ = app.emit(
+        "gliderun://engagement-changed",
+        serde_json::json!({
+            "state": ui_state,
+            "remaining_ms": remaining_ms,
+        }),
+    );
+}
+
+fn engagement_snapshot_at(
+    eng: &gliderun_core::ConversationEngagement,
+    now: std::time::Instant,
+) -> (gliderun_core::EngagementUiState, Option<u64>) {
+    let ui_state = eng.ui_state_at(now);
+    let remaining_ms = match eng.phase() {
+        gliderun_core::EngagementPhase::Engaged { expires_at } => {
+            Some(expires_at.saturating_duration_since(now).as_millis() as u64)
+        }
+        _ => None,
+    };
+    (ui_state, remaining_ms)
+}
+
+fn parse_addressing_mode(raw: Option<&str>) -> gliderun_core::router::AddressingMode {
+    match raw
+        .map(str::trim)
+        .unwrap_or("smart")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "wake_word" | "wakeword" => gliderun_core::router::AddressingMode::WakeWord,
+        "always" => gliderun_core::router::AddressingMode::Always,
+        _ => gliderun_core::router::AddressingMode::Smart,
+    }
+}
+
+fn parse_listen_mode(raw: Option<&str>) -> gliderun_core::VoiceListenMode {
+    match raw
+        .map(str::trim)
+        .unwrap_or("full")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "stop_command_only" => gliderun_core::VoiceListenMode::StopCommandOnly,
+        "confirm_only" => gliderun_core::VoiceListenMode::ConfirmOnly,
+        "ask_user_reply" => gliderun_core::VoiceListenMode::AskUserReply,
+        _ => gliderun_core::VoiceListenMode::Full,
+    }
+}
+
+fn record_voice_engagement_trace(
+    app: &tauri::AppHandle,
+    stage: &str,
+    outcome: &str,
+    detail: Option<String>,
+) {
+    let timestamp_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    record_live_trace_event(
+        app,
+        gliderun_core::TraceEvent::VoiceEvent {
+            stage: stage.to_string(),
+            outcome: outcome.to_string(),
+            detail,
+            latency_ms: None,
+            timestamp_ms,
+        },
+    );
+}
+
 struct SpeculationControllerState {
     speculator: gliderun_core::IncrementalSpeculator,
     ledger: gliderun_core::ConsumedPrefixLedger,
@@ -4871,6 +4950,15 @@ fn reset_session(
         Err(poisoned) => poisoned.into_inner().reset(),
     };
     desktop.planners_snapshot().reset_all_sessions();
+    if let Some(eng_state) = app.try_state::<SharedEngagement>() {
+        let now = std::time::Instant::now();
+        let snap = {
+            let mut guard = eng_state.0.lock().unwrap_or_else(|p| p.into_inner());
+            guard.reset_to_standby();
+            engagement_snapshot_at(&guard, now)
+        };
+        emit_engagement_state(&app, snap.0, snap.1);
+    }
     if session_trace.has_non_session_events() {
         let _new_path = session_trace.rotate("user_new_chat");
         let _ = app.emit("gliderun://trace-rotated", ());
@@ -5256,10 +5344,45 @@ async fn run_prompt_inner(
         scope_override,
         capture_guard: Some(Arc::new(TauriCaptureVisibilityGuard::new(app.clone()))),
     };
-    let handle = supervisor
-        .0
-        .submit_computer_use(run_spec)
-        .map_err(|err| err.to_string())?;
+    let engaged_started = if let Some(eng_state) = app.try_state::<SharedEngagement>() {
+        let now = std::time::Instant::now();
+        let update = {
+            let mut guard = eng_state.0.lock().unwrap_or_else(|p| p.into_inner());
+            if run_spec.source == gliderun_core::InputSource::Voice
+                || guard.phase() != gliderun_core::EngagementPhase::Standby
+            {
+                guard.on_run_started();
+                Some(engagement_snapshot_at(&guard, now))
+            } else {
+                None
+            }
+        };
+        if let Some((ui_state, remaining_ms)) = update {
+            emit_engagement_state(app, ui_state, remaining_ms);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let handle = match supervisor.0.submit_computer_use(run_spec) {
+        Ok(h) => h,
+        Err(err) => {
+            if engaged_started
+                && let Some(eng_state) = app.try_state::<SharedEngagement>()
+            {
+                let now = std::time::Instant::now();
+                let snap = {
+                    let mut guard = eng_state.0.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.on_run_finished_at(now, false);
+                    engagement_snapshot_at(&guard, now)
+                };
+                emit_engagement_state(app, snap.0, snap.1);
+            }
+            return Err(err.to_string());
+        }
+    };
     let outcome = handle.wait().await.map_err(|err| err.to_string());
     let _ = tokio::time::timeout(std::time::Duration::from_millis(250), _trace_task).await;
     outcome
@@ -5681,6 +5804,7 @@ async fn transcribe_wav_bytes_inner(
 
 const VOICE_WAKE_WORDS: &[&str] = &[
     "hey gliderun",
+    "hi gliderun",
     "gliderun",
     "hey glide",
     "glide",
@@ -5694,18 +5818,67 @@ struct TranscribedVoice {
     wake_word_addressed: bool,
 }
 
-fn apply_addressing_mode(text: String, addressing_mode: Option<&str>) -> Option<String> {
-    let mode = match addressing_mode
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "smart" => gliderun_core::router::AddressingMode::Smart,
-        "wake_word" | "wakeword" => gliderun_core::router::AddressingMode::WakeWord,
-        _ => return Some(text),
+fn evaluate_and_emit_engagement(
+    app: &tauri::AppHandle,
+    engagement: &SharedEngagement,
+    clean: &str,
+    addressing_mode: Option<&str>,
+    listen_mode: Option<&str>,
+) -> Option<TranscribedVoice> {
+    let parsed_mode = parse_addressing_mode(addressing_mode);
+    let parsed_listen_mode = parse_listen_mode(listen_mode);
+    let now = std::time::Instant::now();
+    let (decision, snap) = {
+        let mut guard = engagement.0.lock().unwrap_or_else(|p| p.into_inner());
+        let decision = guard.evaluate_transcript_at(
+            now,
+            clean,
+            parsed_mode,
+            VOICE_WAKE_WORDS,
+            parsed_listen_mode,
+        );
+        let snap = engagement_snapshot_at(&guard, now);
+        (decision, snap)
     };
-    gliderun_core::router::filter_addressed_utterance(&text, mode, VOICE_WAKE_WORDS)
+    match decision {
+        gliderun_core::EngagementDecision::Accept {
+            text,
+            wake_word_addressed,
+            woke_from_standby,
+        } => {
+            if woke_from_standby {
+                record_voice_engagement_trace(app, "intent", "engaged_wake", Some(text.clone()));
+            }
+            emit_engagement_state(app, snap.0, snap.1);
+            Some(TranscribedVoice {
+                text,
+                wake_word_addressed,
+            })
+        }
+        gliderun_core::EngagementDecision::WakeOnly => {
+            record_voice_engagement_trace(
+                app,
+                "intent",
+                "engaged_wake",
+                Some(clean.to_string()),
+            );
+            emit_engagement_state(app, snap.0, snap.1);
+            None
+        }
+        gliderun_core::EngagementDecision::Dismiss { detail } => {
+            record_voice_engagement_trace(app, "intent", "engaged_dismissed", Some(detail));
+            emit_engagement_state(app, snap.0, snap.1);
+            None
+        }
+        gliderun_core::EngagementDecision::Drop {
+            stage,
+            outcome,
+            detail,
+        } => {
+            record_voice_engagement_trace(app, stage, outcome, Some(detail));
+            None
+        }
+    }
 }
 
 #[tauri::command]
@@ -5714,11 +5887,13 @@ async fn transcribe_audio_bytes(
     app: tauri::AppHandle,
     warm: State<'_, WarmRegistries>,
     vad_gate: State<'_, SharedVadGate>,
+    engagement: State<'_, SharedEngagement>,
     wav_base64: String,
     voice_engine: Option<String>,
     model_dir: Option<String>,
     language: Option<String>,
     addressing_mode: Option<String>,
+    listen_mode: Option<String>,
     skip_vad: Option<bool>,
 ) -> Result<Option<TranscribedVoice>, String> {
     let bytes = base64::engine::general_purpose::STANDARD
@@ -5738,17 +5913,14 @@ async fn transcribe_audio_bytes(
     else {
         return Ok(None);
     };
-    let (_, wake_word_addressed) =
-        gliderun_core::router::detect_and_strip_wake_word(&clean, VOICE_WAKE_WORDS);
-    let Some(text) = apply_addressing_mode(clean, addressing_mode.as_deref()) else {
-        return Ok(None);
-    };
-    Ok(Some(TranscribedVoice {
-        text,
-        wake_word_addressed,
-    }))
+    Ok(evaluate_and_emit_engagement(
+        &app,
+        &engagement,
+        &clean,
+        addressing_mode.as_deref(),
+        listen_mode.as_deref(),
+    ))
 }
-
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -5759,6 +5931,7 @@ async fn run_audio_bytes(
     last_target: State<'_, LastTargetWindow>,
     session_trace: State<'_, SessionTraceState>,
     vad_gate: State<'_, SharedVadGate>,
+    engagement: State<'_, SharedEngagement>,
     wav_base64: String,
     voice_engine: Option<String>,
     model_dir: Option<String>,
@@ -5788,9 +5961,16 @@ async fn run_audio_bytes(
     else {
         return Ok(None);
     };
-    let Some(clean) = apply_addressing_mode(clean, addressing_mode.as_deref()) else {
+    let Some(accepted) = evaluate_and_emit_engagement(
+        &app,
+        &engagement,
+        &clean,
+        addressing_mode.as_deref(),
+        Some("full"),
+    ) else {
         return Ok(None);
     };
+    let clean = accepted.text;
 
     let _ = app.emit(
         "gliderun://voice-accepted",
@@ -5849,6 +6029,12 @@ async fn save_runtime_config(
     }
     if let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>() {
         spec_ctrl.set_config(config.speculation.clone());
+    }
+    if let Some(eng_state) = app.try_state::<SharedEngagement>() {
+        let mut guard = eng_state.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard.set_timeout(std::time::Duration::from_secs(
+            config.voice.engagement_timeout_secs,
+        ));
     }
     Ok(config)
 }
@@ -6340,7 +6526,33 @@ async fn poll_voice_turn_timeout(
     {
         spec_ctrl.bump_utterance_gen();
     }
+    if let Some(eng_state) = app.try_state::<SharedEngagement>() {
+        let now = std::time::Instant::now();
+        let expired = {
+            let mut guard = eng_state.0.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.poll_expiry_at(now) {
+                Some(engagement_snapshot_at(&guard, now))
+            } else {
+                None
+            }
+        };
+        if let Some((ui_state, remaining_ms)) = expired {
+            record_voice_engagement_trace(&app, "intent", "engaged_timeout", None);
+            emit_engagement_state(&app, ui_state, remaining_ms);
+        }
+    }
     Ok(action.map(|a| voice_turn_action_to_json(Some(a))))
+}
+
+#[tauri::command]
+fn reset_voice_engagement(app: tauri::AppHandle, engagement: State<'_, SharedEngagement>) {
+    let now = std::time::Instant::now();
+    let snap = {
+        let mut guard = engagement.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard.reset_to_standby();
+        engagement_snapshot_at(&guard, now)
+    };
+    emit_engagement_state(&app, snap.0, snap.1);
 }
 
 #[tauri::command]
@@ -6359,19 +6571,41 @@ async fn set_voice_output_state(
     state: String,
     text: Option<String>,
     pipeline: State<'_, SharedVoicePipeline>,
+    engagement: State<'_, SharedEngagement>,
 ) -> Result<(), String> {
-    let mut guard = pipeline.0.lock().await;
-    match state.trim().to_ascii_lowercase().as_str() {
-        "speaking" => guard.set_output_speaking(text),
-        "cooldown" => {
-            cancel_active_tts(&app);
-            guard.set_output_finished();
+    let normalized = state.trim().to_ascii_lowercase();
+    {
+        let mut guard = pipeline.0.lock().await;
+        match normalized.as_str() {
+            "speaking" => guard.set_output_speaking(text),
+            "cooldown" => {
+                cancel_active_tts(&app);
+                guard.set_output_finished();
+            }
+            "silent" => {
+                cancel_active_tts(&app);
+                guard.set_output_silent();
+            }
+            other => return Err(format!("unknown voice output state: {other}")),
         }
-        "silent" => {
-            cancel_active_tts(&app);
-            guard.set_output_silent();
+    }
+    let now = std::time::Instant::now();
+    let update = {
+        let mut guard = engagement.0.lock().unwrap_or_else(|p| p.into_inner());
+        match normalized.as_str() {
+            "speaking" => {
+                guard.on_tts_started();
+                Some(engagement_snapshot_at(&guard, now))
+            }
+            "cooldown" | "silent" => {
+                guard.on_tts_finished_at(now);
+                Some(engagement_snapshot_at(&guard, now))
+            }
+            _ => None,
         }
-        other => return Err(format!("unknown voice output state: {other}")),
+    };
+    if let Some((ui_state, remaining_ms)) = update {
+        emit_engagement_state(&app, ui_state, remaining_ms);
     }
     Ok(())
 }
@@ -7098,6 +7332,11 @@ pub fn run() {
         .manage(SharedVoicePipeline(Arc::new(tokio::sync::Mutex::new(
             voice_pipeline,
         ))))
+        .manage(SharedEngagement(Arc::new(std::sync::Mutex::new(
+            gliderun_core::ConversationEngagement::new(std::time::Duration::from_secs(
+                startup_runtime_cfg.voice.engagement_timeout_secs,
+            )),
+        ))))
         .manage(SharedRuntimeConfig(Arc::new(std::sync::RwLock::new(
             startup_runtime_cfg.clone(),
         ))))
@@ -7336,6 +7575,20 @@ pub fn run() {
                                     clear_annotations_inner(&app_events);
                                 }
                                 gliderun_core::WorkerEvent::RunFinished { outcome, .. } => {
+                                    if let Some(eng_state) =
+                                        app_events.try_state::<SharedEngagement>()
+                                    {
+                                        let now = std::time::Instant::now();
+                                        let snap = {
+                                            let mut guard = eng_state
+                                                .0
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            guard.on_run_finished_at(now, true);
+                                            engagement_snapshot_at(&guard, now)
+                                        };
+                                        emit_engagement_state(&app_events, snap.0, snap.1);
+                                    }
                                     emit_hud_overlay(
                                         &app_events,
                                         "Done",
@@ -7359,6 +7612,20 @@ pub fn run() {
                                     }
                                 }
                                 gliderun_core::WorkerEvent::ConfirmRequested { req, .. } => {
+                                    if let Some(eng_state) =
+                                        app_events.try_state::<SharedEngagement>()
+                                    {
+                                        let now = std::time::Instant::now();
+                                        let snap = {
+                                            let mut guard = eng_state
+                                                .0
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            guard.on_awaiting_reply();
+                                            engagement_snapshot_at(&guard, now)
+                                        };
+                                        emit_engagement_state(&app_events, snap.0, snap.1);
+                                    }
                                     if let Some(ann) = confirm_highlight_action(req) {
                                         let app_h = app_events.clone();
                                         tauri::async_runtime::spawn(async move {
@@ -7381,6 +7648,20 @@ pub fn run() {
                                     }
                                 }
                                 gliderun_core::WorkerEvent::AskUserRequested { .. } => {
+                                    if let Some(eng_state) =
+                                        app_events.try_state::<SharedEngagement>()
+                                    {
+                                        let now = std::time::Instant::now();
+                                        let snap = {
+                                            let mut guard = eng_state
+                                                .0
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            guard.on_awaiting_reply();
+                                            engagement_snapshot_at(&guard, now)
+                                        };
+                                        emit_engagement_state(&app_events, snap.0, snap.1);
+                                    }
                                     if let Some(win) = app_events.get_webview_window("main")
                                         && !win.is_visible().unwrap_or(true)
                                     {
@@ -7391,6 +7672,20 @@ pub fn run() {
                                 gliderun_core::WorkerEvent::RunCancelled { .. }
                                 | gliderun_core::WorkerEvent::RunFailed { .. } => {
                                     clear_hud_overlay(&app_events);
+                                    if let Some(eng_state) =
+                                        app_events.try_state::<SharedEngagement>()
+                                    {
+                                        let now = std::time::Instant::now();
+                                        let snap = {
+                                            let mut guard = eng_state
+                                                .0
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            guard.on_run_finished_at(now, false);
+                                            engagement_snapshot_at(&guard, now)
+                                        };
+                                        emit_engagement_state(&app_events, snap.0, snap.1);
+                                    }
                                     clear_annotations_inner(&app_events);
                                     if let Some(epoch_state) = app_events.try_state::<HudEpoch>() {
                                         epoch_state.0.fetch_add(1, Ordering::Relaxed);
@@ -7590,6 +7885,7 @@ pub fn run() {
             poll_voice_turn_timeout,
             set_smart_turn_enabled,
             set_voice_output_state,
+            reset_voice_engagement,
             set_voice_listen_mode,
             record_voice_trace,
             get_autostart,

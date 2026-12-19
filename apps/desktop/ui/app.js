@@ -81,6 +81,11 @@ let activeMode = localStorage.getItem("gliderun.mode") || "confirm";
 let running = false;
 let conversationState = "idle"; // "idle" | "listening" | "transcribing"
 let voiceOutputState = "silent"; // "silent" | "speaking" | "cooldown"
+let engagementState = "standby"; // "standby" | "engaged" | "running" | "speaking" | "awaiting_reply"
+
+function getAddressingMode() {
+  return localStorage.getItem("gliderun.addressingMode") || "smart";
+}
 let executionState = "idle"; // "idle" | "running" | "awaiting_confirm" | "awaiting_ask_user"
 let voiceCooldownTimer = null;
 const COOLDOWN_PREROLL_MAX_SAMPLES = 7680; // 480 ms @ 16 kHz
@@ -444,9 +449,27 @@ function updateSubtitle(extra = activity) {
       statusText?.classList.remove("has-turns");
     }
   }
-  statusText.textContent = extra || (speechActive ? "Speech detected" : "Ready");
-  statusText.title = statusText.textContent;
+  let defaultLabel = "Ready";
+  let defaultTitle = "Ready";
+  if (speechActive) {
+    defaultLabel = "Speech detected";
+    defaultTitle = "Speech detected";
+  } else if (listeningEnabled) {
+    if (engagementState === "engaged") {
+      defaultLabel = "Active";
+      defaultTitle = "Active — listening for follow-up";
+    } else if (getAddressingMode() === "wake_word") {
+      defaultLabel = "Standby";
+      defaultTitle = 'Say "Hey GlideRun" to wake';
+    } else {
+      defaultLabel = "Listening";
+      defaultTitle = "Listening";
+    }
+  }
+  statusText.textContent = extra || defaultLabel;
+  statusText.title = extra || defaultTitle;
   form.classList.toggle("speech", speechActive && !running);
+  form.classList.toggle("engaged", listeningEnabled && engagementState === "engaged" && !running && !speechActive);
   form.classList.toggle("busy", running);
   micBtn.disabled = micPending;
   micBtn.setAttribute("aria-pressed", String(listeningEnabled));
@@ -731,6 +754,7 @@ function speakWithBrowser(text, speed) {
     utterance.rate = speed;
     clearCooldownPreRoll();
     voiceOutputState = "speaking";
+    syncVoiceOutputState("speaking", text);
     started = true;
     const watchdog = setTimeout(() => {
       if (mySeq !== browserSpeakSeq) return;
@@ -748,8 +772,9 @@ function speakWithBrowser(text, speed) {
     };
     window.speechSynthesis.speak(utterance);
   } finally {
-    if (!started && voiceOutputState === "priming") {
+    if (!started) {
       voiceOutputState = "silent";
+      syncVoiceOutputState("silent");
     }
   }
 }
@@ -882,8 +907,9 @@ async function speak(text) {
       speakWithBrowser(text, speed);
       return;
     } finally {
-      if (!handedOff && seq === speakSeq && voiceOutputState === "priming") {
+      if (!handedOff && seq === speakSeq) {
         voiceOutputState = "silent";
+        syncVoiceOutputState("silent");
       }
     }
   }
@@ -1085,6 +1111,13 @@ async function initProvider() {
 }
 
 if (listen) {
+  listen("gliderun://engagement-changed", (event) => {
+    const next = event?.payload?.state;
+    if (typeof next === "string" && next) {
+      engagementState = next;
+      updateSubtitle();
+    }
+  });
   listen("gliderun://voice-accepted", (event) => {
     const payload = event.payload;
     if (!payload || payload.request_id !== uiRequestSeq) return;
@@ -1494,8 +1527,10 @@ function encodePcm16B64(chunks, totalSamples) {
 
 async function disableListening() {
   listeningEnabled = false;
+  engagementState = "standby";
   document.body.classList.toggle("listening", listeningEnabled);
   conversationState = "idle";
+  invoke?.("reset_voice_engagement").catch(() => {});
   resetVadState({ resetNoiseFloor: true });
   pendingUtterance = null;
   livePcmBuf = [];
@@ -1580,16 +1615,8 @@ async function dispatchVoiceTranscript(transcribedText, { wakeWordAddressed = fa
   }
 
   if (executionState === "idle") {
-    if (!wakeWordAddressed && isAmbientFiller(norm)) {
-      invoke?.("record_voice_trace", {
-        stage: "intent",
-        outcome: "dropped_ambient_filler",
-        detail: transcribedText,
-        latencyMs: null,
-      }).catch(() => {});
-      return;
-    }
-    if (sessionTurns > 0 && isNewChatCommand(commandNorm)) {
+    if (isNewChatCommand(commandNorm)) {
+      if (sessionTurns === 0) return;
       invoke?.("record_voice_trace", {
         stage: "intent",
         outcome: "self_command",
@@ -1624,7 +1651,7 @@ async function enableListening() {
     const voiceMode = localStorage.getItem("gliderun.voiceMode") || "stt";
     const isLive = voiceMode !== "stt";
     if (isLive) {
-      const addressingMode = localStorage.getItem("gliderun.addressingMode") || "always";
+      const addressingMode = getAddressingMode();
       const systemPrompt =
         addressingMode === "smart" || addressingMode === "wake_word"
           ? "Ignore side-conversations and background chatter; respond only when directly addressed."
@@ -1726,6 +1753,7 @@ async function enableListening() {
           voiceEngine: "axp-voice",
           modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
           language: localStorage.getItem("gliderun.language") || null,
+          listenMode: action.mode || "stop_command_only",
           skipVad: true,
         })
           .then((res) => {
@@ -1754,12 +1782,14 @@ async function enableListening() {
         if (sttInFlight) return;
         sttInFlight = true;
         conversationState = "transcribing";
+        const effectiveListenMode = action.mode || "full";
         invoke("transcribe_audio_bytes", {
           wavBase64,
           voiceEngine: localStorage.getItem("gliderun.engine") || null,
           modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
           language: localStorage.getItem("gliderun.language") || null,
-          addressingMode: localStorage.getItem("gliderun.addressingMode") || null,
+          listenMode: effectiveListenMode,
+          addressingMode: effectiveListenMode === "full" ? getAddressingMode() : null,
           skipVad: true,
         })
           .then(async (res) => {
@@ -1821,7 +1851,7 @@ async function enableListening() {
         voiceEngine: localStorage.getItem("gliderun.engine") || null,
         modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
         language: localStorage.getItem("gliderun.language") || null,
-        addressingMode: localStorage.getItem("gliderun.addressingMode") || null,
+        addressingMode: getAddressingMode(),
         windowId: getCaptureSelection().windowId,
         windowIds: getCaptureSelection().windowIds,
         monitorId: getCaptureSelection().monitorId,
