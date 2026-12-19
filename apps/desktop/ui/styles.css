@@ -33,7 +33,7 @@ main:focus-within { border-color: color-mix(in srgb, var(--accent) 42%, var(--li
 #status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--good); flex: none; }
 #status-text { flex: 0 1 auto; min-width: 38px; max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
 #status-text.has-turns { flex: 0 1 auto; min-width: 38px; max-width: 165px; }
-#provider { flex: 0 1 auto; min-width: 34px; max-width: 90px; overflow: hidden; text-overflow: ellipsis; }
+#provider { flex-shrink: 0; min-width: 34px; max-width: 90px; overflow: hidden; text-overflow: ellipsis; }
 #mode { flex-shrink: 0; font-weight: 600; color: var(--accent); }
 #mode::before { content: "·"; color: var(--muted); }
 #provider::before { content: "·"; }
@@ -41,12 +41,10 @@ main:focus-within { border-color: color-mix(in srgb, var(--accent) 42%, var(--li
 #session-turns::before { content: "·"; }
 #mode[data-mode=live] { color: var(--warn); }
 #target-pill {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  display: inline-block;
   width: auto;
   height: 18px;
-  max-width: 112px;
+  max-width: 120px;
   padding: 0 7px;
   border-radius: 999px;
   border: 1px solid var(--line);
@@ -54,7 +52,9 @@ main:focus-within { border-color: color-mix(in srgb, var(--accent) 42%, var(--li
   color: var(--muted);
   font-size: 11px;
   font-weight: 500;
-  line-height: 1;
+  line-height: 16px;
+  text-align: left;
+  vertical-align: middle;
   margin: 0 1px;
   overflow: hidden;
   text-overflow: ellipsis;

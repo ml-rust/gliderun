@@ -592,6 +592,27 @@ function formatCaptureLabel(state) {
   return "Auto";
 }
 
+function formatCaptureLabels(state) {
+  if (state.kind === "monitor" && state.monitorIds.length === 1) {
+    const id = state.monitorIds[0];
+    const m = captureMonitors.find((item) => item && String(item.id) === String(id));
+    return [(m?.name || "").trim() || "Display"];
+  }
+  if (state.kind === "monitors") {
+    return state.monitorIds.map((id) => {
+      const m = captureMonitors.find((item) => item && String(item.id) === String(id));
+      return (m?.name || "").trim() || "Display";
+    });
+  }
+  if (state.kind === "windows") {
+    return state.windowIds.map((id) => {
+      const w = captureWindows.find((item) => item && String(item.window_id) === String(id));
+      return (w?.app_name || "").trim() || (w?.title || "").trim() || "Window";
+    });
+  }
+  return [];
+}
+
 function selectedMonitorCountForQuality(state) {
   if (state.kind === "all_monitors") return captureMonitors.length;
   return state.monitorIds.length;
@@ -650,14 +671,28 @@ function commitStagedCapture() {
   const modeChanged = stagedCapture.allDisplaysMode !== appliedCapture.allDisplaysMode;
   const next = cloneCaptureState(stagedCapture);
   const label = formatCaptureLabel(next);
+  const labels = formatCaptureLabels(next);
+  const monitorId = next.kind === "all_monitors" ? "__all__" : (next.kind === "monitor" ? (next.monitorIds[0] || "") : "");
+  const bgWindowId = next.kind === "windows" ? (next.windowIds[0] || "") : "";
   save("captureKind", next.kind);
-  save("monitorId", next.kind === "all_monitors" ? "__all__" : (next.kind === "monitor" ? (next.monitorIds[0] || "") : ""));
+  save("monitorId", monitorId);
   save("monitorIds", JSON.stringify(next.monitorIds));
-  save("bgWindowId", next.kind === "windows" ? (next.windowIds[0] || "") : "");
+  save("bgWindowId", bgWindowId);
   save("bgWindowIds", JSON.stringify(next.windowIds));
   save("bgAllowFocusFallback", next.allowFocusFallback ? "true" : "false");
   save("captureLabel", label);
+  save("captureLabels", JSON.stringify(labels));
   save("allDisplaysMode", next.allDisplaysMode);
+  if (invoke) {
+    invoke("set_active_capture_scope", {
+      captureKind: next.kind,
+      monitorId: monitorId || null,
+      monitorIds: next.kind === "monitors" ? next.monitorIds : null,
+      targetWindowId: bgWindowId || null,
+      targetWindowIds: next.kind === "windows" ? next.windowIds : null,
+      allowFocusFallback: Boolean(next.allowFocusFallback),
+    }).catch((err) => console.warn("set_active_capture_scope:", err));
+  }
   appliedCapture = next;
   syncCaptureControlsUi();
   updateCaptureCaption(stagedCapture);

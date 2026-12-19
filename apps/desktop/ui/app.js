@@ -192,20 +192,83 @@ function getCaptureSelection() {
     label = windowIds.length >= 2 ? `${windowIds.length} Windows` : (storedLabel || "Window");
   }
 
-  return { captureKind, monitorId, monitorIds, windowId, windowIds, allowFocusFallback, label };
+  let labels = [];
+  try {
+    const parsed = JSON.parse(localStorage.getItem("gliderun.captureLabels") || "[]");
+    if (Array.isArray(parsed)) labels = parsed.map((s) => String(s || "").trim()).filter(Boolean);
+  } catch {}
+
+  return { captureKind, monitorId, monitorIds, windowId, windowIds, allowFocusFallback, label, labels };
+}
+
+const KNOWN_APP_NAMES = {
+  notepad: "Notepad",
+  chrome: "Google Chrome",
+  code: "VS Code",
+  msedge: "Microsoft Edge",
+  windowsterminal: "Windows Terminal",
+  explorer: "File Explorer",
+  firefox: "Firefox",
+  slack: "Slack",
+  discord: "Discord",
+  spotify: "Spotify",
+  teams: "Microsoft Teams",
+  ms_teams: "Microsoft Teams",
+  winword: "Word",
+  excel: "Excel",
+  powerpnt: "PowerPoint",
+  outlook: "Outlook",
+};
+
+function friendlyAppName(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  // Strip Windows/POSIX directory prefixes.
+  let base = s.split(/[\\/]/).pop() || s;
+  // Strip .exe / .app suffixes.
+  base = base.replace(/\.(exe|app)$/i, "");
+  // Clean bare MSIX package IDs (e.g. Microsoft.WindowsNotepad_11.2409_x64__8wekyb3d8bbwe).
+  if (/^[A-Za-z0-9.-]+_[A-Za-z0-9.+-]+__[a-z0-9]+$/i.test(base)) {
+    const pkg = base.split("_")[0];
+    base = pkg.split(".").pop() || pkg;
+  }
+  const stem = base.toLowerCase();
+  if (KNOWN_APP_NAMES[stem]) return KNOWN_APP_NAMES[stem];
+  return base;
 }
 
 function updateTargetPill() {
   if (!targetPill) return;
-  const { captureKind, label } = getCaptureSelection();
-  targetPill.textContent = label;
-  targetPill.title = `Target: ${label} — click to change`;
+  const { captureKind, label, labels } = getCaptureSelection();
+  let text = label;
+  let tooltip = `Target: ${label} — click to change`;
+  if (captureKind === "windows") {
+    if (labels.length >= 2) {
+      const friendly = labels.map(friendlyAppName);
+      text = `${friendly[0]} +${friendly.length - 1}`;
+      tooltip = `Targets (${friendly.length}):\n${friendly.map((l) => "• " + l).join("\n")}\nClick to change`;
+    } else {
+      const single = friendlyAppName(labels[0] || label);
+      text = single || "Window";
+      tooltip = `Target: ${text} — click to change`;
+    }
+  } else if (captureKind === "monitors" && labels.length >= 2) {
+    text = `${labels.length} Displays`;
+    tooltip = `Targets (${labels.length}):\n${labels.map((l) => "• " + l).join("\n")}\nClick to change`;
+  }
+  targetPill.textContent = text;
+  targetPill.title = tooltip;
   targetPill.classList.toggle("target-pinned", captureKind !== "auto");
 }
 
-targetPill?.addEventListener("click", () => {
+targetPill?.addEventListener("click", async (e) => {
+  e.stopPropagation();
   if (invoke) {
-    invoke("open_settings_tab", { tab: "capture" }).catch(() => {});
+    try {
+      await invoke("open_settings_tab", { tab: "capture" });
+    } catch (err) {
+      console.error("open_settings_tab failed:", err);
+    }
   }
 });
 let micPending = false;
@@ -1824,6 +1887,7 @@ window.addEventListener("keydown", (event) => {
 const CAPTURE_STORAGE_KEYS = new Set([
   "gliderun.captureKind",
   "gliderun.captureLabel",
+  "gliderun.captureLabels",
   "gliderun.monitorId",
   "gliderun.monitorIds",
   "gliderun.bgWindowId",

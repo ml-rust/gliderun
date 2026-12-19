@@ -480,6 +480,8 @@ impl SharedWhisperGate {
 
 struct SharedBackend(Option<Arc<DesktopBackend>>);
 
+struct ActiveExecutionScope(Arc<std::sync::RwLock<gliderun_core::ExecutionScope>>);
+
 struct SharedScreenHub(Option<Arc<gliderun_core::WarmScreenHub>>);
 
 type CachedOcrSlot = Arc<std::sync::RwLock<Option<Option<Arc<dyn gliderun_core::OcrEngine>>>>>;
@@ -1591,8 +1593,48 @@ fn take_pending_settings_tab(state: State<'_, PendingSettingsTab>) -> Option<Str
 }
 
 #[tauri::command]
-fn open_settings_tab(app: tauri::AppHandle, tab: String) -> Result<(), String> {
+async fn open_settings_tab(app: tauri::AppHandle, tab: String) -> Result<(), String> {
     open_settings_at_tab(&app, &tab)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn set_active_capture_scope(
+    backend: State<'_, SharedBackend>,
+    scope_state: State<'_, ActiveExecutionScope>,
+    capture_kind: Option<String>,
+    monitor_id: Option<String>,
+    monitor_ids: Option<Vec<String>>,
+    target_window_id: Option<String>,
+    target_window_ids: Option<Vec<String>>,
+    allow_focus_fallback: Option<bool>,
+) -> Result<(), String> {
+    let (norm_monitor_id, norm_monitor_ids, norm_window_id, norm_window_ids) =
+        match capture_kind.as_deref() {
+            Some("auto") => (None, None, None, None),
+            Some("all_monitors") => (Some("__all__".to_string()), None, None, None),
+            Some("monitor") | Some("monitors") => (monitor_id, monitor_ids, None, None),
+            Some("window") | Some("windows") => (None, None, target_window_id, target_window_ids),
+            _ => (monitor_id, monitor_ids, target_window_id, target_window_ids),
+        };
+    let b = backend
+        .0
+        .as_ref()
+        .ok_or_else(|| "backend unavailable".to_string())?
+        .as_ref();
+    let (resolved_scope, _) = resolve_desktop_execution_scope(
+        b,
+        norm_monitor_id,
+        norm_monitor_ids,
+        norm_window_id,
+        norm_window_ids,
+        allow_focus_fallback.unwrap_or(false),
+    )
+    .await?;
+    if let Ok(mut guard) = scope_state.0.write() {
+        *guard = resolved_scope;
+    }
+    Ok(())
 }
 
 fn set_tray_mode_checked(app: &tauri::AppHandle, mode: &str) {
@@ -4860,6 +4902,12 @@ async fn run_prompt_inner(
             monitor_id,
         )
     };
+    let scope_override = app.try_state::<ActiveExecutionScope>().map(|s| {
+        if let Ok(mut guard) = s.0.write() {
+            *guard = scope.clone();
+        }
+        Arc::clone(&s.0)
+    });
     let hub_eligible =
         gliderun_core::is_single_monitor_hub_eligible(&scope, monitor_id.as_deref());
     let mut prompt = prompt;
@@ -4949,6 +4997,7 @@ async fn run_prompt_inner(
         cached_ocr: Some(warm.ocr_snapshot().await),
         trace_bus: Some(trace_bus),
         screen_hub: if use_demo_backend || !hub_eligible { None } else { shared_hub },
+        scope_override,
         capture_guard: Some(Arc::new(TauriCaptureVisibilityGuard::new(app.clone()))),
     };
     let handle = supervisor
@@ -6793,7 +6842,18 @@ pub fn run() {
         .manage(SharedVadGate(Arc::new(tokio::sync::Mutex::new(
             gliderun_core::VoicePreGate::try_new(None),
         ))))
+        .manage(ActiveExecutionScope(Arc::new(std::sync::RwLock::new(
+            gliderun_core::ExecutionScope::FullDesktop,
+        ))))
         .manage(warm);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.unminimize();
+            let _ = main.show();
+            let _ = main.set_focus();
+        }
+    }));
     #[cfg(feature = "updater")]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     let builder = builder
@@ -7158,6 +7218,7 @@ pub fn run() {
             clear_annotations,
             open_settings,
             open_settings_tab,
+            set_active_capture_scope,
             take_pending_settings_tab,
             sync_tray_mode,
             close_settings,
@@ -7582,7 +7643,13 @@ fn setup_tray(app: &tauri::App) {
         .separator()
         .text("tray-toggle", "Show / Hide")
         .item(&collapse_item)
-        .text("tray-capture", "Screen & Capture...")
+        .text("tray-capture", {
+            #[cfg(target_os = "windows")]
+            const TRAY_CAPTURE_LABEL: &str = "Screen && Capture...";
+            #[cfg(not(target_os = "windows"))]
+            const TRAY_CAPTURE_LABEL: &str = "Screen & Capture...";
+            TRAY_CAPTURE_LABEL
+        })
         .separator()
         .item(&mode_dry_run)
         .item(&mode_confirm)
