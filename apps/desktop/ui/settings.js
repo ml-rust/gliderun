@@ -259,6 +259,9 @@ for (const radio of document.querySelectorAll("input[type=radio]")) {
   radio.onchange = () => {
     save(key, radio.value);
     render();
+    if (key === "mode" && invoke) {
+      invoke("sync_tray_mode", { mode: radio.value }).catch(() => {});
+    }
   };
 }
 
@@ -2210,6 +2213,13 @@ if (listen) {
       void refreshLogsList();
     }
   });
+
+  listen("gliderun://open-settings-tab", (event) => {
+    const tab = typeof event?.payload === "string" ? event.payload : null;
+    if (tab && byId(tab)) {
+      show(tab, false);
+    }
+  });
 }
 
 if (invoke && localStorage.getItem("gliderun.autoCheckUpdates") !== "0") {
@@ -2498,6 +2508,11 @@ window.addEventListener("storage", (e) => {
     localStorage.removeItem("gliderun_settings_tab");
     if (byId(tab)) show(tab, false);
   }
+  if (e.key === "gliderun.mode" && e.newValue) {
+    for (const radio of document.querySelectorAll('input[name="mode"]')) {
+      radio.checked = radio.value === e.newValue;
+    }
+  }
 });
 
 const pendingTab = localStorage.getItem("gliderun_settings_tab");
@@ -2507,6 +2522,14 @@ if (pendingTab) {
 }
 
 if (invoke) {
+  invoke("take_pending_settings_tab")
+    .then((tab) => {
+      if (typeof tab === "string" && tab && byId(tab)) {
+        show(tab, false);
+      }
+    })
+    .catch(() => {});
+
   invoke("take_pending_open_updates")
     .then((pending) => {
       if (pending) {

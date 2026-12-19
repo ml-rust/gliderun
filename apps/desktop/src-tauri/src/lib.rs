@@ -169,6 +169,74 @@ impl gliderun_core::CaptureVisibilityGuard for TauriCaptureVisibilityGuard {
 
 struct PendingOpenUpdates(AtomicBool);
 
+struct PendingSettingsTab(std::sync::Mutex<Option<String>>);
+
+fn offset_action_origin(action: Action, ox: i32, oy: i32) -> Action {
+    match action {
+        Action::Click {
+            x,
+            y,
+            button,
+            double,
+        } => Action::Click {
+            x: ox + x,
+            y: oy + y,
+            button,
+            double,
+        },
+        Action::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            button,
+            duration_ms,
+        } => Action::Drag {
+            from_x: ox + from_x,
+            from_y: oy + from_y,
+            to_x: ox + to_x,
+            to_y: oy + to_y,
+            button,
+            duration_ms,
+        },
+        Action::Scroll { x, y, clicks } => Action::Scroll {
+            x: ox + x,
+            y: oy + y,
+            clicks,
+        },
+        Action::Annotate {
+            id,
+            shape,
+            x,
+            y,
+            width,
+            height,
+            to_x,
+            to_y,
+            label,
+            step_number,
+            ttl_ms,
+        } => Action::Annotate {
+            id,
+            shape,
+            x: ox + x,
+            y: oy + y,
+            width,
+            height,
+            to_x: to_x.map(|tx| ox + tx),
+            to_y: to_y.map(|ty| oy + ty),
+            label,
+            step_number,
+            ttl_ms,
+        },
+        other => other,
+    }
+}
+
+struct TrayModeItems(
+    std::sync::Mutex<std::collections::HashMap<&'static str, tauri::menu::CheckMenuItem<tauri::Wry>>>,
+);
+
 struct LastTargetWindow(std::sync::Mutex<Option<String>>);
 
 struct ActiveLiveHandle {
@@ -1270,6 +1338,50 @@ fn open_settings_inner(app: &tauri::AppHandle) {
     }
 }
 
+fn open_settings_at_tab(app: &tauri::AppHandle, tab: &str) -> Result<(), String> {
+    if let Some(pending) = app.try_state::<PendingSettingsTab>()
+        && let Ok(mut guard) = pending.0.lock()
+    {
+        *guard = Some(tab.to_string());
+    }
+    if let Some(win) = app.get_webview_window("settings") {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.hide();
+        }
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = app.emit_to("settings", "gliderun://open-settings-tab", tab.to_string());
+    } else {
+        open_settings_inner(app);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn take_pending_settings_tab(state: State<'_, PendingSettingsTab>) -> Option<String> {
+    state.0.lock().ok().and_then(|mut g| g.take())
+}
+
+#[tauri::command]
+fn open_settings_tab(app: tauri::AppHandle, tab: String) -> Result<(), String> {
+    open_settings_at_tab(&app, &tab)
+}
+
+fn set_tray_mode_checked(app: &tauri::AppHandle, mode: &str) {
+    if let Some(items) = app.try_state::<TrayModeItems>()
+        && let Ok(guard) = items.0.lock()
+    {
+        for (k, item) in guard.iter() {
+            let _ = item.set_checked(*k == mode);
+        }
+    }
+}
+
+#[tauri::command]
+fn sync_tray_mode(app: tauri::AppHandle, mode: String) {
+    set_tray_mode_checked(&app, &mode);
+}
+
 #[tauri::command]
 async fn close_settings(app: tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("settings") {
@@ -1509,6 +1621,9 @@ async fn start_live_session(
     sample_rate_hz: Option<u32>,
     mode: ExecutionMode,
     use_demo_backend: bool,
+    monitor_id: Option<String>,
+    window_id: Option<String>,
+    allow_focus_fallback: Option<bool>,
 ) -> Result<(), String> {
     supervisor.0.cancel(None);
     let desktop_lease = supervisor.0.desktop_lease().clone();
@@ -1578,7 +1693,42 @@ async fn start_live_session(
         },
     );
 
-    let live_hub = if use_demo_backend {
+    let window_id_clean = window_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let scope = if let Some(win_id) = &window_id_clean {
+        gliderun_core::resolve_background_window_scope(
+            backend.as_ref(),
+            win_id,
+            allow_focus_fallback.unwrap_or(false),
+        )
+        .await
+        .map_err(|err| err.to_string())?
+    } else {
+        gliderun_core::ExecutionScope::FullDesktop
+    };
+    let (scope, norm_monitor_id) =
+        gliderun_core::normalize_scope_and_monitor(scope, monitor_id);
+    let latest_composite: Arc<std::sync::Mutex<Option<gliderun_core::CompositeMonitorLayout>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let latest_bg_window: Arc<std::sync::Mutex<Option<gliderun_core::WindowInfo>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let latest_monitor_display: Arc<std::sync::Mutex<Option<gliderun_core::DisplayGeometry>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let frames_scope = scope.clone();
+    let reader_scope = scope.clone();
+    let frames_composite = Arc::clone(&latest_composite);
+    let reader_composite = Arc::clone(&latest_composite);
+    let frames_bg_window = Arc::clone(&latest_bg_window);
+    let reader_bg_window = Arc::clone(&latest_bg_window);
+    let frames_monitor_display = Arc::clone(&latest_monitor_display);
+    let reader_monitor_display = Arc::clone(&latest_monitor_display);
+
+    let live_hub = if use_demo_backend
+        || !gliderun_core::is_single_monitor_hub_eligible(&scope, norm_monitor_id.as_deref())
+    {
         None
     } else {
         shared_screen_hub.0.as_ref().map(Arc::clone)
@@ -1613,6 +1763,354 @@ async fn start_live_session(
         let is_native_os = backend_frames.is_native_os();
         loop {
             ticker.tick().await;
+            match &frames_scope {
+                gliderun_core::ExecutionScope::AllMonitors => {
+                    let Ok((mut raw, layout)) =
+                        gliderun_core::capture_all_monitors_composite(backend_frames.as_ref(), 1280)
+                            .await
+                    else {
+                        continue;
+                    };
+                    let hash = gliderun_core::hash_frame(&raw.bytes);
+                    if last_hash == Some(hash) {
+                        continue;
+                    }
+                    let raw_a11y = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        gliderun_core::A11yReader::read_a11y(backend_frames.as_ref()),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    let (focused, focused_probe_ok) =
+                        match raw_a11y.as_ref().and_then(|s| s.focused_node().cloned()) {
+                            Some(node) => (Some(node), true),
+                            None if cfg!(target_os = "linux") && raw_a11y.is_some() => (None, true),
+                            None => match tokio::time::timeout(
+                                std::time::Duration::from_millis(150),
+                                gliderun_core::A11yReader::focused_node(backend_frames.as_ref()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(node)) => (node, true),
+                                _ => (None, false),
+                            },
+                        };
+                    if is_native_os && live_privacy.fail_closed_remote_frames {
+                        let active_win = if raw_a11y.as_ref().is_some_and(|a| a.truncated) {
+                            tokio::time::timeout(
+                                std::time::Duration::from_millis(150),
+                                gliderun_core::ScreenCapture::active_window(backend_frames.as_ref()),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .flatten()
+                        } else {
+                            None
+                        };
+                        let decision = gliderun_core::evaluate_truncation_fail_closed(
+                            &gliderun_core::TruncationContext {
+                                raw_a11y_present: raw_a11y.is_some(),
+                                raw_a11y_truncated: raw_a11y
+                                    .as_ref()
+                                    .is_some_and(|a| a.truncated),
+                                cdp_inspected: false,
+                                focused_probe_ok,
+                                focused_node: focused.as_ref(),
+                                active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
+                                active_window_app: active_win
+                                    .as_ref()
+                                    .and_then(|w| w.app_name.as_deref()),
+                            },
+                        );
+                        if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
+                            continue;
+                        }
+                    }
+                    if live_privacy.mask_secure_fields {
+                        let rects = gliderun_core::collect_secure_rects_composite(
+                            &layout,
+                            focused.as_ref(),
+                            raw_a11y.as_ref(),
+                        );
+                        if !rects.is_empty() {
+                            gliderun_core::mask_raw_frame_rects(
+                                &mut raw,
+                                &rects,
+                                live_privacy.mask_padding_px,
+                            );
+                        }
+                    }
+                    if let Ok(mut guard) = frames_composite.lock() {
+                        *guard = Some(layout);
+                    }
+                    let Ok(Ok(shot)) = tokio::task::spawn_blocking(move || {
+                        gliderun_core::encode_resized_jpeg(&raw, 1280, 75)
+                    })
+                    .await
+                    else {
+                        continue;
+                    };
+                    if shot.bytes.is_empty() {
+                        continue;
+                    }
+                    last_hash = Some(hash);
+                    if session_frames
+                        .send_frame(&shot.mime_type, &shot.bytes)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                gliderun_core::ExecutionScope::Monitor { monitor_id } => {
+                    let raw_opt = match gliderun_core::ScreenCapture::capture_monitor_raw(
+                        backend_frames.as_ref(),
+                        monitor_id,
+                    )
+                    .await
+                    {
+                        Ok(Some(r)) => Some(r),
+                        _ => match gliderun_core::ScreenCapture::capture_monitor(
+                            backend_frames.as_ref(),
+                            monitor_id,
+                        )
+                        .await
+                        {
+                            Ok(shot) => {
+                                gliderun_core::decode_screenshot_to_raw_frame(&shot).ok()
+                            }
+                            Err(_) => None,
+                        },
+                    };
+                    let Some(mut raw) = raw_opt else {
+                        continue;
+                    };
+                    if let Some(d) = raw.display
+                        && let Ok(mut guard) = frames_monitor_display.lock()
+                    {
+                        *guard = Some(d);
+                    }
+                    let hash = gliderun_core::hash_frame(&raw.bytes);
+                    if last_hash == Some(hash) {
+                        continue;
+                    }
+                    let raw_a11y = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        gliderun_core::A11yReader::read_a11y(backend_frames.as_ref()),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    let (focused, focused_probe_ok) =
+                        match raw_a11y.as_ref().and_then(|s| s.focused_node().cloned()) {
+                            Some(node) => (Some(node), true),
+                            None if cfg!(target_os = "linux") && raw_a11y.is_some() => (None, true),
+                            None => match tokio::time::timeout(
+                                std::time::Duration::from_millis(150),
+                                gliderun_core::A11yReader::focused_node(backend_frames.as_ref()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(node)) => (node, true),
+                                _ => (None, false),
+                            },
+                        };
+                    if is_native_os && live_privacy.fail_closed_remote_frames {
+                        let active_win = if raw_a11y.as_ref().is_some_and(|a| a.truncated) {
+                            tokio::time::timeout(
+                                std::time::Duration::from_millis(150),
+                                gliderun_core::ScreenCapture::active_window(backend_frames.as_ref()),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .flatten()
+                        } else {
+                            None
+                        };
+                        let decision = gliderun_core::evaluate_truncation_fail_closed(
+                            &gliderun_core::TruncationContext {
+                                raw_a11y_present: raw_a11y.is_some(),
+                                raw_a11y_truncated: raw_a11y
+                                    .as_ref()
+                                    .is_some_and(|a| a.truncated),
+                                cdp_inspected: false,
+                                focused_probe_ok,
+                                focused_node: focused.as_ref(),
+                                active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
+                                active_window_app: active_win
+                                    .as_ref()
+                                    .and_then(|w| w.app_name.as_deref()),
+                            },
+                        );
+                        if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
+                            continue;
+                        }
+                    }
+                    if live_privacy.mask_secure_fields {
+                        let rects = gliderun_core::collect_secure_rects_px(
+                            focused.as_ref(),
+                            raw_a11y.as_ref(),
+                            &[],
+                            raw.display.as_ref(),
+                            Some((raw.width, raw.height)),
+                        );
+                        if !rects.is_empty() {
+                            gliderun_core::mask_raw_frame_rects(
+                                &mut raw,
+                                &rects,
+                                live_privacy.mask_padding_px,
+                            );
+                        }
+                    }
+                    let Ok(Ok(shot)) = tokio::task::spawn_blocking(move || {
+                        gliderun_core::encode_resized_jpeg(&raw, 1280, 75)
+                    })
+                    .await
+                    else {
+                        continue;
+                    };
+                    if shot.bytes.is_empty() {
+                        continue;
+                    }
+                    last_hash = Some(hash);
+                    if session_frames
+                        .send_frame(&shot.mime_type, &shot.bytes)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                gliderun_core::ExecutionScope::BackgroundWindow { window_id, .. } => {
+                    let raw_opt = match gliderun_core::ScreenCapture::capture_window_raw(
+                        backend_frames.as_ref(),
+                        window_id,
+                    )
+                    .await
+                    {
+                        Ok(Some(r)) => Some(r),
+                        _ => match gliderun_core::ScreenCapture::capture_window(
+                            backend_frames.as_ref(),
+                            window_id,
+                        )
+                        .await
+                        {
+                            Ok(shot) => {
+                                gliderun_core::decode_screenshot_to_raw_frame(&shot).ok()
+                            }
+                            Err(_) => None,
+                        },
+                    };
+                    let Some(mut raw) = raw_opt else {
+                        continue;
+                    };
+                    let hash = gliderun_core::hash_frame(&raw.bytes);
+                    if last_hash == Some(hash) {
+                        continue;
+                    }
+                    let win_info = gliderun_core::WindowManager::list_windows(backend_frames.as_ref())
+                        .await
+                        .ok()
+                        .and_then(|ws| {
+                            ws.into_iter()
+                                .find(|w| w.window_id.as_deref() == Some(window_id.as_str()))
+                        });
+                    if let Some(wi) = &win_info
+                        && let Ok(mut guard) = frames_bg_window.lock()
+                    {
+                        *guard = Some(wi.clone());
+                    }
+                    let raw_a11y = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        gliderun_core::A11yReader::read_a11y_for_window(
+                            backend_frames.as_ref(),
+                            window_id,
+                        ),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    let (focused, focused_probe_ok) =
+                        match raw_a11y.as_ref().and_then(|s| s.focused_node().cloned()) {
+                            Some(node) => (Some(node), true),
+                            None if cfg!(target_os = "linux") && raw_a11y.is_some() => (None, true),
+                            None => match tokio::time::timeout(
+                                std::time::Duration::from_millis(150),
+                                gliderun_core::A11yReader::focused_node(backend_frames.as_ref()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(node)) => (node, true),
+                                _ => (None, false),
+                            },
+                        };
+                    if is_native_os && live_privacy.fail_closed_remote_frames {
+                        let decision = gliderun_core::evaluate_truncation_fail_closed(
+                            &gliderun_core::TruncationContext {
+                                raw_a11y_present: raw_a11y.is_some(),
+                                raw_a11y_truncated: raw_a11y
+                                    .as_ref()
+                                    .is_some_and(|a| a.truncated),
+                                cdp_inspected: false,
+                                focused_probe_ok,
+                                focused_node: focused.as_ref(),
+                                active_window_title: win_info.as_ref().map(|w| w.title.as_str()),
+                                active_window_app: win_info
+                                    .as_ref()
+                                    .and_then(|w| w.app_name.as_deref()),
+                            },
+                        );
+                        if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
+                            continue;
+                        }
+                    }
+                    if live_privacy.mask_secure_fields {
+                        let window_display = win_info.as_ref().map(|w| {
+                            gliderun_core::display_geometry_from_window(w, raw.width, raw.height)
+                        });
+                        let effective_display = raw.display.as_ref().or(window_display.as_ref());
+                        let rects = gliderun_core::collect_secure_rects_px(
+                            focused.as_ref(),
+                            raw_a11y.as_ref(),
+                            &[],
+                            effective_display,
+                            Some((raw.width, raw.height)),
+                        );
+                        if !rects.is_empty() {
+                            gliderun_core::mask_raw_frame_rects(
+                                &mut raw,
+                                &rects,
+                                live_privacy.mask_padding_px,
+                            );
+                        }
+                    }
+                    let Ok(Ok(shot)) = tokio::task::spawn_blocking(move || {
+                        gliderun_core::encode_resized_jpeg(&raw, 1280, 75)
+                    })
+                    .await
+                    else {
+                        continue;
+                    };
+                    if shot.bytes.is_empty() {
+                        continue;
+                    }
+                    last_hash = Some(hash);
+                    if session_frames
+                        .send_frame(&shot.mime_type, &shot.bytes)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                gliderun_core::ExecutionScope::FullDesktop => {}
+            }
             if let Some(hub) = &live_hub {
                 let st = hub.latest();
                 if let Some(stream_frame) = st.frame {
@@ -1958,8 +2456,30 @@ async fn start_live_session(
                     let (active_window, raw_a11y, compact_a11y) = if actions.is_empty() {
                         (None, None, None)
                     } else {
-                        let active_window = backend_reader.active_window().await.ok().flatten();
-                        let raw_a11y = backend_reader.read_a11y().await.ok();
+                        let (active_window, raw_a11y) = match &reader_scope {
+                            gliderun_core::ExecutionScope::BackgroundWindow {
+                                window_id, ..
+                            } => {
+                                let win_info = reader_bg_window
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.clone());
+                                let raw_a11y =
+                                    gliderun_core::A11yReader::read_a11y_for_window(
+                                        backend_reader.as_ref(),
+                                        window_id,
+                                    )
+                                    .await
+                                    .ok();
+                                (win_info, raw_a11y)
+                            }
+                            _ => {
+                                let active_window =
+                                    backend_reader.active_window().await.ok().flatten();
+                                let raw_a11y = backend_reader.read_a11y().await.ok();
+                                (active_window, raw_a11y)
+                            }
+                        };
                         let compact_a11y = raw_a11y.as_ref().map(|raw| {
                             gliderun_core::compact_a11y_snapshot(
                                 raw,
@@ -1983,6 +2503,116 @@ async fn start_live_session(
                         {
                             break;
                         }
+                        let action = match &reader_scope {
+                            gliderun_core::ExecutionScope::AllMonitors => {
+                                let layout_opt = reader_composite
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.clone());
+                                if let Some(layout) = layout_opt {
+                                    match action {
+                                        Action::Click {
+                                            x,
+                                            y,
+                                            button,
+                                            double,
+                                        } => {
+                                            let (dx, dy) = layout
+                                                .composite_px_to_desktop_input(
+                                                    f64::from(x),
+                                                    f64::from(y),
+                                                );
+                                            Action::Click {
+                                                x: dx,
+                                                y: dy,
+                                                button,
+                                                double,
+                                            }
+                                        }
+                                        Action::Drag {
+                                            from_x,
+                                            from_y,
+                                            to_x,
+                                            to_y,
+                                            button,
+                                            duration_ms,
+                                        } => {
+                                            let (fx, fy) = layout
+                                                .composite_px_to_desktop_input(
+                                                    f64::from(from_x),
+                                                    f64::from(from_y),
+                                                );
+                                            let (tx, ty) = layout
+                                                .composite_px_to_desktop_input(
+                                                    f64::from(to_x),
+                                                    f64::from(to_y),
+                                                );
+                                            Action::Drag {
+                                                from_x: fx,
+                                                from_y: fy,
+                                                to_x: tx,
+                                                to_y: ty,
+                                                button,
+                                                duration_ms,
+                                            }
+                                        }
+                                        Action::Scroll { x, y, clicks } => {
+                                            let (sx, sy) = layout
+                                                .composite_px_to_desktop_input(
+                                                    f64::from(x),
+                                                    f64::from(y),
+                                                );
+                                            Action::Scroll {
+                                                x: sx,
+                                                y: sy,
+                                                clicks,
+                                            }
+                                        }
+                                        a @ Action::Annotate { .. } => {
+                                            layout.composite_annotate_to_desktop_input(&a)
+                                        }
+                                        other => other,
+                                    }
+                                } else {
+                                    action
+                                }
+                            }
+                            gliderun_core::ExecutionScope::Monitor { .. } => {
+                                let display_opt = reader_monitor_display
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| *g);
+                                if let Some(display) = display_opt {
+                                    let (ox, oy) = match display.input_space {
+                                        gliderun_core::InputCoordSpace::PhysicalPixels => {
+                                            (display.physical_origin_x, display.physical_origin_y)
+                                        }
+                                        gliderun_core::InputCoordSpace::LogicalPoints => {
+                                            (display.origin_x, display.origin_y)
+                                        }
+                                    };
+                                    offset_action_origin(action, ox, oy)
+                                } else {
+                                    action
+                                }
+                            }
+                            gliderun_core::ExecutionScope::BackgroundWindow { .. } => {
+                                let win_opt = reader_bg_window
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.clone());
+                                if let Some(win) = win_opt {
+                                    let (ox, oy) = win
+                                        .bounds
+                                        .map(|b| (b.x, b.y))
+                                        .unwrap_or((0, 0));
+                                    offset_action_origin(action, ox, oy)
+                                } else {
+                                    action
+                                }
+                            }
+                            _ => action,
+                        };
                         let target = gliderun_core::resolve_target_info(
                             &action,
                             raw_a11y.as_ref(),
@@ -3723,6 +4353,10 @@ async fn run_audio(
         clear_hud_overlay(&app);
         return Err("empty transcript".to_string());
     };
+    let (_scope, norm_monitor_id) = gliderun_core::normalize_scope_and_monitor(
+        gliderun_core::ExecutionScope::FullDesktop,
+        monitor_id,
+    );
     run_prompt_inner(
         &app,
         &supervisor,
@@ -3734,7 +4368,7 @@ async fn run_audio(
         mode,
         provider,
         use_demo_backend,
-        monitor_id,
+        norm_monitor_id,
         None,
         None,
         action_speed,
@@ -4408,6 +5042,8 @@ async fn push_voice_pcm(
     language: Option<String>,
     addressing_mode: Option<String>,
     window_id: Option<String>,
+    monitor_id: Option<String>,
+    capture_kind: Option<String>,
     pipeline: State<'_, SharedVoicePipeline>,
     runtime_config: State<'_, SharedRuntimeConfig>,
 ) -> Result<Vec<serde_json::Value>, String> {
@@ -4446,6 +5082,12 @@ async fn push_voice_pcm(
     let is_wake_word_only = addressing_mode
         .as_deref()
         .is_some_and(|m| m.trim().eq_ignore_ascii_case("wake_word"));
+    let scope_suppresses_speculation = window_id.is_some()
+        || monitor_id.is_some()
+        || matches!(
+            capture_kind.as_deref(),
+            Some("all" | "monitor" | "window")
+        );
     let lang = language.unwrap_or_else(|| "auto".to_string());
 
     for action in &actions {
@@ -4455,7 +5097,8 @@ async fn push_voice_pcm(
                 if let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>() {
                     spec_ctrl.reset_and_clear_ledger();
                 }
-                if let Some(hub_state) = app.try_state::<SharedScreenHub>()
+                if !scope_suppresses_speculation
+                    && let Some(hub_state) = app.try_state::<SharedScreenHub>()
                     && let Some(hub) = hub_state.0.as_ref()
                 {
                     hub.trigger_a11y_prefetch();
@@ -4475,7 +5118,7 @@ async fn push_voice_pcm(
                     || parsed_mode == ExecutionMode::DryRun
                     || !is_local_whisper
                     || is_wake_word_only
-                    || window_id.is_some()
+                    || scope_suppresses_speculation
                 {
                     continue;
                 }
@@ -5410,6 +6053,10 @@ pub fn run() {
         .manage(PendingOverlayPayload(std::sync::Mutex::new(None)))
         .manage(PendingHudPayload(std::sync::Mutex::new(None)))
         .manage(PendingOpenUpdates(AtomicBool::new(false)))
+        .manage(PendingSettingsTab(std::sync::Mutex::new(None)))
+        .manage(TrayModeItems(std::sync::Mutex::new(
+            std::collections::HashMap::new(),
+        )))
         .manage(LastTargetWindow(std::sync::Mutex::new(None)))
         .manage(shared_backend)
         .manage(PreviewCaptureLimiter(Arc::new(tokio::sync::Semaphore::new(2))))
@@ -5769,6 +6416,9 @@ pub fn run() {
             clear_overlay,
             clear_annotations,
             open_settings,
+            open_settings_tab,
+            take_pending_settings_tab,
+            sync_tray_mode,
             close_settings,
             resize_pill,
             set_pill_collapsed,
@@ -6145,11 +6795,58 @@ fn setup_tray(app: &tauri::App) {
     {
         *guard = Some(collapse_item.clone());
     }
+    let Ok(mode_dry_run) = tauri::menu::CheckMenuItemBuilder::with_id(
+        "tray-mode-dry_run",
+        "Mode: Preview",
+    )
+    .checked(false)
+    .build(app) else {
+        return;
+    };
+    let Ok(mode_confirm) = tauri::menu::CheckMenuItemBuilder::with_id(
+        "tray-mode-confirm",
+        "Mode: Confirm",
+    )
+    .checked(true)
+    .build(app) else {
+        return;
+    };
+    let Ok(mode_guide) = tauri::menu::CheckMenuItemBuilder::with_id(
+        "tray-mode-guide",
+        "Mode: Guide",
+    )
+    .checked(false)
+    .build(app) else {
+        return;
+    };
+    let Ok(mode_live) = tauri::menu::CheckMenuItemBuilder::with_id(
+        "tray-mode-live",
+        "Mode: Live",
+    )
+    .checked(false)
+    .build(app) else {
+        return;
+    };
+    if let Some(items) = app.try_state::<TrayModeItems>()
+        && let Ok(mut guard) = items.0.lock()
+    {
+        guard.insert("dry_run", mode_dry_run.clone());
+        guard.insert("confirm", mode_confirm.clone());
+        guard.insert("guide", mode_guide.clone());
+        guard.insert("live", mode_live.clone());
+    }
     let Ok(menu) = MenuBuilder::new(app)
         .text("tray-new-chat", "New Chat")
         .separator()
         .text("tray-toggle", "Show / Hide")
         .item(&collapse_item)
+        .text("tray-capture", "Screen & Capture...")
+        .separator()
+        .item(&mode_dry_run)
+        .item(&mode_confirm)
+        .item(&mode_guide)
+        .item(&mode_live)
+        .separator()
         .text("tray-settings", "Settings")
         .text("check-updates", "Check for Updates…")
         .text("tray-stop", "Stop Run")
@@ -6199,6 +6896,28 @@ fn setup_tray(app: &tauri::App) {
                         serde_json::json!({ "collapsed": next_collapsed }),
                     );
                 }
+            }
+            "tray-capture" => {
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = open_settings_at_tab(&app_handle, "capture");
+                });
+            }
+            "tray-mode-dry_run" => {
+                set_tray_mode_checked(app, "dry_run");
+                let _ = app.emit_to("main", "gliderun://set-mode", "dry_run".to_string());
+            }
+            "tray-mode-confirm" => {
+                set_tray_mode_checked(app, "confirm");
+                let _ = app.emit_to("main", "gliderun://set-mode", "confirm".to_string());
+            }
+            "tray-mode-guide" => {
+                set_tray_mode_checked(app, "guide");
+                let _ = app.emit_to("main", "gliderun://set-mode", "guide".to_string());
+            }
+            "tray-mode-live" => {
+                set_tray_mode_checked(app, "live");
+                let _ = app.emit_to("main", "gliderun://set-mode", "live".to_string());
             }
             "tray-settings" => {
                 let app_handle = app.clone();

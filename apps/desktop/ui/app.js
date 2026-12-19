@@ -103,8 +103,59 @@ const activityPanel = document.getElementById("activity-panel");
 const activityList = document.getElementById("activity-list");
 const activityExportBtn = document.getElementById("activity-export-btn");
 const modeBadge = document.getElementById("mode");
+const targetPill = document.getElementById("target-pill");
 const providerLabel = document.getElementById("provider");
 let collapsed = false;
+
+const VALID_MODES = new Set(["dry_run", "confirm", "guide", "live"]);
+
+function getCaptureSelection() {
+  const rawKind = localStorage.getItem("gliderun.captureKind");
+  const rawMonitorId = localStorage.getItem("gliderun.monitorId") || "";
+  const rawWindowId = localStorage.getItem("gliderun.bgWindowId") || "";
+  const captureKind =
+    rawKind === "auto" || rawKind === "all" || rawKind === "monitor" || rawKind === "window"
+      ? rawKind
+      : rawWindowId
+        ? "window"
+        : "auto";
+  const allowFocusFallback = localStorage.getItem("gliderun.bgAllowFocusFallback") === "true";
+  const storedLabel = (localStorage.getItem("gliderun.captureLabel") || "").trim();
+  const defaultLabel =
+    captureKind === "all"
+      ? "All Displays"
+      : captureKind === "monitor"
+        ? "Display"
+        : captureKind === "window"
+          ? "Window"
+          : "Auto";
+  const label = storedLabel || defaultLabel;
+
+  let monitorId = null;
+  let windowId = null;
+  if (captureKind === "all") {
+    monitorId = "__all__";
+  } else if (captureKind === "monitor") {
+    monitorId = rawMonitorId || null;
+  } else if (captureKind === "window") {
+    windowId = rawWindowId || null;
+  }
+
+  return { captureKind, monitorId, windowId, allowFocusFallback, label };
+}
+
+function updateTargetPill() {
+  if (!targetPill) return;
+  const { label } = getCaptureSelection();
+  targetPill.textContent = label;
+  targetPill.title = `Target: ${label} — click to change`;
+}
+
+targetPill?.addEventListener("click", () => {
+  if (invoke) {
+    invoke("open_settings_tab", { tab: "capture" }).catch(() => {});
+  }
+});
 let micPending = false;
 let activity = "";
 let runMode;
@@ -1000,6 +1051,14 @@ if (listen) {
   listen("gliderun://annotations-clear", () => {
     annotationsActive = false;
   });
+  listen("gliderun://set-mode", (event) => {
+    const next = typeof event?.payload === "string" ? event.payload : null;
+    if (!next || !VALID_MODES.has(next)) return;
+    if (localStorage.getItem("gliderun.mode") === next) return;
+    localStorage.setItem("gliderun.mode", next);
+    activeMode = next;
+    updateSubtitle();
+  });
 }
 
 let pendingInputSource = "typed";
@@ -1038,6 +1097,7 @@ form.addEventListener("submit", async (event) => {
   setExecutionState("running", "Working…", override);
   const runId = activeRunId;
   try {
+    const captureSel = getCaptureSelection();
     const outcome = await invoke("run_prompt", {
       prompt,
       mode: runModeValue,
@@ -1045,8 +1105,9 @@ form.addEventListener("submit", async (event) => {
       useDemoBackend,
       inputSource,
       actionSpeed: null,
-      windowId: localStorage.getItem("gliderun.bgWindowId") || null,
-      allowFocusFallback: localStorage.getItem("gliderun.bgAllowFocusFallback") === "true",
+      monitorId: captureSel.monitorId,
+      windowId: captureSel.windowId,
+      allowFocusFallback: captureSel.allowFocusFallback,
     });
     if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
   } catch (err) {
@@ -1295,6 +1356,7 @@ async function enableListening() {
         addressingMode === "smart" || addressingMode === "wake_word"
           ? "Ignore side-conversations and background chatter; respond only when directly addressed."
           : null;
+      const captureSel = getCaptureSelection();
       await invoke("start_live_session", {
         provider: voiceMode,
         model: null,
@@ -1304,6 +1366,9 @@ async function enableListening() {
         sampleRateHz: 16000,
         mode: activeMode,
         useDemoBackend: false,
+        monitorId: captureSel.monitorId,
+        windowId: captureSel.windowId,
+        allowFocusFallback: captureSel.allowFocusFallback,
       });
       liveSessionActive = true;
     }
@@ -1488,7 +1553,9 @@ async function enableListening() {
           modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
           language: localStorage.getItem("gliderun.language") || null,
           addressingMode: localStorage.getItem("gliderun.addressingMode") || null,
-          windowId: localStorage.getItem("gliderun.bgWindowId") || null,
+          windowId: getCaptureSelection().windowId,
+          monitorId: getCaptureSelection().monitorId,
+          captureKind: getCaptureSelection().captureKind,
         });
       }
 
@@ -1686,28 +1753,53 @@ window.addEventListener("keydown", (event) => {
   }
 });
 
-window.addEventListener("storage", () => {
+const CAPTURE_STORAGE_KEYS = new Set([
+  "gliderun.captureKind",
+  "gliderun.captureLabel",
+  "gliderun.monitorId",
+  "gliderun.bgWindowId",
+]);
+
+window.addEventListener("storage", (e) => {
+  const key = e ? e.key : null;
+  if (key === null || CAPTURE_STORAGE_KEYS.has(key)) {
+    updateTargetPill();
+  }
+  if (key !== null && (CAPTURE_STORAGE_KEYS.has(key) || key === "gliderun_settings_tab")) {
+    return;
+  }
+  if (key === null || key === "gliderun.mode") {
+    activeMode = localStorage.getItem("gliderun.mode") || activeMode;
+    if (invoke && VALID_MODES.has(activeMode)) {
+      invoke("sync_tray_mode", { mode: activeMode }).catch(() => {});
+    }
+  }
+  if (key === null || key === "gliderun.hudCaptions") {
+    if (invoke) {
+      invoke("set_hud_captions_enabled", { enabled: localStorage.getItem("gliderun.hudCaptions") !== "0" }).catch(() => {});
+    }
+  }
   const state = loadProviderState();
   activeProvider = state.providerId || activeProvider;
   modelsByProvider = state.modelsByProvider;
   activeModel = localStorage.getItem("gliderun.model") || activeModel;
-  activeMode = localStorage.getItem("gliderun.mode") || activeMode;
   if (onboardingCard && localStorage.getItem("gliderun.onboarded") === "1") {
     onboardingCard.classList.add("hidden");
     resizePill();
   }
-  if (invoke) {
-    invoke("set_hud_captions_enabled", { enabled: localStorage.getItem("gliderun.hudCaptions") !== "0" }).catch(() => {});
-  }
   updateSubtitle();
 });
 
+updateTargetPill();
 updateSubtitle();
 initProvider();
 refreshSessionTurns();
 syncActivityPanelVisibility();
 if (invoke) {
   invoke("set_hud_captions_enabled", { enabled: localStorage.getItem("gliderun.hudCaptions") !== "0" }).catch(() => {});
+  if (VALID_MODES.has(activeMode)) {
+    invoke("sync_tray_mode", { mode: activeMode }).catch(() => {});
+  }
 }
 if (localStorage.getItem("gliderun.default_mic") === "1") enableListening();
 function markOnboarded() {

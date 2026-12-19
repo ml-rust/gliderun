@@ -124,11 +124,44 @@ function checkDomIdContracts() {
     summaries.push(`${jsName}->${htmlName} (${jsIds.size} IDs)`);
   }
 
+  const requiredSettingsIds = [
+    "capture",
+    "capture-preview-img",
+    "capture-monitors-grid",
+    "capture-windows-grid",
+    "capture-window-search",
+  ];
+  const settingsHtmlIds = extractHtmlIds(readText(path.join(UI_DIR, "settings.html")));
+  const missingSettings = requiredSettingsIds.filter((id) => !settingsHtmlIds.has(id));
+  assert.equal(
+    missingSettings.length,
+    0,
+    `Missing required capture DOM IDs in settings.html: ${missingSettings.join(", ")}`
+  );
+
+  const indexHtmlIds = extractHtmlIds(readText(path.join(UI_DIR, "index.html")));
+  assert.ok(indexHtmlIds.has("target-pill"), "Missing required #target-pill in index.html");
+
   return summaries.join(", ");
 }
 
 function checkTauriIpcContracts() {
   const registered = extractRegisteredCommands(readText(LIB_RS));
+  const requiredCommands = [
+    "annotations_ready",
+    "list_capture_targets",
+    "capture_target_preview",
+    "take_pending_settings_tab",
+    "open_settings_tab",
+    "sync_tray_mode",
+  ];
+  const missingRequired = requiredCommands.filter((cmd) => !registered.has(cmd));
+  assert.equal(
+    missingRequired.length,
+    0,
+    `Missing required Tauri commands in generate_handler![]: ${missingRequired.join(", ")}`
+  );
+
   const files = ["settings.js", "app.js"];
   let totalUnique = new Set();
 

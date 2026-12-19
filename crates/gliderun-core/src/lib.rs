@@ -51,9 +51,9 @@ pub use action::{Action, ActionKind, AnnotationShape};
 pub use axp_cu::reactive::OcrEngine;
 pub use axp_cu::{
     A11yEvent, A11yEventKind, A11yEventSubscription, A11yFilter, A11yNode, A11yReader,
-    A11ySnapshot, BoxFuture, InputCoordSpace, InputInjector, MonitorInfo, ScreenCapture,
-    WindowInfo, WindowManager, capture_jpeg, compact_a11y_snapshot, encode_resized_jpeg,
-    hash_frame, open_target,
+    A11ySnapshot, BoxFuture, DisplayGeometry, InputCoordSpace, InputInjector, MonitorInfo,
+    ScreenCapture, WindowInfo, WindowManager, capture_jpeg, compact_a11y_snapshot,
+    encode_resized_jpeg, hash_frame, open_target,
 };
 pub use backend::{BackendKind, DesktopBackend};
 pub use cdp::{
