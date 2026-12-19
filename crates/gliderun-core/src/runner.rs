@@ -10113,4 +10113,148 @@ mod tests {
         );
         assert_eq!(scope, ExecutionScope::FullDesktop);
     }
+
+    #[test]
+    fn multi_window_scope_accurately_clicks_and_switches_between_two_programs() {
+        use crate::perception::{
+            MultiSurfaceEntry, MultiSurfaceLayout, SurfaceKind, translate_action_from_multi_surface,
+        };
+
+        // Window 1 on Left Monitor (1920x1080 at origin 0,0)
+        // Window 2 on Right Monitor (2560x1440 at origin 1920,0)
+        let make_win = |id: &str, title: &str, x: i32, y: i32, w: u32, h: u32| axp_cu::WindowInfo {
+            window_id: Some(id.to_string()),
+            title: title.to_string(),
+            app_name: Some(title.to_string()),
+            pid: Some(100),
+            process_start_time_ms: None,
+            bounds: Some(axp_cu::Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            }),
+            coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+            focused: false,
+        };
+        let make_geom = |x: i32, y: i32, w: u32, h: u32| axp_cu::DisplayGeometry {
+            origin_x: x,
+            origin_y: y,
+            width_pt: w,
+            height_pt: h,
+            scale_factor: 1.0,
+            physical_origin_x: x,
+            physical_origin_y: y,
+            physical_width: w,
+            physical_height: h,
+            input_space: axp_cu::InputCoordSpace::LogicalPoints,
+        };
+        let entry_w1 = MultiSurfaceEntry {
+            alias: "window_1".to_string(),
+            os_id: "win-alpha".to_string(),
+            kind: SurfaceKind::Window {
+                window: make_win("win-alpha", "Alpha App", 0, 0, 1920, 1080),
+                frame_display: Some(make_geom(0, 0, 1920, 1080)),
+                monitor_label: Some("Display 1 (Left)".to_string()),
+            },
+            image_width: 1920,
+            image_height: 1080,
+            is_active: true,
+        };
+        let entry_w2 = MultiSurfaceEntry {
+            alias: "window_2".to_string(),
+            os_id: "win-beta".to_string(),
+            kind: SurfaceKind::Window {
+                window: make_win("win-beta", "Beta App", 1920, 0, 2560, 1440),
+                frame_display: Some(make_geom(1920, 0, 2560, 1440)),
+                monitor_label: Some("Display 2 (Right)".to_string()),
+            },
+            image_width: 2560,
+            image_height: 1440,
+            is_active: false,
+        };
+        let layout = MultiSurfaceLayout {
+            entries: vec![entry_w1, entry_w2],
+            coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+        };
+        let mut last_acted_surface_id: Option<String> = None;
+
+        // Turn 1: click inside window_1 (default primary surface)
+        let a1 = Action::Click {
+            x: 100,
+            y: 200,
+            button: "left".to_string(),
+            double: false,
+            surface: Some("window_1".to_string()),
+        };
+        if let Some(sref) = extract_action_surface_ref(&a1)
+            && let Some(entry) = layout.resolve(Some(sref))
+        {
+            last_acted_surface_id = Some(entry.os_id.clone());
+        }
+        let t1 = translate_action_from_multi_surface(&layout, a1);
+        assert_eq!(
+            t1,
+            Action::Click {
+                x: 100,
+                y: 200,
+                button: "left".to_string(),
+                double: false,
+                surface: None,
+            }
+        );
+        assert_eq!(last_acted_surface_id.as_deref(), Some("win-alpha"));
+
+        // Turn 2: switch to window_2 on Right Monitor (x offset = 1920)
+        let a2 = Action::Click {
+            x: 300,
+            y: 400,
+            button: "left".to_string(),
+            double: false,
+            surface: Some("window_2".to_string()),
+        };
+        if let Some(sref) = extract_action_surface_ref(&a2)
+            && let Some(entry) = layout.resolve(Some(sref))
+        {
+            last_acted_surface_id = Some(entry.os_id.clone());
+        }
+        let t2 = translate_action_from_multi_surface(&layout, a2);
+        assert_eq!(
+            t2,
+            Action::Click {
+                x: 2220,
+                y: 400,
+                button: "left".to_string(),
+                double: false,
+                surface: None,
+            }
+        );
+        assert_eq!(last_acted_surface_id.as_deref(), Some("win-beta"));
+
+        // Turn 3: switch back to window_1 on Left Monitor
+        let a3 = Action::Click {
+            x: 50,
+            y: 75,
+            button: "left".to_string(),
+            double: false,
+            surface: Some("window_1".to_string()),
+        };
+        if let Some(sref) = extract_action_surface_ref(&a3)
+            && let Some(entry) = layout.resolve(Some(sref))
+        {
+            last_acted_surface_id = Some(entry.os_id.clone());
+        }
+        let t3 = translate_action_from_multi_surface(&layout, a3);
+        assert_eq!(
+            t3,
+            Action::Click {
+                x: 50,
+                y: 75,
+                button: "left".to_string(),
+                double: false,
+                surface: None,
+            }
+        );
+        assert_eq!(last_acted_surface_id.as_deref(), Some("win-alpha"));
+    }
 }

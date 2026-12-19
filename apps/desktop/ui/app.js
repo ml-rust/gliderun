@@ -109,39 +109,75 @@ let collapsed = false;
 
 const VALID_MODES = new Set(["dry_run", "confirm", "guide", "live"]);
 
+function readJsonIdArray(key, fallbackScalarKey) {
+  const raw = localStorage.getItem(key);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return [...new Set(parsed.map((v) => String(v || "").trim()).filter(Boolean))];
+      }
+    } catch {
+      // Fallback to scalar key below.
+    }
+  }
+  const scalar = (localStorage.getItem(fallbackScalarKey) || "").trim();
+  if (scalar && scalar !== "__all__") return [scalar];
+  return [];
+}
+
 function getCaptureSelection() {
   const rawKind = localStorage.getItem("gliderun.captureKind");
-  const rawMonitorId = localStorage.getItem("gliderun.monitorId") || "";
-  const rawWindowId = localStorage.getItem("gliderun.bgWindowId") || "";
-  const captureKind =
-    rawKind === "auto" || rawKind === "all" || rawKind === "monitor" || rawKind === "window"
-      ? rawKind
-      : rawWindowId
-        ? "window"
-        : "auto";
-  const allowFocusFallback = localStorage.getItem("gliderun.bgAllowFocusFallback") === "true";
-  const storedLabel = (localStorage.getItem("gliderun.captureLabel") || "").trim();
-  const defaultLabel =
-    captureKind === "all"
-      ? "All Displays"
-      : captureKind === "monitor"
-        ? "Display"
-        : captureKind === "window"
-          ? "Window"
-          : "Auto";
-  const label = storedLabel || defaultLabel;
+  const monitorIdsRaw = readJsonIdArray("gliderun.monitorIds", "gliderun.monitorId");
+  const windowIdsRaw = readJsonIdArray("gliderun.bgWindowIds", "gliderun.bgWindowId");
 
-  let monitorId = null;
-  let windowId = null;
-  if (captureKind === "all") {
-    monitorId = "__all__";
-  } else if (captureKind === "monitor") {
-    monitorId = rawMonitorId || null;
-  } else if (captureKind === "window") {
-    windowId = rawWindowId || null;
+  let captureKind = "auto";
+  if (rawKind === "all" || rawKind === "all_monitors") {
+    captureKind = "all_monitors";
+  } else if (rawKind === "monitor" || rawKind === "monitors") {
+    captureKind = monitorIdsRaw.length >= 2 ? "monitors" : monitorIdsRaw.length === 1 ? "monitor" : "auto";
+  } else if (rawKind === "window" || rawKind === "windows") {
+    captureKind = windowIdsRaw.length > 0 ? "windows" : "auto";
+  } else if (rawKind === "auto") {
+    captureKind = "auto";
+  } else if (windowIdsRaw.length > 0) {
+    captureKind = "windows";
   }
 
-  return { captureKind, monitorId, windowId, allowFocusFallback, label };
+  const allowFocusFallback = localStorage.getItem("gliderun.bgAllowFocusFallback") === "true";
+  const storedLabel = (localStorage.getItem("gliderun.captureLabel") || "").trim();
+
+  let monitorId = null;
+  let monitorIds = [];
+  let windowId = null;
+  let windowIds = [];
+
+  if (captureKind === "all_monitors") {
+    monitorId = "__all__";
+    monitorIds = monitorIdsRaw;
+  } else if (captureKind === "monitor") {
+    monitorIds = monitorIdsRaw.slice(0, 1);
+    monitorId = monitorIds[0] || null;
+  } else if (captureKind === "monitors") {
+    monitorIds = monitorIdsRaw;
+    monitorId = monitorIds.length === 1 ? monitorIds[0] : null;
+  } else if (captureKind === "windows") {
+    windowIds = windowIdsRaw;
+    windowId = windowIds.length === 1 ? windowIds[0] : null;
+  }
+
+  let label = "Auto";
+  if (captureKind === "all_monitors") {
+    label = "All Displays";
+  } else if (captureKind === "monitors") {
+    label = `${monitorIds.length} Displays`;
+  } else if (captureKind === "monitor") {
+    label = storedLabel || "Display";
+  } else if (captureKind === "windows") {
+    label = windowIds.length >= 2 ? `${windowIds.length} Windows` : (storedLabel || "Window");
+  }
+
+  return { captureKind, monitorId, monitorIds, windowId, windowIds, allowFocusFallback, label };
 }
 
 function updateTargetPill() {
@@ -1107,7 +1143,9 @@ form.addEventListener("submit", async (event) => {
       inputSource,
       actionSpeed: null,
       monitorId: captureSel.monitorId,
+      monitorIds: captureSel.monitorIds,
       windowId: captureSel.windowId,
+      windowIds: captureSel.windowIds,
       allowFocusFallback: captureSel.allowFocusFallback,
     });
     if (activeRunId !== runId || bargeInRunId === runId || pendingUtterance) return;
@@ -1368,7 +1406,9 @@ async function enableListening() {
         mode: activeMode,
         useDemoBackend: false,
         monitorId: captureSel.monitorId,
+        monitorIds: captureSel.monitorIds,
         windowId: captureSel.windowId,
+        windowIds: captureSel.windowIds,
         allowFocusFallback: captureSel.allowFocusFallback,
       });
       liveSessionActive = true;
@@ -1555,7 +1595,9 @@ async function enableListening() {
           language: localStorage.getItem("gliderun.language") || null,
           addressingMode: localStorage.getItem("gliderun.addressingMode") || null,
           windowId: getCaptureSelection().windowId,
+          windowIds: getCaptureSelection().windowIds,
           monitorId: getCaptureSelection().monitorId,
+          monitorIds: getCaptureSelection().monitorIds,
           captureKind: getCaptureSelection().captureKind,
         });
       }
@@ -1758,7 +1800,11 @@ const CAPTURE_STORAGE_KEYS = new Set([
   "gliderun.captureKind",
   "gliderun.captureLabel",
   "gliderun.monitorId",
+  "gliderun.monitorIds",
   "gliderun.bgWindowId",
+  "gliderun.bgWindowIds",
+  "gliderun.bgAllowFocusFallback",
+  "gliderun.allDisplaysMode",
 ]);
 
 window.addEventListener("storage", (e) => {

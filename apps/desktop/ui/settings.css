@@ -576,27 +576,36 @@ a.secondary-btn {
   color: var(--accent);
   font-weight: 600;
 }
+.capture-tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  margin-left: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  vertical-align: middle;
+}
+.capture-tab-count[hidden] {
+  display: none;
+}
 .capture-stage {
   position: relative;
   background: var(--base);
   border: 1px solid var(--line);
   border-radius: 14px;
-  padding: 12px;
-  min-height: 356px;
-  max-height: 376px;
+  padding: 10px 12px;
+  min-height: 300px;
+  max-height: 416px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-}
-.capture-stage::after {
-  content: "";
-  position: absolute;
-  left: 12px;
-  right: 12px;
-  bottom: 0;
-  height: 24px;
-  pointer-events: none;
-  background: linear-gradient(to bottom, transparent, var(--base));
 }
 .capture-panel {
   flex: 1;
@@ -607,8 +616,26 @@ a.secondary-btn {
 .capture-panel[hidden] {
   display: none;
 }
+.capture-grid-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 240px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.capture-grid-wrap::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 20px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--base));
+}
 .capture-search-wrap {
-  margin-bottom: 10px;
+  margin-bottom: 8px;
   flex-shrink: 0;
 }
 .capture-search-wrap input[type="search"] {
@@ -621,9 +648,9 @@ a.secondary-btn {
   min-height: 0;
   overflow-y: auto;
   display: grid;
-  gap: 10px;
+  gap: 8px;
   align-content: start;
-  padding: 6px 8px;
+  padding: 4px 6px 14px;
   scrollbar-gutter: stable;
 }
 .capture-grid-displays {
@@ -633,17 +660,18 @@ a.secondary-btn {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .capture-card {
+  position: relative;
   appearance: none;
   width: 100%;
   text-align: center;
   background: var(--surface);
   border: 2px solid transparent;
   border-radius: 12px;
-  padding: 8px;
+  padding: 7px;
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   color: var(--ink);
   transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
 }
@@ -654,6 +682,28 @@ a.secondary-btn {
   background: var(--tint);
   border: 2px solid var(--accent);
   box-shadow: none;
+}
+.capture-card-check {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+  z-index: 1;
+}
+.capture-card.active .capture-card-check {
+  display: flex;
 }
 .capture-thumb {
   aspect-ratio: 16 / 10;
@@ -696,15 +746,76 @@ a.secondary-btn {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.capture-active-bar {
-  margin-top: 10px;
-  padding: 6px 10px;
+.capture-multi-quality-bar {
+  flex-shrink: 0;
+  margin-top: 8px;
+  padding: 7px 10px;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--surface);
   display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.capture-multi-quality-bar[hidden] {
+  display: none;
+}
+.capture-quality-row {
+  display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: space-between;
+  gap: 8px;
+}
+.capture-quality-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.capture-quality-seg {
+  display: inline-flex;
+  background: var(--base);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+.capture-quality-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 550;
+  padding: 3px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease;
+}
+.capture-quality-btn:hover {
+  color: var(--ink);
+}
+.capture-quality-btn[aria-checked="true"] {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.capture-quality-desc {
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.capture-windows-footer {
+  flex-shrink: 0;
+  margin-top: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
 }
 .capture-active-thumb {
   width: 56px;
@@ -733,6 +844,7 @@ a.secondary-btn {
   text-align: center;
 }
 .capture-preview-caption {
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -748,22 +860,35 @@ a.secondary-btn {
   white-space: nowrap;
 }
 .capture-preview-caption small {
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .capture-bottom-bar {
-  margin-top: 12px;
-  padding: 10px 14px;
+  margin-top: 10px;
+  padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--surface);
-  transition: opacity 120ms ease;
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
-.capture-bottom-bar.is-dimmed {
-  opacity: 0.65;
+.capture-bottom-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.capture-bottom-actions button {
+  font-size: 12px;
+  padding: 6px 12px;
+  white-space: nowrap;
+}
+.capture-bottom-actions button[hidden] {
+  display: none;
 }
 .capture-bottom-toggle {
   display: flex;
@@ -775,15 +900,15 @@ a.secondary-btn {
 .capture-bottom-toggle > span {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 .capture-bottom-toggle b {
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--ink);
 }
 .capture-bottom-toggle small {
-  font-size: 12px;
+  font-size: 11px;
   color: var(--muted);
 }
 .advanced-details {

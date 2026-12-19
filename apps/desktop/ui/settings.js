@@ -21,7 +21,8 @@ function show(page, focusNav = false) {
   for (const panel of document.querySelectorAll("section")) panel.hidden = panel.id !== page;
   document.querySelector("main").scrollTop = 0;
   if (page === "capture") {
-    setCaptureTab(readCaptureState().kind === "window" ? "windows" : "displays");
+    const capState = readCaptureState();
+    setCaptureTab(capState.kind === "windows" ? "windows" : "displays");
     void refreshCaptureTargets({ force: true });
     startCapturePolling();
   } else {
@@ -315,6 +316,16 @@ function applyRuntimeConfigToUi(cfg) {
     if (actionSpeedEl) actionSpeedEl.value = cfg.execution.speed;
     save("actionSpeed", cfg.execution.speed);
   }
+  if (cfg.execution?.all_displays_mode) {
+    const mode = normalizeAllDisplaysMode(cfg.execution.all_displays_mode);
+    const qualityWasClean = stagedCapture.allDisplaysMode === appliedCapture.allDisplaysMode;
+    appliedCapture.allDisplaysMode = mode;
+    save("allDisplaysMode", mode);
+    if (qualityWasClean) {
+      stagedCapture.allDisplaysMode = mode;
+      syncCaptureControlsUi();
+    }
+  }
   if (cfg.system1) {
     if (system1EnabledEl) system1EnabledEl.checked = Boolean(cfg.system1.enabled);
     if (system1ActThresholdEl && cfg.system1.act_threshold != null) {
@@ -359,6 +370,7 @@ async function saveRuntimeConfig() {
     execution: {
       ...loadedRuntimeConfig.execution,
       speed: actionSpeedEl ? actionSpeedEl.value : loadedRuntimeConfig.execution?.speed,
+      all_displays_mode: appliedCapture.allDisplaysMode || get("allDisplaysMode") || "foveated",
     },
     cdp: {
       ...loadedRuntimeConfig.cdp,
@@ -426,6 +438,8 @@ const capturePreviewMetaEl = byId("capture-preview-meta");
 const captureRefreshBtn = byId("capture-refresh-btn");
 const captureTabDisplaysEl = byId("capture-tab-displays");
 const captureTabWindowsEl = byId("capture-tab-windows");
+const captureTabDisplaysCountEl = byId("capture-tab-displays-count");
+const captureTabWindowsCountEl = byId("capture-tab-windows-count");
 const capturePanelDisplaysEl = byId("capture-panel-displays");
 const capturePanelWindowsEl = byId("capture-panel-windows");
 const captureBottomBarEl = byId("capture-bottom-bar");
@@ -433,13 +447,97 @@ const captureMonitorsGridEl = byId("capture-monitors-grid");
 const captureWindowsGridEl = byId("capture-windows-grid");
 const captureWindowSearchEl = byId("capture-window-search");
 const bgAllowFocusFallbackEl = byId("bg-allow-focus-fallback");
+const captureMultiQualityBarEl = byId("capture-multi-quality-bar");
+const allDisplaysModeFoveatedBtn = byId("all-displays-mode-foveated");
+const allDisplaysModeFullBtn = byId("all-displays-mode-full");
+const allDisplaysModeStitchedBtn = byId("all-displays-mode-stitched");
+const allDisplaysModeDescEl = byId("all-displays-mode-desc");
+const captureApplyBtn = byId("capture-apply-btn");
+const captureResetBtn = byId("capture-reset-btn");
 
-if (bgAllowFocusFallbackEl) {
-  bgAllowFocusFallbackEl.checked = get("bgAllowFocusFallback") === "true";
-  bgAllowFocusFallbackEl.onchange = () => {
-    save("bgAllowFocusFallback", bgAllowFocusFallbackEl.checked ? "true" : "false");
+const VALID_ALL_DISPLAYS_MODES = new Set(["foveated", "full_per_monitor", "stitched_composite"]);
+const ALL_DISPLAYS_MODE_DESCS = {
+  foveated: () => "Full-res active screen + 1024px previews of other screens · ~1.25× tokens · Best balance",
+  full_per_monitor: (count) => `Full resolution on every selected screen · ~${count >= 2 ? count : "N"}× tokens, slower · Best for small text on secondary screens`,
+  stitched_composite: () => "One combined 2560px image · 1× tokens (Live Voice uses 1280px) · Smaller text on dual 1440p/4K",
+};
+
+function normalizeAllDisplaysMode(value) {
+  return VALID_ALL_DISPLAYS_MODES.has(value) ? value : "foveated";
+}
+
+function readJsonIdList(key, fallbackScalarKey = null) {
+  const raw = get(key);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return [...new Set(parsed.map((v) => String(v || "").trim()).filter(Boolean))];
+      }
+    } catch {
+      // Fallback to scalar key below.
+    }
+  }
+  if (fallbackScalarKey) {
+    const scalar = (get(fallbackScalarKey) || "").trim();
+    if (scalar && scalar !== "__all__") return [scalar];
+  }
+  return [];
+}
+
+function cloneCaptureState(s) {
+  return {
+    kind: s.kind,
+    monitorIds: [...s.monitorIds],
+    windowIds: [...s.windowIds],
+    allDisplaysMode: s.allDisplaysMode,
+    allowFocusFallback: Boolean(s.allowFocusFallback),
   };
 }
+
+function readAppliedCaptureState() {
+  const rawKind = get("captureKind");
+  const monitorIdsRaw = readJsonIdList("monitorIds", "monitorId");
+  const windowIdsRaw = readJsonIdList("bgWindowIds", "bgWindowId");
+  let kind = "auto";
+  if (rawKind === "all" || rawKind === "all_monitors") {
+    kind = "all_monitors";
+  } else if (rawKind === "monitor" || rawKind === "monitors") {
+    kind = monitorIdsRaw.length >= 2 ? "monitors" : (monitorIdsRaw.length === 1 ? "monitor" : "auto");
+  } else if (rawKind === "window" || rawKind === "windows") {
+    kind = windowIdsRaw.length > 0 ? "windows" : "auto";
+  } else if (rawKind === "auto") {
+    kind = "auto";
+  } else if (windowIdsRaw.length > 0) {
+    kind = "windows";
+  }
+  const monitorIds = (kind === "monitor" || kind === "monitors" || kind === "all_monitors") ? monitorIdsRaw : [];
+  const windowIds = kind === "windows" ? windowIdsRaw : [];
+  return {
+    kind,
+    monitorIds,
+    windowIds,
+    allDisplaysMode: normalizeAllDisplaysMode(get("allDisplaysMode")),
+    allowFocusFallback: get("bgAllowFocusFallback") === "true",
+  };
+}
+
+function sortedIdsKey(ids) {
+  return [...ids].sort().join("\0");
+}
+
+function captureStatesEqual(a, b) {
+  return (
+    a.kind === b.kind
+    && a.allDisplaysMode === b.allDisplaysMode
+    && Boolean(a.allowFocusFallback) === Boolean(b.allowFocusFallback)
+    && sortedIdsKey(a.monitorIds) === sortedIdsKey(b.monitorIds)
+    && sortedIdsKey(a.windowIds) === sortedIdsKey(b.windowIds)
+  );
+}
+
+let appliedCapture = readAppliedCaptureState();
+let stagedCapture = cloneCaptureState(appliedCapture);
 
 let captureMonitors = [];
 let captureWindows = [];
@@ -448,6 +546,141 @@ let capturePollTimer = null;
 let capturePreviewSeq = 0;
 let activeCaptureTab = "displays";
 
+function isCaptureDirty() {
+  return !captureStatesEqual(appliedCapture, stagedCapture);
+}
+
+function readCaptureState() {
+  return stagedCapture;
+}
+
+function formatCaptureLabel(state) {
+  if (state.kind === "all_monitors") return "All Displays";
+  if (state.kind === "monitor" && state.monitorIds.length === 1) {
+    const id = state.monitorIds[0];
+    const m = captureMonitors.find((item) => item && String(item.id) === String(id));
+    return (m?.name || "").trim() || "Display";
+  }
+  if (state.kind === "monitors") {
+    return `${state.monitorIds.length} Displays`;
+  }
+  if (state.kind === "windows") {
+    if (state.windowIds.length === 1) {
+      const id = state.windowIds[0];
+      const w = captureWindows.find((item) => item && String(item.window_id) === String(id));
+      return (w?.app_name || "").trim() || (w?.title || "").trim() || "Window";
+    }
+    return `${state.windowIds.length} Windows`;
+  }
+  return "Auto";
+}
+
+function selectedMonitorCountForQuality(state) {
+  if (state.kind === "all_monitors") return captureMonitors.length;
+  return state.monitorIds.length;
+}
+
+function shouldShowMultiQualityBar(state) {
+  return state.kind === "all_monitors" || state.kind === "monitors" || state.monitorIds.length >= 2;
+}
+
+function syncCaptureControlsUi() {
+  const state = stagedCapture;
+  const dirty = isCaptureDirty();
+  if (captureApplyBtn) captureApplyBtn.disabled = !dirty;
+  if (captureResetBtn) captureResetBtn.hidden = !dirty;
+  if (bgAllowFocusFallbackEl) bgAllowFocusFallbackEl.checked = Boolean(state.allowFocusFallback);
+
+  if (captureTabDisplaysCountEl) {
+    if (state.kind === "all_monitors") {
+      captureTabDisplaysCountEl.textContent = "All";
+      captureTabDisplaysCountEl.hidden = false;
+    } else if (state.kind === "monitor" || state.kind === "monitors") {
+      captureTabDisplaysCountEl.textContent = String(state.monitorIds.length);
+      captureTabDisplaysCountEl.hidden = state.monitorIds.length === 0;
+    } else {
+      captureTabDisplaysCountEl.hidden = true;
+    }
+  }
+  if (captureTabWindowsCountEl) {
+    if (state.kind === "windows" && state.windowIds.length > 0) {
+      captureTabWindowsCountEl.textContent = String(state.windowIds.length);
+      captureTabWindowsCountEl.hidden = false;
+    } else {
+      captureTabWindowsCountEl.hidden = true;
+    }
+  }
+
+  if (captureMultiQualityBarEl) {
+    captureMultiQualityBarEl.hidden = !shouldShowMultiQualityBar(state);
+  }
+  const mode = normalizeAllDisplaysMode(state.allDisplaysMode);
+  const modeButtons = [
+    [allDisplaysModeFoveatedBtn, "foveated"],
+    [allDisplaysModeFullBtn, "full_per_monitor"],
+    [allDisplaysModeStitchedBtn, "stitched_composite"],
+  ];
+  for (const [btn, btnMode] of modeButtons) {
+    if (btn) btn.setAttribute("aria-checked", String(mode === btnMode));
+  }
+  if (allDisplaysModeDescEl) {
+    const descFn = ALL_DISPLAYS_MODE_DESCS[mode] || ALL_DISPLAYS_MODE_DESCS.foveated;
+    allDisplaysModeDescEl.textContent = descFn(selectedMonitorCountForQuality(state));
+  }
+}
+
+function commitStagedCapture() {
+  const modeChanged = stagedCapture.allDisplaysMode !== appliedCapture.allDisplaysMode;
+  const next = cloneCaptureState(stagedCapture);
+  const label = formatCaptureLabel(next);
+  save("captureKind", next.kind);
+  save("monitorId", next.kind === "all_monitors" ? "__all__" : (next.kind === "monitor" ? (next.monitorIds[0] || "") : ""));
+  save("monitorIds", JSON.stringify(next.monitorIds));
+  save("bgWindowId", next.kind === "windows" ? (next.windowIds[0] || "") : "");
+  save("bgWindowIds", JSON.stringify(next.windowIds));
+  save("bgAllowFocusFallback", next.allowFocusFallback ? "true" : "false");
+  save("captureLabel", label);
+  save("allDisplaysMode", next.allDisplaysMode);
+  appliedCapture = next;
+  syncCaptureControlsUi();
+  updateCaptureCaption(stagedCapture);
+  if (modeChanged && invoke && loadedRuntimeConfig) {
+    void saveRuntimeConfig();
+  }
+}
+
+function resetStagedCapture() {
+  stagedCapture = cloneCaptureState(appliedCapture);
+  updateActiveCardHighlight();
+  syncCaptureControlsUi();
+  void refreshActivePreview();
+}
+
+if (bgAllowFocusFallbackEl) {
+  bgAllowFocusFallbackEl.checked = Boolean(stagedCapture.allowFocusFallback);
+  bgAllowFocusFallbackEl.onchange = () => {
+    stagedCapture.allowFocusFallback = Boolean(bgAllowFocusFallbackEl.checked);
+    syncCaptureControlsUi();
+    updateCaptureCaption(stagedCapture);
+  };
+}
+
+for (const btn of [allDisplaysModeFoveatedBtn, allDisplaysModeFullBtn, allDisplaysModeStitchedBtn]) {
+  if (!btn) continue;
+  btn.onclick = () => {
+    stagedCapture.allDisplaysMode = normalizeAllDisplaysMode(btn.dataset.allDisplaysMode);
+    syncCaptureControlsUi();
+    updateCaptureCaption(stagedCapture);
+  };
+}
+
+if (captureApplyBtn) {
+  captureApplyBtn.onclick = commitStagedCapture;
+}
+if (captureResetBtn) {
+  captureResetBtn.onclick = resetStagedCapture;
+}
+
 function setCaptureTab(tab) {
   activeCaptureTab = tab === "windows" ? "windows" : "displays";
   const showWindows = activeCaptureTab === "windows";
@@ -455,7 +688,6 @@ function setCaptureTab(tab) {
   if (captureTabWindowsEl) captureTabWindowsEl.setAttribute("aria-selected", String(showWindows));
   if (capturePanelDisplaysEl) capturePanelDisplaysEl.hidden = showWindows;
   if (capturePanelWindowsEl) capturePanelWindowsEl.hidden = !showWindows;
-  if (captureBottomBarEl) captureBottomBarEl.classList.toggle("is-dimmed", !showWindows);
 }
 
 if (captureTabDisplaysEl) {
@@ -465,27 +697,35 @@ if (captureTabWindowsEl) {
   captureTabWindowsEl.onclick = () => setCaptureTab("windows");
 }
 
-function readCaptureState() {
-  const rawKind = get("captureKind");
-  const legacyWinId = get("bgWindowId") || "";
-  const kind = rawKind === "all" || rawKind === "monitor" || rawKind === "window" || rawKind === "auto"
-    ? rawKind
-    : (legacyWinId ? "window" : "auto");
-  const monitorId = kind === "monitor" ? (get("monitorId") || "") : "";
-  const bgWindowId = kind === "window" ? legacyWinId : "";
-  const defaultLabel = kind === "all" ? "All Displays" : (kind === "auto" ? "Auto" : (monitorId || bgWindowId || "Auto"));
-  const label = get("captureLabel") || defaultLabel;
-  return { kind, monitorId, bgWindowId, label };
-}
-
 function captureTargetKey(kind, id) {
   return `${kind}:${id == null ? "" : String(id)}`;
 }
 
-function captureActiveId(state) {
-  if (state.kind === "monitor") return state.monitorId || null;
-  if (state.kind === "window") return state.bgWindowId || null;
-  return null;
+function capturePreviewTarget(state) {
+  if (state.kind === "all_monitors") return { kind: "all", id: null };
+  if (state.kind === "monitor" || state.kind === "monitors") {
+    return { kind: "monitor", id: state.monitorIds[0] || null };
+  }
+  if (state.kind === "windows") {
+    return { kind: "window", id: state.windowIds[0] || null };
+  }
+  return { kind: "auto", id: null };
+}
+
+function isCardSelected(state, cardKind, cardId) {
+  const idStr = cardId == null ? "" : String(cardId);
+  if (cardKind === "auto") return state.kind === "auto";
+  if (cardKind === "all") return state.kind === "all_monitors";
+  if (cardKind === "monitor") {
+    return (
+      state.kind === "all_monitors"
+      || ((state.kind === "monitor" || state.kind === "monitors") && state.monitorIds.includes(idStr))
+    );
+  }
+  if (cardKind === "window") {
+    return state.kind === "windows" && state.windowIds.includes(idStr);
+  }
+  return false;
 }
 
 function isCaptureTabActive() {
@@ -542,35 +782,45 @@ function applyPreviewResult(imgEl, placeholderEl, res, fallbackText = "Preview u
 }
 
 function describeCaptureMeta(state) {
-  if (state.kind === "all") return "Entire virtual desktop (all monitors)";
+  if (state.kind === "all_monitors") return "Entire virtual desktop (all displays)";
   if (state.kind === "auto") return "Follow focused display";
-  if (state.kind === "monitor") {
-    const m = captureMonitors.find((item) => item && String(item.id) === String(state.monitorId));
+  if (state.kind === "monitor" && state.monitorIds.length === 1) {
+    const m = captureMonitors.find((item) => item && String(item.id) === String(state.monitorIds[0]));
     if (!m) return "Monitor";
     const dims = (m.width && m.height) ? `${m.width}×${m.height}` : "";
     const scale = m.scale_factor ? ` · ${m.scale_factor}×` : "";
     return dims ? `${dims}${scale}` : "Monitor";
   }
-  if (state.kind === "window") {
-    const w = captureWindows.find((item) => item && String(item.window_id) === String(state.bgWindowId));
-    if (!w) return "Pinned background window";
-    const parts = [];
-    if (w.title) parts.push(String(w.title));
-    if (w.width && w.height) parts.push(`${w.width}×${w.height}`);
-    return parts.join(" · ") || "Window";
+  if (state.kind === "monitors") {
+    return `${state.monitorIds.length} displays selected`;
+  }
+  if (state.kind === "windows") {
+    if (state.windowIds.length === 1) {
+      const w = captureWindows.find((item) => item && String(item.window_id) === String(state.windowIds[0]));
+      if (!w) return "Pinned background window";
+      const parts = [];
+      if (w.title) parts.push(String(w.title));
+      if (w.width && w.height) parts.push(`${w.width}×${w.height}`);
+      return parts.join(" · ") || "Window";
+    }
+    return `${state.windowIds.length} windows selected`;
   }
   return "";
 }
 
 function updateCaptureCaption(state, res = null) {
-  if (captureActiveLabelEl) captureActiveLabelEl.textContent = state.label;
+  const dirty = isCaptureDirty();
+  const baseLabel = state.kind === "auto" ? "Auto (Active)" : formatCaptureLabel(state);
+  if (captureActiveLabelEl) {
+    captureActiveLabelEl.textContent = dirty ? `${baseLabel} · Unsaved` : baseLabel;
+  }
   if (!capturePreviewMetaEl) return;
   const baseMeta = describeCaptureMeta(state);
-  if (res && res.hidden_reason) {
-    capturePreviewMetaEl.textContent = baseMeta ? `${baseMeta} · ${res.hidden_reason}` : String(res.hidden_reason);
-  } else {
-    capturePreviewMetaEl.textContent = baseMeta;
-  }
+  const parts = [];
+  if (baseMeta) parts.push(baseMeta);
+  if (res && res.hidden_reason) parts.push(String(res.hidden_reason));
+  if (dirty) parts.push("Click Apply to save");
+  capturePreviewMetaEl.textContent = parts.join(" · ");
 }
 
 async function refreshActivePreview() {
@@ -578,11 +828,12 @@ async function refreshActivePreview() {
   updateCaptureCaption(state);
   if (!invoke || !capturePreviewImgEl || !capturePreviewPlaceholderEl) return;
   const seq = ++capturePreviewSeq;
+  const target = capturePreviewTarget(state);
   let res = null;
   try {
     res = await invoke("capture_target_preview", {
-      kind: state.kind,
-      id: captureActiveId(state),
+      kind: target.kind,
+      id: target.id,
     });
   } catch {
     res = null;
@@ -596,30 +847,83 @@ const captureThumbCache = new Map();
 
 function updateActiveCardHighlight() {
   const state = readCaptureState();
-  const activeId = captureActiveId(state);
   const cards = document.querySelectorAll("#capture .capture-card");
   for (const card of cards) {
     const cKind = card.dataset.captureKind || "";
     const cId = card.dataset.captureId || "";
-    const isMatch = cKind === state.kind && (cKind === "all" || cKind === "auto" || cId === (activeId || ""));
+    const isMatch = isCardSelected(state, cKind, cId);
     card.classList.toggle("active", isMatch);
     card.setAttribute("aria-pressed", String(isMatch));
   }
 }
 
-function setCaptureSelection(kind, id, label) {
-  save("captureKind", kind);
-  save("monitorId", kind === "monitor" ? String(id || "") : "");
-  save("bgWindowId", kind === "window" ? String(id || "") : "");
-  save("captureLabel", label);
+function stageCaptureCardClick(kind, id) {
+  const idStr = id == null ? "" : String(id);
+  const allMonitorIds = captureMonitors
+    .map((m) => (m && m.id != null ? String(m.id) : ""))
+    .filter(Boolean);
+
+  if (kind === "auto") {
+    stagedCapture = {
+      ...stagedCapture,
+      kind: "auto",
+      monitorIds: [],
+      windowIds: [],
+    };
+  } else if (kind === "all") {
+    stagedCapture = {
+      ...stagedCapture,
+      kind: "all_monitors",
+      monitorIds: [...allMonitorIds],
+      windowIds: [],
+    };
+  } else if (kind === "monitor") {
+    let current;
+    if (stagedCapture.kind === "all_monitors") {
+      current = [...allMonitorIds];
+    } else if (stagedCapture.kind === "monitor" || stagedCapture.kind === "monitors") {
+      current = [...stagedCapture.monitorIds];
+    } else {
+      current = [];
+    }
+    const idx = current.indexOf(idStr);
+    if (idx >= 0) {
+      current.splice(idx, 1);
+    } else if (idStr) {
+      current.push(idStr);
+    }
+    if (current.length === 0) {
+      stagedCapture = { ...stagedCapture, kind: "auto", monitorIds: [], windowIds: [] };
+    } else if (current.length === 1) {
+      stagedCapture = { ...stagedCapture, kind: "monitor", monitorIds: current, windowIds: [] };
+    } else if (allMonitorIds.length > 1 && current.length === allMonitorIds.length) {
+      stagedCapture = { ...stagedCapture, kind: "all_monitors", monitorIds: current, windowIds: [] };
+    } else {
+      stagedCapture = { ...stagedCapture, kind: "monitors", monitorIds: current, windowIds: [] };
+    }
+  } else if (kind === "window") {
+    const current = stagedCapture.kind === "windows" ? [...stagedCapture.windowIds] : [];
+    const idx = current.indexOf(idStr);
+    if (idx >= 0) {
+      current.splice(idx, 1);
+    } else if (idStr) {
+      current.push(idStr);
+    }
+    if (current.length === 0) {
+      stagedCapture = { ...stagedCapture, kind: "auto", monitorIds: [], windowIds: [] };
+    } else {
+      stagedCapture = { ...stagedCapture, kind: "windows", monitorIds: [], windowIds: current };
+    }
+  }
+
   updateActiveCardHighlight();
+  syncCaptureControlsUi();
   void refreshActivePreview();
 }
 
 function createCaptureCard({ kind, id, title, subtitle }) {
   const state = readCaptureState();
-  const activeId = captureActiveId(state);
-  const isMatch = kind === state.kind && (kind === "all" || kind === "auto" || String(id || "") === (activeId || ""));
+  const isMatch = isCardSelected(state, kind, id);
 
   const card = document.createElement("button");
   card.type = "button";
@@ -627,6 +931,12 @@ function createCaptureCard({ kind, id, title, subtitle }) {
   card.dataset.captureKind = kind;
   card.dataset.captureId = id == null ? "" : String(id);
   card.setAttribute("aria-pressed", String(isMatch));
+
+  const check = document.createElement("span");
+  check.className = "capture-card-check";
+  check.setAttribute("aria-hidden", "true");
+  check.textContent = "✓";
+  card.appendChild(check);
 
   const thumb = document.createElement("div");
   thumb.className = "capture-thumb";
@@ -655,7 +965,7 @@ function createCaptureCard({ kind, id, title, subtitle }) {
   card.appendChild(meta);
 
   card.onclick = () => {
-    setCaptureSelection(kind, id, title);
+    stageCaptureCardClick(kind, id);
   };
 
   const key = captureTargetKey(kind, id);
@@ -779,8 +1089,9 @@ async function refreshCaptureTargets({ force = false } = {}) {
   }
 }
 
+syncCaptureControlsUi();
 updateCaptureCaption(readCaptureState());
-setCaptureTab(readCaptureState().kind === "window" ? "windows" : "displays");
+setCaptureTab(readCaptureState().kind === "windows" ? "windows" : "displays");
 if (captureWindowSearchEl) {
   captureWindowSearchEl.addEventListener("input", () => {
     renderCaptureWindowsGrid();

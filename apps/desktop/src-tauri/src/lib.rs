@@ -1682,6 +1682,107 @@ async fn execute_live_action(
     }
 }
 
+async fn resolve_desktop_execution_scope(
+    backend: &DesktopBackend,
+    monitor_id: Option<String>,
+    monitor_ids: Option<Vec<String>>,
+    window_id: Option<String>,
+    window_ids: Option<Vec<String>>,
+    allow_focus_fallback: bool,
+) -> Result<(gliderun_core::ExecutionScope, Option<String>), String> {
+    let win_list: Vec<String> = window_ids
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if win_list.len() >= 2 {
+        let all_windows = gliderun_core::WindowManager::list_windows(backend)
+            .await
+            .map_err(|e| e.to_string())?;
+        let resolved: Vec<gliderun_core::runner::PinnedWindowTarget> = win_list
+            .iter()
+            .filter_map(|id| {
+                all_windows
+                    .iter()
+                    .find(|w| w.window_id.as_deref() == Some(id.as_str()))
+                    .and_then(|w| {
+                        Some(gliderun_core::runner::PinnedWindowTarget {
+                            window_id: w.window_id.clone()?,
+                            pid: w.pid.unwrap_or(0),
+                            process_start_time_ms: w.process_start_time_ms,
+                        })
+                    })
+            })
+            .collect();
+        if resolved.len() >= 2 {
+            return Ok((
+                gliderun_core::ExecutionScope::Windows {
+                    windows: resolved,
+                    allow_focus_fallback,
+                },
+                None,
+            ));
+        }
+        if let Some(only) = resolved.into_iter().next() {
+            let scope = gliderun_core::resolve_background_window_scope(
+                backend,
+                &only.window_id,
+                allow_focus_fallback,
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+            return Ok(gliderun_core::normalize_scope_and_monitor(scope, monitor_id));
+        }
+    }
+    let single_win = win_list.into_iter().next().or_else(|| {
+        window_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    if let Some(win_id) = single_win {
+        let scope = gliderun_core::resolve_background_window_scope(
+            backend,
+            &win_id,
+            allow_focus_fallback,
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        return Ok(gliderun_core::normalize_scope_and_monitor(scope, monitor_id));
+    }
+
+    let mon_list: Vec<String> = monitor_ids
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if mon_list.len() >= 2 {
+        let all_monitors = gliderun_core::ScreenCapture::list_monitors(backend)
+            .await
+            .unwrap_or_default();
+        let covers_all = !all_monitors.is_empty()
+            && all_monitors
+                .iter()
+                .all(|m| mon_list.iter().any(|id| id == &m.id));
+        let scope = if covers_all {
+            gliderun_core::ExecutionScope::AllMonitors
+        } else {
+            gliderun_core::ExecutionScope::Monitors {
+                monitor_ids: mon_list,
+            }
+        };
+        return Ok((scope, None));
+    }
+    let single_mon = mon_list.into_iter().next().or(monitor_id);
+    Ok(gliderun_core::normalize_scope_and_monitor(
+        gliderun_core::ExecutionScope::FullDesktop,
+        single_mon,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn start_live_session(
@@ -1701,7 +1802,9 @@ async fn start_live_session(
     mode: ExecutionMode,
     use_demo_backend: bool,
     monitor_id: Option<String>,
+    monitor_ids: Option<Vec<String>>,
     window_id: Option<String>,
+    window_ids: Option<Vec<String>>,
     allow_focus_fallback: Option<bool>,
 ) -> Result<(), String> {
     supervisor.0.cancel(None);
@@ -1772,24 +1875,15 @@ async fn start_live_session(
         },
     );
 
-    let window_id_clean = window_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let scope = if let Some(win_id) = &window_id_clean {
-        gliderun_core::resolve_background_window_scope(
-            backend.as_ref(),
-            win_id,
-            allow_focus_fallback.unwrap_or(false),
-        )
-        .await
-        .map_err(|err| err.to_string())?
-    } else {
-        gliderun_core::ExecutionScope::FullDesktop
-    };
-    let (scope, norm_monitor_id) =
-        gliderun_core::normalize_scope_and_monitor(scope, monitor_id);
+    let (scope, norm_monitor_id) = resolve_desktop_execution_scope(
+        backend.as_ref(),
+        monitor_id,
+        monitor_ids,
+        window_id,
+        window_ids,
+        allow_focus_fallback.unwrap_or(false),
+    )
+    .await?;
     let latest_composite: Arc<std::sync::Mutex<Option<gliderun_core::CompositeMonitorLayout>>> =
         Arc::new(std::sync::Mutex::new(None));
     let latest_bg_window: Arc<std::sync::Mutex<Option<gliderun_core::WindowInfo>>> =
@@ -2212,9 +2306,158 @@ async fn start_live_session(
                     }
                     continue;
                 }
-                gliderun_core::ExecutionScope::Monitors { .. }
-                | gliderun_core::ExecutionScope::Windows { .. }
-                | gliderun_core::ExecutionScope::FullDesktop => {}
+                gliderun_core::ExecutionScope::Monitors { monitor_ids } => {
+                    let Ok(all_monitors) =
+                        gliderun_core::ScreenCapture::list_monitors(backend_frames.as_ref()).await
+                    else {
+                        continue;
+                    };
+                    let selected: Vec<_> = all_monitors
+                        .into_iter()
+                        .filter(|m| monitor_ids.iter().any(|id| id == &m.id))
+                        .collect();
+                    if selected.is_empty() {
+                        continue;
+                    }
+                    let Ok((mut raw, layout)) =
+                        gliderun_core::runner::capture_monitors_subset_composite(
+                            backend_frames.as_ref(),
+                            &selected,
+                            1280,
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    let hash = gliderun_core::hash_frame(&raw.bytes);
+                    if last_hash == Some(hash) {
+                        continue;
+                    }
+                    if live_privacy.mask_secure_fields {
+                        let raw_a11y = tokio::time::timeout(
+                            std::time::Duration::from_millis(250),
+                            gliderun_core::A11yReader::read_a11y(backend_frames.as_ref()),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                        let focused = raw_a11y.as_ref().and_then(|s| s.focused_node().cloned());
+                        let rects = gliderun_core::collect_secure_rects_composite(
+                            &layout,
+                            focused.as_ref(),
+                            raw_a11y.as_ref(),
+                        );
+                        if !rects.is_empty() {
+                            gliderun_core::mask_raw_frame_rects(
+                                &mut raw,
+                                &rects,
+                                live_privacy.mask_padding_px,
+                            );
+                        }
+                    }
+                    if let Ok(mut guard) = frames_composite.lock() {
+                        *guard = Some(layout);
+                    }
+                    let Ok(Ok(shot)) = tokio::task::spawn_blocking(move || {
+                        gliderun_core::encode_resized_jpeg(&raw, 1280, 75)
+                    })
+                    .await
+                    else {
+                        continue;
+                    };
+                    if shot.bytes.is_empty() {
+                        continue;
+                    }
+                    last_hash = Some(hash);
+                    if session_frames
+                        .send_frame(&shot.mime_type, &shot.bytes)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                gliderun_core::ExecutionScope::Windows { windows, .. } => {
+                    let Some(primary) = windows.first().map(|w| w.window_id.clone()) else {
+                        continue;
+                    };
+                    let raw_opt = match gliderun_core::ScreenCapture::capture_window_raw(
+                        backend_frames.as_ref(),
+                        &primary,
+                    )
+                    .await
+                    {
+                        Ok(Some(r)) => Some(r),
+                        _ => match gliderun_core::ScreenCapture::capture_window(
+                            backend_frames.as_ref(),
+                            &primary,
+                        )
+                        .await
+                        {
+                            Ok(shot) => gliderun_core::decode_screenshot_to_raw_frame(&shot).ok(),
+                            Err(_) => None,
+                        },
+                    };
+                    let Some(raw) = raw_opt else {
+                        continue;
+                    };
+                    let hash = gliderun_core::hash_frame(&raw.bytes);
+                    if last_hash == Some(hash) {
+                        continue;
+                    }
+                    let win_info =
+                        gliderun_core::WindowManager::list_windows(backend_frames.as_ref())
+                            .await
+                            .ok()
+                            .and_then(|ws| {
+                                ws.into_iter()
+                                    .find(|w| w.window_id.as_deref() == Some(primary.as_str()))
+                            });
+                    let raw_w = raw.width;
+                    let raw_h = raw.height;
+                    let display = raw.display.or_else(|| {
+                        win_info
+                            .as_ref()
+                            .map(|w| gliderun_core::display_geometry_from_window(w, raw_w, raw_h))
+                    });
+                    if let Some(wi) = &win_info
+                        && let Ok(mut guard) = frames_bg_window.lock()
+                    {
+                        *guard = Some(wi.clone());
+                    }
+                    let Ok(Ok(shot)) = tokio::task::spawn_blocking(move || {
+                        gliderun_core::encode_resized_jpeg(&raw, 1280, 75)
+                    })
+                    .await
+                    else {
+                        continue;
+                    };
+                    if shot.bytes.is_empty() {
+                        continue;
+                    }
+                    if let Some(display) = display
+                        && let Ok(mut guard) = frames_bg_geom.lock()
+                    {
+                        *guard = Some(LiveFrameGeometry {
+                            jpeg_w: shot.width,
+                            jpeg_h: shot.height,
+                            raw_w: shot.source_width,
+                            raw_h: shot.source_height,
+                            display,
+                        });
+                    }
+                    last_hash = Some(hash);
+                    if session_frames
+                        .send_frame(&shot.mime_type, &shot.bytes)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                gliderun_core::ExecutionScope::FullDesktop => {}
             }
             if let Some(hub) = &live_hub {
                 let st = hub.latest();
@@ -2609,7 +2852,8 @@ async fn start_live_session(
                             break;
                         }
                         let action = match &reader_scope {
-                            gliderun_core::ExecutionScope::AllMonitors => {
+                            gliderun_core::ExecutionScope::AllMonitors
+                            | gliderun_core::ExecutionScope::Monitors { .. } => {
                                 let layout_opt = reader_composite
                                     .lock()
                                     .ok()
@@ -2705,7 +2949,6 @@ async fn start_live_session(
                                     action
                                 }
                             }
-                            gliderun_core::ExecutionScope::Monitors { .. } => action,
                             _ => action,
                         };
                         let target = gliderun_core::resolve_target_info(
@@ -4222,7 +4465,9 @@ async fn run_prompt_inner(
     provider: String,
     use_demo_backend: bool,
     monitor_id: Option<String>,
+    monitor_ids: Option<Vec<String>>,
     window_id: Option<String>,
+    window_ids: Option<Vec<String>>,
     allow_focus_fallback: Option<bool>,
     action_speed: Option<gliderun_core::ActionSpeed>,
 ) -> Result<RunOutcome, String> {
@@ -4250,8 +4495,16 @@ async fn run_prompt_inner(
         .ok()
         .flatten()
         .unwrap_or_default();
-    let scope = if let Some(win_id) = &window_id {
-        if let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>() {
+    let has_window_scope = window_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || window_ids
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|s| !s.trim().is_empty()));
+    let (scope, monitor_id) = if has_window_scope || monitor_ids.as_ref().is_some_and(|v| !v.is_empty()) {
+        if has_window_scope
+            && let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>()
+        {
             spec_ctrl.clear_ledger();
         }
         let shared = app
@@ -4261,18 +4514,21 @@ async fn run_prompt_inner(
             .0
             .as_ref()
             .ok_or_else(|| "desktop backend unavailable".to_string())?;
-        gliderun_core::resolve_background_window_scope(
+        resolve_desktop_execution_scope(
             backend.as_ref(),
-            win_id,
+            monitor_id,
+            monitor_ids,
+            window_id,
+            window_ids,
             allow_focus_fallback.unwrap_or(false),
         )
-        .await
-        .map_err(|err| err.to_string())?
+        .await?
     } else {
-        gliderun_core::ExecutionScope::FullDesktop
+        gliderun_core::normalize_scope_and_monitor(
+            gliderun_core::ExecutionScope::FullDesktop,
+            monitor_id,
+        )
     };
-    let (scope, monitor_id) =
-        gliderun_core::normalize_scope_and_monitor(scope, monitor_id);
     let hub_eligible =
         gliderun_core::is_single_monitor_hub_eligible(&scope, monitor_id.as_deref());
     let mut prompt = prompt;
@@ -4385,7 +4641,9 @@ async fn run_prompt(
     provider: String,
     use_demo_backend: bool,
     monitor_id: Option<String>,
+    monitor_ids: Option<Vec<String>>,
     window_id: Option<String>,
+    window_ids: Option<Vec<String>>,
     allow_focus_fallback: Option<bool>,
     input_source: Option<gliderun_core::InputSource>,
     action_speed: Option<gliderun_core::ActionSpeed>,
@@ -4402,7 +4660,9 @@ async fn run_prompt(
         provider,
         use_demo_backend,
         monitor_id,
+        monitor_ids,
         window_id,
+        window_ids,
         allow_focus_fallback,
         action_speed,
     )
@@ -4425,8 +4685,10 @@ async fn run_audio(
     provider: String,
     use_demo_backend: bool,
     monitor_id: Option<String>,
+    monitor_ids: Option<Vec<String>>,
     action_speed: Option<gliderun_core::ActionSpeed>,
     window_id: Option<String>,
+    window_ids: Option<Vec<String>>,
     allow_focus_fallback: Option<bool>,
 ) -> Result<RunOutcome, String> {
     let model_dir = model_dir.and_then(|s| {
@@ -4475,7 +4737,9 @@ async fn run_audio(
         provider,
         use_demo_backend,
         monitor_id,
+        monitor_ids,
         window_id,
+        window_ids,
         allow_focus_fallback,
         action_speed,
     )
@@ -4913,6 +5177,8 @@ async fn run_audio_bytes(
         None,
         None,
         None,
+        None,
+        None,
         action_speed,
     )
     .await?;
@@ -5148,7 +5414,9 @@ async fn push_voice_pcm(
     language: Option<String>,
     addressing_mode: Option<String>,
     window_id: Option<String>,
+    window_ids: Option<Vec<String>>,
     monitor_id: Option<String>,
+    monitor_ids: Option<Vec<String>>,
     capture_kind: Option<String>,
     pipeline: State<'_, SharedVoicePipeline>,
     runtime_config: State<'_, SharedRuntimeConfig>,
@@ -5189,10 +5457,12 @@ async fn push_voice_pcm(
         .as_deref()
         .is_some_and(|m| m.trim().eq_ignore_ascii_case("wake_word"));
     let scope_suppresses_speculation = window_id.is_some()
+        || window_ids.as_ref().is_some_and(|v| !v.is_empty())
         || monitor_id.is_some()
+        || monitor_ids.as_ref().is_some_and(|v| !v.is_empty())
         || matches!(
             capture_kind.as_deref(),
-            Some("all" | "monitor" | "window")
+            Some("all" | "monitor" | "monitors" | "window" | "windows")
         );
     let lang = language.unwrap_or_else(|| "auto".to_string());
 

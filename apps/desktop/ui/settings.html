@@ -95,21 +95,45 @@
         <button type="button" id="capture-refresh-btn" class="secondary-btn">Refresh</button>
       </div>
       <div class="capture-tabs" role="tablist" aria-label="Capture source type">
-        <button type="button" role="tab" class="capture-tab" id="capture-tab-displays" data-capture-tab="displays" aria-selected="true" aria-controls="capture-panel-displays">Entire Screen</button>
-        <button type="button" role="tab" class="capture-tab" id="capture-tab-windows" data-capture-tab="windows" aria-selected="false" aria-controls="capture-panel-windows">Window</button>
+        <button type="button" role="tab" class="capture-tab" id="capture-tab-displays" data-capture-tab="displays" aria-selected="true" aria-controls="capture-panel-displays">Entire Screen <span id="capture-tab-displays-count" class="capture-tab-count" hidden></span></button>
+        <button type="button" role="tab" class="capture-tab" id="capture-tab-windows" data-capture-tab="windows" aria-selected="false" aria-controls="capture-panel-windows">Window <span id="capture-tab-windows-count" class="capture-tab-count" hidden></span></button>
       </div>
       <div class="capture-stage">
         <div id="capture-panel-displays" class="capture-panel" role="tabpanel" aria-labelledby="capture-tab-displays">
-          <div id="capture-monitors-grid" class="capture-grid capture-grid-displays"></div>
+          <div class="capture-grid-wrap">
+            <div id="capture-monitors-grid" class="capture-grid capture-grid-displays"></div>
+          </div>
+          <div id="capture-multi-quality-bar" class="capture-multi-quality-bar" hidden>
+            <div class="capture-quality-row">
+              <span class="capture-quality-label">Multi-Display Quality</span>
+              <div class="capture-quality-seg" role="radiogroup" aria-label="Multi-Display Quality">
+                <button type="button" id="all-displays-mode-foveated" class="capture-quality-btn" data-all-displays-mode="foveated" role="radio" aria-checked="true">Foveated (Default)</button>
+                <button type="button" id="all-displays-mode-full" class="capture-quality-btn" data-all-displays-mode="full_per_monitor" role="radio" aria-checked="false">Full-Res</button>
+                <button type="button" id="all-displays-mode-stitched" class="capture-quality-btn" data-all-displays-mode="stitched_composite" role="radio" aria-checked="false">Stitched</button>
+              </div>
+            </div>
+            <small id="all-displays-mode-desc" class="capture-quality-desc">Full-res active screen + 1024px previews of other screens · ~1.25× tokens · Best balance</small>
+          </div>
         </div>
         <div id="capture-panel-windows" class="capture-panel" role="tabpanel" aria-labelledby="capture-tab-windows" hidden>
           <div class="capture-search-wrap">
             <input type="search" id="capture-window-search" placeholder="Filter windows..." aria-label="Filter windows">
           </div>
-          <div id="capture-windows-grid" class="capture-grid capture-grid-windows"></div>
+          <div class="capture-grid-wrap">
+            <div id="capture-windows-grid" class="capture-grid capture-grid-windows"></div>
+          </div>
+          <div class="capture-windows-footer">
+            <label class="capture-bottom-toggle">
+              <span>
+                <b>Allow focus fallback when A11y unavailable</b>
+                <small>Only applies when pinned to a background window</small>
+              </span>
+              <input type="checkbox" id="bg-allow-focus-fallback">
+            </label>
+          </div>
         </div>
       </div>
-      <div class="capture-active-bar">
+      <div class="capture-bottom-bar" id="capture-bottom-bar">
         <div class="capture-active-thumb">
           <img id="capture-preview-img" alt="Active capture target preview" hidden>
           <div id="capture-preview-placeholder" class="capture-thumb-placeholder">No preview</div>
@@ -118,15 +142,10 @@
           <b id="capture-active-label">Auto (Active)</b>
           <small id="capture-preview-meta"></small>
         </div>
-      </div>
-      <div class="capture-bottom-bar" id="capture-bottom-bar">
-        <label class="capture-bottom-toggle">
-          <span>
-            <b>Allow focus fallback when A11y unavailable</b>
-            <small>Only applies when pinned to a background window</small>
-          </span>
-          <input type="checkbox" id="bg-allow-focus-fallback">
-        </label>
+        <div class="capture-bottom-actions">
+          <button type="button" id="capture-reset-btn" class="secondary-btn" hidden>Reset</button>
+          <button type="button" id="capture-apply-btn" class="primary-btn" disabled>Apply</button>
+        </div>
       </div>
     </section>
     <section id="connection" hidden>
