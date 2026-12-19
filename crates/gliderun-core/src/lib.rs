@@ -21,6 +21,7 @@ pub mod config_ops;
 #[cfg(feature = "dev-server")]
 pub mod dev_server;
 pub mod doctor;
+pub mod engagement;
 pub mod error;
 pub mod instant;
 pub mod live;
@@ -63,12 +64,16 @@ pub use cdp::{
 pub use config::{
     ActionSpeed, AllDisplaysMode, CdpConfig, CustomProviderEntry, CustomVoiceConfig,
     ExecutionConfig, PrivacyConfig, ProviderApi, ProvidersConfig, RoutingProfile, RuntimeConfig,
-    SpeculationConfig, System1Config, default_config_path, default_credentials_path,
+    SpeculationConfig, System1Config, VoiceConfig, default_config_path, default_credentials_path,
     default_runtime_config_path, load_credentials_map, load_providers_config, load_runtime_config,
     sample_providers_toml, save_credential, save_providers_config, save_runtime_config,
 };
 pub use doctor::{
     CheckStatus, DoctorCheck, DoctorReport, run_doctor, run_doctor_async_with_registry,
+};
+pub use engagement::{
+    ConversationEngagement, EngagementDecision, EngagementPhase, EngagementUiState,
+    is_dismiss_phrase,
 };
 pub use error::{GlideError, GlideResult};
 pub use instant::parse_instant;
@@ -169,7 +174,7 @@ pub use voice::{
     GeminiVoiceProvider, OpenAiCompatibleVoiceProvider, SpeakAudioOutput, SpeakOptions,
     TranscribeRequest, TranscribeResult, VoiceInfo, VoiceProvider, VoiceRegistry, VoiceStatus,
     WhisperHttpVoiceProvider, clear_voice_caches, clear_voice_caches_async, detect_voice_engines,
-    f32_samples_to_pcm16_wav, transcribe_local_wav_bytes,
+    f32_samples_to_pcm16_wav, is_bare_domain_hallucination, transcribe_local_wav_bytes,
 };
 pub use voice_pipeline::{
     PipelineCaptureState, PipelineVadEvent, RAW_TURN_RING_MAX_SAMPLES, RawTurnRing,

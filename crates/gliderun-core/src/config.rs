@@ -763,6 +763,21 @@ impl Default for SpeculationConfig {
     }
 }
 
+/// Voice engagement configuration (`[voice]` in `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceConfig {
+    pub engagement_timeout_secs: u64,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            engagement_timeout_secs: 15,
+        }
+    }
+}
+
 /// Top-level runtime configuration (`~/.config/gliderun/config.toml`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -772,6 +787,7 @@ pub struct RuntimeConfig {
     pub cdp: CdpConfig,
     pub privacy: PrivacyConfig,
     pub speculation: SpeculationConfig,
+    pub voice: VoiceConfig,
 }
 
 impl RuntimeConfig {
@@ -839,6 +855,11 @@ impl RuntimeConfig {
         {
             return Err(GlideError::InvalidInput(
                 "speculation.min_margin must be a finite number in 0.05..=0.80".into(),
+            ));
+        }
+        if !(5..=60).contains(&self.voice.engagement_timeout_secs) {
+            return Err(GlideError::InvalidInput(
+                "voice.engagement_timeout_secs must be in 5..=60".into(),
             ));
         }
         Ok(())
@@ -1332,5 +1353,34 @@ min_margin = 0.30
         let rt = RuntimeConfig::default();
         assert_eq!(rt.execution.routing_profile, RoutingProfile::Hybrid);
         assert!(rt.execution.progressive_perception);
+    }
+
+    #[test]
+    fn voice_config_defaults_and_validates_bounds() {
+        let parsed = RuntimeConfig::from_toml("").expect("empty config should parse");
+        assert_eq!(parsed.voice.engagement_timeout_secs, 15);
+
+        let too_low = "[voice]\nengagement_timeout_secs = 4\n";
+        assert!(RuntimeConfig::from_toml(too_low).is_err());
+
+        let too_high = "[voice]\nengagement_timeout_secs = 61\n";
+        assert!(RuntimeConfig::from_toml(too_high).is_err());
+
+        let valid_min = "[voice]\nengagement_timeout_secs = 5\n";
+        assert_eq!(
+            RuntimeConfig::from_toml(valid_min)
+                .expect("5s should be valid")
+                .voice
+                .engagement_timeout_secs,
+            5
+        );
+        let valid_max = "[voice]\nengagement_timeout_secs = 60\n";
+        assert_eq!(
+            RuntimeConfig::from_toml(valid_max)
+                .expect("60s should be valid")
+                .voice
+                .engagement_timeout_secs,
+            60
+        );
     }
 }

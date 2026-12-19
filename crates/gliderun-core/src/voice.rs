@@ -624,11 +624,11 @@ pub fn sanitize_transcript(raw: &str) -> Option<String> {
     }
 }
 
-fn normalize_for_phrase_match(raw: &str) -> String {
+pub(crate) fn normalize_for_phrase_match(raw: &str) -> String {
     let replaced: String = raw
         .chars()
         .map(|c| match c {
-            '.' | ',' | '!' | '?' | ';' | ':' => ' ',
+            '.' | ',' | '!' | '?' | ';' | ':' | '-' => ' ',
             '\u{2018}' | '\u{2019}' => '\'',
             _ => c,
         })
@@ -638,6 +638,38 @@ fn normalize_for_phrase_match(raw: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// Returns `true` if `raw` is a single whitespace-free bare-domain Whisper hallucination
+/// such as `www.fj.gov`, `www.mooji.org.`, or `amara.org!`.
+#[must_use]
+pub fn is_bare_domain_hallucination(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_end_matches(['.', ',', '!', '?']);
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    if labels
+        .iter()
+        .any(|l| l.is_empty() || !l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+    {
+        return false;
+    }
+    let has_alpha = lower.chars().any(|c| c.is_ascii_alphabetic());
+    if !has_alpha {
+        return false;
+    }
+    if labels[0] == "www" && labels.len() >= 3 {
+        return true;
+    }
+    matches!(
+        labels.last().copied(),
+        Some("gov" | "org" | "com" | "net" | "edu" | "tv" | "co" | "au" | "uk")
+    )
 }
 
 /// Returns `true` if `raw` matches a known Whisper subtitle/silence hallucination artifact.
@@ -682,7 +714,9 @@ pub fn is_ambient_filler(raw: &str) -> bool {
         norm.as_str(),
         "wow"
             | "wow that's good"
+            | "wow thats good"
             | "that's good"
+            | "thats good"
             | "haha"
             | "hahaha"
             | "lol"
@@ -696,6 +730,7 @@ pub fn is_ambient_filler(raw: &str) -> bool {
             | "got it"
             | "awesome"
             | "awesome that's good"
+            | "awesome thats good"
             | "no problem"
             | "yeah"
             | "yep"
@@ -706,6 +741,9 @@ pub fn is_ambient_filler(raw: &str) -> bool {
             | "uh"
             | "hmm"
             | "hm"
+            | "mmm"
+            | "mm"
+            | "mm hmm"
             | "mhm"
             | "uh huh"
             | "oh"
@@ -1858,5 +1896,23 @@ mod tests {
         let status = provider.status();
         assert!(!contains_raw_abs_path(&status.detail));
         assert!(status.detail_hint.as_deref().is_some_and(|h| !h.is_empty()));
+    }
+
+    #[test]
+    fn bare_domain_hallucination_strips_trailing_punctuation() {
+        assert!(is_bare_domain_hallucination("www.fj.gov"));
+        assert!(is_bare_domain_hallucination("www.mooji.org."));
+        assert!(is_bare_domain_hallucination("amara.org!"));
+        assert!(is_bare_domain_hallucination("example.com?"));
+        assert!(!is_bare_domain_hallucination("open example.com"));
+        assert!(!is_bare_domain_hallucination("hello."));
+    }
+
+    #[test]
+    fn ambient_filler_handles_hyphenated_backchannels() {
+        assert!(is_ambient_filler("Mm-hmm."));
+        assert!(is_ambient_filler("Uh-huh."));
+        assert!(is_ambient_filler("Mmm."));
+        assert!(is_ambient_filler("thats good"));
     }
 }

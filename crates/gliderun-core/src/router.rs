@@ -24,7 +24,19 @@ pub enum AddressingMode {
     WakeWord,
 }
 
-const DEFAULT_WAKE_WORDS: &[&str] = &["hey gliderun", "gliderun", "hey computer", "computer"];
+const DEFAULT_WAKE_WORDS: &[&str] = &[
+    "hey gliderun",
+    "hi gliderun",
+    "gliderun",
+    "hey glide",
+    "glide",
+    "hey computer",
+    "computer",
+];
+
+const SMART_OPENERS: &[&str] = &[
+    "okay", "ok", "alright", "well", "hey", "hi", "hello", "good", "now", "um", "uh",
+];
 
 const SIDE_TALK_PREFIXES: &[&str] = &[
     "so ",
@@ -68,8 +80,62 @@ const DIRECT_REQUEST_PREFIXES: &[&str] = &[
     "refresh",
     "back",
     "forward",
+    "calculate",
+    "compute",
+    "multiply",
+    "divide",
+    "add",
+    "subtract",
+    "draw",
+    "circle",
+    "highlight",
+    "annotate",
+    "point to",
+    "point at",
+    "explain",
+    "tell me",
+    "help",
+    "check",
+    "read",
+    "summarize",
+    "list",
+    "run",
+    "start",
+    "launch",
+    "quit",
+    "minimize",
+    "maximize",
+    "focus",
+    "select",
+    "drag",
+    "send",
+    "reply",
+    "try",
+    "undo",
+    "redo",
+    "edit",
+    "fix",
+    "install",
+    "update",
+    "turn",
+    "set",
+    "change",
+    "toggle",
+    "enable",
+    "disable",
+    "mute",
+    "unmute",
+    "new chat",
+    "new conversation",
+    "reset",
+    "continue",
+    "resume",
     "can you",
     "could you",
+    "would you",
+    "will you",
+    "can i",
+    "are you seeing",
     "please",
     "what",
     "where",
@@ -77,7 +143,7 @@ const DIRECT_REQUEST_PREFIXES: &[&str] = &[
     "why",
 ];
 
-fn strip_wake_word<'a>(trimmed: &'a str, wake_words: &[&str]) -> Option<&'a str> {
+pub(crate) fn strip_wake_word<'a>(trimmed: &'a str, wake_words: &[&str]) -> Option<&'a str> {
     let lower = trimmed.to_ascii_lowercase();
     let words = if wake_words.is_empty() {
         DEFAULT_WAKE_WORDS
@@ -92,15 +158,36 @@ fn strip_wake_word<'a>(trimmed: &'a str, wake_words: &[&str]) -> Option<&'a str>
         let rest = &trimmed[wake_lower.len()..];
         if let Some(first) = rest.chars().next()
             && !first.is_whitespace()
-            && first != ','
-            && first != ':'
+            && !matches!(first, ',' | ':' | '.' | '!' | '?' | ';')
         {
             continue;
         }
-        let cleaned = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',' || c == ':');
+        let cleaned = rest.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ':' | '.' | '!' | '?' | ';')
+        });
         return Some(cleaned);
     }
     None
+}
+
+fn strip_smart_openers(mut lower: &str) -> &str {
+    for _ in 0..2 {
+        let mut stripped = None;
+        for &opener in SMART_OPENERS {
+            if let Some(rest) = lower.strip_prefix(opener)
+                && let Some(first) = rest.chars().next()
+                && matches!(first, ',' | '.' | '!' | ' ')
+            {
+                stripped = Some(rest.trim_start_matches([',', '.', '!', ' ']));
+                break;
+            }
+        }
+        match stripped {
+            Some(next) if !next.is_empty() => lower = next,
+            _ => break,
+        }
+    }
+    lower
 }
 
 /// Detects and strips a leading wake word from `text` regardless of addressing mode,
@@ -161,10 +248,15 @@ pub fn filter_addressed_utterance(
                 return None;
             }
 
+            let stripped = strip_smart_openers(&lower);
+            if SIDE_TALK_PREFIXES.iter().any(|p| stripped.starts_with(p)) {
+                return None;
+            }
+
             if parse_instant(trimmed).is_some()
                 || DIRECT_REQUEST_PREFIXES
                     .iter()
-                    .any(|p| starts_with_word_or_phrase(&lower, p))
+                    .any(|p| starts_with_word_or_phrase(stripped, p))
             {
                 Some(trimmed.to_string())
             } else {
@@ -392,6 +484,26 @@ mod tests {
                 &[]
             ),
             None
+        );
+        assert_eq!(
+            filter_addressed_utterance(
+                "Okay, calculate 1622 times 180",
+                AddressingMode::Smart,
+                &[]
+            ),
+            Some("Okay, calculate 1622 times 180".to_string())
+        );
+        assert_eq!(
+            filter_addressed_utterance("Okay, so do you want lunch?", AddressingMode::Smart, &[]),
+            None
+        );
+        assert_eq!(
+            filter_addressed_utterance("Highlight the button", AddressingMode::Smart, &[]),
+            Some("Highlight the button".to_string())
+        );
+        assert_eq!(
+            filter_addressed_utterance("Hey GlideRun. Open Chrome", AddressingMode::WakeWord, &[]),
+            Some("Open Chrome".to_string())
         );
     }
 }
