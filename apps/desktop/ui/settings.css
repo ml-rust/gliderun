@@ -683,6 +683,20 @@ a.secondary-btn {
   border: 2px solid var(--accent);
   box-shadow: none;
 }
+.capture-card.disabled-by-all,
+.capture-card:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  border: 2px dashed var(--line);
+  background: color-mix(in srgb, var(--surface) 70%, var(--base));
+}
+.capture-card.disabled-by-all:hover,
+.capture-card:disabled:hover {
+  border-color: var(--line);
+}
+.capture-card.disabled-by-all .capture-card-check {
+  display: none;
+}
 .capture-card-check {
   position: absolute;
   top: 10px;
@@ -723,6 +737,69 @@ a.secondary-btn {
 }
 .capture-thumb img[hidden] {
   display: none;
+}
+.capture-thumb-multi {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 6px;
+  background: #0f172a;
+}
+.capture-thumb-multi[hidden] {
+  display: none;
+}
+.capture-thumb-tile {
+  position: relative;
+  height: 100%;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1.5px solid rgba(148, 163, 184, 0.45);
+  background: #1e293b;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+}
+.capture-thumb-tile.primary {
+  flex: 1.45 1 0;
+  border-color: var(--accent);
+}
+.capture-thumb-tile.peripheral {
+  flex: 0.85 1 0;
+  height: 76%;
+  opacity: 0.86;
+}
+.capture-thumb-tile.equal {
+  flex: 1 1 0;
+  border-color: var(--accent);
+}
+.capture-thumb-tile img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #0f172a;
+  display: block;
+}
+.capture-thumb-tile-badge {
+  position: absolute;
+  bottom: 3px;
+  left: 3px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  background: rgba(15, 23, 42, 0.85);
+  color: #e2e8f0;
+  pointer-events: none;
+}
+.capture-thumb-tile.primary .capture-thumb-tile-badge,
+.capture-thumb-tile.equal .capture-thumb-tile-badge {
+  background: var(--accent);
+  color: #fff;
 }
 .capture-card-meta {
   display: flex;
@@ -796,7 +873,8 @@ a.secondary-btn {
 .capture-quality-btn:hover {
   color: var(--ink);
 }
-.capture-quality-btn[aria-checked="true"] {
+.capture-quality-btn[aria-checked="true"],
+.capture-quality-btn[aria-checked="true"]:hover {
   background: var(--accent);
   color: #fff;
   font-weight: 600;

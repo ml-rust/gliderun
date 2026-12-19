@@ -653,6 +653,7 @@ function resetStagedCapture() {
   stagedCapture = cloneCaptureState(appliedCapture);
   updateActiveCardHighlight();
   syncCaptureControlsUi();
+  syncAllDisplaysCardPreview();
   void refreshActivePreview();
 }
 
@@ -670,6 +671,7 @@ for (const btn of [allDisplaysModeFoveatedBtn, allDisplaysModeFullBtn, allDispla
   btn.onclick = () => {
     stagedCapture.allDisplaysMode = normalizeAllDisplaysMode(btn.dataset.allDisplaysMode);
     syncCaptureControlsUi();
+    syncAllDisplaysCardPreview();
     updateCaptureCaption(stagedCapture);
   };
 }
@@ -717,10 +719,7 @@ function isCardSelected(state, cardKind, cardId) {
   if (cardKind === "auto") return state.kind === "auto";
   if (cardKind === "all") return state.kind === "all_monitors";
   if (cardKind === "monitor") {
-    return (
-      state.kind === "all_monitors"
-      || ((state.kind === "monitor" || state.kind === "monitors") && state.monitorIds.includes(idStr))
-    );
+    return (state.kind === "monitor" || state.kind === "monitors") && state.monitorIds.includes(idStr);
   }
   if (cardKind === "window") {
     return state.kind === "windows" && state.windowIds.includes(idStr);
@@ -781,8 +780,15 @@ function applyPreviewResult(imgEl, placeholderEl, res, fallbackText = "Preview u
   }
 }
 
+function allDisplaysModeShortLabel(mode) {
+  const m = normalizeAllDisplaysMode(mode);
+  if (m === "full_per_monitor") return "Full-Res per display";
+  if (m === "stitched_composite") return "Stitched single canvas";
+  return "Foveated (active full-res + 1024px others)";
+}
+
 function describeCaptureMeta(state) {
-  if (state.kind === "all_monitors") return "Entire virtual desktop (all displays)";
+  if (state.kind === "all_monitors") return `All displays · ${allDisplaysModeShortLabel(state.allDisplaysMode)}`;
   if (state.kind === "auto") return "Follow focused display";
   if (state.kind === "monitor" && state.monitorIds.length === 1) {
     const m = captureMonitors.find((item) => item && String(item.id) === String(state.monitorIds[0]));
@@ -792,7 +798,7 @@ function describeCaptureMeta(state) {
     return dims ? `${dims}${scale}` : "Monitor";
   }
   if (state.kind === "monitors") {
-    return `${state.monitorIds.length} displays selected`;
+    return `${state.monitorIds.length} displays · ${allDisplaysModeShortLabel(state.allDisplaysMode)}`;
   }
   if (state.kind === "windows") {
     if (state.windowIds.length === 1) {
@@ -847,14 +853,87 @@ const captureThumbCache = new Map();
 
 function updateActiveCardHighlight() {
   const state = readCaptureState();
+  const allActive = state.kind === "all_monitors";
   const cards = document.querySelectorAll("#capture .capture-card");
   for (const card of cards) {
     const cKind = card.dataset.captureKind || "";
     const cId = card.dataset.captureId || "";
-    const isMatch = isCardSelected(state, cKind, cId);
+    const isDisabled = allActive && cKind === "monitor";
+    const isMatch = !isDisabled && isCardSelected(state, cKind, cId);
     card.classList.toggle("active", isMatch);
+    card.classList.toggle("disabled-by-all", isDisabled);
+    card.disabled = isDisabled;
+    card.setAttribute("aria-disabled", String(isDisabled));
     card.setAttribute("aria-pressed", String(isMatch));
+    if (isDisabled) {
+      card.title = "Unselect All Displays to pick individual monitors";
+    } else {
+      card.removeAttribute("title");
+    }
   }
+}
+
+function syncAllDisplaysCardPreview() {
+  const card = document.querySelector('#capture .capture-card[data-capture-kind="all"]');
+  if (!card) return;
+  const mode = normalizeAllDisplaysMode(readCaptureState().allDisplaysMode);
+  const subEl = card.querySelector(".capture-card-sub");
+  if (subEl) {
+    if (mode === "full_per_monitor") subEl.textContent = "Separate full-res images";
+    else if (mode === "stitched_composite") subEl.textContent = "1 stitched virtual desktop";
+    else subEl.textContent = "Active full-res + 1024px others";
+  }
+
+  const thumb = card.querySelector(".capture-thumb");
+  if (!thumb) return;
+  const img = thumb.querySelector(":scope > img");
+  const placeholder = thumb.querySelector(":scope > .capture-thumb-placeholder");
+  let multi = thumb.querySelector(":scope > .capture-thumb-multi");
+
+  if (mode === "stitched_composite") {
+    if (multi) multi.hidden = true;
+    const cached = captureThumbCache.get(captureTargetKey("all", null));
+    if (cached && img && placeholder) {
+      applyPreviewResult(img, placeholder, cached, "No preview");
+    }
+    return;
+  }
+
+  if (!multi) {
+    multi = document.createElement("div");
+    multi.className = "capture-thumb-multi";
+    thumb.appendChild(multi);
+  }
+  if (img) img.hidden = true;
+  if (placeholder) placeholder.hidden = true;
+  multi.hidden = false;
+  multi.replaceChildren();
+
+  const mons = captureMonitors.length > 0
+    ? captureMonitors.slice(0, 3)
+    : [{ id: "1", name: "Screen 1", is_primary: true }, { id: "2", name: "Screen 2", is_primary: false }];
+
+  mons.forEach((m, idx) => {
+    const tile = document.createElement("div");
+    const isPrimaryTile = idx === 0;
+    tile.className = mode === "full_per_monitor"
+      ? "capture-thumb-tile equal"
+      : (isPrimaryTile ? "capture-thumb-tile primary" : "capture-thumb-tile peripheral");
+    const mRes = captureThumbCache.get(captureTargetKey("monitor", m?.id));
+    if (mRes && typeof mRes.data_url === "string" && mRes.data_url.length > 0) {
+      const tImg = document.createElement("img");
+      tImg.alt = "";
+      tImg.src = mRes.data_url;
+      tile.appendChild(tImg);
+    }
+    const badge = document.createElement("span");
+    badge.className = "capture-thumb-tile-badge";
+    badge.textContent = mode === "full_per_monitor"
+      ? "FULL"
+      : (isPrimaryTile ? "ACTIVE · FULL" : "1024px");
+    tile.appendChild(badge);
+    multi.appendChild(tile);
+  });
 }
 
 function stageCaptureCardClick(kind, id) {
@@ -871,21 +950,28 @@ function stageCaptureCardClick(kind, id) {
       windowIds: [],
     };
   } else if (kind === "all") {
-    stagedCapture = {
-      ...stagedCapture,
-      kind: "all_monitors",
-      monitorIds: [...allMonitorIds],
-      windowIds: [],
-    };
-  } else if (kind === "monitor") {
-    let current;
     if (stagedCapture.kind === "all_monitors") {
-      current = [...allMonitorIds];
-    } else if (stagedCapture.kind === "monitor" || stagedCapture.kind === "monitors") {
-      current = [...stagedCapture.monitorIds];
+      stagedCapture = {
+        ...stagedCapture,
+        kind: "auto",
+        monitorIds: [],
+        windowIds: [],
+      };
     } else {
-      current = [];
+      stagedCapture = {
+        ...stagedCapture,
+        kind: "all_monitors",
+        monitorIds: [...allMonitorIds],
+        windowIds: [],
+      };
     }
+  } else if (kind === "monitor") {
+    if (stagedCapture.kind === "all_monitors") {
+      return;
+    }
+    const current = (stagedCapture.kind === "monitor" || stagedCapture.kind === "monitors")
+      ? [...stagedCapture.monitorIds]
+      : [];
     const idx = current.indexOf(idStr);
     if (idx >= 0) {
       current.splice(idx, 1);
@@ -896,8 +982,6 @@ function stageCaptureCardClick(kind, id) {
       stagedCapture = { ...stagedCapture, kind: "auto", monitorIds: [], windowIds: [] };
     } else if (current.length === 1) {
       stagedCapture = { ...stagedCapture, kind: "monitor", monitorIds: current, windowIds: [] };
-    } else if (allMonitorIds.length > 1 && current.length === allMonitorIds.length) {
-      stagedCapture = { ...stagedCapture, kind: "all_monitors", monitorIds: current, windowIds: [] };
     } else {
       stagedCapture = { ...stagedCapture, kind: "monitors", monitorIds: current, windowIds: [] };
     }
@@ -980,6 +1064,9 @@ function createCaptureCard({ kind, id, title, subtitle }) {
       captureThumbCache.set(key, res || null);
       if (card.isConnected) {
         applyPreviewResult(img, placeholder, res, "No preview");
+        if (kind === "monitor" || kind === "all") {
+          syncAllDisplaysCardPreview();
+        }
       }
     }).catch(() => {
       if (card.isConnected) placeholder.textContent = "No preview";
@@ -996,7 +1083,7 @@ function renderCaptureMonitorsGrid() {
     kind: "all",
     id: null,
     title: "All Displays",
-    subtitle: "Virtual desktop",
+    subtitle: "Active full-res + 1024px others",
   }));
   frag.appendChild(createCaptureCard({
     kind: "auto",
@@ -1019,6 +1106,8 @@ function renderCaptureMonitorsGrid() {
     }));
   }
   captureMonitorsGridEl.replaceChildren(frag);
+  updateActiveCardHighlight();
+  syncAllDisplaysCardPreview();
 }
 
 function renderCaptureWindowsGrid() {
