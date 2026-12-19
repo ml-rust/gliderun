@@ -37,6 +37,36 @@ main:focus-within { border-color: color-mix(in srgb, var(--accent) 42%, var(--li
 #session-turns { flex-shrink: 0; cursor: pointer; color: var(--muted); }
 #session-turns::before { content: "·"; }
 #mode[data-mode=live] { color: var(--warn); }
+#target-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  height: 18px;
+  max-width: 112px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+#target-pill:hover {
+  color: var(--ink);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: var(--tint);
+}
+#target-pill.target-pinned {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--line));
+  background: var(--tint);
+}
 button { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; color: var(--muted); flex: none; }
 button:hover { color: var(--ink); }
 #collapse-btn { --icon: url(icons/collapse.svg); }

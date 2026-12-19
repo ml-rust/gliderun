@@ -11,12 +11,19 @@
   <aside>
     <header><img src="icons/app.svg" width="32" height="32" alt="">Gliderun</header>
     <nav aria-label="Settings">
+      <div class="nav-group">Core</div>
       <button class="icon" data-page="setup">Setup <span id="setup-nav-badge" class="nav-badge hidden"></span></button>
       <button class="icon" data-page="general" aria-current="page">General</button>
-      <button class="icon" data-page="capture">Screen &amp; Capture</button>
-      <button class="icon" data-page="connection">Connection</button>
-      <button class="icon" data-page="voice">Voice</button>
+      <button class="icon" data-page="capture">Screen</button>
+      <button class="icon" data-page="connection">Providers</button>
       <button class="icon" data-page="execution">Execution</button>
+      <div class="nav-group">Voice</div>
+      <button class="icon" data-page="voice">Voice</button>
+      <button class="icon" data-page="models">Local Models</button>
+      <div class="nav-group">Engine</div>
+      <button class="icon" data-page="safety">Safety &amp; Privacy</button>
+      <button class="icon" data-page="fastpath">Fast-Path</button>
+      <div class="nav-group">System</div>
       <button class="icon" data-page="access">Permissions</button>
       <button class="icon" data-page="shortcuts">Shortcuts</button>
       <button class="icon" data-page="logs">Logs</button>
@@ -137,9 +144,9 @@
       <select id="tts-engine">
         <option value="system">Browser / OS Speech</option>
       </select>
+      <datalist id="tts-voice-list"></datalist>
       <div class="group provider-form">
         <label><b>TTS voice</b><input id="tts-voice" type="text" list="tts-voice-list" placeholder="Charon, Fenrir, Kore, Puck..."></label>
-        <datalist id="tts-voice-list"></datalist>
         <label><b>TTS style</b><input id="tts-style" type="text" placeholder="warm, calm, concise"></label>
         <label><b>TTS speed</b><input id="tts-speed" type="number" min="0.5" max="2.0" step="0.05" value="1.0"></label>
       </div>
@@ -162,6 +169,27 @@
       <div class="group provider-form">
         <label><b>Whisper model dir</b><input id="voice-model-dir" type="text" placeholder="Optional — custom Whisper dir"></label>
       </div>
+      <h2><label for="voice-language">Speech language</label></h2>
+      <input id="voice-language" type="text" list="voice-language-list" placeholder="Automatic (or any BCP-47 code, e.g. en, ms, ja)">
+      <datalist id="voice-language-list">
+        <option value="en">English</option>
+        <option value="es">Spanish</option>
+        <option value="fr">French</option>
+        <option value="de">German</option>
+        <option value="ja">Japanese</option>
+        <option value="zh">Chinese</option>
+        <option value="ko">Korean</option>
+        <option value="ms">Malay</option>
+        <option value="id">Indonesian</option>
+        <option value="pt">Portuguese</option>
+        <option value="ar">Arabic</option>
+        <option value="hi">Hindi</option>
+      </datalist>
+      <p>Pause briefly after speaking to submit. Voice commands pause while a task runs.</p>
+    </section>
+    <section id="models" hidden>
+      <h1>Local Models</h1>
+      <p>Download on-device speech models and configure custom voice endpoints.</p>
       <h2>Local Voice Models</h2>
       <div class="group" id="local-voice-models">
         <div class="row">
@@ -223,39 +251,24 @@
           </div>
         </div>
       </div>
-      <h2><label for="voice-language">Speech language</label></h2>
-      <input id="voice-language" type="text" list="voice-language-list" placeholder="Automatic (or any BCP-47 code, e.g. en, ms, ja)">
-      <datalist id="voice-language-list">
-        <option value="en">English</option>
-        <option value="es">Spanish</option>
-        <option value="fr">French</option>
-        <option value="de">German</option>
-        <option value="ja">Japanese</option>
-        <option value="zh">Chinese</option>
-        <option value="ko">Korean</option>
-        <option value="ms">Malay</option>
-        <option value="id">Indonesian</option>
-        <option value="pt">Portuguese</option>
-        <option value="ar">Arabic</option>
-        <option value="hi">Hindi</option>
-      </datalist>
-      <p>Pause briefly after speaking to submit. Voice commands pause while a task runs.</p>
       <h2>Voice Engines</h2>
       <div class="group" id="engines"></div>
-      <h2>Add / Edit Voice / TTS / Whisper Endpoint</h2>
-      <form id="voice-provider-form" class="group provider-form">
-        <label><b>Provider ID</b><input id="vcfg-id" type="text" placeholder="openai-voice or local-kokoro" required></label>
-        <label><b>Base URL</b><input id="vcfg-endpoint" type="url" placeholder="http://127.0.0.1:8880/v1" required></label>
-        <label><b>TTS Model</b><input id="vcfg-tts-model" type="text" placeholder="tts-1"></label>
-        <label><b>STT Model</b><input id="vcfg-stt-model" type="text" placeholder="whisper-1"></label>
-        <label><b>Default Voice</b><input id="vcfg-voice" type="text" placeholder="alloy"></label>
-        <label><b>API Key Env Var</b><input id="vcfg-key-env" type="text" placeholder="OPENAI_API_KEY"></label>
-        <label><b>API Key</b><input id="vcfg-api-key" type="password" autocomplete="off" placeholder="Optional (saved securely)"></label>
-        <div class="form-actions">
-          <button type="submit" id="save-voice-provider">Save Voice Endpoint</button>
-          <span id="vcfg-save-status"></span>
-        </div>
-      </form>
+      <details class="advanced-details">
+        <summary>Add / Edit Custom Voice Endpoint</summary>
+        <form id="voice-provider-form" class="group provider-form">
+          <label><b>Provider ID</b><input id="vcfg-id" type="text" placeholder="openai-voice or local-kokoro" required></label>
+          <label><b>Base URL</b><input id="vcfg-endpoint" type="url" placeholder="http://127.0.0.1:8880/v1" required></label>
+          <label><b>TTS Model</b><input id="vcfg-tts-model" type="text" placeholder="tts-1"></label>
+          <label><b>STT Model</b><input id="vcfg-stt-model" type="text" placeholder="whisper-1"></label>
+          <label><b>Default Voice</b><input id="vcfg-voice" type="text" placeholder="alloy"></label>
+          <label><b>API Key Env Var</b><input id="vcfg-key-env" type="text" placeholder="OPENAI_API_KEY"></label>
+          <label><b>API Key</b><input id="vcfg-api-key" type="password" autocomplete="off" placeholder="Optional (saved securely)"></label>
+          <div class="form-actions">
+            <button type="submit" id="save-voice-provider">Save Voice Endpoint</button>
+            <span id="vcfg-save-status"></span>
+          </div>
+        </form>
+      </details>
     </section>
     <section id="execution" hidden>
       <h1>Execution</h1>
@@ -277,6 +290,10 @@
           </select>
         </label>
       </div>
+    </section>
+    <section id="safety" hidden>
+      <h1>Safety &amp; Privacy</h1>
+      <p>Control web trust policies and screenshot masking.</p>
       <h2>Web &amp; Safety Trust Policy</h2>
       <div class="group provider-form">
         <label><b>Safety preset</b>
@@ -294,26 +311,39 @@
           <span id="trust-policy-status"></span>
         </div>
       </div>
-      <h2>Runtime, Fast-Path &amp; Privacy</h2>
+      <h2>Screenshot Privacy</h2>
+      <div class="group">
+        <label><div><b>Mask secure fields in screenshots</b><small>Hide password and sensitive inputs before capture</small></div><input type="checkbox" id="privacy-mask-secure"></label>
+        <label><div><b>Fail closed on remote frames</b><small>Refuse to act when remote iframe state cannot be verified</small></div><input type="checkbox" id="privacy-fail-closed"></label>
+      </div>
+    </section>
+    <section id="fastpath" hidden>
+      <h1>Fast-Path</h1>
+      <p>Tune System-1 routing, mid-utterance speculation, and browser CDP control.</p>
+      <h2>System-1 Fast Path</h2>
       <div class="group provider-form">
-        <label class="checkbox-row"><input type="checkbox" id="system1-enabled"><span>Enable System-1 fast path</span></label>
+        <label><div><b>Enable System-1 fast path</b><small>Run high-confidence actions without waiting for a full turn</small></div><input type="checkbox" id="system1-enabled"></label>
         <label><b>System-1 act threshold</b>
           <input type="number" id="system1-act-threshold" min="0.50" max="0.99" step="0.01">
         </label>
         <label><b>System-1 margin threshold</b>
           <input type="number" id="system1-margin-threshold" min="0.01" max="0.50" step="0.01">
         </label>
-        <label class="checkbox-row"><input type="checkbox" id="cdp-enabled"><span>Enable CDP browser control</span></label>
+      </div>
+      <h2>Mid-Utterance Speculation</h2>
+      <div class="group">
+        <label><div><b>Prefetch screen on speech onset</b><small>Capture screen context as soon as you start speaking</small></div><input type="checkbox" id="speculation-prefetch"></label>
+        <label><div><b>Act mid-utterance on safe commands</b><small>Begin safe actions before a pause completes</small></div><input type="checkbox" id="speculation-mid-utterance"></label>
+      </div>
+      <h2>CDP Browser Control</h2>
+      <div class="group provider-form">
+        <label><div><b>Enable CDP browser control</b><small>Connect to a local Chromium DevTools endpoint</small></div><input type="checkbox" id="cdp-enabled"></label>
         <label><b>CDP port</b>
           <input type="number" id="cdp-port" min="1" max="65535" step="1">
         </label>
         <label><b>CDP max nodes</b>
           <input type="number" id="cdp-max-nodes" min="10" max="200" step="1">
         </label>
-        <label class="checkbox-row"><input type="checkbox" id="privacy-mask-secure"><span>Mask secure fields in screenshots</span></label>
-        <label class="checkbox-row"><input type="checkbox" id="privacy-fail-closed"><span>Fail closed on remote frames</span></label>
-        <label class="checkbox-row"><input type="checkbox" id="speculation-prefetch"><span>Prefetch screen on speech onset</span></label>
-        <label class="checkbox-row"><input type="checkbox" id="speculation-mid-utterance"><span>Act mid-utterance on safe commands</span></label>
         <div class="form-actions">
           <button type="button" id="save-runtime-config" class="primary-btn">Save Runtime Config</button>
           <span id="runtime-config-status"></span>

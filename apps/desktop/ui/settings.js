@@ -403,6 +403,16 @@ if (invoke) {
     if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = window.formatUserError(err, "Could not load runtime config.");
   });
 }
+if (privacyMaskSecureEl) {
+  privacyMaskSecureEl.onchange = () => {
+    if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
+  };
+}
+if (privacyFailClosedEl) {
+  privacyFailClosedEl.onchange = () => {
+    if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
+  };
+}
 if (saveRuntimeConfigBtn) {
   saveRuntimeConfigBtn.onclick = saveRuntimeConfig;
 }

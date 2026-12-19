@@ -465,8 +465,8 @@ fn ensure_settings_window(app: &tauri::AppHandle) -> Result<WebviewWindow, Strin
     let builder =
         WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
             .title("Gliderun Settings")
-            .inner_size(720.0, 700.0)
-            .min_inner_size(640.0, 480.0)
+            .inner_size(840.0, 680.0)
+            .min_inner_size(720.0, 560.0)
             .center()
             .resizable(true)
             .decorations(true)
