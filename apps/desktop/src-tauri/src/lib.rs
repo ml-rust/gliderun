@@ -495,6 +495,7 @@ struct WarmRegistries {
     voice: Arc<std::sync::RwLock<Arc<VoiceRegistry>>>,
     live: Arc<gliderun_core::LiveRegistry>,
     ocr: CachedOcrSlot,
+    active_provider: Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl WarmRegistries {
@@ -503,6 +504,34 @@ impl WarmRegistries {
             .read()
             .map(|g| Arc::clone(&*g))
             .unwrap_or_else(|e| Arc::clone(&*e.into_inner()))
+    }
+
+    fn set_active_provider(&self, provider_spec: &str) {
+        let trimmed = provider_spec.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .active_provider
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(trimmed.to_string());
+    }
+
+    fn active_or_default_provider(&self) -> Option<String> {
+        let cached = self
+            .active_provider
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|s| !s.trim().is_empty());
+        cached.or_else(|| {
+            gliderun_core::load_providers_config(None)
+                .ok()
+                .flatten()
+                .and_then(|cfg| cfg.default_provider)
+                .filter(|s| !s.trim().is_empty())
+        })
     }
 
     fn voice_snapshot(&self) -> Arc<VoiceRegistry> {
@@ -544,8 +573,13 @@ impl WarmRegistries {
 
     fn reload_planners(&self) -> Result<(), String> {
         let reloaded = PlannerRegistry::load_default().map_err(|err| err.to_string())?;
-        let mut guard = self.planners.write().unwrap_or_else(|e| e.into_inner());
-        *guard = Arc::new(reloaded);
+        {
+            let mut guard = self.planners.write().unwrap_or_else(|e| e.into_inner());
+            *guard = Arc::new(reloaded);
+        }
+        if let Some(provider_spec) = self.active_or_default_provider() {
+            prewarm_provider_if_codex(self, &provider_spec);
+        }
         Ok(())
     }
 
@@ -553,6 +587,30 @@ impl WarmRegistries {
         let mut guard = self.voice.write().unwrap_or_else(|e| e.into_inner());
         *guard = Arc::new(VoiceRegistry::with_defaults());
     }
+}
+
+fn prewarm_provider_if_codex(warm: &WarmRegistries, provider_spec: &str) {
+    let Ok(spec) = ProviderSpec::parse(provider_spec) else {
+        return;
+    };
+    if !spec.provider.eq_ignore_ascii_case("codex") {
+        return;
+    }
+    let planners = warm.planners_snapshot();
+    let provider = spec.provider;
+    tauri::async_runtime::spawn(async move {
+        planners.prewarm_provider(&provider);
+    });
+}
+
+#[tauri::command]
+fn prewarm_provider(provider: String, warm: State<'_, WarmRegistries>) {
+    let trimmed = provider.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    warm.set_active_provider(trimmed);
+    prewarm_provider_if_codex(&warm, trimmed);
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4996,6 +5054,7 @@ async fn run_prompt_inner(
         spec_ctrl.bump_utterance_gen();
     }
     let spec = ProviderSpec::parse(&provider).map_err(|err| err.to_string())?;
+    warm.set_active_provider(&provider);
     let backend_kind = if use_demo_backend {
         BackendKind::Demo
     } else {
@@ -6032,6 +6091,11 @@ async fn push_voice_pcm(
         match action {
             gliderun_core::VoiceTurnAction::SpeechOnset => {
                 cancel_active_tts(&app);
+                if let Some(warm_state) = app.try_state::<WarmRegistries>()
+                    && let Some(provider_spec) = warm_state.active_or_default_provider()
+                {
+                    prewarm_provider_if_codex(&warm_state, &provider_spec);
+                }
                 if let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>() {
                     spec_ctrl.reset_and_clear_ledger();
                 }
@@ -6955,7 +7019,16 @@ pub fn run() {
         ))),
         live: Arc::new(gliderun_core::LiveRegistry::with_defaults()),
         ocr: Arc::new(std::sync::RwLock::new(None)),
+        active_provider: Arc::new(std::sync::RwLock::new(None)),
     };
+    if let Some(default_provider) = gliderun_core::load_providers_config(None)
+        .ok()
+        .flatten()
+        .and_then(|cfg| cfg.default_provider)
+        && !default_provider.trim().eq_ignore_ascii_case("demo")
+    {
+        prewarm_provider_if_codex(&warm, &default_provider);
+    }
     let shared_backend = SharedBackend(
         DesktopBackend::resolve(BackendKind::Auto)
             .ok()
@@ -7433,6 +7506,7 @@ pub fn run() {
             annotations_empty,
             doctor,
             providers,
+            prewarm_provider,
             voice_engines,
             live_providers,
             list_monitors,

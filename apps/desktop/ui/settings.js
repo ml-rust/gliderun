@@ -168,8 +168,9 @@ function updateTtsStatusUi(status) {
   }
   if (status && status.installed) {
     if (statusEl) {
-      statusEl.textContent = status.detail || "Ready";
+      statusEl.textContent = "Ready";
       statusEl.classList.toggle("warn", false);
+      statusEl.title = status.detail || "";
     }
     if (btn) {
       btn.disabled = false;
@@ -178,8 +179,9 @@ function updateTtsStatusUi(status) {
     }
   } else {
     if (statusEl) {
-      statusEl.textContent = (status && status.detail) || "Missing";
+      statusEl.textContent = "Missing";
       statusEl.classList.toggle("warn", true);
+      statusEl.title = (status && status.detail) || "";
     }
     if (btn) {
       btn.disabled = false;
@@ -1859,6 +1861,9 @@ provider.onchange = () => {
   syncModelOverrideInput();
   showProvider();
   syncThinkingEffort();
+  if (invoke && provider.value) {
+    invoke("prewarm_provider", { provider: provider.value }).catch(() => {});
+  }
 };
 engine.onchange = () => save("engine", engine.value);
 
@@ -2006,7 +2011,9 @@ async function load() {
       const isBuiltinLocal = e.id === "axp-voice" || e.id === "axp-tts" || e.id.toLowerCase().includes("whisper");
       if (!isBuiltinLocal) {
         r.classList.add("provider-item");
-        r.title = "Click to edit in Voice Endpoint form";
+        r.title = e.detail_hint
+          ? `Click to edit in Voice Endpoint form — ${e.detail_hint}`
+          : "Click to edit in Voice Endpoint form";
         r.onclick = () => {
           const idInput = byId("vcfg-id");
           const endpointInput = byId("vcfg-endpoint");
@@ -2018,6 +2025,8 @@ async function load() {
           byId("voice-provider-form")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
           (endpointInput && !endpointInput.value ? endpointInput : idInput)?.focus();
         };
+      } else {
+        r.title = e.detail_hint || e.detail || "";
       }
       return r;
     }));
@@ -2324,6 +2333,9 @@ async function load() {
     }
     refreshTtsStatus();
     refreshTtsVoices();
+    if (choice?.id) {
+      invoke("prewarm_provider", { provider: choice.id }).catch(() => {});
+    }
   } catch (err) {
     const msg = window.formatUserError(err, "Setup check failed.");
     byId("report").textContent = msg;
