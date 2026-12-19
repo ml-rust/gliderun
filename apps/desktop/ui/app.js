@@ -83,6 +83,31 @@ let conversationState = "idle"; // "idle" | "listening" | "transcribing"
 let voiceOutputState = "silent"; // "silent" | "speaking" | "cooldown"
 let executionState = "idle"; // "idle" | "running" | "awaiting_confirm" | "awaiting_ask_user"
 let voiceCooldownTimer = null;
+const COOLDOWN_PREROLL_MAX_SAMPLES = 7680; // 480 ms @ 16 kHz
+let cooldownPreRollBuf = [];
+let cooldownPreRollSamples = 0;
+
+function clearCooldownPreRoll() {
+  cooldownPreRollBuf = [];
+  cooldownPreRollSamples = 0;
+}
+
+function appendCooldownPreRoll(chunk) {
+  if (!chunk || chunk.length === 0) return;
+  cooldownPreRollBuf.push(chunk);
+  cooldownPreRollSamples += chunk.length;
+  while (cooldownPreRollSamples > COOLDOWN_PREROLL_MAX_SAMPLES && cooldownPreRollBuf.length > 0) {
+    const excess = cooldownPreRollSamples - COOLDOWN_PREROLL_MAX_SAMPLES;
+    const head = cooldownPreRollBuf[0];
+    if (head.length <= excess) {
+      cooldownPreRollBuf.shift();
+      cooldownPreRollSamples -= head.length;
+    } else {
+      cooldownPreRollBuf[0] = head.subarray(excess);
+      cooldownPreRollSamples -= excess;
+    }
+  }
+}
 let uiRequestSeq = 0;
 let activeRustRunId = 0;
 let modalShownAtMs = 0;
@@ -524,7 +549,7 @@ function startVoiceCooldown() {
       voiceOutputState = "silent";
       updateSubtitle();
     }
-  }, 1500);
+  }, 350);
 }
 
 function stopSpeaking() {
@@ -572,6 +597,7 @@ async function playLiveAudio(ev, fallbackText = "") {
   if (typeof spokenText === "string" && spokenText.trim()) {
     recordSpokenReply(spokenText);
   }
+  clearCooldownPreRoll();
   voiceOutputState = "priming";
   resetVadState({ resetNoiseFloor: false });
   let startedSpeaking = false;
@@ -618,6 +644,7 @@ async function playLiveAudio(ev, fallbackText = "") {
     src.connect(ctx.destination);
     const startAt = Math.max(ctx.currentTime, liveNextPlayTime);
     liveNextPlayTime = startAt + audioBuf.duration;
+    clearCooldownPreRoll();
     voiceOutputState = "speaking";
     syncVoiceOutputState("speaking", spokenText);
     startedSpeaking = true;
@@ -646,6 +673,7 @@ async function playLiveAudio(ev, fallbackText = "") {
   }
 
   stopSpeaking();
+  clearCooldownPreRoll();
   voiceOutputState = "priming";
   resetVadState({ resetNoiseFloor: false });
   const blob = new Blob([bytes], { type: ev.mime_type || "audio/wav" });
@@ -660,6 +688,7 @@ async function playLiveAudio(ev, fallbackText = "") {
     if (activeReplyAudioUrl === url) activeReplyAudioUrl = null;
     URL.revokeObjectURL(url);
   };
+  clearCooldownPreRoll();
   voiceOutputState = "speaking";
   syncVoiceOutputState("speaking", spokenText);
   startedSpeaking = true;
@@ -700,6 +729,7 @@ function speakWithBrowser(text, speed) {
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.rate = speed;
+    clearCooldownPreRoll();
     voiceOutputState = "speaking";
     started = true;
     const watchdog = setTimeout(() => {
@@ -736,6 +766,7 @@ async function speak(text) {
   if (!enabled || !text) return;
 
   stopSpeaking();
+  clearCooldownPreRoll();
   voiceOutputState = "priming";
   syncVoiceOutputState("speaking", text);
   resetVadState({ resetNoiseFloor: false });
@@ -831,6 +862,7 @@ async function speak(text) {
         if (activeReplyAudioUrl === url) activeReplyAudioUrl = null;
         URL.revokeObjectURL(url);
       };
+      clearCooldownPreRoll();
       voiceOutputState = "speaking";
       audio.onended = () => {
         cleanup();
@@ -1468,6 +1500,7 @@ async function disableListening() {
   pendingUtterance = null;
   livePcmBuf = [];
   livePcmSamples = 0;
+  clearCooldownPreRoll();
   if (liveSessionActive && invoke) {
     liveSessionActive = false;
     invoke("stop_live_session").catch(() => {});
@@ -1475,6 +1508,9 @@ async function disableListening() {
   if (voiceTimeoutInterval) {
     clearInterval(voiceTimeoutInterval);
     voiceTimeoutInterval = null;
+  }
+  if (micProcessor?.port) {
+    micProcessor.port.onmessage = null;
   }
   micProcessor?.disconnect();
   micStream?.getTracks?.().forEach(track => track.stop());
@@ -1613,7 +1649,7 @@ async function enableListening() {
     }
     audioCtx = new AudioContext({ sampleRate: 16000 });
     const src = audioCtx.createMediaStreamSource(micStream);
-    micProcessor = audioCtx.createScriptProcessor(1024, 1, 1);
+    clearCooldownPreRoll();
     resetVadState({ resetNoiseFloor: true });
     if (invoke) {
       invoke("prewarm_voice").catch(() => {});
@@ -1752,17 +1788,14 @@ async function enableListening() {
         .catch(() => {});
     }, 200);
 
-    micProcessor.onaudioprocess = (ev) => {
+    const handleAudioFrame = (samples, srcRate) => {
       if (!listeningEnabled) return;
-      const samples = new Float32Array(ev.inputBuffer.getChannelData(0));
-
-      const srcRate = audioCtx?.sampleRate || 16000;
 
       if (liveSessionActive) {
         const liveSamples = srcRate !== 16000 ? resampleTo16k(samples, srcRate) : samples;
         livePcmBuf.push(liveSamples);
         livePcmSamples += liveSamples.length;
-        if (livePcmSamples >= 3200) {
+        if (livePcmSamples >= 640) {
           const pcm16B64 = encodePcm16B64(livePcmBuf, livePcmSamples);
           livePcmBuf = [];
           livePcmSamples = 0;
@@ -1771,33 +1804,52 @@ async function enableListening() {
         return;
       }
 
-      const ttsSpeaking =
-        voiceOutputState !== "silent" ||
+      const activeTtsPlayback =
         Boolean(window.speechSynthesis?.speaking) ||
         Boolean(activeReplyAudio && !activeReplyAudio.paused);
-      if (ttsSpeaking) return;
+      if (voiceOutputState === "cooldown" && !activeTtsPlayback) {
+        const resampled = srcRate !== 16000 ? resampleTo16k(samples, srcRate) : samples;
+        appendCooldownPreRoll(resampled);
+        return;
+      }
+      if (voiceOutputState !== "silent" || activeTtsPlayback) return;
 
       const resampled = srcRate !== 16000 ? resampleTo16k(samples, srcRate) : samples;
-      pcm16StreamBuf.push(resampled);
-      pcm16StreamSamples += resampled.length;
-      if (pcm16StreamSamples >= 1600) {
-        const pcm16Base64 = encodePcm16B64(pcm16StreamBuf, pcm16StreamSamples);
+      const voicePayloadBase = {
+        smartTurnEnabled: localStorage.getItem("gliderun.smartTurnEnabled") !== "false",
+        mode: localStorage.getItem("gliderun.mode") || activeMode || null,
+        voiceEngine: localStorage.getItem("gliderun.engine") || null,
+        modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
+        language: localStorage.getItem("gliderun.language") || null,
+        addressingMode: localStorage.getItem("gliderun.addressingMode") || null,
+        windowId: getCaptureSelection().windowId,
+        windowIds: getCaptureSelection().windowIds,
+        monitorId: getCaptureSelection().monitorId,
+        monitorIds: getCaptureSelection().monitorIds,
+        captureKind: getCaptureSelection().captureKind,
+      };
+      if (cooldownPreRollSamples > 0) {
+        const chunks = [...cooldownPreRollBuf, ...pcm16StreamBuf, resampled];
+        const totalSamples = cooldownPreRollSamples + pcm16StreamSamples + resampled.length;
+        clearCooldownPreRoll();
         pcm16StreamBuf = [];
         pcm16StreamSamples = 0;
         enqueueVoicePcm({
-          pcm16Base64,
-          smartTurnEnabled: localStorage.getItem("gliderun.smartTurnEnabled") !== "false",
-          mode: localStorage.getItem("gliderun.mode") || activeMode || null,
-          voiceEngine: localStorage.getItem("gliderun.engine") || null,
-          modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
-          language: localStorage.getItem("gliderun.language") || null,
-          addressingMode: localStorage.getItem("gliderun.addressingMode") || null,
-          windowId: getCaptureSelection().windowId,
-          windowIds: getCaptureSelection().windowIds,
-          monitorId: getCaptureSelection().monitorId,
-          monitorIds: getCaptureSelection().monitorIds,
-          captureKind: getCaptureSelection().captureKind,
+          pcm16Base64: encodePcm16B64(chunks, totalSamples),
+          ...voicePayloadBase,
         });
+      } else {
+        pcm16StreamBuf.push(resampled);
+        pcm16StreamSamples += resampled.length;
+        if (pcm16StreamSamples >= 640) {
+          const pcm16Base64 = encodePcm16B64(pcm16StreamBuf, pcm16StreamSamples);
+          pcm16StreamBuf = [];
+          pcm16StreamSamples = 0;
+          enqueueVoicePcm({
+            pcm16Base64,
+            ...voicePayloadBase,
+          });
+        }
       }
 
       // Lightweight visual waveform feedback only — Rust VoiceCapturePipeline owns VAD, Smart Turn v3 & STT dispatch.
@@ -1819,6 +1871,37 @@ async function enableListening() {
         updateSubtitle();
       }
     };
+
+    let workletReady = false;
+    if (audioCtx.audioWorklet && typeof AudioWorkletNode === "function") {
+      try {
+        await audioCtx.audioWorklet.addModule("pcm-worklet.js");
+        const workletNode = new AudioWorkletNode(audioCtx, "gliderun-pcm-worklet", {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+        });
+        workletNode.port.onmessage = (ev) => {
+          if (!listeningEnabled) return;
+          const data = ev.data;
+          if (!data || !data.samples) return;
+          handleAudioFrame(data.samples, data.sampleRate || audioCtx?.sampleRate || 16000);
+        };
+        micProcessor = workletNode;
+        workletReady = true;
+      } catch {
+        workletReady = false;
+      }
+    }
+    if (!workletReady) {
+      const scriptNode = audioCtx.createScriptProcessor(512, 1, 1);
+      scriptNode.onaudioprocess = (ev) => {
+        if (!listeningEnabled) return;
+        const samples = new Float32Array(ev.inputBuffer.getChannelData(0));
+        handleAudioFrame(samples, audioCtx?.sampleRate || 16000);
+      };
+      micProcessor = scriptNode;
+    }
 
     src.connect(micProcessor);
     micProcessor.connect(audioCtx.destination);

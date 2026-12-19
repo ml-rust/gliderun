@@ -349,9 +349,11 @@ struct LastTargetWindow(std::sync::Mutex<Option<String>>);
 struct ActiveLiveHandle {
     session: Arc<dyn gliderun_core::LiveSession>,
     reader: tokio::task::JoinHandle<()>,
+    action_worker: tokio::task::JoinHandle<()>,
     frame_task: Option<tokio::task::JoinHandle<()>>,
     generation_id: Arc<AtomicU64>,
-    active_cancel: Arc<std::sync::Mutex<Option<gliderun_core::CancelSignal>>>,
+    active_cancel: Arc<std::sync::Mutex<Option<(u64, gliderun_core::CancelSignal)>>>,
+    action_active: Arc<AtomicBool>,
 }
 
 struct LiveSessionState(Arc<tokio::sync::Mutex<Option<ActiveLiveHandle>>>);
@@ -2057,6 +2059,7 @@ async fn start_live_session(
     if let Some(prev) = prev {
         let _ = prev.session.close().await;
         prev.reader.abort();
+        prev.action_worker.abort();
         if let Some(ft) = prev.frame_task {
             ft.abort();
         }
@@ -2171,10 +2174,14 @@ async fn start_live_session(
         hub.set_cadence(gliderun_core::HubCadence::Active);
     }
     let generation_id = Arc::new(AtomicU64::new(0));
-    let active_cancel: Arc<std::sync::Mutex<Option<gliderun_core::CancelSignal>>> =
+    let active_cancel: Arc<std::sync::Mutex<Option<(u64, gliderun_core::CancelSignal)>>> =
         Arc::new(std::sync::Mutex::new(None));
+    let action_active = Arc::new(AtomicBool::new(false));
     let reader_generation_id = Arc::clone(&generation_id);
     let reader_active_cancel = Arc::clone(&active_cancel);
+    let worker_generation_id = Arc::clone(&generation_id);
+    let worker_active_cancel = Arc::clone(&active_cancel);
+    let worker_action_active = Arc::clone(&action_active);
 
     let frame_tick_ms = if live_hub.is_some() { 250 } else { 1000 };
     let frame_task = tokio::spawn(async move {
@@ -3102,10 +3109,484 @@ async fn start_live_session(
             self.0.abort();
         }
     }
+    struct AtomicBoolGuard(Arc<AtomicBool>);
+    impl AtomicBoolGuard {
+        fn new(flag: Arc<AtomicBool>) -> Self {
+            flag.store(true, Ordering::Release);
+            Self(flag)
+        }
+    }
+    impl Drop for AtomicBoolGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    struct LiveActionJob {
+        batch_gen: u64,
+        call_id: Option<String>,
+        actions: Vec<gliderun_core::Action>,
+        batch_cancel: gliderun_core::CancelSignal,
+        prompt_context: String,
+    }
+    let last_transcript = Arc::new(std::sync::Mutex::new(String::from("live")));
+    let live_actions_buf: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recent_copy_window: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let recent_typed_in_shell = Arc::new(std::sync::Mutex::new(String::new()));
+    let reader_last_transcript = Arc::clone(&last_transcript);
+    let reader_live_actions_buf = Arc::clone(&live_actions_buf);
+    let worker_live_actions_buf = Arc::clone(&live_actions_buf);
+    let worker_recent_copy_window = Arc::clone(&recent_copy_window);
+    let worker_recent_typed_in_shell = Arc::clone(&recent_typed_in_shell);
+    let worker_app = app.clone();
+    let worker_session = Arc::clone(&session_clone);
+    let (action_tx, mut action_rx) = tokio::sync::mpsc::channel::<LiveActionJob>(16);
+
     emit_hud_overlay(&app, "Listening", "");
+    let action_worker = tokio::spawn(async move {
+        let approve_all = false;
+        let semantic_judge = gliderun_core::HeuristicSemanticSafetyJudge;
+        while let Some(job) = action_rx.recv().await {
+            if job.batch_cancel.is_cancelled()
+                || worker_generation_id.load(Ordering::Acquire) != job.batch_gen
+            {
+                if let Ok(mut slot) = worker_active_cancel.lock()
+                    && slot.as_ref().is_some_and(|(g, _)| *g == job.batch_gen)
+                {
+                    slot.take();
+                }
+                continue;
+            }
+            let _active_guard = AtomicBoolGuard::new(Arc::clone(&worker_action_active));
+            let desktop_lease_guard = if job.actions.is_empty() {
+                None
+            } else {
+                Some(desktop_lease.acquire_owned().await)
+            };
+            if job.batch_cancel.is_cancelled()
+                || worker_generation_id.load(Ordering::Acquire) != job.batch_gen
+            {
+                drop(desktop_lease_guard);
+                if let Ok(mut slot) = worker_active_cancel.lock()
+                    && slot.as_ref().is_some_and(|(g, _)| *g == job.batch_gen)
+                {
+                    slot.take();
+                }
+                continue;
+            }
+            let (active_window, raw_a11y, compact_a11y) = if job.actions.is_empty() {
+                (None, None, None)
+            } else {
+                let (active_window, raw_a11y) = match &reader_scope {
+                    gliderun_core::ExecutionScope::BackgroundWindow { window_id, .. } => {
+                        let win_info = reader_bg_window.lock().ok().and_then(|g| g.clone());
+                        let raw_a11y = tokio::time::timeout(
+                            gliderun_core::A11Y_READ_TIMEOUT,
+                            gliderun_core::A11yReader::read_a11y_for_window(
+                                backend_reader.as_ref(),
+                                window_id,
+                            ),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                        (win_info, raw_a11y)
+                    }
+                    _ => {
+                        let active_window = tokio::time::timeout(
+                            gliderun_core::FOCUSED_NODE_TIMEOUT,
+                            backend_reader.active_window(),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten();
+                        let raw_a11y = tokio::time::timeout(
+                            gliderun_core::A11Y_READ_TIMEOUT,
+                            backend_reader.read_a11y(),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                        (active_window, raw_a11y)
+                    }
+                };
+                let compact_a11y = raw_a11y.as_ref().map(|raw| {
+                    gliderun_core::compact_a11y_snapshot(raw, gliderun_core::A11yFilter::default())
+                });
+                (active_window, raw_a11y, compact_a11y)
+            };
+            let modal_present = raw_a11y.as_ref().is_some_and(|raw| {
+                raw.nodes.iter().any(|n| {
+                    let r = n.role.to_ascii_lowercase();
+                    r.contains("dialog") || r.contains("sheet") || r.contains("alert")
+                })
+            });
+            let mut approved = Vec::new();
+            let mut tool_results = Vec::new();
+            for action in job.actions {
+                if job.batch_cancel.is_cancelled()
+                    || worker_generation_id.load(Ordering::Acquire) != job.batch_gen
+                {
+                    break;
+                }
+                let action = match &reader_scope {
+                    gliderun_core::ExecutionScope::AllMonitors
+                    | gliderun_core::ExecutionScope::Monitors { .. } => {
+                        let layout_opt = reader_composite.lock().ok().and_then(|g| g.clone());
+                        if let Some(layout) = layout_opt {
+                            match action {
+                                Action::Click {
+                                    x,
+                                    y,
+                                    button,
+                                    double,
+                                    ..
+                                } => {
+                                    let (dx, dy) = layout
+                                        .composite_px_to_desktop_input(f64::from(x), f64::from(y));
+                                    Action::Click {
+                                        x: dx,
+                                        y: dy,
+                                        button,
+                                        double,
+                                        surface: None,
+                                    }
+                                }
+                                Action::Drag {
+                                    from_x,
+                                    from_y,
+                                    to_x,
+                                    to_y,
+                                    button,
+                                    duration_ms,
+                                    ..
+                                } => {
+                                    let (fx, fy) = layout.composite_px_to_desktop_input(
+                                        f64::from(from_x),
+                                        f64::from(from_y),
+                                    );
+                                    let (tx, ty) = layout.composite_px_to_desktop_input(
+                                        f64::from(to_x),
+                                        f64::from(to_y),
+                                    );
+                                    Action::Drag {
+                                        from_x: fx,
+                                        from_y: fy,
+                                        to_x: tx,
+                                        to_y: ty,
+                                        button,
+                                        duration_ms,
+                                        from_surface: None,
+                                        to_surface: None,
+                                    }
+                                }
+                                Action::Scroll { x, y, clicks, .. } => {
+                                    let (sx, sy) = layout
+                                        .composite_px_to_desktop_input(f64::from(x), f64::from(y));
+                                    Action::Scroll {
+                                        x: sx,
+                                        y: sy,
+                                        clicks,
+                                        surface: None,
+                                    }
+                                }
+                                a @ Action::Annotate { .. } => {
+                                    layout.composite_annotate_to_desktop_input(&a)
+                                }
+                                other => other,
+                            }
+                        } else {
+                            action
+                        }
+                    }
+                    gliderun_core::ExecutionScope::Monitor { monitor_id } => {
+                        let geom_opt = reader_monitor_geom.lock().ok().and_then(|g| *g);
+                        if let Some(geom) = geom_opt {
+                            let surf = format!("monitor:{monitor_id}");
+                            translate_scaled_action_to_desktop(action, geom, Some(surf.as_str()))
+                        } else {
+                            action
+                        }
+                    }
+                    gliderun_core::ExecutionScope::FullDesktop => {
+                        let geom_opt = reader_monitor_geom.lock().ok().and_then(|g| *g);
+                        let mon_id_opt = reader_full_desktop_mon_id
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.clone());
+                        if let Some(geom) = geom_opt {
+                            let surf = mon_id_opt.map(|id| format!("monitor:{id}"));
+                            translate_scaled_action_to_desktop(action, geom, surf.as_deref())
+                        } else {
+                            action
+                        }
+                    }
+                    gliderun_core::ExecutionScope::BackgroundWindow { .. }
+                    | gliderun_core::ExecutionScope::Windows { .. } => {
+                        let geom_opt = reader_bg_geom.lock().ok().and_then(|g| *g);
+                        if let Some(geom) = geom_opt {
+                            translate_scaled_action_to_desktop(action, geom, None)
+                        } else {
+                            action
+                        }
+                    }
+                };
+                let target = gliderun_core::resolve_target_info(
+                    &action,
+                    raw_a11y.as_ref(),
+                    compact_a11y.as_ref(),
+                );
+                let recent_copy_snapshot =
+                    worker_recent_copy_window.lock().ok().and_then(|g| g.clone());
+                let recent_typed_snapshot = worker_recent_typed_in_shell
+                    .lock()
+                    .ok()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let safety_ctx = gliderun_core::SafetyContext {
+                    prompt_context: &job.prompt_context,
+                    user_clarifications: &[],
+                    target: target.as_ref(),
+                    active_window_title: active_window.as_ref().map(|w| w.title.as_str()),
+                    active_window_app: active_window.as_ref().and_then(|w| w.app_name.as_deref()),
+                    modal_detected: modal_present,
+                    recent_copy_window: recent_copy_snapshot.as_deref(),
+                    recent_typed_in_shell: (!recent_typed_snapshot.is_empty())
+                        .then_some(recent_typed_snapshot.as_str()),
+                    trust_policy: worker_app
+                        .try_state::<CachedTrustPolicy>()
+                        .and_then(|c| c.0.read().ok().map(|g| g.clone()))
+                        .unwrap_or_else(gliderun_core::TrustPolicy::load_default),
+                    execution_mode: mode,
+                };
+                let mut safety =
+                    gliderun_core::evaluate_action_with_context(&action, &safety_ctx);
+                if safety.risk == gliderun_core::RiskLevel::Safe
+                    && gliderun_core::needs_semantic_review(&action, &safety_ctx)
+                    && let gliderun_core::SemanticJudgeVerdict::ConfirmStrict { reason } =
+                        gliderun_core::SemanticSafetyJudge::judge(
+                            &semantic_judge,
+                            &action,
+                            &safety_ctx,
+                        )
+                        .await
+                {
+                    safety.risk = gliderun_core::RiskLevel::ConfirmStrict;
+                    safety.reason = reason;
+                }
+                if let Action::Hotkey { keys } = &action {
+                    let has_mod = keys.iter().any(|k| {
+                        matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "ctrl" | "control" | "super" | "cmd" | "meta" | "mod"
+                        )
+                    });
+                    let has_copy = keys
+                        .iter()
+                        .any(|k| matches!(k.to_ascii_lowercase().as_str(), "c" | "x"));
+                    if has_mod && has_copy {
+                        let copied_from = active_window
+                            .as_ref()
+                            .map(|w| match w.app_name.as_deref().filter(|s| !s.is_empty()) {
+                                Some(app) if !w.title.is_empty() => format!("{app}:{}", w.title),
+                                Some(app) => app.to_owned(),
+                                None => w.title.clone(),
+                            })
+                            .or_else(|| Some("unknown".to_string()));
+                        if let Ok(mut guard) = worker_recent_copy_window.lock() {
+                            *guard = copied_from;
+                        }
+                    }
+                }
+                let desc = gliderun_core::state::format_action_human(&action, target.as_ref());
+                let step_idx = worker_live_actions_buf
+                    .lock()
+                    .ok()
+                    .map(|g| g.len() + 1)
+                    .unwrap_or(1);
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                    .unwrap_or(0);
+                record_live_trace_event(
+                    &worker_app,
+                    gliderun_core::TraceEvent::ActionPlanned {
+                        turn: 1,
+                        step: step_idx,
+                        dsl: desc.clone(),
+                        timestamp_ms: now_ms,
+                    },
+                );
+                record_live_trace_event(
+                    &worker_app,
+                    gliderun_core::TraceEvent::GuardianChecked {
+                        turn: 1,
+                        step: step_idx,
+                        dsl: desc.clone(),
+                        risk: safety.risk,
+                        reason: safety.reason.clone(),
+                        target_summary: target.as_ref().map(gliderun_core::TargetInfo::summary),
+                        timestamp_ms: now_ms,
+                    },
+                );
+                let allowed = match safety.risk {
+                    gliderun_core::RiskLevel::Blocked => false,
+                    gliderun_core::RiskLevel::Confirm | gliderun_core::RiskLevel::ConfirmStrict => {
+                        let is_strict = safety.risk == gliderun_core::RiskLevel::ConfirmStrict;
+                        if approve_all && !is_strict {
+                            true
+                        } else {
+                            // Live mode permits non-strict confirm actions; strict/confirm mode fails closed.
+                            mode == ExecutionMode::Live && !is_strict
+                        }
+                    }
+                    gliderun_core::RiskLevel::Safe => true,
+                };
+                if !allowed {
+                    let notice = match safety.risk {
+                        gliderun_core::RiskLevel::Confirm => format!(
+                            "Blocked: {} — switch execution mode to Live, or run this from the Pill to confirm.",
+                            action.describe()
+                        ),
+                        gliderun_core::RiskLevel::ConfirmStrict
+                        | gliderun_core::RiskLevel::Blocked => {
+                            if safety.block_kind
+                                == Some(gliderun_core::SafetyBlockKind::GuideMutationForbidden)
+                            {
+                                format!(
+                                    "Blocked in Guide mode: {} — use annotate or clear_annotations instead.",
+                                    action.describe()
+                                )
+                            } else {
+                                format!(
+                                    "Blocked (high risk): {} — cannot run autonomously in Live voice; run from the Pill to review and confirm.",
+                                    action.describe()
+                                )
+                            }
+                        }
+                        gliderun_core::RiskLevel::Safe => continue,
+                    };
+                    emit_hud_overlay(&worker_app, "Blocked", notice.clone());
+                    let _ = worker_app.emit(
+                        "gliderun://live-event",
+                        serde_json::json!({
+                            "type": "notice",
+                            "kind": "notice",
+                            "text": notice,
+                        }),
+                    );
+                    continue;
+                }
+                emit_hud_overlay(&worker_app, "Working…", "");
+                let exec_t0 = std::time::Instant::now();
+                let (executed, output) = if mode == ExecutionMode::DryRun {
+                    (false, "preview only".to_string())
+                } else {
+                    match execute_live_action(&worker_app, &backend_reader, &action, &desc, mode)
+                        .await
+                    {
+                        Ok(out) => (true, out),
+                        Err(err) => (false, format!("error: {err}")),
+                    }
+                };
+                tool_results.push(serde_json::json!({
+                    "action": desc,
+                    "ok": executed,
+                    "output": output,
+                }));
+                let exec_latency_ms =
+                    u64::try_from(exec_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let exec_now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                    .unwrap_or(0);
+                record_live_trace_event(
+                    &worker_app,
+                    gliderun_core::TraceEvent::ActionExecuted {
+                        turn: 1,
+                        step: step_idx,
+                        dsl: desc.clone(),
+                        outcome: if executed {
+                            gliderun_core::state::StepOutcomeKind::Succeeded
+                        } else {
+                            gliderun_core::state::StepOutcomeKind::Blocked
+                        },
+                        patch_changed: None,
+                        patch_delta: None,
+                        latency_ms: exec_latency_ms,
+                        timestamp_ms: exec_now_ms,
+                    },
+                );
+                if executed {
+                    if let Ok(mut guard) = worker_live_actions_buf.lock() {
+                        guard.push(gliderun_core::session::describe_action_redacted(&action));
+                    }
+                    if gliderun_core::safety::is_terminal_window(&gliderun_core::SafetyContext {
+                        active_window_title: active_window.as_ref().map(|w| w.title.as_str()),
+                        active_window_app: active_window
+                            .as_ref()
+                            .and_then(|w| w.app_name.as_deref()),
+                        ..gliderun_core::SafetyContext::default()
+                    }) && let Ok(mut typed) = worker_recent_typed_in_shell.lock()
+                    {
+                        match &action {
+                            Action::TypeText { text, press_enter } => {
+                                typed.push_str(text);
+                                if *press_enter {
+                                    typed.push('\n');
+                                }
+                                truncate_tail_chars(&mut typed, 256);
+                            }
+                            Action::A11ySetValue { text, .. } => {
+                                typed.push_str(text);
+                                truncate_tail_chars(&mut typed, 256);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                approved.push(action);
+            }
+            // Release desktop lease before awaiting network tool_result backpressure.
+            drop(desktop_lease_guard);
+            if !tool_results.is_empty()
+                && let Some(cid) = job.call_id.as_deref()
+            {
+                let result_json = serde_json::json!({
+                    "results": tool_results,
+                })
+                .to_string();
+                let _ = worker_session
+                    .send_tool_result(cid, "desktop_action", &result_json)
+                    .await;
+            }
+            if !approved.is_empty()
+                && !job.batch_cancel.is_cancelled()
+                && worker_generation_id.load(Ordering::Acquire) == job.batch_gen
+            {
+                let _ = worker_app.emit(
+                    "gliderun://live-event",
+                    &gliderun_core::LiveEvent::Actions {
+                        actions: approved,
+                        call_id: job.call_id,
+                    },
+                );
+            }
+            if let Ok(mut slot) = worker_active_cancel.lock()
+                && slot.as_ref().is_some_and(|(g, _)| *g == job.batch_gen)
+            {
+                slot.take();
+            }
+        }
+    });
+
     let frame_abort = frame_task.abort_handle();
+    let action_worker_abort = action_worker.abort_handle();
     let reader = tokio::spawn(async move {
         let _frame_abort_guard = AbortOnDrop(frame_abort);
+        let _action_worker_abort_guard = AbortOnDrop(action_worker_abort);
         let _esc_guard = EscKillSwitchGuard::new(app.clone());
         struct LiveRunTraceGuard {
             app: tauri::AppHandle,
@@ -3137,468 +3618,47 @@ async fn start_live_session(
             run_id: live_run_id,
             finished: false,
         };
-        let approve_all = false;
-        let mut last_transcript = String::from("live");
         let mut live_reply_buf = String::new();
-        let mut live_actions_buf: Vec<String> = Vec::new();
-        let mut recent_copy_window: Option<String> = None;
-        let mut recent_typed_in_shell = String::new();
+        let flush_live_turn = |app: &tauri::AppHandle, reply: &str| {
+            let prompt = reader_last_transcript
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_else(|| "live".to_string());
+            if let Ok(mut actions_guard) = reader_live_actions_buf.lock() {
+                record_live_turn(app, &prompt, reply, &mut actions_guard);
+            }
+        };
         loop {
             match session_clone.next_event().await {
                 Ok(Some(gliderun_core::LiveEvent::Actions { actions, call_id })) => {
                     let batch_gen = reader_generation_id.load(Ordering::Acquire);
                     let batch_cancel = gliderun_core::CancelSignal::new();
                     if let Ok(mut slot) = reader_active_cancel.lock() {
-                        *slot = Some(batch_cancel.clone());
+                        *slot = Some((batch_gen, batch_cancel.clone()));
                     }
-                    let _desktop_lease_guard = if actions.is_empty() {
-                        None
-                    } else {
-                        Some(desktop_lease.acquire_owned().await)
+                    let prompt_context = reader_last_transcript
+                        .lock()
+                        .ok()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|| "live".to_string());
+                    let job = LiveActionJob {
+                        batch_gen,
+                        call_id,
+                        actions,
+                        batch_cancel,
+                        prompt_context,
                     };
-                    let (active_window, raw_a11y, compact_a11y) = if actions.is_empty() {
-                        (None, None, None)
-                    } else {
-                        let (active_window, raw_a11y) = match &reader_scope {
-                            gliderun_core::ExecutionScope::BackgroundWindow {
-                                window_id, ..
-                            } => {
-                                let win_info = reader_bg_window
-                                    .lock()
-                                    .ok()
-                                    .and_then(|g| g.clone());
-                                let raw_a11y = tokio::time::timeout(
-                                    gliderun_core::A11Y_READ_TIMEOUT,
-                                    gliderun_core::A11yReader::read_a11y_for_window(
-                                        backend_reader.as_ref(),
-                                        window_id,
-                                    ),
-                                )
-                                .await
-                                .ok()
-                                .and_then(Result::ok);
-                                (win_info, raw_a11y)
-                            }
-                            _ => {
-                                let active_window = tokio::time::timeout(
-                                    gliderun_core::FOCUSED_NODE_TIMEOUT,
-                                    backend_reader.active_window(),
-                                )
-                                .await
-                                .ok()
-                                .and_then(Result::ok)
-                                .flatten();
-                                let raw_a11y = tokio::time::timeout(
-                                    gliderun_core::A11Y_READ_TIMEOUT,
-                                    backend_reader.read_a11y(),
-                                )
-                                .await
-                                .ok()
-                                .and_then(Result::ok);
-                                (active_window, raw_a11y)
-                            }
-                        };
-                        let compact_a11y = raw_a11y.as_ref().map(|raw| {
-                            gliderun_core::compact_a11y_snapshot(
-                                raw,
-                                gliderun_core::A11yFilter::default(),
-                            )
-                        });
-                        (active_window, raw_a11y, compact_a11y)
-                    };
-                    let modal_present = raw_a11y.as_ref().is_some_and(|raw| {
-                        raw.nodes.iter().any(|n| {
-                            let r = n.role.to_ascii_lowercase();
-                            r.contains("dialog") || r.contains("sheet") || r.contains("alert")
-                        })
-                    });
-                    let semantic_judge = gliderun_core::HeuristicSemanticSafetyJudge;
-                    let mut approved = Vec::new();
-                    let mut tool_results = Vec::new();
-                    for action in actions {
-                        if batch_cancel.is_cancelled()
-                            || reader_generation_id.load(Ordering::Acquire) != batch_gen
-                        {
-                            break;
-                        }
-                        let action = match &reader_scope {
-                            gliderun_core::ExecutionScope::AllMonitors
-                            | gliderun_core::ExecutionScope::Monitors { .. } => {
-                                let layout_opt = reader_composite
-                                    .lock()
-                                    .ok()
-                                    .and_then(|g| g.clone());
-                                if let Some(layout) = layout_opt {
-                                    match action {
-                                        Action::Click {
-                                            x,
-                                            y,
-                                            button,
-                                            double,
-                                            ..
-                                        } => {
-                                            let (dx, dy) = layout
-                                                .composite_px_to_desktop_input(
-                                                    f64::from(x),
-                                                    f64::from(y),
-                                                );
-                                            Action::Click {
-                                                x: dx,
-                                                y: dy,
-                                                button,
-                                                double,
-                                                surface: None,
-                                            }
-                                        }
-                                        Action::Drag {
-                                            from_x,
-                                            from_y,
-                                            to_x,
-                                            to_y,
-                                            button,
-                                            duration_ms,
-                                            ..
-                                        } => {
-                                            let (fx, fy) = layout
-                                                .composite_px_to_desktop_input(
-                                                    f64::from(from_x),
-                                                    f64::from(from_y),
-                                                );
-                                            let (tx, ty) = layout
-                                                .composite_px_to_desktop_input(
-                                                    f64::from(to_x),
-                                                    f64::from(to_y),
-                                                );
-                                            Action::Drag {
-                                                from_x: fx,
-                                                from_y: fy,
-                                                to_x: tx,
-                                                to_y: ty,
-                                                button,
-                                                duration_ms,
-                                                from_surface: None,
-                                                to_surface: None,
-                                            }
-                                        }
-                                        Action::Scroll { x, y, clicks, .. } => {
-                                            let (sx, sy) = layout
-                                                .composite_px_to_desktop_input(
-                                                    f64::from(x),
-                                                    f64::from(y),
-                                                );
-                                            Action::Scroll {
-                                                x: sx,
-                                                y: sy,
-                                                clicks,
-                                                surface: None,
-                                            }
-                                        }
-                                        a @ Action::Annotate { .. } => {
-                                            layout.composite_annotate_to_desktop_input(&a)
-                                        }
-                                        other => other,
-                                    }
-                                } else {
-                                    action
-                                }
-                            }
-                            gliderun_core::ExecutionScope::Monitor { monitor_id } => {
-                                let geom_opt = reader_monitor_geom.lock().ok().and_then(|g| *g);
-                                if let Some(geom) = geom_opt {
-                                    let surf = format!("monitor:{monitor_id}");
-                                    translate_scaled_action_to_desktop(
-                                        action,
-                                        geom,
-                                        Some(surf.as_str()),
-                                    )
-                                } else {
-                                    action
-                                }
-                            }
-                            gliderun_core::ExecutionScope::FullDesktop => {
-                                let geom_opt = reader_monitor_geom.lock().ok().and_then(|g| *g);
-                                let mon_id_opt = reader_full_desktop_mon_id
-                                    .lock()
-                                    .ok()
-                                    .and_then(|m| m.clone());
-                                if let Some(geom) = geom_opt {
-                                    let surf = mon_id_opt.map(|id| format!("monitor:{id}"));
-                                    translate_scaled_action_to_desktop(
-                                        action,
-                                        geom,
-                                        surf.as_deref(),
-                                    )
-                                } else {
-                                    action
-                                }
-                            }
-                            gliderun_core::ExecutionScope::BackgroundWindow { .. }
-                            | gliderun_core::ExecutionScope::Windows { .. } => {
-                                let geom_opt = reader_bg_geom.lock().ok().and_then(|g| *g);
-                                if let Some(geom) = geom_opt {
-                                    translate_scaled_action_to_desktop(action, geom, None)
-                                } else {
-                                    action
-                                }
-                            }
-                        };
-                        let target = gliderun_core::resolve_target_info(
-                            &action,
-                            raw_a11y.as_ref(),
-                            compact_a11y.as_ref(),
-                        );
-                        let safety_ctx = gliderun_core::SafetyContext {
-                            prompt_context: &last_transcript,
-                            user_clarifications: &[],
-                            target: target.as_ref(),
-                            active_window_title: active_window
-                                .as_ref()
-                                .map(|w| w.title.as_str()),
-                            active_window_app: active_window
-                                .as_ref()
-                                .and_then(|w| w.app_name.as_deref()),
-                            modal_detected: modal_present,
-                            recent_copy_window: recent_copy_window.as_deref(),
-                            recent_typed_in_shell: (!recent_typed_in_shell.is_empty())
-                                .then_some(recent_typed_in_shell.as_str()),
-                            trust_policy: app
-                                .try_state::<CachedTrustPolicy>()
-                                .and_then(|c| c.0.read().ok().map(|g| g.clone()))
-                                .unwrap_or_else(gliderun_core::TrustPolicy::load_default),
-                            execution_mode: mode,
-                        };
-                        let mut safety = gliderun_core::evaluate_action_with_context(
-                            &action,
-                            &safety_ctx,
-                        );
-                        if safety.risk == gliderun_core::RiskLevel::Safe
-                            && gliderun_core::needs_semantic_review(&action, &safety_ctx)
-                            && let gliderun_core::SemanticJudgeVerdict::ConfirmStrict { reason } =
-                                gliderun_core::SemanticSafetyJudge::judge(
-                                    &semantic_judge,
-                                    &action,
-                                    &safety_ctx,
-                                )
-                                .await
-                        {
-                            safety.risk = gliderun_core::RiskLevel::ConfirmStrict;
-                            safety.reason = reason;
-                        }
-                        if let Action::Hotkey { keys } = &action {
-                            let has_mod = keys.iter().any(|k| {
-                                matches!(
-                                    k.to_ascii_lowercase().as_str(),
-                                    "ctrl" | "control" | "super" | "cmd" | "meta" | "mod"
-                                )
-                            });
-                            let has_copy = keys
-                                .iter()
-                                .any(|k| matches!(k.to_ascii_lowercase().as_str(), "c" | "x"));
-                            if has_mod && has_copy {
-                                recent_copy_window = active_window
-                                    .as_ref()
-                                    .map(|w| {
-                                        match w.app_name.as_deref().filter(|s| !s.is_empty()) {
-                                            Some(app) if !w.title.is_empty() => {
-                                                format!("{app}:{}", w.title)
-                                            }
-                                            Some(app) => app.to_owned(),
-                                            None => w.title.clone(),
-                                        }
-                                    })
-                                    .or_else(|| Some("unknown".to_string()));
-                            }
-                        }
-                        let desc =
-                            gliderun_core::state::format_action_human(&action, target.as_ref());
-                        let step_idx = live_actions_buf.len() + 1;
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-                            .unwrap_or(0);
-                        record_live_trace_event(
-                            &app,
-                            gliderun_core::TraceEvent::ActionPlanned {
-                                turn: 1,
-                                step: step_idx,
-                                dsl: desc.clone(),
-                                timestamp_ms: now_ms,
-                            },
-                        );
-                        record_live_trace_event(
-                            &app,
-                            gliderun_core::TraceEvent::GuardianChecked {
-                                turn: 1,
-                                step: step_idx,
-                                dsl: desc.clone(),
-                                risk: safety.risk,
-                                reason: safety.reason.clone(),
-                                target_summary: target
-                                    .as_ref()
-                                    .map(gliderun_core::TargetInfo::summary),
-                                timestamp_ms: now_ms,
-                            },
-                        );
-                        let allowed = match safety.risk {
-                            gliderun_core::RiskLevel::Blocked => false,
-                            gliderun_core::RiskLevel::Confirm
-                            | gliderun_core::RiskLevel::ConfirmStrict => {
-                                let is_strict =
-                                    safety.risk == gliderun_core::RiskLevel::ConfirmStrict;
-                                if approve_all && !is_strict {
-                                    true
-                                } else {
-                                    // Live mode permits non-strict confirm actions; strict/confirm mode fails closed.
-                                    mode == ExecutionMode::Live && !is_strict
-                                }
-                            }
-                            gliderun_core::RiskLevel::Safe => true,
-                        };
-                        if !allowed {
-                            let notice = match safety.risk {
-                                gliderun_core::RiskLevel::Confirm => format!(
-                                    "Blocked: {} — switch execution mode to Live, or run this from the Pill to confirm.",
-                                    action.describe()
-                                ),
-                                gliderun_core::RiskLevel::ConfirmStrict
-                                | gliderun_core::RiskLevel::Blocked => {
-                                    if safety.block_kind
-                                        == Some(gliderun_core::SafetyBlockKind::GuideMutationForbidden)
-                                    {
-                                        format!(
-                                            "Blocked in Guide mode: {} — use annotate or clear_annotations instead.",
-                                            action.describe()
-                                        )
-                                    } else {
-                                        format!(
-                                            "Blocked (high risk): {} — cannot run autonomously in Live voice; run from the Pill to review and confirm.",
-                                            action.describe()
-                                        )
-                                    }
-                                }
-                                gliderun_core::RiskLevel::Safe => continue,
-                            };
-                            emit_hud_overlay(&app, "Blocked", notice.clone());
-                            let _ = app.emit(
-                                "gliderun://live-event",
-                                serde_json::json!({
-                                    "type": "notice",
-                                    "kind": "notice",
-                                    "text": notice,
-                                }),
-                            );
-                            continue;
-                        }
-                        emit_hud_overlay(&app, "Working…", "");
-                        let exec_t0 = std::time::Instant::now();
-                        let (executed, output) = if mode == ExecutionMode::DryRun {
-                            (false, "preview only".to_string())
-                        } else {
-                            match execute_live_action(&app, &backend_reader, &action, &desc, mode)
-                                .await
-                            {
-                                Ok(out) => (true, out),
-                                Err(err) => (false, format!("error: {err}")),
-                            }
-                        };
-                        tool_results.push(serde_json::json!({
-                            "action": desc,
-                            "ok": executed,
-                            "output": output,
-                        }));
-                        let exec_latency_ms =
-                            u64::try_from(exec_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        let exec_now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-                            .unwrap_or(0);
-                        record_live_trace_event(
-                            &app,
-                            gliderun_core::TraceEvent::ActionExecuted {
-                                turn: 1,
-                                step: step_idx,
-                                dsl: desc.clone(),
-                                outcome: if executed {
-                                    gliderun_core::state::StepOutcomeKind::Succeeded
-                                } else {
-                                    gliderun_core::state::StepOutcomeKind::Blocked
-                                },
-                                patch_changed: None,
-                                patch_delta: None,
-                                latency_ms: exec_latency_ms,
-                                timestamp_ms: exec_now_ms,
-                            },
-                        );
-                        if executed {
-                            live_actions_buf
-                                .push(gliderun_core::session::describe_action_redacted(&action));
-                            if gliderun_core::safety::is_terminal_window(
-                                &gliderun_core::SafetyContext {
-                                    active_window_title: active_window
-                                        .as_ref()
-                                        .map(|w| w.title.as_str()),
-                                    active_window_app: active_window
-                                        .as_ref()
-                                        .and_then(|w| w.app_name.as_deref()),
-                                    ..gliderun_core::SafetyContext::default()
-                                },
-                            ) {
-                                match &action {
-                                    Action::TypeText { text, press_enter } => {
-                                        recent_typed_in_shell.push_str(text);
-                                        if *press_enter {
-                                            recent_typed_in_shell.push('\n');
-                                        }
-                                        truncate_tail_chars(&mut recent_typed_in_shell, 256);
-                                    }
-                                    Action::A11ySetValue { text, .. } => {
-                                        recent_typed_in_shell.push_str(text);
-                                        truncate_tail_chars(&mut recent_typed_in_shell, 256);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        approved.push(action);
-                    }
-                    if !tool_results.is_empty()
-                        && let Some(cid) = call_id.as_deref()
-                    {
-                        let result_json = serde_json::json!({
-                            "results": tool_results,
-                        })
-                        .to_string();
-                        let _ = session_clone
-                            .send_tool_result(cid, "desktop_action", &result_json)
-                            .await;
-                    }
-                    if !approved.is_empty()
-                        && !batch_cancel.is_cancelled()
-                        && reader_generation_id.load(Ordering::Acquire) == batch_gen
-                    {
-                        let _ = app.emit(
-                            "gliderun://live-event",
-                            &gliderun_core::LiveEvent::Actions {
-                                actions: approved,
-                                call_id,
-                            },
-                        );
-                    }
-                    if let Ok(mut slot) = reader_active_cancel.lock() {
-                        slot.take();
-                    }
+                    let _ = action_tx.send(job).await;
                 }
                 Ok(Some(ev)) => {
                     match &ev {
                         gliderun_core::LiveEvent::Transcript { text, is_final } => {
                             if *is_final {
-                                record_live_turn(
-                                    &app,
-                                    &last_transcript,
-                                    &live_reply_buf,
-                                    &mut live_actions_buf,
-                                );
-                                last_transcript = text.clone();
+                                flush_live_turn(&app, &live_reply_buf);
+                                if let Ok(mut guard) = reader_last_transcript.lock() {
+                                    *guard = text.clone();
+                                }
                                 live_reply_buf.clear();
                             } else if let Some(hub_state) = app.try_state::<SharedScreenHub>()
                                 && let Some(hub) = hub_state.0.as_ref()
@@ -3612,12 +3672,7 @@ async fn start_live_session(
                             emit_hud_overlay(&app, "Replying…", live_reply_buf.clone());
                         }
                         gliderun_core::LiveEvent::Closed { .. } => {
-                            record_live_turn(
-                                &app,
-                                &last_transcript,
-                                &live_reply_buf,
-                                &mut live_actions_buf,
-                            );
+                            flush_live_turn(&app, &live_reply_buf);
                             live_reply_buf.clear();
                             clear_hud_overlay(&app);
                         }
@@ -3630,23 +3685,13 @@ async fn start_live_session(
                     }
                 }
                 Ok(None) => {
-                    record_live_turn(
-                        &app,
-                        &last_transcript,
-                        &live_reply_buf,
-                        &mut live_actions_buf,
-                    );
+                    flush_live_turn(&app, &live_reply_buf);
                     live_reply_buf.clear();
                     clear_hud_overlay(&app);
                     break;
                 }
                 Err(e) => {
-                    record_live_turn(
-                        &app,
-                        &last_transcript,
-                        &live_reply_buf,
-                        &mut live_actions_buf,
-                    );
+                    flush_live_turn(&app, &live_reply_buf);
                     live_reply_buf.clear();
                     clear_hud_overlay(&app);
                     let _ = app.emit(
@@ -3686,13 +3731,16 @@ async fn start_live_session(
     let handle = ActiveLiveHandle {
         session,
         reader,
+        action_worker,
         frame_task: Some(frame_task),
         generation_id,
         active_cancel,
+        action_active,
     };
     let replaced = live_state.0.lock().await.replace(handle);
     if let Some(prev) = replaced {
         prev.reader.abort();
+        prev.action_worker.abort();
         if let Some(ft) = prev.frame_task {
             ft.abort();
         }
@@ -3732,16 +3780,18 @@ async fn send_live_audio(
                 Arc::clone(&h.session),
                 Arc::clone(&h.generation_id),
                 Arc::clone(&h.active_cancel),
+                Arc::clone(&h.action_active),
             )
         })
     };
-    let Some((session, generation_id, active_cancel)) = handle_refs else {
+    let Some((session, generation_id, active_cancel, action_active)) = handle_refs else {
         return Err("no active live session".to_string());
     };
-    if res.barge_in {
+    let action_running = action_active.load(Ordering::Acquire);
+    if res.barge_in && (tts_playing || action_running) {
         let new_gen = generation_id.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(slot) = active_cancel.lock()
-            && let Some(cancel) = slot.as_ref()
+            && let Some((_, cancel)) = slot.as_ref()
         {
             cancel.cancel();
         }
@@ -3790,6 +3840,7 @@ async fn stop_live_session(
     let handle = live_state.0.lock().await.take();
     if let Some(handle) = handle {
         handle.reader.abort();
+        handle.action_worker.abort();
         if let Some(ft) = handle.frame_task {
             ft.abort();
         }
@@ -4021,6 +4072,49 @@ fn set_provider_disabled(
         .map_err(|err| err.to_string())?;
     warm.reload_planners()?;
     Ok(trimmed_id)
+}
+
+fn parse_thinking_level(raw: &str) -> Result<Option<gliderun_core::ThinkingLevel>, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "default" | "provider_default" => Ok(None),
+        "off" | "none" => Ok(Some(gliderun_core::ThinkingLevel::Off)),
+        "minimal" => Ok(Some(gliderun_core::ThinkingLevel::Minimal)),
+        "low" => Ok(Some(gliderun_core::ThinkingLevel::Low)),
+        "medium" => Ok(Some(gliderun_core::ThinkingLevel::Medium)),
+        "high" => Ok(Some(gliderun_core::ThinkingLevel::High)),
+        other => Err(format!("invalid thinking level: {other}")),
+    }
+}
+
+#[tauri::command]
+fn get_model_thinking(provider: String, model: String) -> Result<Option<String>, String> {
+    let level = gliderun_core::config_ops::get_model_thinking(&provider, &model)
+        .map_err(|err| err.to_string())?;
+    Ok(level.map(|l| match l {
+        gliderun_core::ThinkingLevel::Off => "off".to_string(),
+        gliderun_core::ThinkingLevel::Minimal => "minimal".to_string(),
+        gliderun_core::ThinkingLevel::Low => "low".to_string(),
+        gliderun_core::ThinkingLevel::Medium => "medium".to_string(),
+        gliderun_core::ThinkingLevel::High => "high".to_string(),
+        gliderun_core::ThinkingLevel::Default => "default".to_string(),
+    }))
+}
+
+#[tauri::command]
+fn set_model_thinking(
+    warm: State<'_, WarmRegistries>,
+    provider: String,
+    model: String,
+    thinking: Option<String>,
+) -> Result<(), String> {
+    let level = match thinking.as_deref() {
+        Some(raw) => parse_thinking_level(raw)?,
+        None => None,
+    };
+    gliderun_core::config_ops::set_model_thinking(&provider, &model, level)
+        .map_err(|err| err.to_string())?;
+    warm.reload_planners()?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -4921,6 +5015,7 @@ async fn run_prompt_inner(
         .ok()
         .flatten()
         .unwrap_or_default();
+    let providers_cfg = gliderun_core::load_providers_config(None).unwrap_or_default();
     let has_window_scope = window_id
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty())
@@ -5020,6 +5115,28 @@ async fn run_prompt_inner(
         .try_state::<SharedScreenHub>()
         .and_then(|s| s.0.as_ref().map(Arc::clone));
     let (trace_bus, _trace_task) = spawn_session_trace_capture(app.clone(), session_trace.clone());
+    let model_thinking_override = providers_cfg
+        .as_ref()
+        .and_then(|c| c.resolve_thinking(&spec.provider, spec.model.as_deref()));
+    let fallback_provider = runtime_cfg
+        .execution
+        .fallback_provider
+        .as_deref()
+        .and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            match gliderun_core::ProviderSpec::parse(trimmed) {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    eprintln!(
+                        "gliderun-desktop: ignoring invalid fallback_provider {trimmed:?}: {err}"
+                    );
+                    None
+                }
+            }
+        });
     let run_spec = gliderun_core::RunSpec {
         prompt,
         source,
@@ -5033,6 +5150,14 @@ async fn run_prompt_inner(
             monitor_id,
             scope,
             system1: runtime_cfg.system1,
+            system1_provider: runtime_cfg.execution.system1_provider.clone(),
+            fallback_provider,
+            model_thinking_override,
+            progressive_perception: runtime_cfg.execution.progressive_perception
+                && !matches!(
+                    runtime_cfg.execution.routing_profile,
+                    gliderun_core::RoutingProfile::Cloud
+                ),
             action_speed: action_speed.unwrap_or(runtime_cfg.execution.speed),
             cdp: runtime_cfg.cdp,
             privacy: runtime_cfg.privacy,
@@ -7355,6 +7480,8 @@ pub fn run() {
             save_provider_config,
             delete_provider_config,
             set_provider_disabled,
+            get_model_thinking,
+            set_model_thinking,
             save_voice_provider,
             save_credential_cmd,
             test_provider,
