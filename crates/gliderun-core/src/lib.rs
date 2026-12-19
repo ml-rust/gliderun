@@ -1,7 +1,7 @@
-//! Core runtime for Gliderun, built on `axp-cu` 0.16.
+//! Core runtime for Gliderun, built on `axp-cu` 0.17.
 //!
 //! Gliderun provides an extensible desktop-automation harness:
-//! - [`backend`]: Native `axp-cu` 0.16 backends (`linux`, `macos`, `windows`) + offline `Demo`.
+//! - [`backend`]: Native `axp-cu` 0.17 backends (`linux`, `macos`, `windows`) + offline `Demo`.
 //! - [`instant`]: Zero-API-key local command grammar.
 //! - [`safety`]: Default-safe action gate (`Safe`, `Confirm`, `Blocked`).
 //! - [`provider`]: Pluggable [`Planner`] trait and [`PlannerRegistry`] (official API keys,
@@ -51,8 +51,8 @@ pub use action::{Action, ActionKind, AnnotationShape};
 pub use axp_cu::reactive::OcrEngine;
 pub use axp_cu::{
     A11yEvent, A11yEventKind, A11yEventSubscription, A11yFilter, A11yReader, BoxFuture,
-    InputCoordSpace, InputInjector, MonitorInfo, ScreenCapture, WindowManager, capture_jpeg,
-    compact_a11y_snapshot, encode_resized_jpeg, hash_frame, open_target,
+    InputCoordSpace, InputInjector, MonitorInfo, ScreenCapture, WindowInfo, WindowManager,
+    capture_jpeg, compact_a11y_snapshot, encode_resized_jpeg, hash_frame, open_target,
 };
 pub use backend::{BackendKind, DesktopBackend};
 pub use cdp::{
@@ -93,8 +93,9 @@ pub use router::{
 };
 pub use runner::{
     AskUserHandler, AskUserReply, AskUserRequest, CancelSignal, CaptureVisibilityGuard,
-    ConfirmDecision, ConfirmHandler, ConfirmRequest, ExecutionMode, GlideRunner, RunConfig,
-    RunEvent, RunOutcome, StepReport, is_gliderun_window, load_default_ocr_engine,
+    ConfirmDecision, ConfirmHandler, ConfirmRequest, ExecutionMode, ExecutionScope, GlideRunner,
+    RunConfig, RunEvent, RunOutcome, StepReport, is_gliderun_window, load_default_ocr_engine,
+    resolve_background_window_scope,
 };
 pub use safety::{
     HeuristicSemanticSafetyJudge, RiskLevel, SafetyBlockKind, SafetyContext, SafetyDecision,

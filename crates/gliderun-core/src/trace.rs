@@ -133,6 +133,12 @@ pub enum TraceEvent {
         consumed_prefix: String,
         final_text: String,
     },
+    /// Emitted when a background-window action is blocked because focus fallback is disabled.
+    BackgroundFallbackBlocked {
+        timestamp_ms: u64,
+        action: String,
+        reason: String,
+    },
 }
 
 /// Non-blocking broadcast bus for [`TraceEvent`] observers.
@@ -241,7 +247,8 @@ fn event_timestamp_ms(ev: &TraceEvent) -> u64 {
         | TraceEvent::StalePlanAborted { timestamp_ms, .. }
         | TraceEvent::SecureFieldMasked { timestamp_ms, .. }
         | TraceEvent::SpeculativePrefetchHit { timestamp_ms, .. }
-        | TraceEvent::SpeculationFalseFire { timestamp_ms, .. } => *timestamp_ms,
+        | TraceEvent::SpeculationFalseFire { timestamp_ms, .. }
+        | TraceEvent::BackgroundFallbackBlocked { timestamp_ms, .. } => *timestamp_ms,
     }
 }
 
@@ -464,6 +471,17 @@ pub fn format_trace_events_txt(events: &[TraceEvent]) -> String {
                     fmt_rel(*timestamp_ms)
                 );
             }
+            TraceEvent::BackgroundFallbackBlocked {
+                timestamp_ms,
+                action,
+                reason,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "[{}] background_fallback_blocked action={action:?} reason={reason:?}",
+                    fmt_rel(*timestamp_ms)
+                );
+            }
         }
     }
     out
@@ -638,7 +656,8 @@ mod tests {
                 | TraceEvent::StalePlanAborted { .. }
                 | TraceEvent::SecureFieldMasked { .. }
                 | TraceEvent::SpeculativePrefetchHit { .. }
-                | TraceEvent::SpeculationFalseFire { .. } => {}
+                | TraceEvent::SpeculationFalseFire { .. }
+                | TraceEvent::BackgroundFallbackBlocked { .. } => {}
             }
         }
 

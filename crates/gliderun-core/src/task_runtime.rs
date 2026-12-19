@@ -103,6 +103,7 @@ pub struct RunSpec {
     pub config: RunConfig,
     pub trust_policy: Option<TrustPolicy>,
     pub target_window: Option<String>,
+    pub scope: crate::runner::ExecutionScope,
     pub use_session: bool,
     pub initial_run_state: Option<RunState>,
     pub semantic_judge: Option<Arc<dyn SemanticSafetyJudge>>,
@@ -658,17 +659,23 @@ impl TaskSupervisor {
                         if let Some(ocr) = spec.cached_ocr {
                             runner = runner.with_cached_ocr(ocr);
                         }
+                        let is_background = matches!(
+                            spec.scope,
+                            crate::runner::ExecutionScope::BackgroundWindow { .. }
+                        );
+                        runner = runner.with_scope(spec.scope);
                         struct CadenceGuard(Arc<crate::screen_hub::WarmScreenHub>);
                         impl Drop for CadenceGuard {
                             fn drop(&mut self) {
                                 self.0.set_cadence(crate::screen_hub::HubCadence::Idle);
                             }
                         }
-                        let _cadence_guard = spec.screen_hub.as_ref().map(|hub| {
+                        let effective_hub = if is_background { None } else { spec.screen_hub };
+                        let _cadence_guard = effective_hub.as_ref().map(|hub| {
                             hub.set_cadence(crate::screen_hub::HubCadence::Active);
                             CadenceGuard(Arc::clone(hub))
                         });
-                        if let Some(hub) = spec.screen_hub {
+                        if let Some(hub) = effective_hub {
                             runner = runner.with_screen_hub(hub);
                         }
                         if let Some(guard) = spec.capture_guard {
@@ -1423,6 +1430,7 @@ mod tests {
             config: RunConfig::default(),
             trust_policy: None,
             target_window: None,
+            scope: crate::runner::ExecutionScope::FullDesktop,
             use_session: false,
             initial_run_state: None,
             semantic_judge: None,

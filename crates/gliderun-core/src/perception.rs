@@ -102,6 +102,65 @@ impl CoordTransform {
             None
         }
     }
+
+    /// Converts window-frame pixel coordinates `(px_x, px_y)` into desktop-global input coordinates.
+    #[must_use]
+    pub fn window_frame_to_desktop_input(&self, px_x: i32, px_y: i32) -> (i32, i32) {
+        let Some(d) = self.display else {
+            return (px_x, px_y);
+        };
+        match d.input_space {
+            InputCoordSpace::LogicalPoints => {
+                let s = f64::from(d.scale_factor);
+                let scale = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+                let x = d.origin_x + (f64::from(px_x) / scale).round() as i32;
+                let y = d.origin_y + (f64::from(px_y) / scale).round() as i32;
+                (x, y)
+            }
+            InputCoordSpace::PhysicalPixels => {
+                (d.physical_origin_x + px_x, d.physical_origin_y + px_y)
+            }
+        }
+    }
+}
+
+/// Builds a [`DisplayGeometry`] describing a cropped window frame captured from `w`.
+#[must_use]
+pub fn display_geometry_from_window(w: &WindowInfo, frame_w: u32, frame_h: u32) -> DisplayGeometry {
+    let (ox, oy, bw, bh) = w
+        .bounds
+        .map(|b| (b.x, b.y, b.width, b.height))
+        .unwrap_or((0, 0, frame_w, frame_h));
+    let scale = match w.coord_space {
+        InputCoordSpace::LogicalPoints if bw > 0 && frame_w > 0 => {
+            (f64::from(frame_w) / f64::from(bw)) as f32
+        }
+        _ => 1.0,
+    };
+    let scale_factor = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let (physical_origin_x, physical_origin_y) = match w.coord_space {
+        InputCoordSpace::LogicalPoints => (
+            (ox as f32 * scale_factor).round() as i32,
+            (oy as f32 * scale_factor).round() as i32,
+        ),
+        InputCoordSpace::PhysicalPixels => (ox, oy),
+    };
+    DisplayGeometry {
+        origin_x: ox,
+        origin_y: oy,
+        width_pt: bw,
+        height_pt: bh,
+        scale_factor,
+        physical_origin_x,
+        physical_origin_y,
+        physical_width: frame_w,
+        physical_height: frame_h,
+        input_space: w.coord_space,
+    }
 }
 
 /// Resolves target metadata for an [`Action`] from raw and compact accessibility snapshots.
@@ -629,5 +688,56 @@ mod tests {
         assert!(h_a.is_some());
         assert_eq!(h_a, h_top, "top bar change should be ignored");
         assert_ne!(h_a, h_center, "center content change should be detected");
+    }
+
+    #[test]
+    fn window_frame_to_desktop_input_handles_scale_and_origin() {
+        // 1x logical window at (300, 200)
+        let d_1x = DisplayGeometry {
+            origin_x: 300,
+            origin_y: 200,
+            width_pt: 800,
+            height_pt: 600,
+            scale_factor: 1.0,
+            physical_origin_x: 300,
+            physical_origin_y: 200,
+            physical_width: 800,
+            physical_height: 600,
+            input_space: InputCoordSpace::LogicalPoints,
+        };
+        let t_1x = CoordTransform::new(Some(d_1x), (800, 600));
+        assert_eq!(t_1x.window_frame_to_desktop_input(50, 60), (350, 260));
+
+        // 2x Retina logical window at (100, 50)
+        let d_2x = DisplayGeometry {
+            origin_x: 100,
+            origin_y: 50,
+            width_pt: 800,
+            height_pt: 600,
+            scale_factor: 2.0,
+            physical_origin_x: 100,
+            physical_origin_y: 50,
+            physical_width: 1600,
+            physical_height: 1200,
+            input_space: InputCoordSpace::LogicalPoints,
+        };
+        let t_2x = CoordTransform::new(Some(d_2x), (1600, 1200));
+        assert_eq!(t_2x.window_frame_to_desktop_input(100, 80), (150, 90));
+
+        // 1.5x physical window at (450, 300)
+        let d_phys = DisplayGeometry {
+            origin_x: 450,
+            origin_y: 300,
+            width_pt: 800,
+            height_pt: 600,
+            scale_factor: 1.5,
+            physical_origin_x: 450,
+            physical_origin_y: 300,
+            physical_width: 1200,
+            physical_height: 900,
+            input_space: InputCoordSpace::PhysicalPixels,
+        };
+        let t_phys = CoordTransform::new(Some(d_phys), (1200, 900));
+        assert_eq!(t_phys.window_frame_to_desktop_input(120, 90), (570, 390));
     }
 }

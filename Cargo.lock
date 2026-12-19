@@ -411,9 +411,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca31be33f1b1942af48a2b3a954bdb9e08d63340bc0af7c6456501e6dd3ee935"
+checksum = "6298f6315494fe1e1cce49441b01147dfd7c615b72c79bea0c2c1c63fbc8db37"
 dependencies = [
  "axp-cu-core",
  "axp-cu-linux",
@@ -425,9 +425,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-core"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06c179a19fd61b134ccb6fb9bedc3244ed9d05d7e6e11d5f85accbf90b702548"
+checksum = "bb59f3ddfe0b4a64b67c644be62791a051a1ac289ccc3ae3dd1c0ad1befa4346"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -440,9 +440,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-linux"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c2fae4f217fcf165925ce46d7781f222dcb60eb7fbcc35ca597bf809c12390d"
+checksum = "7a7bc02e457aa2b8b9a1585f63880f3a2d80337afa9662f7270735c3ea152574"
 dependencies = [
  "ashpd",
  "axp-cu-core",
@@ -457,9 +457,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-macos"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1de822648ea7a2ef83079759f328fe18056ce820be046ed380048e8e51995ca"
+checksum = "e0e65df237b5a8641cd87f830fa2c08de102d328e5cfc5499883131911bb96db"
 dependencies = [
  "accessibility-ng",
  "axp-cu-core",
@@ -471,15 +471,16 @@ dependencies = [
  "macos-accessibility-client 0.0.2",
  "serde",
  "serde_json",
+ "sysinfo",
  "tokio",
  "xcap",
 ]
 
 [[package]]
 name = "axp-cu-plugin-voice"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81b0c76693126e1fa875b1b7fa970eddb0b65b5ceed2afead00ed1b91eb7bda1"
+checksum = "a3cca11d6e64b34f12982af613ce4b7df8a4118e1e53fef99ee169ea28a2ab1c"
 dependencies = [
  "async-trait",
  "axp-cu-core",
@@ -493,9 +494,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-reactive"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc08eb9edfb3f4deab686bd9ed8839ec24d93c9e17818cac6bffa1059abe30c9"
+checksum = "fa22c0edb8200f89337f083d6afea6d11c0fd8d231864e9e908c582d05663e64"
 dependencies = [
  "axp-cu-core",
  "image",
@@ -508,9 +509,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-windows"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50fe7ddddf9c1d03c3decd8f01a85595111955635016e6f3fb07be4e69f133be"
+checksum = "4de5f661e44ac8973fd68bed315f757a96920fae0140b00f71ffe9d04ba32a44"
 dependencies = [
  "axp-cu-core",
  "base64 0.22.1",
@@ -519,6 +520,7 @@ dependencies = [
  "image",
  "serde",
  "serde_json",
+ "sysinfo",
  "tokio",
  "uiautomation",
  "xcap",
@@ -2734,6 +2736,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ntapi"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3b335231dfd352ffb0f8017f3b6027a4917f7df785ea2143d8af2adc66980ae"
+dependencies = [
+ "winapi",
+]
+
+[[package]]
 name = "num"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3052,6 +3063,16 @@ dependencies = [
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",
+]
+
+[[package]]
+name = "objc2-io-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33fafba39597d6dc1fb709123dfa8289d39406734be322956a69f0931c73bb15"
+dependencies = [
+ "libc",
+ "objc2-core-foundation",
 ]
 
 [[package]]
@@ -4631,6 +4652,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sysinfo"
+version = "0.40.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ebe31c61260d7bc4bfc204a2d096c428a4c9ef59ca48bfa693d17fec4f129ad"
+dependencies = [
+ "libc",
+ "memchr",
+ "ntapi",
+ "objc2-core-foundation",
+ "objc2-io-kit",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "system-deps"
 version = "7.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5662,6 +5697,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
+name = "winapi"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
+dependencies = [
+ "winapi-i686-pc-windows-gnu",
+ "winapi-x86_64-pc-windows-gnu",
+]
+
+[[package]]
+name = "winapi-i686-pc-windows-gnu"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
+
+[[package]]
 name = "winapi-util"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5669,6 +5720,12 @@ checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "winapi-x86_64-pc-windows-gnu"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "windowfunctions"

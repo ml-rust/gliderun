@@ -1,4 +1,4 @@
-//! Tauri v2 desktop shell embedding `gliderun-core` (`axp-cu` 0.16) in-process.
+//! Tauri v2 desktop shell embedding `gliderun-core` (`axp-cu` 0.17) in-process.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2566,6 +2566,20 @@ async fn list_monitors(
 }
 
 #[tauri::command]
+async fn list_windows(
+    backend: State<'_, SharedBackend>,
+) -> Result<Vec<gliderun_core::WindowInfo>, String> {
+    use gliderun_core::WindowManager;
+    let Some(backend) = &backend.0 else {
+        return Err("desktop backend unavailable".into());
+    };
+    backend
+        .list_windows()
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
 fn reset_session(
     app: tauri::AppHandle,
     session: State<'_, SharedSession>,
@@ -2765,6 +2779,8 @@ async fn run_prompt_inner(
     provider: String,
     use_demo_backend: bool,
     monitor_id: Option<String>,
+    window_id: Option<String>,
+    allow_focus_fallback: Option<bool>,
     action_speed: Option<gliderun_core::ActionSpeed>,
 ) -> Result<RunOutcome, String> {
     let _esc_guard = EscKillSwitchGuard::new(app.clone());
@@ -2788,8 +2804,34 @@ async fn run_prompt_inner(
         .ok()
         .flatten()
         .unwrap_or_default();
+    let scope = if let Some(win_id) = &window_id {
+        if let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>() {
+            spec_ctrl.clear_ledger();
+        }
+        let shared = app
+            .try_state::<SharedBackend>()
+            .ok_or_else(|| "desktop backend unavailable".to_string())?;
+        let backend = shared
+            .0
+            .as_ref()
+            .ok_or_else(|| "desktop backend unavailable".to_string())?;
+        gliderun_core::resolve_background_window_scope(
+            backend.as_ref(),
+            win_id,
+            allow_focus_fallback.unwrap_or(false),
+        )
+        .await
+        .map_err(|err| err.to_string())?
+    } else {
+        gliderun_core::ExecutionScope::FullDesktop
+    };
+    let is_bg_window = matches!(
+        scope,
+        gliderun_core::ExecutionScope::BackgroundWindow { .. }
+    );
     let mut prompt = prompt;
-    if source == gliderun_core::InputSource::Voice
+    if !is_bg_window
+        && source == gliderun_core::InputSource::Voice
         && let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>()
         && let Some(reconciliation) = spec_ctrl.reconcile_final(&prompt)
     {
@@ -2848,8 +2890,10 @@ async fn run_prompt_inner(
         mode,
         provider: spec,
         backend_kind,
+        scope: scope.clone(),
         config: gliderun_core::RunConfig {
             monitor_id,
+            scope,
             system1: runtime_cfg.system1,
             action_speed: action_speed.unwrap_or(runtime_cfg.execution.speed),
             cdp: runtime_cfg.cdp,
@@ -2869,7 +2913,7 @@ async fn run_prompt_inner(
         voice: Some(warm.voice_snapshot()),
         cached_ocr: Some(warm.ocr_snapshot().await),
         trace_bus: Some(trace_bus),
-        screen_hub: if use_demo_backend { None } else { shared_hub },
+        screen_hub: if use_demo_backend || is_bg_window { None } else { shared_hub },
         capture_guard: Some(Arc::new(TauriCaptureVisibilityGuard::new(app.clone()))),
     };
     let handle = supervisor
@@ -2894,6 +2938,8 @@ async fn run_prompt(
     provider: String,
     use_demo_backend: bool,
     monitor_id: Option<String>,
+    window_id: Option<String>,
+    allow_focus_fallback: Option<bool>,
     input_source: Option<gliderun_core::InputSource>,
     action_speed: Option<gliderun_core::ActionSpeed>,
 ) -> Result<RunOutcome, String> {
@@ -2909,6 +2955,8 @@ async fn run_prompt(
         provider,
         use_demo_backend,
         monitor_id,
+        window_id,
+        allow_focus_fallback,
         action_speed,
     )
     .await
@@ -2978,6 +3026,8 @@ async fn run_audio(
         provider,
         use_demo_backend,
         monitor_id,
+        None,
+        None,
         action_speed,
     )
     .await
@@ -3397,6 +3447,8 @@ async fn run_audio_bytes(
         mode,
         provider,
         use_demo_backend,
+        None,
+        None,
         None,
         action_speed,
     )
@@ -4842,6 +4894,7 @@ pub fn run() {
             voice_engines,
             live_providers,
             list_monitors,
+            list_windows,
             run_prompt,
             run_audio,
             run_audio_bytes,

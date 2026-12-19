@@ -151,6 +151,14 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_system1: bool,
 
+        /// Pin execution to a specific window ID (background window mode)
+        #[arg(long)]
+        window: Option<String>,
+
+        /// Allow falling back to focusing the pinned window if background delivery is unsupported
+        #[arg(long, default_value_t = false)]
+        allow_focus_fallback: bool,
+
         /// Action pacing speed override
         #[arg(long, value_enum)]
         speed: Option<SpeedArg>,
@@ -747,6 +755,8 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             yes,
             trace_file,
             no_system1,
+            window,
+            allow_focus_fallback,
             speed,
         } => {
             let runtime_cfg = gliderun_core::load_runtime_config(None)?.unwrap_or_default();
@@ -757,7 +767,18 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             let action_speed = speed.map(Into::into).unwrap_or(runtime_cfg.execution.speed);
             let spec = ProviderSpec::parse(&provider)?;
             let resolved_backend = DesktopBackend::resolve(backend.into())?;
+            let scope = if let Some(win_id) = &window {
+                gliderun_core::resolve_background_window_scope(
+                    &resolved_backend,
+                    win_id,
+                    allow_focus_fallback,
+                )
+                .await?
+            } else {
+                gliderun_core::ExecutionScope::FullDesktop
+            };
             let mut runner = GlideRunner::new(resolved_backend, spec, mode.into())
+                .with_scope(scope)
                 .with_config(RunConfig {
                     max_turns,
                     system1,

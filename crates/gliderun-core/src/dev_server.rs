@@ -9,7 +9,9 @@ use axp_core::{
     AxpRuntime, CapToken, CapabilitySet, Error as AxpError, InProcessFuture, InProcessOutput,
     InProcessProvider, InvocationContext, RuntimeCapability, StateProvider,
 };
-use axp_cu::{A11yFilter, A11yReader, BoxFuture, ScreenCapture, compact_a11y_snapshot};
+use axp_cu::{
+    A11yFilter, A11yReader, BoxFuture, ScreenCapture, WindowManager, compact_a11y_snapshot,
+};
 use axp_proto::{EnforcementTier, StateEntry, StateSummary};
 use axp_transport::{AppState, BasePath, LocalEndpointGuard, ServerPolicy, serve_with_shutdown};
 use base64::Engine as _;
@@ -630,6 +632,9 @@ struct RunArgs {
     provider: Option<String>,
     backend: Option<String>,
     monitor_id: Option<String>,
+    window_id: Option<String>,
+    #[serde(default)]
+    allow_focus_fallback: bool,
     max_turns: Option<usize>,
     l2_thinking_override: Option<String>,
     fallback_provider: Option<String>,
@@ -717,6 +722,8 @@ struct RunExecParams {
     provider: Option<String>,
     backend_kind: BackendKind,
     monitor_id: Option<String>,
+    window_id: Option<String>,
+    allow_focus_fallback: bool,
     max_turns: Option<usize>,
     l2_thinking_override: Option<String>,
     fallback_provider: Option<String>,
@@ -812,10 +819,27 @@ async fn execute_run(
         .map(ProviderSpec::parse)
         .transpose()
         .map_err(|e| e.to_string())?;
+    let scope = if let Some(win_id) = &params.window_id {
+        let backend = DesktopBackend::resolve(params.backend_kind).map_err(|e| e.to_string())?;
+        crate::runner::resolve_background_window_scope(
+            &backend,
+            win_id,
+            params.allow_focus_fallback,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    } else {
+        crate::runner::ExecutionScope::FullDesktop
+    };
+    let is_bg_window = matches!(
+        scope,
+        crate::runner::ExecutionScope::BackgroundWindow { .. }
+    );
     let defaults = RunConfig::default();
     let config = RunConfig {
         max_turns: params.max_turns.unwrap_or(defaults.max_turns),
         monitor_id: params.monitor_id,
+        scope,
         fallback_provider,
         l2_thinking_override,
         ask_user_timeout_ms: params.ask_user_timeout_ms.or(defaults.ask_user_timeout_ms),
@@ -832,7 +856,11 @@ async fn execute_run(
         }
         taken
     };
-    let screen_hub = state.screen_hub_for_backend(params.backend_kind);
+    let screen_hub = if is_bg_window {
+        None
+    } else {
+        state.screen_hub_for_backend(params.backend_kind)
+    };
     let _ = params.auto_yes;
     let spec = crate::task_runtime::RunSpec {
         prompt: params.prompt,
@@ -841,6 +869,7 @@ async fn execute_run(
         mode: params.mode,
         provider: provider_spec,
         backend_kind: params.backend_kind,
+        scope: config.scope.clone(),
         config,
         trust_policy: Some(effective_policy),
         target_window: None,
@@ -1028,6 +1057,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     "provider": { "type": "string" },
                     "backend": { "type": "string", "enum": ["demo", "auto", "linux", "macos", "windows"] },
                     "monitor_id": { "type": "string" },
+                    "window_id": { "type": "string" },
+                    "allow_focus_fallback": { "type": "boolean" },
                     "max_turns": { "type": "integer", "minimum": 1 },
                     "l2_thinking_override": { "type": "string", "enum": ["off", "minimal", "low", "medium", "high", "default"] },
                     "fallback_provider": { "type": "string" },
@@ -1093,6 +1124,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                                 provider: parsed.provider,
                                 backend_kind,
                                 monitor_id: parsed.monitor_id,
+                                window_id: parsed.window_id,
+                                allow_focus_fallback: parsed.allow_focus_fallback,
                                 max_turns: parsed.max_turns,
                                 l2_thinking_override: parsed.l2_thinking_override,
                                 fallback_provider: parsed.fallback_provider,
@@ -1119,6 +1152,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                                     provider: parsed.provider,
                                     backend_kind,
                                     monitor_id: parsed.monitor_id,
+                                    window_id: parsed.window_id,
+                                    allow_focus_fallback: parsed.allow_focus_fallback,
                                     max_turns: parsed.max_turns,
                                     l2_thinking_override: parsed.l2_thinking_override,
                                     fallback_provider: parsed.fallback_provider,
@@ -1147,6 +1182,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "type": "object",
                 "properties": {
                     "backend": { "type": "string", "enum": ["demo", "auto", "linux", "macos", "windows"] },
+                    "window_id": { "type": "string" },
                     "include_ocr": { "type": "boolean" },
                     "include_screenshot": { "type": "boolean" }
                 },
@@ -1158,6 +1194,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     #[derive(Deserialize, Default)]
                     struct ObserveArgs {
                         backend: Option<String>,
+                        window_id: Option<String>,
                         #[serde(default)]
                         include_ocr: bool,
                         #[serde(default)]
@@ -1196,7 +1233,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     let backend = DesktopBackend::resolve(backend_kind)
                         .map_err(|e| axp_exec_err(e.to_string()))?;
                     let is_demo = matches!(backend, DesktopBackend::Demo);
-                    let hub = if is_demo {
+                    let hub = if is_demo || parsed.window_id.is_some() {
                         None
                     } else {
                         state.screen_hub_for_backend(backend_kind)
@@ -1204,13 +1241,31 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     let frame_seq = hub.as_ref().map(|h| h.latest().frame_seq);
                     let active_window = if is_demo {
                         None
+                    } else if let Some(win_id) = &parsed.window_id {
+                        backend
+                            .list_windows()
+                            .await
+                            .ok()
+                            .and_then(|ws| {
+                                ws.into_iter().find(|w| {
+                                    axp_cu::window_id_matches(
+                                        w.window_id.as_deref().unwrap_or(""),
+                                        win_id,
+                                    )
+                                })
+                            })
                     } else {
                         backend.active_window().await.ok().flatten()
                     };
                     let compact_a11y = if is_demo {
                         None
                     } else {
-                        backend.read_a11y().await.ok().map(|raw| {
+                        let a11y_res = if let Some(win_id) = &parsed.window_id {
+                            backend.read_a11y_for_window(win_id).await
+                        } else {
+                            backend.read_a11y().await
+                        };
+                        a11y_res.ok().map(|raw| {
                             compact_a11y_snapshot(
                                 &raw,
                                 A11yFilter {
@@ -1245,11 +1300,12 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     };
                     let modal_detected = scene.modal_detected;
                     let screenshot_base64 = if parsed.include_screenshot {
-                        backend
-                            .capture_screen()
-                            .await
-                            .ok()
-                            .map(|shot| BASE64.encode(&shot.bytes))
+                        let shot_res = if let Some(win_id) = &parsed.window_id {
+                            backend.capture_window(win_id).await
+                        } else {
+                            backend.capture_screen().await
+                        };
+                        shot_res.ok().map(|shot| BASE64.encode(&shot.bytes))
                     } else {
                         None
                     };
@@ -1285,6 +1341,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     "mode": { "type": "string", "enum": ["dry_run", "confirm", "guide", "live"] },
                     "backend": { "type": "string", "enum": ["demo", "auto", "linux", "macos", "windows"] },
                     "expected_frame_seq": { "type": "integer", "minimum": 0 },
+                    "window_id": { "type": "string" },
+                    "allow_focus_fallback": { "type": "boolean" },
                     "wait_for_confirm": { "type": "boolean" },
                     "wait": { "type": "boolean" }
                 },
@@ -1300,6 +1358,9 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         mode: Option<String>,
                         backend: Option<String>,
                         expected_frame_seq: Option<u64>,
+                        window_id: Option<String>,
+                        #[serde(default)]
+                        allow_focus_fallback: bool,
                         #[serde(default)]
                         wait_for_confirm: bool,
                         #[serde(default = "default_true")]
@@ -1323,7 +1384,28 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         )));
                     }
                     let backend_kind = parse_backend(parsed.backend.as_deref())?;
-                    let screen_hub = state.screen_hub_for_backend(backend_kind);
+                    let scope = if let Some(win_id) = &parsed.window_id {
+                        let backend = DesktopBackend::resolve(backend_kind)
+                            .map_err(|e| axp_exec_err(e.to_string()))?;
+                        crate::runner::resolve_background_window_scope(
+                            &backend,
+                            win_id,
+                            parsed.allow_focus_fallback,
+                        )
+                        .await
+                        .map_err(|e| axp_exec_err(e.to_string()))?
+                    } else {
+                        crate::runner::ExecutionScope::FullDesktop
+                    };
+                    let is_bg_window = matches!(
+                        scope,
+                        crate::runner::ExecutionScope::BackgroundWindow { .. }
+                    );
+                    let screen_hub = if is_bg_window {
+                        None
+                    } else {
+                        state.screen_hub_for_backend(backend_kind)
+                    };
                     let spec = crate::task_runtime::ActionBatchSpec {
                         actions: parsed.actions,
                         mode,
@@ -1333,7 +1415,10 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         screen_hub,
                         capture_guard: None,
                         trace_bus: None,
-                        config: RunConfig::default(),
+                        config: RunConfig {
+                            scope,
+                            ..RunConfig::default()
+                        },
                     };
                     let handle = state
                         .supervisor
@@ -2308,6 +2393,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         mode,
                         provider: provider_spec,
                         backend_kind,
+                        scope: config.scope.clone(),
                         config,
                         trust_policy: None,
                         target_window: None,

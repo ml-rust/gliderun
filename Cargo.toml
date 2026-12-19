@@ -17,11 +17,11 @@ repository = "https://github.com/ml-rust/gliderun"
 authors = ["The Gliderun Authors"]
 
 [workspace.dependencies]
-axp-cu = { version = "0.16", default-features = false, features = ["reactive", "reactive-ocr", "linux", "macos", "windows"] }
+axp-cu = { version = "0.17", default-features = false, features = ["reactive", "reactive-ocr", "linux", "macos", "windows"] }
 axp-core = { version = "0.10.1", default-features = false }
 axp-proto = { version = "0.10.1" }
 axp-transport = { version = "0.10.1", default-features = false }
-axp-cu-plugin-voice = { version = "0.16", default-features = false }
+axp-cu-plugin-voice = { version = "0.17", default-features = false }
 
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }

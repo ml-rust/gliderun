@@ -124,7 +124,7 @@ impl DesktopBackend {
             || (trimmed.len() >= 3 && trimmed.as_bytes()[1] == b':');
 
         if !is_url_or_path {
-            // If an existing window already matches this app name, focus it immediately via axp-cu 0.16 WindowManager.
+            // If an existing window already matches this app name, focus it immediately via axp-cu 0.17 WindowManager.
             if let Ok(win) = self.focus_window(trimmed).await {
                 return Ok(ExecResult {
                     status: "ok".to_string(),
@@ -134,7 +134,7 @@ impl DesktopBackend {
                 });
             }
             if let Some((launched, focus_hints)) = try_launch_app_by_name(trimmed)? {
-                // Poll axp-cu 0.16 WindowManager up to ~2.4s to bring the newly launched window to the foreground.
+                // Poll axp-cu 0.17 WindowManager up to ~2.4s to bring the newly launched window to the foreground.
                 'poll: for _ in 0..20 {
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                     if self.focus_window(trimmed).await.is_ok() {
@@ -651,6 +651,75 @@ impl ScreenCapture for DesktopBackend {
         }
     }
 
+    fn capture_window<'a>(&'a self, window_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        match self {
+            Self::Linux(b) => b.capture_window(window_id),
+            Self::Macos(b) => b.capture_window(window_id),
+            Self::Windows(b) => b.capture_window(window_id),
+            #[cfg(test)]
+            Self::Mock(b) => b.capture_window(window_id),
+            Self::Demo => {
+                let matched = axp_cu::window_id_matches("demo-win-1", window_id);
+                Box::pin(async move {
+                    if matched {
+                        Ok(Screenshot {
+                            bytes: Vec::new(),
+                            mime_type: "image/jpeg".to_string(),
+                            width: Some(800),
+                            height: Some(600),
+                        })
+                    } else {
+                        Err(CuError::Backend(format!(
+                            "demo window `{window_id}` not found"
+                        )))
+                    }
+                })
+            }
+        }
+    }
+
+    fn capture_window_raw<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        match self {
+            Self::Linux(b) => b.capture_window_raw(window_id),
+            Self::Macos(b) => b.capture_window_raw(window_id),
+            Self::Windows(b) => b.capture_window_raw(window_id),
+            #[cfg(test)]
+            Self::Mock(b) => b.capture_window_raw(window_id),
+            Self::Demo => {
+                let matched = axp_cu::window_id_matches("demo-win-1", window_id);
+                Box::pin(async move {
+                    if matched {
+                        Ok(Some(RawFrame {
+                            width: 800,
+                            height: 600,
+                            format: axp_cu::PixelFormat::Rgba8,
+                            bytes: vec![240u8; 800 * 600 * 4],
+                            display: Some(axp_cu::DisplayGeometry {
+                                origin_x: 100,
+                                origin_y: 80,
+                                width_pt: 800,
+                                height_pt: 600,
+                                scale_factor: 1.0,
+                                physical_origin_x: 100,
+                                physical_origin_y: 80,
+                                physical_width: 800,
+                                physical_height: 600,
+                                input_space: axp_cu::InputCoordSpace::LogicalPoints,
+                            }),
+                        }))
+                    } else {
+                        Err(CuError::Backend(format!(
+                            "demo window `{window_id}` not found"
+                        )))
+                    }
+                })
+            }
+        }
+    }
+
     fn cursor_state(&self) -> BoxFuture<'_, CuResult<Option<axp_cu::CursorState>>> {
         match self {
             Self::Linux(b) => b.cursor_state(),
@@ -1136,6 +1205,44 @@ impl A11yReader for DesktopBackend {
         }
     }
 
+    fn read_a11y_for_window<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<A11ySnapshot>> {
+        match self {
+            Self::Linux(b) => b.read_a11y_for_window(window_id),
+            Self::Macos(b) => b.read_a11y_for_window(window_id),
+            Self::Windows(b) => b.read_a11y_for_window(window_id),
+            #[cfg(test)]
+            Self::Mock(b) => b.read_a11y_for_window(window_id),
+            Self::Demo => {
+                let matched = axp_cu::window_id_matches("demo-win-1", window_id);
+                Box::pin(async move {
+                    if matched {
+                        Ok(A11ySnapshot {
+                            nodes: vec![axp_cu::A11yNode {
+                                role: "Button".to_string(),
+                                name: "Demo Submit".to_string(),
+                                text: String::new(),
+                                x: 140,
+                                y: 120,
+                                w: 120,
+                                h: 36,
+                                editable: false,
+                                focused: false,
+                            }],
+                            truncated: false,
+                        })
+                    } else {
+                        Err(CuError::Backend(format!(
+                            "demo window `{window_id}` not found"
+                        )))
+                    }
+                })
+            }
+        }
+    }
+
     fn a11y_invoke(&self, node_id: &str) -> BoxFuture<'_, CuResult<()>> {
         match self {
             Self::Linux(b) => b.a11y_invoke(node_id),
@@ -1248,7 +1355,23 @@ impl WindowManager for DesktopBackend {
             Self::Windows(b) => b.list_windows(),
             #[cfg(test)]
             Self::Mock(b) => b.list_windows(),
-            Self::Demo => Box::pin(async { Ok(Vec::new()) }),
+            Self::Demo => Box::pin(async {
+                Ok(vec![WindowInfo {
+                    title: "Demo Window".to_string(),
+                    bounds: Some(axp_cu::Rect {
+                        x: 100,
+                        y: 80,
+                        width: 800,
+                        height: 600,
+                    }),
+                    focused: false,
+                    coord_space: axp_cu::InputCoordSpace::LogicalPoints,
+                    window_id: Some("demo-win-1".to_string()),
+                    app_name: Some("DemoApp".to_string()),
+                    pid: Some(4242),
+                    process_start_time_ms: Some(1_700_000_000_000),
+                }])
+            }),
         }
     }
 

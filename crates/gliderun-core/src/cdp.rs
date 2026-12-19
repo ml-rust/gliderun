@@ -888,6 +888,7 @@ mod tests {
             window_id: None,
             app_name: app_name.map(str::to_string),
             pid: None,
+            process_start_time_ms: None,
         }
     }
 

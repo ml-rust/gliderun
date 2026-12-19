@@ -130,6 +130,36 @@ fn node_rect(node: &A11yNode) -> Option<Rect> {
     }
 }
 
+fn clamp_rect_to_frame(
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    frame_dims: Option<(u32, u32)>,
+) -> Option<Rect> {
+    let (cx0, cy0, cx1, cy1) = if let Some((fw, fh)) = frame_dims {
+        let fw = i64::from(fw);
+        let fh = i64::from(fh);
+        (
+            x0.clamp(0, fw),
+            y0.clamp(0, fh),
+            x1.clamp(0, fw),
+            y1.clamp(0, fh),
+        )
+    } else {
+        (x0, y0, x1, y1)
+    };
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
+    Some(Rect {
+        x: cx0 as i32,
+        y: cy0 as i32,
+        width: (cx1 - cx0) as u32,
+        height: (cy1 - cy0) as u32,
+    })
+}
+
 fn scale_logical_rect_to_px(
     r: Rect,
     display: Option<&DisplayGeometry>,
@@ -138,24 +168,31 @@ fn scale_logical_rect_to_px(
     if r.width == 0 || r.height == 0 {
         return None;
     }
-    let _ = frame_dims;
-    let scale: f64 = match display {
+    let (x0, y0, x1, y1) = match display {
         Some(d) if d.input_space == axp_cu::InputCoordSpace::LogicalPoints => {
             let s = f64::from(d.scale_factor);
-            if s.is_finite() && s > 0.0 { s } else { 1.0 }
+            let scale = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+            let rx = (f64::from(r.x) - f64::from(d.origin_x)) * scale;
+            let ry = (f64::from(r.y) - f64::from(d.origin_y)) * scale;
+            let rw = (f64::from(r.width) * scale).max(1.0);
+            let rh = (f64::from(r.height) * scale).max(1.0);
+            let x0 = rx.round() as i64;
+            let y0 = ry.round() as i64;
+            (x0, y0, x0 + rw.round() as i64, y0 + rh.round() as i64)
         }
-        _ => 1.0,
+        Some(d) => {
+            let x0 = i64::from(r.x) - i64::from(d.physical_origin_x);
+            let y0 = i64::from(r.y) - i64::from(d.physical_origin_y);
+            (x0, y0, x0 + i64::from(r.width), y0 + i64::from(r.height))
+        }
+        None => (
+            i64::from(r.x),
+            i64::from(r.y),
+            i64::from(r.x) + i64::from(r.width),
+            i64::from(r.y) + i64::from(r.height),
+        ),
     };
-    let x = ((r.x as f64) * scale).round() as i32;
-    let y = ((r.y as f64) * scale).round() as i32;
-    let width = ((r.width as f64) * scale).round().max(1.0) as u32;
-    let height = ((r.height as f64) * scale).round().max(1.0) as u32;
-    Some(Rect {
-        x,
-        y,
-        width,
-        height,
-    })
+    clamp_rect_to_frame(x0, y0, x1, y1, frame_dims)
 }
 
 /// Collects pixel-space bounding rects of all secure fields across a11y and CDP sources.
@@ -186,8 +223,26 @@ pub fn collect_secure_rects_px(
         }
     }
     for &r in cdp_secure_rects {
-        if let Some(px) = valid_rect(r) {
-            out.push(px);
+        if let Some(v) = valid_rect(r) {
+            let (ox, oy) = display
+                .map(|d| {
+                    (
+                        i64::from(d.physical_origin_x),
+                        i64::from(d.physical_origin_y),
+                    )
+                })
+                .unwrap_or((0, 0));
+            let x0 = i64::from(v.x) - ox;
+            let y0 = i64::from(v.y) - oy;
+            if let Some(px) = clamp_rect_to_frame(
+                x0,
+                y0,
+                x0 + i64::from(v.width),
+                y0 + i64::from(v.height),
+                frame_dims,
+            ) {
+                out.push(px);
+            }
         }
     }
     out
@@ -493,5 +548,63 @@ mod tests {
         assert!(is_loopback_url("http://[::1]:11434/v1"));
         assert!(!is_loopback_url("http://localhost.evil.com/v1"));
         assert!(!is_loopback_url("http://user@127.0.0.1:11434/v1"));
+    }
+
+    #[test]
+    fn collect_secure_rects_px_subtracts_nonzero_window_origin() {
+        let display = DisplayGeometry {
+            origin_x: 300,
+            origin_y: 200,
+            width_pt: 800,
+            height_pt: 600,
+            scale_factor: 1.0,
+            physical_origin_x: 300,
+            physical_origin_y: 200,
+            physical_width: 800,
+            physical_height: 600,
+            input_space: axp_cu::InputCoordSpace::LogicalPoints,
+        };
+        let pw_node = A11yNode {
+            role: "Password".into(),
+            name: "Password".into(),
+            text: String::new(),
+            x: 350,
+            y: 260,
+            w: 120,
+            h: 24,
+            editable: true,
+            focused: false,
+        };
+        let rects = collect_secure_rects_px(
+            Some(&pw_node),
+            None,
+            &[Rect {
+                x: 400,
+                y: 300,
+                width: 80,
+                height: 20,
+            }],
+            Some(&display),
+            Some((800, 600)),
+        );
+        assert_eq!(rects.len(), 2);
+        assert_eq!(
+            rects[0],
+            Rect {
+                x: 50,
+                y: 60,
+                width: 120,
+                height: 24,
+            }
+        );
+        assert_eq!(
+            rects[1],
+            Rect {
+                x: 100,
+                y: 100,
+                width: 80,
+                height: 20,
+            }
+        );
     }
 }
