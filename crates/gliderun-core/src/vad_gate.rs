@@ -279,6 +279,8 @@ pub struct VoicePreGate {
     pending: Vec<f32>,
     noise_floor_rms: f32,
     barge_in_streak: u32,
+    barge_in_fired: bool,
+    last_tts_playing: bool,
 }
 
 impl VoicePreGate {
@@ -298,6 +300,8 @@ impl VoicePreGate {
                 pending: Vec::new(),
                 noise_floor_rms: 0.005,
                 barge_in_streak: 0,
+                barge_in_fired: false,
+                last_tts_playing: false,
             }
         }
         #[cfg(not(feature = "plugin-voice-vad"))]
@@ -307,6 +311,8 @@ impl VoicePreGate {
                 pending: Vec::new(),
                 noise_floor_rms: 0.005,
                 barge_in_streak: 0,
+                barge_in_fired: false,
+                last_tts_playing: false,
             }
         }
     }
@@ -465,6 +471,8 @@ impl VoicePreGate {
     pub fn reset(&mut self) {
         self.pending.clear();
         self.barge_in_streak = 0;
+        self.barge_in_fired = false;
+        self.last_tts_playing = false;
         #[cfg(feature = "plugin-voice-vad")]
         if let Some(gate) = self.gate.as_mut() {
             let _ = gate.reset();
@@ -475,12 +483,16 @@ impl VoicePreGate {
     ///
     /// Applies elevated energy margins while `tts_playing` is `true` (`min_rms = 0.045`,
     /// `noise_mult = 4.0`) vs. silent (`min_rms = 0.015`, `noise_mult = 2.5`) and requires
-    /// two consecutive speech frames before setting `barge_in = true`.
+    /// two consecutive speech frames before setting `barge_in = true` on the rising edge.
     pub fn filter_live_pcm16_with_barge_in(
         &mut self,
         pcm16_le: &[u8],
         tts_playing: bool,
     ) -> BargeInResult {
+        if tts_playing && !self.last_tts_playing {
+            self.barge_in_fired = false;
+        }
+        self.last_tts_playing = tts_playing;
         let rms = pcm16_le_rms(pcm16_le);
         let (min_rms, noise_mult) = if tts_playing {
             (0.045f32, 4.0f32)
@@ -548,14 +560,22 @@ impl VoicePreGate {
         };
 
         let detected = audio_speech && vad_speech;
-        if detected {
+        let barge_in = if detected {
             self.barge_in_streak = self.barge_in_streak.saturating_add(1);
+            if self.barge_in_streak >= 2 && !self.barge_in_fired {
+                self.barge_in_fired = true;
+                true
+            } else {
+                false
+            }
         } else {
             self.barge_in_streak = 0;
-        }
+            self.barge_in_fired = false;
+            false
+        };
         BargeInResult {
             filtered_pcm16,
-            barge_in: self.barge_in_streak >= 2,
+            barge_in,
         }
     }
 
@@ -796,6 +816,43 @@ mod tests {
         let loud = const_pcm16(4000, 160);
         assert!(!gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
         assert!(gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
+    }
+
+    #[test]
+    fn barge_in_fires_only_on_rising_edge() {
+        let missing = PathBuf::from("/nonexistent/gliderun-vad-missing.safetensors");
+        let mut gate = VoicePreGate::try_new(Some(&missing));
+        let loud = const_pcm16(4000, 160);
+        assert!(!gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
+        assert!(gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
+        assert!(!gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
+        assert!(!gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
+    }
+
+    #[test]
+    fn barge_in_resets_after_silence() {
+        let missing = PathBuf::from("/nonexistent/gliderun-vad-missing.safetensors");
+        let mut gate = VoicePreGate::try_new(Some(&missing));
+        let loud = const_pcm16(4000, 160);
+        let quiet = const_pcm16(50, 160);
+        assert!(!gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
+        assert!(gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
+        assert!(!gate.filter_live_pcm16_with_barge_in(&quiet, true).barge_in);
+        assert!(!gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
+        assert!(gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
+    }
+
+    #[test]
+    fn barge_in_resets_on_tts_playing_transition() {
+        let missing = PathBuf::from("/nonexistent/gliderun-vad-missing.safetensors");
+        let mut gate = VoicePreGate::try_new(Some(&missing));
+        let loud = const_pcm16(4000, 160);
+        assert!(!gate.filter_live_pcm16_with_barge_in(&loud, false).barge_in);
+        assert!(gate.filter_live_pcm16_with_barge_in(&loud, false).barge_in);
+        assert!(!gate.filter_live_pcm16_with_barge_in(&loud, false).barge_in);
+        // Transition false -> true clears barge_in_fired so the next loud frame can fire.
+        assert!(gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
+        assert!(!gate.filter_live_pcm16_with_barge_in(&loud, true).barge_in);
     }
 
     #[test]

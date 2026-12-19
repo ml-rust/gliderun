@@ -164,30 +164,222 @@ impl LiveRegistry {
 
 type WsReadHalf = futures_util::stream::SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
+const AUDIO_QUEUE_CAP: usize = 64;
+
+enum PendingWsFrame {
+    Raw(Message),
+    OpenAi {
+        item_id: String,
+        mime: String,
+        b64: String,
+    },
+}
+
+#[derive(Clone)]
+struct PriorityWsWriter {
+    critical_tx: mpsc::UnboundedSender<Message>,
+    audio_queue: Arc<std::sync::Mutex<VecDeque<Message>>>,
+    audio_notify: Arc<tokio::sync::Notify>,
+    frame_slot: Arc<std::sync::Mutex<Option<PendingWsFrame>>>,
+    frame_notify: Arc<tokio::sync::Notify>,
+}
+
+impl PriorityWsWriter {
+    fn send_critical(&self, msg: Message) -> GlideResult<()> {
+        self.critical_tx
+            .send(msg)
+            .map_err(|_| GlideError::Provider("live websocket writer closed".to_string()))
+    }
+
+    fn send_critical_json(&self, payload: &Value) -> GlideResult<()> {
+        let text = serde_json::to_string(payload)
+            .map_err(|e| GlideError::Provider(format!("live serialize failed: {e}")))?;
+        self.send_critical(Message::Text(text.into()))
+    }
+
+    fn send_audio(&self, payload: &Value) -> GlideResult<()> {
+        if self.critical_tx.is_closed() {
+            return Err(GlideError::Provider(
+                "live websocket writer closed".to_string(),
+            ));
+        }
+        let text = serde_json::to_string(payload)
+            .map_err(|e| GlideError::Provider(format!("live serialize failed: {e}")))?;
+        {
+            let mut q = self.audio_queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() >= AUDIO_QUEUE_CAP {
+                q.pop_front();
+            }
+            q.push_back(Message::Text(text.into()));
+        }
+        self.audio_notify.notify_one();
+        Ok(())
+    }
+
+    fn send_frame(&self, frame: PendingWsFrame) -> GlideResult<()> {
+        if self.critical_tx.is_closed() {
+            return Err(GlideError::Provider(
+                "live websocket writer closed".to_string(),
+            ));
+        }
+        {
+            let mut slot = self.frame_slot.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(frame);
+        }
+        self.frame_notify.notify_one();
+        Ok(())
+    }
+}
+
 fn spawn_ws_writer(
     mut write: futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
-) -> mpsc::UnboundedSender<Message> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+) -> PriorityWsWriter {
+    let (critical_tx, mut critical_rx) = mpsc::unbounded_channel::<Message>();
+    let audio_queue = Arc::new(std::sync::Mutex::new(VecDeque::<Message>::new()));
+    let audio_notify = Arc::new(tokio::sync::Notify::new());
+    let frame_slot = Arc::new(std::sync::Mutex::new(None::<PendingWsFrame>));
+    let frame_notify = Arc::new(tokio::sync::Notify::new());
+
+    let writer_audio_queue = Arc::clone(&audio_queue);
+    let writer_audio_notify = Arc::clone(&audio_notify);
+    let writer_frame_slot = Arc::clone(&frame_slot);
+    let writer_frame_notify = Arc::clone(&frame_notify);
+
     tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            let is_close = matches!(msg, Message::Close(_));
-            if write.send(msg).await.is_err() {
-                break;
-            }
-            if is_close {
-                break;
+        let mut sent_frame_ids: VecDeque<String> = VecDeque::new();
+        loop {
+            let next_critical = critical_rx.try_recv().ok();
+            let next_audio = if next_critical.is_none() {
+                writer_audio_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop_front()
+            } else {
+                None
+            };
+            let next_frame = if next_critical.is_none() && next_audio.is_none() {
+                writer_frame_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+            } else {
+                None
+            };
+            let next_msg = if let Some(msg) = next_critical {
+                Some(msg)
+            } else if let Some(msg) = next_audio {
+                Some(msg)
+            } else if let Some(frame) = next_frame {
+                match frame {
+                    PendingWsFrame::Raw(msg) => Some(msg),
+                    PendingWsFrame::OpenAi { item_id, mime, b64 } => {
+                        if sent_frame_ids.len() >= 2
+                            && let Some(old_id) = sent_frame_ids.pop_front()
+                        {
+                            let delete_payload = json!({
+                                "type": "conversation.item.delete",
+                                "item_id": old_id
+                            });
+                            if let Ok(text) = serde_json::to_string(&delete_payload)
+                                && write.send(Message::Text(text.into())).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        sent_frame_ids.push_back(item_id.clone());
+                        let create_payload = json!({
+                            "type": "conversation.item.create",
+                            "item": {
+                                "id": item_id,
+                                "type": "message",
+                                "role": "user",
+                                "content": [{
+                                    "type": "input_image",
+                                    "image_url": format!("data:{mime};base64,{b64}")
+                                }]
+                            }
+                        });
+                        serde_json::to_string(&create_payload)
+                            .ok()
+                            .map(|text| Message::Text(text.into()))
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    maybe_msg = critical_rx.recv() => match maybe_msg {
+                        Some(msg) => Some(msg),
+                        None => break,
+                    },
+                    () = writer_audio_notify.notified() => continue,
+                    () = writer_frame_notify.notified() => continue,
+                }
+            };
+
+            if let Some(msg) = next_msg {
+                let is_close = matches!(msg, Message::Close(_));
+                if write.send(msg).await.is_err() {
+                    break;
+                }
+                if is_close {
+                    break;
+                }
             }
         }
         let _ = write.close().await;
     });
-    tx
+
+    PriorityWsWriter {
+        critical_tx,
+        audio_queue,
+        audio_notify,
+        frame_slot,
+        frame_notify,
+    }
 }
 
-fn send_json_msg(tx: &mpsc::UnboundedSender<Message>, payload: &Value) -> GlideResult<()> {
-    let text = serde_json::to_string(payload)
-        .map_err(|e| GlideError::Provider(format!("live serialize failed: {e}")))?;
-    tx.send(Message::Text(text.into()))
-        .map_err(|_| GlideError::Provider("live websocket writer closed".to_string()))
+struct Pcm16Resampler16To24 {
+    prev_sample: Option<i16>,
+    phase_num: u8,
+}
+
+impl Pcm16Resampler16To24 {
+    const fn new() -> Self {
+        Self {
+            prev_sample: None,
+            phase_num: 0,
+        }
+    }
+
+    fn resample(&mut self, pcm16_le: &[u8]) -> Vec<u8> {
+        let in_samples = pcm16_le.len() / 2;
+        if in_samples == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity((in_samples * 3 / 2 + 2) * 2);
+        for &[lo, hi] in pcm16_le.as_chunks::<2>().0 {
+            let curr = i16::from_le_bytes([lo, hi]);
+            match self.prev_sample {
+                None => {
+                    out.extend_from_slice(&curr.to_le_bytes());
+                    self.prev_sample = Some(curr);
+                    self.phase_num = 2;
+                }
+                Some(prev) => {
+                    while self.phase_num < 3 {
+                        let p = i32::from(self.phase_num);
+                        let interpolated =
+                            ((i32::from(prev) * (3 - p) + i32::from(curr) * p) / 3) as i16;
+                        out.extend_from_slice(&interpolated.to_le_bytes());
+                        self.phase_num += 2;
+                    }
+                    self.phase_num -= 3;
+                    self.prev_sample = Some(curr);
+                }
+            }
+        }
+        out
+    }
 }
 
 fn parse_action_value(val: &Value) -> Vec<Action> {
@@ -273,7 +465,7 @@ impl LiveProvider for GeminiLiveProvider {
             let (write, read) = ws_stream.split();
             let tx = spawn_ws_writer(write);
 
-            send_json_msg(&tx, &gemini_setup_payload(config))?;
+            tx.send_critical_json(&gemini_setup_payload(config))?;
 
             let sample_rate_hz = if config.sample_rate_hz == 0 {
                 16000
@@ -340,7 +532,7 @@ fn gemini_setup_payload(config: &LiveSessionConfig) -> Value {
 }
 
 struct GeminiLiveSession {
-    tx: mpsc::UnboundedSender<Message>,
+    tx: PriorityWsWriter,
     read: Mutex<WsReadHalf>,
     sample_rate_hz: u32,
     pending_events: Mutex<VecDeque<LiveEvent>>,
@@ -350,17 +542,14 @@ impl LiveSession for GeminiLiveSession {
     fn send_audio<'a>(&'a self, pcm16_le: &'a [u8]) -> BoxFuture<'a, GlideResult<()>> {
         Box::pin(async move {
             let b64 = BASE64.encode(pcm16_le);
-            send_json_msg(
-                &self.tx,
-                &json!({
-                    "realtimeInput": {
-                        "audio": {
-                            "mimeType": format!("audio/pcm;rate={}", self.sample_rate_hz),
-                            "data": b64
-                        }
+            self.tx.send_audio(&json!({
+                "realtimeInput": {
+                    "audio": {
+                        "mimeType": format!("audio/pcm;rate={}", self.sample_rate_hz),
+                        "data": b64
                     }
-                }),
-            )
+                }
+            }))
         })
     }
 
@@ -371,31 +560,29 @@ impl LiveSession for GeminiLiveSession {
     ) -> BoxFuture<'a, GlideResult<()>> {
         Box::pin(async move {
             let b64 = BASE64.encode(image_bytes);
-            send_json_msg(
-                &self.tx,
-                &json!({
-                    "realtimeInput": {
-                        "video": {
-                            "mimeType": mime_type,
-                            "data": b64
-                        }
+            let payload = json!({
+                "realtimeInput": {
+                    "video": {
+                        "mimeType": mime_type,
+                        "data": b64
                     }
-                }),
-            )
+                }
+            });
+            let text = serde_json::to_string(&payload)
+                .map_err(|e| GlideError::Provider(format!("live serialize failed: {e}")))?;
+            self.tx
+                .send_frame(PendingWsFrame::Raw(Message::Text(text.into())))
         })
     }
 
     fn send_text<'a>(&'a self, text: &'a str) -> BoxFuture<'a, GlideResult<()>> {
         Box::pin(async move {
-            send_json_msg(
-                &self.tx,
-                &json!({
-                    "clientContent": {
-                        "turns": [{ "role": "user", "parts": [{ "text": text }] }],
-                        "turnComplete": true
-                    }
-                }),
-            )
+            self.tx.send_critical_json(&json!({
+                "clientContent": {
+                    "turns": [{ "role": "user", "parts": [{ "text": text }] }],
+                    "turnComplete": true
+                }
+            }))
         })
     }
 
@@ -408,18 +595,15 @@ impl LiveSession for GeminiLiveSession {
         Box::pin(async move {
             let response: Value = serde_json::from_str(result_json)
                 .unwrap_or_else(|_| json!({ "output": result_json }));
-            send_json_msg(
-                &self.tx,
-                &json!({
-                    "toolResponse": {
-                        "functionResponses": [{
-                            "id": call_id,
-                            "name": name,
-                            "response": response,
-                        }]
-                    }
-                }),
-            )
+            self.tx.send_critical_json(&json!({
+                "toolResponse": {
+                    "functionResponses": [{
+                        "id": call_id,
+                        "name": name,
+                        "response": response,
+                    }]
+                }
+            }))
         })
     }
 
@@ -483,7 +667,7 @@ impl LiveSession for GeminiLiveSession {
 
     fn close(&self) -> BoxFuture<'_, GlideResult<()>> {
         Box::pin(async move {
-            let _ = self.tx.send(Message::Close(None));
+            let _ = self.tx.send_critical(Message::Close(None));
             Ok(())
         })
     }
@@ -638,13 +822,13 @@ impl LiveProvider for OpenAiRealtimeProvider {
             let (write, read) = ws_stream.split();
             let tx = spawn_ws_writer(write);
 
-            send_json_msg(&tx, &openai_session_update_payload(config))?;
+            tx.send_critical_json(&openai_session_update_payload(config))?;
 
             Ok(Box::new(OpenAiRealtimeSession {
                 tx,
                 read: Mutex::new(read),
                 frame_seq: AtomicU64::new(0),
-                sent_frame_ids: std::sync::Mutex::new(VecDeque::new()),
+                resampler: std::sync::Mutex::new(Pcm16Resampler16To24::new()),
             }) as Box<dyn LiveSession>)
         })
     }
@@ -682,23 +866,28 @@ fn openai_session_update_payload(config: &LiveSessionConfig) -> Value {
 }
 
 struct OpenAiRealtimeSession {
-    tx: mpsc::UnboundedSender<Message>,
+    tx: PriorityWsWriter,
     read: Mutex<WsReadHalf>,
     frame_seq: AtomicU64,
-    sent_frame_ids: std::sync::Mutex<VecDeque<String>>,
+    resampler: std::sync::Mutex<Pcm16Resampler16To24>,
 }
 
 impl LiveSession for OpenAiRealtimeSession {
     fn send_audio<'a>(&'a self, pcm16_le: &'a [u8]) -> BoxFuture<'a, GlideResult<()>> {
         Box::pin(async move {
-            let b64 = BASE64.encode(pcm16_le);
-            send_json_msg(
-                &self.tx,
-                &json!({
-                    "type": "input_audio_buffer.append",
-                    "audio": b64
-                }),
-            )
+            let resampled = self
+                .resampler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resample(pcm16_le);
+            if resampled.is_empty() {
+                return Ok(());
+            }
+            let b64 = BASE64.encode(&resampled);
+            self.tx.send_audio(&json!({
+                "type": "input_audio_buffer.append",
+                "audio": b64
+            }))
         })
     }
 
@@ -710,68 +899,37 @@ impl LiveSession for OpenAiRealtimeSession {
         Box::pin(async move {
             let seq = self.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let item_id = format!("frame-{seq}");
-            let evicted = {
-                let mut ids = self
-                    .sent_frame_ids
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let old = if ids.len() >= 2 {
-                    ids.pop_front()
-                } else {
-                    None
-                };
-                ids.push_back(item_id.clone());
-                old
-            };
-            if let Some(old_id) = evicted {
-                send_json_msg(
-                    &self.tx,
-                    &json!({
-                        "type": "conversation.item.delete",
-                        "item_id": old_id
-                    }),
-                )?;
-            }
             let b64 = BASE64.encode(image_bytes);
-            send_json_msg(
-                &self.tx,
-                &json!({
-                    "type": "conversation.item.create",
-                    "item": {
-                        "id": item_id,
-                        "type": "message",
-                        "role": "user",
-                        "content": [{
-                            "type": "input_image",
-                            "image_url": format!("data:{mime_type};base64,{b64}")
-                        }]
-                    }
-                }),
-            )
+            self.tx.send_frame(PendingWsFrame::OpenAi {
+                item_id,
+                mime: mime_type.to_string(),
+                b64,
+            })
         })
     }
 
     fn interrupt(&self) -> BoxFuture<'_, GlideResult<()>> {
-        Box::pin(async move { send_json_msg(&self.tx, &json!({ "type": "response.cancel" })) })
+        Box::pin(async move {
+            self.tx
+                .send_critical_json(&json!({ "type": "response.cancel" }))
+        })
     }
 
     fn send_text<'a>(&'a self, text: &'a str) -> BoxFuture<'a, GlideResult<()>> {
         Box::pin(async move {
-            send_json_msg(
-                &self.tx,
-                &json!({
-                    "type": "conversation.item.create",
-                    "item": {
-                        "type": "message",
-                        "role": "user",
-                        "content": [{
-                            "type": "input_text",
-                            "text": text
-                        }]
-                    }
-                }),
-            )?;
-            send_json_msg(&self.tx, &json!({ "type": "response.create" }))
+            self.tx.send_critical_json(&json!({
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": text
+                    }]
+                }
+            }))?;
+            self.tx
+                .send_critical_json(&json!({ "type": "response.create" }))
         })
     }
 
@@ -782,18 +940,16 @@ impl LiveSession for OpenAiRealtimeSession {
         result_json: &'a str,
     ) -> BoxFuture<'a, GlideResult<()>> {
         Box::pin(async move {
-            send_json_msg(
-                &self.tx,
-                &json!({
-                    "type": "conversation.item.create",
-                    "item": {
-                        "type": "function_call_output",
-                        "call_id": call_id,
-                        "output": result_json,
-                    }
-                }),
-            )?;
-            send_json_msg(&self.tx, &json!({ "type": "response.create" }))
+            self.tx.send_critical_json(&json!({
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": result_json,
+                }
+            }))?;
+            self.tx
+                .send_critical_json(&json!({ "type": "response.create" }))
         })
     }
 
@@ -837,7 +993,7 @@ impl LiveSession for OpenAiRealtimeSession {
 
     fn close(&self) -> BoxFuture<'_, GlideResult<()>> {
         Box::pin(async move {
-            let _ = self.tx.send(Message::Close(None));
+            let _ = self.tx.send_critical(Message::Close(None));
             Ok(())
         })
     }
@@ -1005,19 +1161,26 @@ mod tests {
                 "END_SENSITIVITY_LOW"
             );
 
-            let frame_msg = ws.next().await.expect("frame").expect("msg");
-            let frame_json: Value =
-                serde_json::from_str(frame_msg.to_text().expect("text")).expect("json");
-            assert!(frame_json["realtimeInput"]["video"]["data"].is_string());
-
-            let audio_msg = ws.next().await.expect("audio").expect("msg");
-            let audio_text = audio_msg.to_text().expect("text");
-            assert!(
-                !audio_text.contains("activityStart"),
-                "interrupt() must not emit activityStart: {audio_text}"
-            );
-            let audio_json: Value = serde_json::from_str(audio_text).expect("json");
-            assert!(audio_json["realtimeInput"]["audio"]["data"].is_string());
+            let mut got_frame = false;
+            let mut got_audio = false;
+            for _ in 0..2 {
+                let msg = ws.next().await.expect("media msg").expect("msg");
+                let text = msg.to_text().expect("text");
+                assert!(
+                    !text.contains("activityStart"),
+                    "interrupt() must not emit activityStart: {text}"
+                );
+                let json: Value = serde_json::from_str(text).expect("json");
+                if json["realtimeInput"]["video"]["data"].is_string() {
+                    got_frame = true;
+                } else if json["realtimeInput"]["audio"]["data"].is_string() {
+                    got_audio = true;
+                } else {
+                    panic!("unexpected client message: {json}");
+                }
+            }
+            assert!(got_frame, "expected video frame message");
+            assert!(got_audio, "expected audio message");
 
             ws.send(Message::Text(
                 json!({
@@ -1107,6 +1270,7 @@ mod tests {
             .await
             .expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
+        let (ack_tx, mut ack_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
 
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
@@ -1132,12 +1296,14 @@ mod tests {
                 serde_json::from_str(frame1_msg.to_text().expect("text")).expect("json");
             assert_eq!(frame1_json["type"], "conversation.item.create");
             assert_eq!(frame1_json["item"]["id"], "frame-1");
+            let _ = ack_tx.send("frame-1");
 
             let frame2_msg = ws.next().await.expect("frame2").expect("msg");
             let frame2_json: Value =
                 serde_json::from_str(frame2_msg.to_text().expect("text")).expect("json");
             assert_eq!(frame2_json["type"], "conversation.item.create");
             assert_eq!(frame2_json["item"]["id"], "frame-2");
+            let _ = ack_tx.send("frame-2");
 
             let delete_msg = ws.next().await.expect("delete").expect("msg");
             let delete_json: Value =
@@ -1150,6 +1316,7 @@ mod tests {
                 serde_json::from_str(frame3_msg.to_text().expect("text")).expect("json");
             assert_eq!(frame3_json["type"], "conversation.item.create");
             assert_eq!(frame3_json["item"]["id"], "frame-3");
+            let _ = ack_tx.send("frame-3");
 
             let cancel_msg = ws.next().await.expect("cancel").expect("msg");
             let cancel_json: Value =
@@ -1160,6 +1327,12 @@ mod tests {
             let audio_json: Value =
                 serde_json::from_str(audio_msg.to_text().expect("text")).expect("json");
             assert_eq!(audio_json["type"], "input_audio_buffer.append");
+            let mut expected_resampler = Pcm16Resampler16To24::new();
+            let expected_audio = expected_resampler.resample(&[5, 6, 7, 8]);
+            assert_eq!(
+                audio_json["audio"].as_str(),
+                Some(BASE64.encode(&expected_audio).as_str())
+            );
 
             ws.send(Message::Text(
                 json!({
@@ -1207,14 +1380,32 @@ mod tests {
             .send_frame("image/jpeg", b"fake-jpeg-1")
             .await
             .expect("send_frame 1");
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), ack_rx.recv())
+                .await
+                .expect("frame-1 ack timeout"),
+            Some("frame-1")
+        );
         session
             .send_frame("image/jpeg", b"fake-jpeg-2")
             .await
             .expect("send_frame 2");
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), ack_rx.recv())
+                .await
+                .expect("frame-2 ack timeout"),
+            Some("frame-2")
+        );
         session
             .send_frame("image/jpeg", b"fake-jpeg-3")
             .await
             .expect("send_frame 3");
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), ack_rx.recv())
+                .await
+                .expect("frame-3 ack timeout"),
+            Some("frame-3")
+        );
         session.interrupt().await.expect("interrupt");
         session.send_audio(&[5, 6, 7, 8]).await.expect("send_audio");
 
@@ -1280,5 +1471,130 @@ mod tests {
             LiveEvent::ReplyText { text } if text == "hello world"
         ));
         assert!(matches!(&events[2], LiveEvent::Actions { actions, .. } if actions.len() == 1));
+    }
+
+    #[test]
+    fn resampler_16k_to_24k_exact_counts() {
+        let mut r = Pcm16Resampler16To24::new();
+        assert_eq!(r.resample(&vec![0u8; 320 * 2]).len(), 479 * 2);
+
+        let mut r = Pcm16Resampler16To24::new();
+        let a = r.resample(&vec![0u8; 320 * 2]);
+        let b = r.resample(&vec![0u8; 320 * 2]);
+        assert_eq!(a.len() + b.len(), 959 * 2);
+
+        let mut r = Pcm16Resampler16To24::new();
+        assert_eq!(r.resample(&[0u8; 2 * 2]).len(), 2 * 2);
+
+        let mut r = Pcm16Resampler16To24::new();
+        let a = r.resample(&[0u8; 3 * 2]);
+        let b = r.resample(&[0u8; 3 * 2]);
+        assert_eq!(a.len() + b.len(), 8 * 2);
+    }
+
+    #[test]
+    fn resampler_16k_to_24k_preserves_dc() {
+        for dc in [1000i16, -1000i16] {
+            let mut input = Vec::with_capacity(64 * 2);
+            for _ in 0..64 {
+                input.extend_from_slice(&dc.to_le_bytes());
+            }
+            let mut r = Pcm16Resampler16To24::new();
+            let out = r.resample(&input);
+            assert!(!out.is_empty());
+            for &[lo, hi] in out.as_chunks::<2>().0 {
+                assert_eq!(i16::from_le_bytes([lo, hi]), dc);
+            }
+        }
+    }
+
+    #[test]
+    fn resampler_16k_to_24k_sine_continuity_across_chunks() {
+        let n = 640usize;
+        let mut input = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let s = ((2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin() * 12_000.0)
+                as i16;
+            input.extend_from_slice(&s.to_le_bytes());
+        }
+        let mut whole_r = Pcm16Resampler16To24::new();
+        let whole = whole_r.resample(&input);
+
+        let mut chunk_r = Pcm16Resampler16To24::new();
+        let mut chunked = chunk_r.resample(&input[..320 * 2]);
+        chunked.extend_from_slice(&chunk_r.resample(&input[320 * 2..]));
+        assert_eq!(whole, chunked);
+    }
+
+    #[test]
+    fn resampler_16k_to_24k_handles_empty_and_odd_byte() {
+        let mut r = Pcm16Resampler16To24::new();
+        assert!(r.resample(&[]).is_empty());
+        assert!(r.resample(&[42u8]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn priority_ws_writer_preempts_and_coalesces_frames() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("ws accept");
+            let mut received = Vec::new();
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(t) = msg {
+                    let v: Value = serde_json::from_str(&t).expect("json");
+                    received.push(v);
+                    if received.len() == 3 {
+                        break;
+                    }
+                } else if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+            received
+        });
+
+        let (ws_stream, _) = connect_async(format!("ws://{addr}"))
+            .await
+            .expect("connect");
+        let (write, _read) = ws_stream.split();
+        let tx = spawn_ws_writer(write);
+
+        // Enqueue multiple frames, audio, and critical before the writer drains them.
+        tx.send_frame(PendingWsFrame::OpenAi {
+            item_id: "frame-1".to_string(),
+            mime: "image/jpeg".to_string(),
+            b64: "MQ==".to_string(),
+        })
+        .expect("frame 1");
+        tx.send_frame(PendingWsFrame::OpenAi {
+            item_id: "frame-2".to_string(),
+            mime: "image/jpeg".to_string(),
+            b64: "Mg==".to_string(),
+        })
+        .expect("frame 2");
+        tx.send_audio(&json!({ "type": "input_audio_buffer.append", "audio": "AA==" }))
+            .expect("audio");
+        tx.send_critical_json(&json!({ "type": "response.cancel" }))
+            .expect("critical");
+
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("server timeout")
+            .expect("server");
+
+        tx.send_critical(Message::Close(None)).expect("close");
+
+        assert_eq!(received.len(), 3);
+        assert_eq!(received[0]["type"], "response.cancel");
+        assert_eq!(received[1]["type"], "input_audio_buffer.append");
+        assert_eq!(received[2]["type"], "conversation.item.create");
+        assert_eq!(received[2]["item"]["id"], "frame-2");
     }
 }
