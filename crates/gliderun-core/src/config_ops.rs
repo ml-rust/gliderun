@@ -3,7 +3,7 @@
 //! Used by both the Tauri desktop app and the AXP `dev-server` so configuration
 //! management and model discovery share a single implementation.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +79,79 @@ pub struct ProviderConfigDetail {
     pub entry: Option<CustomProviderEntry>,
     pub disabled: bool,
     pub has_saved_key: bool,
+}
+
+/// Reads the configured thinking-level override for a `(provider_id, model)` pair.
+pub fn get_model_thinking(provider_id: &str, model: &str) -> GlideResult<Option<ThinkingLevel>> {
+    get_model_thinking_at(None, provider_id, model)
+}
+
+/// Reads the configured thinking-level override for a `(provider_id, model)` pair
+/// from an explicit `providers.toml` path (or the default path when `None`).
+pub fn get_model_thinking_at(
+    path: Option<&Path>,
+    provider_id: &str,
+    model: &str,
+) -> GlideResult<Option<ThinkingLevel>> {
+    let provider = provider_id.trim();
+    let model = model.trim();
+    if provider.is_empty() || model.is_empty() {
+        return Ok(None);
+    }
+    let cfg = load_providers_config(path)?.unwrap_or_default();
+    Ok(cfg
+        .model_thinking
+        .get(provider)
+        .and_then(|models| models.get(model))
+        .copied()
+        .filter(|level| *level != ThinkingLevel::Default))
+}
+
+/// Persists (or removes, when `None` or `Default`) a thinking-level override
+/// for `(provider_id, model)` in `providers.toml`.
+pub fn set_model_thinking(
+    provider_id: &str,
+    model: &str,
+    thinking: Option<ThinkingLevel>,
+) -> GlideResult<()> {
+    set_model_thinking_at(None, provider_id, model, thinking)
+}
+
+/// Persists (or removes, when `None` or `Default`) a thinking-level override
+/// for `(provider_id, model)` at an explicit `providers.toml` path (or the
+/// default path when `None`).
+pub fn set_model_thinking_at(
+    path: Option<&Path>,
+    provider_id: &str,
+    model: &str,
+    thinking: Option<ThinkingLevel>,
+) -> GlideResult<()> {
+    let provider = provider_id.trim();
+    let model = model.trim();
+    if provider.is_empty() || model.is_empty() {
+        return Err(GlideError::InvalidInput(
+            "provider_id and model must not be empty".into(),
+        ));
+    }
+    let mut cfg = load_providers_config(path)?.unwrap_or_default();
+    match thinking {
+        Some(level) if level != ThinkingLevel::Default => {
+            cfg.model_thinking
+                .entry(provider.to_string())
+                .or_default()
+                .insert(model.to_string(), level);
+        }
+        _ => {
+            if let Some(models) = cfg.model_thinking.get_mut(provider) {
+                models.remove(model);
+                if models.is_empty() {
+                    cfg.model_thinking.remove(provider);
+                }
+            }
+        }
+    }
+    save_providers_config(&cfg, path)?;
+    Ok(())
 }
 
 /// Loads the configuration detail for a provider ID.
@@ -778,5 +851,50 @@ mod tests {
             .await
             .expect_err("unknown kind must error");
         assert!(matches!(err, GlideError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn model_thinking_roundtrip_and_prune() {
+        let dir = std::env::temp_dir().join(format!(
+            "gliderun-model-thinking-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("providers.toml");
+        let _ = std::fs::remove_file(&cfg_path);
+
+        assert_eq!(
+            get_model_thinking_at(Some(&cfg_path), "codex", "o4-mini").unwrap(),
+            None
+        );
+        set_model_thinking_at(
+            Some(&cfg_path),
+            "codex",
+            "o4-mini",
+            Some(ThinkingLevel::High),
+        )
+        .unwrap();
+        assert_eq!(
+            get_model_thinking_at(Some(&cfg_path), "codex", "o4-mini").unwrap(),
+            Some(ThinkingLevel::High)
+        );
+
+        set_model_thinking_at(
+            Some(&cfg_path),
+            "codex",
+            "o4-mini",
+            Some(ThinkingLevel::Default),
+        )
+        .unwrap();
+        assert_eq!(
+            get_model_thinking_at(Some(&cfg_path), "codex", "o4-mini").unwrap(),
+            None
+        );
+        let cfg = load_providers_config(Some(&cfg_path))
+            .unwrap()
+            .unwrap_or_default();
+        assert!(cfg.model_thinking.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

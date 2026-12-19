@@ -925,9 +925,16 @@ pub struct RunConfig {
     /// Optional fallback provider to escalate to when recovery reaches `L2Pivot` or higher.
     #[serde(default)]
     pub fallback_provider: Option<ProviderSpec>,
+    /// Optional thinking-level override applied on normal turns (`< L2Pivot`).
+    #[serde(default)]
+    pub model_thinking_override: Option<crate::provider::ThinkingLevel>,
     /// Optional thinking-level override applied when recovery reaches `L2Pivot` or higher.
     #[serde(default)]
     pub l2_thinking_override: Option<crate::provider::ThinkingLevel>,
+    /// When true, attempt local System-1 policies on A11y+CDP candidates before
+    /// heavy JPEG/Base64/OCR encoding.
+    #[serde(default = "default_true")]
+    pub progressive_perception: bool,
     /// Rust-owned trust policy for web URL safety evaluation.
     #[serde(default)]
     pub trust_policy: crate::safety::TrustPolicy,
@@ -964,6 +971,10 @@ struct FallbackFrame {
     height: Option<u32>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_ask_user_timeout_ms() -> Option<u64> {
     Some(45_000)
 }
@@ -981,7 +992,9 @@ impl Default for RunConfig {
             record_trajectories: false,
             monitor_id: None,
             fallback_provider: None,
+            model_thinking_override: None,
             l2_thinking_override: None,
+            progressive_perception: true,
             trust_policy: crate::safety::TrustPolicy::default(),
             input_source: crate::session::InputSource::Typed,
             ask_user_timeout_ms: default_ask_user_timeout_ms(),
@@ -2217,243 +2230,50 @@ impl GlideRunner {
                 }
             }
 
-            // Determine if any configured provider may send frames remotely.
-            let primary_remote =
-                crate::secure_mask::is_remote_provider(&self.provider, providers_cfg_once.as_ref());
-            let fallback_remote = self.config.fallback_provider.as_ref().is_some_and(|s| {
-                crate::secure_mask::is_remote_provider(s, providers_cfg_once.as_ref())
-            });
-            let system1_remote = self.config.system1_provider.as_deref().is_some_and(|p| {
-                ProviderSpec::parse(p)
-                    .map(|s| {
-                        crate::secure_mask::is_remote_provider(&s, providers_cfg_once.as_ref())
-                    })
-                    .unwrap_or(true)
-            });
-            let any_remote = primary_remote || fallback_remote || system1_remote;
-            let is_native_os = self.backend.is_native_os();
-
-            let raw_dims = raw_frame
-                .as_ref()
-                .map(|r| (r.width, r.height))
-                .or_else(|| fallback_frame.as_ref().and_then(|f| f.width.zip(f.height)));
-            let secure_rects_px = if self.config.privacy.mask_secure_fields {
-                if let Some(layout) = composite_layout.as_ref() {
-                    crate::secure_mask::collect_secure_rects_composite(
-                        layout,
-                        focused_node.as_ref(),
-                        raw_a11y.as_ref(),
-                    )
-                } else {
-                    crate::secure_mask::collect_secure_rects_px(
-                        focused_node.as_ref(),
-                        raw_a11y.as_ref(),
-                        &cdp_secure_rects,
-                        turn_display.as_ref(),
-                        raw_dims,
-                    )
+            // Progressive Local System-1 Fast Pre-Pass: evaluate local A11y+CDP candidates
+            // BEFORE heavy visual encoding (secure masking, JPEG, Base64, OCR, full analyze_scene).
+            let is_guide = self.mode == ExecutionMode::Guide;
+            let mut progressive_prepass_attempted = false;
+            let mut prepass_candidates_len = 0usize;
+            let mut prepass_hit = false;
+            let mut prepass_frame_hash: Option<u64> = None;
+            let mut prepass_frame_dims: Option<(u32, u32)> = None;
+            let mut system1_actions = None;
+            if self.config.progressive_perception
+                && !is_guide
+                && self.config.system1_provider.is_none()
+                && run_state.active_directive.is_none()
+                && !candidates.is_empty()
+                && let Some(controller) = &self.tiered
+            {
+                if active_win.is_none() {
+                    active_win = self.backend.active_window().await.ok().flatten();
                 }
-            } else {
-                Vec::new()
-            };
-            let any_secure_field = self.config.privacy.mask_secure_fields
-                && crate::secure_mask::has_any_secure_field(
-                    focused_node.as_ref(),
-                    raw_a11y.as_ref(),
-                    &cdp_secure_rects,
-                );
-
-            let mut held_frame = false;
-            let truncation_decision = crate::secure_mask::evaluate_truncation_fail_closed(
-                &crate::secure_mask::TruncationContext {
-                    raw_a11y_present: a11y_tree_ok,
-                    raw_a11y_truncated: raw_a11y.as_ref().is_some_and(|r| r.truncated),
-                    cdp_inspected,
-                    focused_probe_ok,
-                    focused_node: focused_node.as_ref(),
-                    active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
-                    active_window_app: active_win.as_ref().and_then(|w| w.app_name.as_deref()),
-                    active_window_safe_for_degraded_a11y:
-                        crate::secure_mask::is_active_window_safe_for_degraded_a11y(
-                            active_win.as_ref(),
-                        ),
-                },
-            );
-            if any_remote
-                && is_native_os
-                && self.config.privacy.fail_closed_remote_frames
-                && let crate::secure_mask::TruncationDecision::FailClosed(reason) =
-                    truncation_decision
-            {
-                held_frame = true;
-                self.emit_trace(TraceEvent::SecureFieldMasked {
-                    turn,
-                    masked_rects: 0,
-                    held_frame: true,
-                    reason: reason.into(),
-                    timestamp_ms: now_timestamp_ms(),
-                });
-            } else if any_remote
-                && is_native_os
-                && raw_frame.is_none()
-                && fallback_frame.is_some()
-                && any_secure_field
-            {
-                held_frame = true;
-                self.emit_trace(TraceEvent::SecureFieldMasked {
-                    turn,
-                    masked_rects: secure_rects_px.len(),
-                    held_frame: true,
-                    reason: "fallback_frame_secure_field".into(),
-                    timestamp_ms: now_timestamp_ms(),
-                });
-            } else if let Some(raw) = raw_frame.as_mut()
-                && !secure_rects_px.is_empty()
-            {
-                let masked_count = crate::secure_mask::mask_raw_frame_rects(
-                    raw,
-                    &secure_rects_px,
-                    self.config.privacy.mask_padding_px,
-                );
-                if masked_count > 0 {
-                    self.emit_trace(TraceEvent::SecureFieldMasked {
-                        turn,
-                        masked_rects: masked_count,
-                        held_frame: false,
-                        reason: "masked_raw_frame".into(),
-                        timestamp_ms: now_timestamp_ms(),
-                    });
-                }
-            }
-
-            // Encode JPEG AFTER masking (and only when not held).
-            let mut frame_hash = None;
-            if !held_frame {
-                if let Some(raw) = raw_frame.as_ref() {
-                    let raw_clone = raw.clone();
-                    if let Ok(Ok(encoded)) = tokio::task::spawn_blocking(move || {
-                        axp_cu::encode_resized_jpeg(&raw_clone, 1280, 75)
-                    })
-                    .await
-                        && !encoded.bytes.is_empty()
+                if let Some(win) = &active_win {
+                    if prev_window_info
+                        .as_ref()
+                        .is_some_and(|prev| window_identity_changed(prev, win))
                     {
-                        let h_val = fnv1a_hash(&encoded.bytes);
-                        frame_hash = Some(h_val);
-                        if last_frame_hash == Some(h_val) && !history.is_empty() {
-                            observation.screen_unchanged = true;
-                        }
-                        let (mw, mh) = CoordTransform::new(raw.display, (raw.width, raw.height))
-                            .model_screen_dims();
-                        observation.screen_width = Some(mw);
-                        observation.screen_height = Some(mh);
-                        observation.screen_mime = Some(encoded.mime_type);
-                        observation.screen_base64 =
-                            Some(base64::engine::general_purpose::STANDARD.encode(&encoded.bytes));
+                        run_state.on_window_changed();
                     }
-                } else if let Some(fb) = fallback_frame.as_ref()
-                    && !fb.bytes.is_empty()
-                {
-                    let h_val = fnv1a_hash(&fb.bytes);
-                    frame_hash = Some(h_val);
-                    if last_frame_hash == Some(h_val) && !history.is_empty() {
-                        observation.screen_unchanged = true;
-                    }
-                    observation.screen_width = fb.width;
-                    observation.screen_height = fb.height;
-                    observation.screen_mime = Some(fb.mime_type.clone());
-                    observation.screen_base64 =
-                        Some(base64::engine::general_purpose::STANDARD.encode(&fb.bytes));
+                    prev_window_info = Some(win.clone());
                 }
-            }
-            last_frame_hash = frame_hash;
 
-            let wm = run_state.render_prompt_window(last_structural_hash);
-            if !wm.is_empty() {
-                observation.working_memory = Some(wm);
-            }
-            let has_screen = observation.screen_base64.is_some();
-            let frame_dims = observation.screen_width.zip(observation.screen_height);
-            on_event(&RunEvent::TurnStarted {
-                turn,
-                has_screen,
-                a11y_nodes: a11y_count,
-            });
-            turns_started.fetch_add(1, Ordering::Relaxed);
-            self.emit_trace(TraceEvent::TurnStarted {
-                turn,
-                structural_hash: last_structural_hash,
-                timestamp_ms: now_timestamp_ms(),
-            });
+                let turn_struct_hash =
+                    compute_structural_hash(raw_frame.as_ref(), active_win.as_ref(), a11y_count)
+                        .or(last_structural_hash);
+                last_structural_hash = turn_struct_hash;
 
-            // Build ActionCandidates from a11y + optional pure-Rust local OCR (axp-cu 0.16) on masked frame.
-            if !held_frame
-                && let (Some(ocr), Some(raw)) = (&ocr_engine, raw_frame.as_ref())
-                && let Ok(merged) =
-                    extract_and_merge_ocr(ocr.as_ref(), raw, candidates.clone(), 0.5).await
-            {
-                candidates = merged;
-            }
-
-            if let Some(m) = monitor.as_ref() {
-                m.disarm_cursor_drift();
-            }
-            if !Self::is_background_window_for(&turn_scope)
-                && !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide)
-            {
-                let _ = self.ensure_non_gliderun_focus(&prompt_lower).await;
-            }
-            let mut foreground_modal_bounds = None;
-            let mut modal_text_context = String::new();
-            if let Some(layout) = composite_layout.as_ref() {
-                let summary = layout.composite_prompt_summary();
-                match observation.a11y_json.as_mut() {
-                    Some(existing) if !existing.is_empty() => {
-                        existing.push('\n');
-                        existing.push_str(&summary);
-                    }
-                    _ => {
-                        observation.a11y_json = Some(summary);
-                    }
-                }
-            }
-            if raw_frame.is_some() || !candidates.is_empty() {
-                let scene_active_win = match (composite_layout.as_ref(), active_win.as_ref()) {
-                    (Some(layout), Some(w)) => {
-                        let mut mapped_win = w.clone();
-                        if let Some(b) = w.bounds {
-                            mapped_win.bounds = layout
-                                .desktop_a11y_rect_to_composite_rects(
-                                    b.x,
-                                    b.y,
-                                    b.width as i32,
-                                    b.height as i32,
-                                )
-                                .into_iter()
-                                .next();
-                        }
-                        Some(mapped_win)
-                    }
-                    (_, w) => w.cloned(),
-                };
-                let scene_cursor =
-                    match (composite_layout.as_ref(), cursor_st.as_ref()) {
-                        (Some(layout), Some(c)) => layout
-                            .desktop_point_to_composite_px(c.x, c.y)
-                            .map(|(cx, cy)| {
-                                let mut mapped_c = *c;
-                                mapped_c.x = cx.round() as i32;
-                                mapped_c.y = cy.round() as i32;
-                                mapped_c
-                            }),
-                        (_, c) => c.cloned(),
-                    };
+                let mut foreground_modal_bounds = None;
+                let mut modal_text_context = String::new();
                 let scene_input = SceneInput {
-                    frame: raw_frame.as_ref(),
-                    active_window: scene_active_win.as_ref(),
-                    cursor: scene_cursor.as_ref(),
+                    frame: None,
+                    active_window: active_win.as_ref(),
+                    cursor: cursor_st.as_ref(),
                     dirty_rects: &[],
                 };
-                let scene = analyze_scene(&scene_input, candidates, &SceneConfig::default());
+                let scene =
+                    analyze_scene(&scene_input, candidates.clone(), &SceneConfig::default());
                 let compact_scene = scene.to_compact_lines(8);
                 if !compact_scene.is_empty() {
                     observation.scene_lines = Some(compact_scene);
@@ -2480,51 +2300,33 @@ impl GlideRunner {
                     }
                     modal_text_context = modal_labels.join(" ");
                 }
-                candidates = scene.candidates;
-            }
-            if active_win.is_none() {
-                active_win = self.backend.active_window().await.ok().flatten();
-            }
-            if let Some(win) = &active_win {
-                if prev_window_info
-                    .as_ref()
-                    .is_some_and(|prev| window_identity_changed(prev, win))
+                let prepass_candidates = scene.candidates;
+                prepass_frame_dims = raw_frame.as_ref().map(|raw| {
+                    CoordTransform::new(raw.display, (raw.width, raw.height)).model_screen_dims()
+                });
+                let raw_frame_hash = raw_frame.as_ref().map(|r| fnv1a_hash(&r.bytes));
+                let prompt_type_payload = extract_prompt_type_payload(trimmed);
+                let dead_end_keys: std::collections::HashSet<String> = run_state
+                    .dead_ends
+                    .iter()
+                    .filter(|d| d.structural_hash == turn_struct_hash)
+                    .map(|d| d.action_key.clone())
+                    .collect();
                 {
-                    run_state.on_window_changed();
+                    let mut ctx_guard = self.system1_ctx.write().unwrap_or_else(|e| e.into_inner());
+                    *ctx_guard = System1TurnContext {
+                        structural_hash: turn_struct_hash,
+                        dead_end_keys,
+                        foreground_modal_bounds,
+                        modal_text_context,
+                        prompt_type_payload: prompt_type_payload.clone(),
+                        display: turn_display,
+                    };
                 }
-                prev_window_info = Some(win.clone());
-            }
 
-            let turn_struct_hash =
-                compute_structural_hash(raw_frame.as_ref(), active_win.as_ref(), a11y_count)
-                    .or(last_structural_hash);
-            last_structural_hash = turn_struct_hash;
+                progressive_prepass_attempted = true;
+                prepass_candidates_len = candidates.len();
 
-            let prompt_type_payload = extract_prompt_type_payload(trimmed);
-            let dead_end_keys: std::collections::HashSet<String> = run_state
-                .dead_ends
-                .iter()
-                .filter(|d| d.structural_hash == turn_struct_hash)
-                .map(|d| d.action_key.clone())
-                .collect();
-            {
-                let mut ctx_guard = self.system1_ctx.write().unwrap_or_else(|e| e.into_inner());
-                *ctx_guard = System1TurnContext {
-                    structural_hash: turn_struct_hash,
-                    dead_end_keys,
-                    foreground_modal_bounds,
-                    modal_text_context,
-                    prompt_type_payload: prompt_type_payload.clone(),
-                    display: turn_display,
-                };
-            }
-
-            // Non-autoregressive System-1 policy evaluation via axp-cu-reactive TieredController.
-            let mut system1_actions = None;
-            if let Some(controller) = &self.tiered
-                && !candidates.is_empty()
-                && run_state.active_directive.is_none()
-            {
                 let mut policy_state = PolicyState::new(trimmed);
                 if let Some(raw) = raw_frame.as_ref() {
                     policy_state = policy_state.with_frame(raw);
@@ -2535,7 +2337,7 @@ impl GlideRunner {
                 if let Some(win) = active_win.as_ref() {
                     policy_state = policy_state.with_active_window(win);
                 }
-                if let Ok(outcome) = controller.step(&policy_state, &candidates).await {
+                if let Ok(outcome) = controller.step(&policy_state, &prepass_candidates).await {
                     match outcome {
                         TieredOutcome::Act {
                             tier,
@@ -2548,19 +2350,11 @@ impl GlideRunner {
                                 turn_display.as_ref(),
                                 prompt_type_payload.as_deref(),
                             );
-                            let mapped = if self.mode == ExecutionMode::Guide {
-                                convert_tier1_for_guide(mapped, &candidate).unwrap_or_default()
-                            } else {
-                                mapped
-                            };
                             if !mapped.is_empty() {
                                 let mut drifted = false;
                                 if !is_all_monitors
                                     && (self.backend.is_native_os() || self.screen_hub.is_some())
-                                    && !matches!(
-                                        self.mode,
-                                        ExecutionMode::DryRun | ExecutionMode::Guide
-                                    )
+                                    && self.mode != ExecutionMode::DryRun
                                     && let Some(obs_frame) = raw_frame.as_ref()
                                 {
                                     let check_frame = match self
@@ -2660,9 +2454,9 @@ impl GlideRunner {
                                                 let _ = logger.append(&TrajectoryRecord {
                                                     step: turn as u64,
                                                     goal: trimmed.to_string(),
-                                                    frame_hash,
-                                                    frame_dims,
-                                                    candidates: candidates.clone(),
+                                                    frame_hash: raw_frame_hash,
+                                                    frame_dims: prepass_frame_dims,
+                                                    candidates: prepass_candidates.clone(),
                                                     chosen_id: Some(candidate.id.clone()),
                                                     tier,
                                                     escalated: true,
@@ -2675,6 +2469,10 @@ impl GlideRunner {
                                     }
                                 }
                                 if !drifted {
+                                    candidates = prepass_candidates;
+                                    prepass_frame_hash = raw_frame_hash;
+                                    last_frame_hash = raw_frame_hash;
+                                    prepass_hit = true;
                                     system1_actions = Some((
                                         mapped,
                                         format!("system1-policy ({tier:?})"),
@@ -2686,6 +2484,10 @@ impl GlideRunner {
                             }
                         }
                         TieredOutcome::Done { tier, decision, .. } => {
+                            candidates = prepass_candidates;
+                            prepass_frame_hash = raw_frame_hash;
+                            last_frame_hash = raw_frame_hash;
+                            prepass_hit = true;
                             system1_actions = Some((
                                 vec![Action::Done {
                                     summary: "goal completed by System-1 policy".into(),
@@ -2700,6 +2502,529 @@ impl GlideRunner {
                     }
                 }
             }
+
+            let (frame_hash, frame_dims) = if prepass_hit {
+                let wm = run_state.render_prompt_window(last_structural_hash);
+                if !wm.is_empty() {
+                    observation.working_memory = Some(wm);
+                }
+                on_event(&RunEvent::TurnStarted {
+                    turn,
+                    has_screen: false,
+                    a11y_nodes: a11y_count,
+                });
+                turns_started.fetch_add(1, Ordering::Relaxed);
+                self.emit_trace(TraceEvent::TurnStarted {
+                    turn,
+                    structural_hash: last_structural_hash,
+                    timestamp_ms: now_timestamp_ms(),
+                });
+                if let Some(m) = monitor.as_ref() {
+                    m.disarm_cursor_drift();
+                }
+                if !Self::is_background_window_for(&turn_scope)
+                    && self.mode != ExecutionMode::DryRun
+                {
+                    let _ = self.ensure_non_gliderun_focus(&prompt_lower).await;
+                }
+                (prepass_frame_hash, prepass_frame_dims)
+            } else {
+                // Determine if any configured provider may send frames remotely.
+                let primary_remote = crate::secure_mask::is_remote_provider(
+                    &self.provider,
+                    providers_cfg_once.as_ref(),
+                );
+                let fallback_remote = self.config.fallback_provider.as_ref().is_some_and(|s| {
+                    crate::secure_mask::is_remote_provider(s, providers_cfg_once.as_ref())
+                });
+                let system1_remote = self.config.system1_provider.as_deref().is_some_and(|p| {
+                    ProviderSpec::parse(p)
+                        .map(|s| {
+                            crate::secure_mask::is_remote_provider(&s, providers_cfg_once.as_ref())
+                        })
+                        .unwrap_or(true)
+                });
+                let any_remote = primary_remote || fallback_remote || system1_remote;
+                let is_native_os = self.backend.is_native_os();
+
+                let raw_dims = raw_frame
+                    .as_ref()
+                    .map(|r| (r.width, r.height))
+                    .or_else(|| fallback_frame.as_ref().and_then(|f| f.width.zip(f.height)));
+                let secure_rects_px = if self.config.privacy.mask_secure_fields {
+                    if let Some(layout) = composite_layout.as_ref() {
+                        crate::secure_mask::collect_secure_rects_composite(
+                            layout,
+                            focused_node.as_ref(),
+                            raw_a11y.as_ref(),
+                        )
+                    } else {
+                        crate::secure_mask::collect_secure_rects_px(
+                            focused_node.as_ref(),
+                            raw_a11y.as_ref(),
+                            &cdp_secure_rects,
+                            turn_display.as_ref(),
+                            raw_dims,
+                        )
+                    }
+                } else {
+                    Vec::new()
+                };
+                let any_secure_field = self.config.privacy.mask_secure_fields
+                    && crate::secure_mask::has_any_secure_field(
+                        focused_node.as_ref(),
+                        raw_a11y.as_ref(),
+                        &cdp_secure_rects,
+                    );
+
+                let mut held_frame = false;
+                let truncation_decision = crate::secure_mask::evaluate_truncation_fail_closed(
+                    &crate::secure_mask::TruncationContext {
+                        raw_a11y_present: a11y_tree_ok,
+                        raw_a11y_truncated: raw_a11y.as_ref().is_some_and(|r| r.truncated),
+                        cdp_inspected,
+                        focused_probe_ok,
+                        focused_node: focused_node.as_ref(),
+                        active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
+                        active_window_app: active_win.as_ref().and_then(|w| w.app_name.as_deref()),
+                        active_window_safe_for_degraded_a11y:
+                            crate::secure_mask::is_active_window_safe_for_degraded_a11y(
+                                active_win.as_ref(),
+                            ),
+                    },
+                );
+                if any_remote
+                    && is_native_os
+                    && self.config.privacy.fail_closed_remote_frames
+                    && let crate::secure_mask::TruncationDecision::FailClosed(reason) =
+                        truncation_decision
+                {
+                    held_frame = true;
+                    self.emit_trace(TraceEvent::SecureFieldMasked {
+                        turn,
+                        masked_rects: 0,
+                        held_frame: true,
+                        reason: reason.into(),
+                        timestamp_ms: now_timestamp_ms(),
+                    });
+                } else if any_remote
+                    && is_native_os
+                    && raw_frame.is_none()
+                    && fallback_frame.is_some()
+                    && any_secure_field
+                {
+                    held_frame = true;
+                    self.emit_trace(TraceEvent::SecureFieldMasked {
+                        turn,
+                        masked_rects: secure_rects_px.len(),
+                        held_frame: true,
+                        reason: "fallback_frame_secure_field".into(),
+                        timestamp_ms: now_timestamp_ms(),
+                    });
+                } else if let Some(raw) = raw_frame.as_mut()
+                    && !secure_rects_px.is_empty()
+                {
+                    let masked_count = crate::secure_mask::mask_raw_frame_rects(
+                        raw,
+                        &secure_rects_px,
+                        self.config.privacy.mask_padding_px,
+                    );
+                    if masked_count > 0 {
+                        self.emit_trace(TraceEvent::SecureFieldMasked {
+                            turn,
+                            masked_rects: masked_count,
+                            held_frame: false,
+                            reason: "masked_raw_frame".into(),
+                            timestamp_ms: now_timestamp_ms(),
+                        });
+                    }
+                }
+
+                // Encode JPEG AFTER masking (and only when not held).
+                let mut frame_hash = None;
+                if !held_frame {
+                    if let Some(raw) = raw_frame.as_ref() {
+                        let raw_clone = raw.clone();
+                        if let Ok(Ok(encoded)) = tokio::task::spawn_blocking(move || {
+                            axp_cu::encode_resized_jpeg(&raw_clone, 1280, 75)
+                        })
+                        .await
+                            && !encoded.bytes.is_empty()
+                        {
+                            let h_val = fnv1a_hash(&encoded.bytes);
+                            frame_hash = Some(h_val);
+                            if last_frame_hash == Some(h_val) && !history.is_empty() {
+                                observation.screen_unchanged = true;
+                            }
+                            let (mw, mh) =
+                                CoordTransform::new(raw.display, (raw.width, raw.height))
+                                    .model_screen_dims();
+                            observation.screen_width = Some(mw);
+                            observation.screen_height = Some(mh);
+                            observation.screen_mime = Some(encoded.mime_type);
+                            observation.screen_base64 = Some(
+                                base64::engine::general_purpose::STANDARD.encode(&encoded.bytes),
+                            );
+                        }
+                    } else if let Some(fb) = fallback_frame.as_ref()
+                        && !fb.bytes.is_empty()
+                    {
+                        let h_val = fnv1a_hash(&fb.bytes);
+                        frame_hash = Some(h_val);
+                        if last_frame_hash == Some(h_val) && !history.is_empty() {
+                            observation.screen_unchanged = true;
+                        }
+                        observation.screen_width = fb.width;
+                        observation.screen_height = fb.height;
+                        observation.screen_mime = Some(fb.mime_type.clone());
+                        observation.screen_base64 =
+                            Some(base64::engine::general_purpose::STANDARD.encode(&fb.bytes));
+                    }
+                }
+                last_frame_hash = frame_hash;
+
+                let wm = run_state.render_prompt_window(last_structural_hash);
+                if !wm.is_empty() {
+                    observation.working_memory = Some(wm);
+                }
+                let has_screen = observation.screen_base64.is_some();
+                let frame_dims = observation.screen_width.zip(observation.screen_height);
+                on_event(&RunEvent::TurnStarted {
+                    turn,
+                    has_screen,
+                    a11y_nodes: a11y_count,
+                });
+                turns_started.fetch_add(1, Ordering::Relaxed);
+                self.emit_trace(TraceEvent::TurnStarted {
+                    turn,
+                    structural_hash: last_structural_hash,
+                    timestamp_ms: now_timestamp_ms(),
+                });
+
+                // Build ActionCandidates from a11y + optional pure-Rust local OCR (axp-cu 0.16) on masked frame.
+                if !held_frame
+                    && let (Some(ocr), Some(raw)) = (&ocr_engine, raw_frame.as_ref())
+                    && let Ok(merged) =
+                        extract_and_merge_ocr(ocr.as_ref(), raw, candidates.clone(), 0.5).await
+                {
+                    candidates = merged;
+                }
+
+                if let Some(m) = monitor.as_ref() {
+                    m.disarm_cursor_drift();
+                }
+                if !Self::is_background_window_for(&turn_scope)
+                    && !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide)
+                {
+                    let _ = self.ensure_non_gliderun_focus(&prompt_lower).await;
+                }
+                let mut foreground_modal_bounds = None;
+                let mut modal_text_context = String::new();
+                if let Some(layout) = composite_layout.as_ref() {
+                    let summary = layout.composite_prompt_summary();
+                    match observation.a11y_json.as_mut() {
+                        Some(existing) if !existing.is_empty() => {
+                            existing.push('\n');
+                            existing.push_str(&summary);
+                        }
+                        _ => {
+                            observation.a11y_json = Some(summary);
+                        }
+                    }
+                }
+                if raw_frame.is_some() || !candidates.is_empty() {
+                    let scene_active_win = match (composite_layout.as_ref(), active_win.as_ref()) {
+                        (Some(layout), Some(w)) => {
+                            let mut mapped_win = w.clone();
+                            if let Some(b) = w.bounds {
+                                mapped_win.bounds = layout
+                                    .desktop_a11y_rect_to_composite_rects(
+                                        b.x,
+                                        b.y,
+                                        b.width as i32,
+                                        b.height as i32,
+                                    )
+                                    .into_iter()
+                                    .next();
+                            }
+                            Some(mapped_win)
+                        }
+                        (_, w) => w.cloned(),
+                    };
+                    let scene_cursor = match (composite_layout.as_ref(), cursor_st.as_ref()) {
+                        (Some(layout), Some(c)) => layout
+                            .desktop_point_to_composite_px(c.x, c.y)
+                            .map(|(cx, cy)| {
+                                let mut mapped_c = *c;
+                                mapped_c.x = cx.round() as i32;
+                                mapped_c.y = cy.round() as i32;
+                                mapped_c
+                            }),
+                        (_, c) => c.cloned(),
+                    };
+                    let scene_input = SceneInput {
+                        frame: raw_frame.as_ref(),
+                        active_window: scene_active_win.as_ref(),
+                        cursor: scene_cursor.as_ref(),
+                        dirty_rects: &[],
+                    };
+                    let scene = analyze_scene(&scene_input, candidates, &SceneConfig::default());
+                    let compact_scene = scene.to_compact_lines(8);
+                    if !compact_scene.is_empty() {
+                        observation.scene_lines = Some(compact_scene);
+                    }
+                    observation.modal_detected = scene.modal_detected;
+                    if let Some(modal_region) = scene
+                        .regions
+                        .iter()
+                        .find(|r| r.kind == RegionKind::ForegroundModal)
+                    {
+                        foreground_modal_bounds = Some(modal_region.bounds);
+                        let mut modal_labels = Vec::new();
+                        for cid in &modal_region.candidate_ids {
+                            if let Some(label) = scene
+                                .candidates
+                                .iter()
+                                .find(|c| &c.id == cid)
+                                .and_then(|c| c.label.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                modal_labels.push(label.to_string());
+                            }
+                        }
+                        modal_text_context = modal_labels.join(" ");
+                    }
+                    candidates = scene.candidates;
+                }
+                if active_win.is_none() {
+                    active_win = self.backend.active_window().await.ok().flatten();
+                }
+                if let Some(win) = &active_win {
+                    if prev_window_info
+                        .as_ref()
+                        .is_some_and(|prev| window_identity_changed(prev, win))
+                    {
+                        run_state.on_window_changed();
+                    }
+                    prev_window_info = Some(win.clone());
+                }
+
+                let turn_struct_hash =
+                    compute_structural_hash(raw_frame.as_ref(), active_win.as_ref(), a11y_count)
+                        .or(last_structural_hash);
+                last_structural_hash = turn_struct_hash;
+
+                let prompt_type_payload = extract_prompt_type_payload(trimmed);
+                let dead_end_keys: std::collections::HashSet<String> = run_state
+                    .dead_ends
+                    .iter()
+                    .filter(|d| d.structural_hash == turn_struct_hash)
+                    .map(|d| d.action_key.clone())
+                    .collect();
+                {
+                    let mut ctx_guard = self.system1_ctx.write().unwrap_or_else(|e| e.into_inner());
+                    *ctx_guard = System1TurnContext {
+                        structural_hash: turn_struct_hash,
+                        dead_end_keys,
+                        foreground_modal_bounds,
+                        modal_text_context,
+                        prompt_type_payload: prompt_type_payload.clone(),
+                        display: turn_display,
+                    };
+                }
+
+                // Non-autoregressive System-1 policy evaluation via axp-cu-reactive TieredController.
+                // Skip if the progressive pre-pass already ran on the same candidate set.
+                if let Some(controller) = &self.tiered
+                    && !candidates.is_empty()
+                    && run_state.active_directive.is_none()
+                    && (!progressive_prepass_attempted || candidates.len() > prepass_candidates_len)
+                {
+                    let mut policy_state = PolicyState::new(trimmed);
+                    if let Some(raw) = raw_frame.as_ref() {
+                        policy_state = policy_state.with_frame(raw);
+                    }
+                    if let Some(snap) = compact_a11y.as_ref() {
+                        policy_state = policy_state.with_a11y(snap);
+                    }
+                    if let Some(win) = active_win.as_ref() {
+                        policy_state = policy_state.with_active_window(win);
+                    }
+                    if let Ok(outcome) = controller.step(&policy_state, &candidates).await {
+                        match outcome {
+                            TieredOutcome::Act {
+                                tier,
+                                candidate,
+                                decision,
+                                ..
+                            } => {
+                                let mapped = candidate_to_actions_for_display(
+                                    &candidate,
+                                    turn_display.as_ref(),
+                                    prompt_type_payload.as_deref(),
+                                );
+                                let mapped = if self.mode == ExecutionMode::Guide {
+                                    convert_tier1_for_guide(mapped, &candidate).unwrap_or_default()
+                                } else {
+                                    mapped
+                                };
+                                if !mapped.is_empty() {
+                                    let mut drifted = false;
+                                    if !is_all_monitors
+                                        && (self.backend.is_native_os()
+                                            || self.screen_hub.is_some())
+                                        && !matches!(
+                                            self.mode,
+                                            ExecutionMode::DryRun | ExecutionMode::Guide
+                                        )
+                                        && let Some(obs_frame) = raw_frame.as_ref()
+                                    {
+                                        let check_frame = match self
+                                            .screen_hub
+                                            .as_ref()
+                                            .and_then(|hub| {
+                                                hub.latest_since(observe_started_at).filter(|st| {
+                                                    st.last_verified_at > observe_started_at
+                                                })
+                                            })
+                                            .and_then(|st| st.frame)
+                                            .map(|f| f.frame.as_ref().clone())
+                                        {
+                                            Some(f) => Some(f),
+                                            None => match &turn_scope {
+                                                ExecutionScope::BackgroundWindow {
+                                                    window_id: wid,
+                                                    ..
+                                                } => self
+                                                    .backend
+                                                    .capture_window_raw(wid)
+                                                    .await
+                                                    .ok()
+                                                    .flatten(),
+                                                _ => match resolved_monitor_id.as_deref() {
+                                                    Some(id) => self
+                                                        .backend
+                                                        .capture_monitor_raw(id)
+                                                        .await
+                                                        .ok()
+                                                        .flatten(),
+                                                    None => self
+                                                        .backend
+                                                        .capture_raw()
+                                                        .await
+                                                        .ok()
+                                                        .flatten(),
+                                                },
+                                            },
+                                        };
+                                        if let Some(check) = check_frame.as_ref() {
+                                            let tf = CoordTransform::new(
+                                                obs_frame.display,
+                                                (obs_frame.width, obs_frame.height),
+                                            );
+                                            let max_x = obs_frame.width.saturating_sub(1);
+                                            let max_y = obs_frame.height.saturating_sub(1);
+                                            let (px, py) = match mapped.first() {
+                                                Some(
+                                                    Action::Click { x, y, .. }
+                                                    | Action::Scroll { x, y, .. },
+                                                ) => tf.input_to_frame_px(*x, *y).unwrap_or((
+                                                    obs_frame.width / 2,
+                                                    obs_frame.height / 2,
+                                                )),
+                                                Some(Action::Drag { from_x, from_y, .. }) => tf
+                                                    .input_to_frame_px(*from_x, *from_y)
+                                                    .unwrap_or((
+                                                        obs_frame.width / 2,
+                                                        obs_frame.height / 2,
+                                                    )),
+                                                _ => candidate
+                                                    .bbox
+                                                    .map(|b| {
+                                                        let cx =
+                                                            (b.x + b.width * 0.5).round().max(0.0)
+                                                                as u32;
+                                                        let cy =
+                                                            (b.y + b.height * 0.5).round().max(0.0)
+                                                                as u32;
+                                                        (cx.min(max_x), cy.min(max_y))
+                                                    })
+                                                    .unwrap_or((
+                                                        obs_frame.width / 2,
+                                                        obs_frame.height / 2,
+                                                    )),
+                                            };
+                                            if let Ok(res) = verify_patch(
+                                                obs_frame,
+                                                check,
+                                                px.min(max_x),
+                                                py.min(max_y),
+                                                PatchVerifyConfig::default(),
+                                            ) && !res.unchanged
+                                            {
+                                                drifted = true;
+                                                let target_label = candidate
+                                                    .label
+                                                    .clone()
+                                                    .unwrap_or_else(|| candidate.id.clone());
+                                                let reason = format!(
+                                                    "screen drifted before act (changed_ratio={:.3}, max_delta={})",
+                                                    res.changed_ratio, res.max_delta
+                                                );
+                                                self.emit_trace(TraceEvent::DriftDetected {
+                                                    turn,
+                                                    target_label,
+                                                    reason,
+                                                    timestamp_ms: now_timestamp_ms(),
+                                                });
+                                                if let Some(logger) = &self.trajectory_logger {
+                                                    let _ = logger.append(&TrajectoryRecord {
+                                                        step: turn as u64,
+                                                        goal: trimmed.to_string(),
+                                                        frame_hash,
+                                                        frame_dims,
+                                                        candidates: candidates.clone(),
+                                                        chosen_id: Some(candidate.id.clone()),
+                                                        tier,
+                                                        escalated: true,
+                                                        changed: Some(true),
+                                                        changed_ratio: Some(res.changed_ratio),
+                                                        latency_ms: decision.latency_ms,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !drifted {
+                                        system1_actions = Some((
+                                            mapped,
+                                            format!("system1-policy ({tier:?})"),
+                                            tier,
+                                            Some(candidate.id),
+                                            decision.latency_ms,
+                                        ));
+                                    }
+                                }
+                            }
+                            TieredOutcome::Done { tier, decision, .. } => {
+                                system1_actions = Some((
+                                    vec![Action::Done {
+                                        summary: "goal completed by System-1 policy".into(),
+                                    }],
+                                    format!("system1-policy ({tier:?})"),
+                                    tier,
+                                    None,
+                                    decision.latency_ms,
+                                ));
+                            }
+                            TieredOutcome::Escalate { .. } => {}
+                        }
+                    }
+                }
+
+                (frame_hash, frame_dims)
+            };
 
             turns_completed = turn;
             let mut finished = false;
@@ -3139,7 +3464,7 @@ impl GlideRunner {
                 let thinking_override = if run_state.recovery_level >= RecoveryLevel::L2Pivot {
                     self.config.l2_thinking_override
                 } else {
-                    None
+                    self.config.model_thinking_override
                 };
                 let (turn_planner, turn_model) = if run_state.recovery_level
                     >= RecoveryLevel::L2Pivot
@@ -6756,6 +7081,7 @@ mod tests {
                 available: true,
                 source: "test".into(),
                 kind: "local".into(),
+                detail_hint: None,
             }
         }
 
@@ -6883,6 +7209,7 @@ mod tests {
                     available: true,
                     source: "test".into(),
                     kind: "local".into(),
+                    detail_hint: None,
                 }
             }
 
@@ -7003,6 +7330,7 @@ mod tests {
                 available: true,
                 source: "test".into(),
                 kind: "local".into(),
+                detail_hint: None,
             }
         }
 
@@ -7357,6 +7685,7 @@ mod tests {
                 available: true,
                 source: "test".into(),
                 kind: "local".into(),
+                detail_hint: None,
             }
         }
 
@@ -7949,6 +8278,7 @@ mod tests {
                     available: true,
                     source: "test".into(),
                     kind: "local".into(),
+                    detail_hint: None,
                 }
             }
 
@@ -8068,6 +8398,7 @@ mod tests {
                     available: true,
                     source: "test".into(),
                     kind: "local".into(),
+                    detail_hint: None,
                 }
             }
 
@@ -8356,6 +8687,7 @@ mod tests {
                     available: true,
                     default_model: "test".into(),
                     source: "test".into(),
+                    detail_hint: None,
                 }
             }
             fn plan<'a>(
@@ -8993,6 +9325,114 @@ mod tests {
             editable: false,
             focused: false,
         }
+    }
+
+    #[tokio::test]
+    async fn progressive_system1_hit_skips_jpeg_encoding() {
+        let backend_impl = Arc::new(System1MockBackend::new(
+            vec![save_button_node("btn-save", 10, 10)],
+            vec![],
+            sized_solid_frame(160, 120, 20),
+        ));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&backend_impl) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let mut planners = crate::provider::PlannerRegistry::new();
+        planners.register(Arc::new(ScriptedPlanner::new(vec![vec![Action::Done {
+            summary: "tier2 finished after fallthrough".into(),
+        }]])));
+        let runner = GlideRunner::from_shared_backend(
+            backend,
+            Arc::new(planners),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+            ProviderSpec::parse("scripted:test").expect("spec"),
+            ExecutionMode::Live,
+        )
+        .with_cached_ocr(None)
+        .with_config(RunConfig {
+            max_turns: 3,
+            observe_screen: true,
+            observe_a11y: true,
+            progressive_perception: true,
+            record_trajectories: false,
+            ..RunConfig::default()
+        });
+
+        let turn_screens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let turn_screens_cb = Arc::clone(&turn_screens);
+        let outcome = runner
+            .run_with_events("click Save", move |ev| {
+                if let RunEvent::TurnStarted {
+                    turn, has_screen, ..
+                } = ev
+                {
+                    turn_screens_cb
+                        .lock()
+                        .expect("turn_screens")
+                        .push((*turn, *has_screen));
+                }
+            })
+            .await
+            .expect("run");
+
+        let screens = turn_screens.lock().expect("turn_screens").clone();
+        assert_eq!(outcome.turns, 2);
+        assert_eq!(screens, vec![(1, false), (2, true)]);
+        assert_eq!(backend_impl.clicks.lock().expect("clicks").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn progressive_disabled_encodes_screen_before_system1() {
+        let backend_impl = Arc::new(System1MockBackend::new(
+            vec![save_button_node("btn-save", 10, 10)],
+            vec![],
+            sized_solid_frame(160, 120, 20),
+        ));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&backend_impl) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let mut planners = crate::provider::PlannerRegistry::new();
+        planners.register(Arc::new(ScriptedPlanner::new(vec![vec![Action::Done {
+            summary: "tier2 finished".into(),
+        }]])));
+        let runner = GlideRunner::from_shared_backend(
+            backend,
+            Arc::new(planners),
+            Arc::new(crate::voice::VoiceRegistry::new()),
+            ProviderSpec::parse("scripted:test").expect("spec"),
+            ExecutionMode::Live,
+        )
+        .with_cached_ocr(None)
+        .with_config(RunConfig {
+            max_turns: 3,
+            observe_screen: true,
+            observe_a11y: true,
+            progressive_perception: false,
+            record_trajectories: false,
+            ..RunConfig::default()
+        });
+
+        let turn_screens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let turn_screens_cb = Arc::clone(&turn_screens);
+        let outcome = runner
+            .run_with_events("click Save", move |ev| {
+                if let RunEvent::TurnStarted {
+                    turn, has_screen, ..
+                } = ev
+                {
+                    turn_screens_cb
+                        .lock()
+                        .expect("turn_screens")
+                        .push((*turn, *has_screen));
+                }
+            })
+            .await
+            .expect("run");
+
+        let screens = turn_screens.lock().expect("turn_screens").clone();
+        assert_eq!(outcome.turns, 2);
+        assert_eq!(screens, vec![(1, true), (2, true)]);
+        assert_eq!(backend_impl.clicks.lock().expect("clicks").len(), 1);
     }
 
     #[tokio::test]
@@ -9802,6 +10242,7 @@ mod tests {
                 available: true,
                 source: "test".into(),
                 kind: "local".into(),
+                detail_hint: None,
             }
         }
 
@@ -11462,6 +11903,7 @@ mod tests {
                     available: true,
                     source: "test".into(),
                     kind: "local".into(),
+                    detail_hint: None,
                 }
             }
 

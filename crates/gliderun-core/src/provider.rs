@@ -333,6 +333,8 @@ pub struct ProviderStatus {
     pub kind: String,
     pub available: bool,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_hint: Option<String>,
 }
 
 /// Extensible planner trait implemented by built-in and third-party model adapters.
@@ -559,6 +561,7 @@ impl Planner for DemoPlanner {
             kind: "demo".into(),
             available: true,
             source: "built-in (no key required)".into(),
+            detail_hint: None,
         }
     }
 
@@ -708,6 +711,7 @@ impl Planner for OpenAiCompatiblePlanner {
             kind,
             available,
             source,
+            detail_hint: None,
         }
     }
 
@@ -1010,6 +1014,7 @@ impl Planner for GeminiPlanner {
             kind: "cloud".into(),
             available,
             source,
+            detail_hint: None,
         }
     }
 
@@ -1556,6 +1561,7 @@ impl Planner for AnthropicPlanner {
             kind: "cloud".into(),
             available: env_present(&self.api_key_env),
             source: self.api_key_env.clone(),
+            detail_hint: None,
         }
     }
 
@@ -1933,10 +1939,23 @@ pub fn build_anthropic_payload_with_thinking(
 ///
 /// Invokes the user's installed `codex` CLI binary directly; Gliderun never
 /// scrapes consumer subscription tokens or impersonates third-party OAuth flows.
+/// Maps a [`ThinkingLevel`] to a Codex reasoning effort string.
+#[must_use]
+pub fn codex_reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
+    match level {
+        ThinkingLevel::Off | ThinkingLevel::Minimal => Some("minimal"),
+        ThinkingLevel::Low => Some("low"),
+        ThinkingLevel::Medium => Some("medium"),
+        ThinkingLevel::High => Some("high"),
+        ThinkingLevel::Default => None,
+    }
+}
+
 pub struct CodexPlanner {
     binary: String,
     default_model: String,
     codex_home: Option<String>,
+    thinking: Option<ThinkingLevel>,
     app_server: std::sync::OnceLock<crate::codex_app_server::CodexAppServerHandle>,
 }
 
@@ -1947,6 +1966,7 @@ impl CodexPlanner {
             binary: "codex".to_string(),
             default_model: "default".to_string(),
             codex_home: None,
+            thinking: None,
             app_server: std::sync::OnceLock::new(),
         }
     }
@@ -1957,8 +1977,16 @@ impl CodexPlanner {
             binary: binary.into(),
             default_model: "default".to_string(),
             codex_home: None,
+            thinking: None,
             app_server: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Sets the default thinking/reasoning effort level for Codex CLI invocations.
+    #[must_use]
+    pub fn with_thinking(mut self, thinking: Option<ThinkingLevel>) -> Self {
+        self.thinking = thinking;
+        self
     }
 
     fn app_server_handle(&self) -> &crate::codex_app_server::CodexAppServerHandle {
@@ -2045,15 +2073,23 @@ impl Planner for CodexPlanner {
         let api_key = crate::config::resolve_secret("OPENAI_API_KEY").is_some();
         let auth_present = auth_file.is_some() || api_key;
         let available = binary_found && auth_present;
-        let source = match (resolved, auth_file.is_some(), api_key) {
-            (Some(path), true, _) => format!("official Codex CLI ({})", path.display()),
-            (Some(path), false, true) => {
-                format!("official Codex CLI ({}, OPENAI_API_KEY)", path.display())
-            }
-            (None, _, _) => "codex CLI not found — click Configure to set binary path".into(),
-            (Some(_), false, false) => {
-                "codex CLI found — run `codex login` or click Configure to set CODEX_HOME".into()
-            }
+        let (source, detail_hint) = match (resolved, auth_file.is_some(), api_key) {
+            (Some(path), true, _) => (
+                "official Codex CLI".to_string(),
+                Some(path.display().to_string()),
+            ),
+            (Some(path), false, true) => (
+                "official Codex CLI, OPENAI_API_KEY".to_string(),
+                Some(path.display().to_string()),
+            ),
+            (None, _, _) => (
+                "codex CLI not found — click Configure to set binary path".into(),
+                None,
+            ),
+            (Some(path), false, false) => (
+                "codex CLI found — run `codex login` or click Configure to set CODEX_HOME".into(),
+                Some(path.display().to_string()),
+            ),
         };
         ProviderStatus {
             id: self.id().into(),
@@ -2062,6 +2098,7 @@ impl Planner for CodexPlanner {
             kind: "cli".into(),
             available,
             source,
+            detail_hint,
         }
     }
 
@@ -2116,10 +2153,20 @@ impl Planner for CodexPlanner {
             }
         }
 
+        let effort = ctx
+            .thinking_override
+            .or(self.thinking)
+            .and_then(codex_reasoning_effort)
+            .map(str::to_string);
         Box::pin(async move {
             let handle = self.app_server_handle();
             if let Ok((mut delta_rx, mut guard)) = handle
-                .start_turn(model_str.clone(), user_prompt, image_data_urls)
+                .start_turn(
+                    model_str.clone(),
+                    effort.clone(),
+                    user_prompt,
+                    image_data_urls,
+                )
                 .await
             {
                 let mut parser = StreamingActionParser::new();
@@ -2185,6 +2232,11 @@ impl CodexPlanner {
         let binary = self.binary.clone();
         let codex_home = self.codex_home.clone();
         let model = model.to_string();
+        let effort = ctx
+            .thinking_override
+            .or(self.thinking)
+            .and_then(codex_reasoning_effort)
+            .map(str::to_string);
         let mut image_order_note = String::new();
         if !ctx.observation.extra_frames.is_empty() {
             image_order_note.push_str("\n\nAttached image order:\n");
@@ -2253,6 +2305,9 @@ impl CodexPlanner {
 
             if !model.is_empty() && model != "default" {
                 cmd.arg("--model").arg(&model);
+            }
+            if let Some(eff) = effort.as_deref().filter(|s| !s.is_empty()) {
+                cmd.arg("-c").arg(format!("model_reasoning_effort={eff}"));
             }
 
             if let Some(dir) = codex_home
@@ -2945,6 +3000,7 @@ mod tests {
                 kind: "local".into(),
                 available: true,
                 source: "test".into(),
+                detail_hint: None,
             }
         }
 
@@ -3615,5 +3671,21 @@ mod tests {
             }
             other => panic!("expected Annotate, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn codex_reasoning_effort_maps_all_thinking_levels() {
+        assert_eq!(codex_reasoning_effort(ThinkingLevel::Off), Some("minimal"));
+        assert_eq!(
+            codex_reasoning_effort(ThinkingLevel::Minimal),
+            Some("minimal")
+        );
+        assert_eq!(codex_reasoning_effort(ThinkingLevel::Low), Some("low"));
+        assert_eq!(
+            codex_reasoning_effort(ThinkingLevel::Medium),
+            Some("medium")
+        );
+        assert_eq!(codex_reasoning_effort(ThinkingLevel::High), Some("high"));
+        assert_eq!(codex_reasoning_effort(ThinkingLevel::Default), None);
     }
 }

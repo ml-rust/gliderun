@@ -98,6 +98,9 @@ pub struct ProvidersConfig {
     /// Named custom or overridden provider entries (`[providers.<id>]`).
     #[serde(default)]
     pub providers: BTreeMap<String, CustomProviderEntry>,
+    /// Per-`(provider_id, model_id)` thinking effort overrides.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_thinking: BTreeMap<String, BTreeMap<String, ThinkingLevel>>,
     /// Custom OpenAI-compatible voice (TTS/STT) providers (`[[voice_providers]]`).
     #[serde(default)]
     pub voice_providers: Vec<CustomVoiceConfig>,
@@ -131,6 +134,47 @@ impl ProvidersConfig {
             .map_err(|err| GlideError::InvalidInput(format!("invalid providers.toml: {err}")))?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Resolves the effective thinking level for `(provider_id, model)`.
+    ///
+    /// Precedence:
+    /// 1. `model_thinking[provider_id][effective_model]` (if non-`Default`)
+    /// 2. `providers[provider_id].thinking` (if non-`Default`)
+    /// 3. global `self.thinking` (if non-`Default`)
+    /// 4. `None`
+    #[must_use]
+    pub fn resolve_thinking(
+        &self,
+        provider_id: &str,
+        model: Option<&str>,
+    ) -> Option<ThinkingLevel> {
+        let effective_model = model.map(str::trim).filter(|m| !m.is_empty()).or_else(|| {
+            self.providers
+                .get(provider_id)
+                .map(|e| e.default_model.as_str())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+        });
+        if let Some(level) = self
+            .model_thinking
+            .get(provider_id)
+            .and_then(|models| effective_model.and_then(|m| models.get(m)))
+            && *level != ThinkingLevel::Default
+        {
+            return Some(*level);
+        }
+        if let Some(level) = self.providers.get(provider_id).and_then(|e| e.thinking)
+            && level != ThinkingLevel::Default
+        {
+            return Some(level);
+        }
+        if let Some(level) = self.thinking
+            && level != ThinkingLevel::Default
+        {
+            return Some(level);
+        }
+        None
     }
 
     /// Validates all entries against Gliderun's safe-auth rules.
@@ -219,15 +263,15 @@ fn build_planner_from_entry(
             .with_thinking(thinking),
         )),
         ProviderApi::Codex => {
-            // `codex exec` CLI does not accept a thinking/reasoning-effort flag.
             let binary = entry
                 .binary_path
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("codex");
-            let mut planner =
-                CodexPlanner::with_binary(binary).with_codex_home(entry.codex_home.clone());
+            let mut planner = CodexPlanner::with_binary(binary)
+                .with_codex_home(entry.codex_home.clone())
+                .with_thinking(thinking);
             let model = entry.default_model.trim();
             if !model.is_empty() {
                 planner = planner.with_default_model(model);
@@ -613,6 +657,16 @@ fn default_execution_max_turns() -> usize {
     DEFAULT_MAX_TURNS
 }
 
+/// High-level routing profile for local vs. cloud execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingProfile {
+    #[default]
+    Hybrid,
+    Local,
+    Cloud,
+}
+
 /// Execution pacing configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -622,6 +676,14 @@ pub struct ExecutionConfig {
     pub all_displays_mode: AllDisplaysMode,
     #[serde(default = "default_execution_max_turns")]
     pub max_turns: usize,
+    #[serde(default)]
+    pub routing_profile: RoutingProfile,
+    #[serde(default = "default_true")]
+    pub progressive_perception: bool,
+    #[serde(default)]
+    pub system1_provider: Option<String>,
+    #[serde(default)]
+    pub fallback_provider: Option<String>,
 }
 
 impl Default for ExecutionConfig {
@@ -630,6 +692,10 @@ impl Default for ExecutionConfig {
             speed: ActionSpeed::default(),
             all_displays_mode: AllDisplaysMode::default(),
             max_turns: DEFAULT_MAX_TURNS,
+            routing_profile: RoutingProfile::default(),
+            progressive_perception: true,
+            system1_provider: None,
+            fallback_provider: None,
         }
     }
 }
@@ -1231,5 +1297,40 @@ min_margin = 0.30
 
         assert!(RuntimeConfig::from_toml("[execution]\nmax_turns = 0\n").is_err());
         assert!(RuntimeConfig::from_toml("[execution]\nmax_turns = 201\n").is_err());
+    }
+
+    #[test]
+    fn resolve_thinking_precedence_and_routing_profile_defaults() {
+        let mut cfg = ProvidersConfig {
+            thinking: Some(ThinkingLevel::Low),
+            ..ProvidersConfig::default()
+        };
+        cfg.model_thinking
+            .entry("codex".into())
+            .or_default()
+            .insert("o4-mini".into(), ThinkingLevel::High);
+
+        assert_eq!(
+            cfg.resolve_thinking("codex", Some("o4-mini")),
+            Some(ThinkingLevel::High)
+        );
+        assert_eq!(
+            cfg.resolve_thinking("codex", Some("other")),
+            Some(ThinkingLevel::Low)
+        );
+
+        // `Default` entry is skipped in favor of provider/global fallback.
+        cfg.model_thinking
+            .entry("codex".into())
+            .or_default()
+            .insert("gpt-5".into(), ThinkingLevel::Default);
+        assert_eq!(
+            cfg.resolve_thinking("codex", Some("gpt-5")),
+            Some(ThinkingLevel::Low)
+        );
+
+        let rt = RuntimeConfig::default();
+        assert_eq!(rt.execution.routing_profile, RoutingProfile::Hybrid);
+        assert!(rt.execution.progressive_perception);
     }
 }

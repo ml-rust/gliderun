@@ -150,6 +150,7 @@ impl LiveRegistry {
                 available: p.is_available(),
                 source: "builtin-live".to_string(),
                 kind: "cloud".to_string(),
+                detail_hint: None,
             })
             .collect()
     }

@@ -62,10 +62,10 @@ pub use cdp::{
 };
 pub use config::{
     ActionSpeed, AllDisplaysMode, CdpConfig, CustomProviderEntry, CustomVoiceConfig,
-    ExecutionConfig, PrivacyConfig, ProviderApi, ProvidersConfig, RuntimeConfig, SpeculationConfig,
-    System1Config, default_config_path, default_credentials_path, default_runtime_config_path,
-    load_credentials_map, load_providers_config, load_runtime_config, sample_providers_toml,
-    save_credential, save_providers_config, save_runtime_config,
+    ExecutionConfig, PrivacyConfig, ProviderApi, ProvidersConfig, RoutingProfile, RuntimeConfig,
+    SpeculationConfig, System1Config, default_config_path, default_credentials_path,
+    default_runtime_config_path, load_credentials_map, load_providers_config, load_runtime_config,
+    sample_providers_toml, save_credential, save_providers_config, save_runtime_config,
 };
 pub use doctor::{
     CheckStatus, DoctorCheck, DoctorReport, run_doctor, run_doctor_async_with_registry,

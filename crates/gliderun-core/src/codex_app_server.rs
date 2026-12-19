@@ -57,6 +57,7 @@ pub struct CodexAppServerConfig {
 pub enum ActorCmd {
     PlanTurn {
         model: String,
+        effort: Option<String>,
         user_prompt: String,
         image_data_urls: Vec<String>,
         delta_tx: mpsc::UnboundedSender<GlideResult<String>>,
@@ -124,6 +125,7 @@ impl CodexAppServerHandle {
     pub async fn start_turn(
         &self,
         model: String,
+        effort: Option<String>,
         user_prompt: String,
         image_data_urls: Vec<String>,
     ) -> GlideResult<(
@@ -149,6 +151,7 @@ impl CodexAppServerHandle {
         self.cmd_tx
             .send(ActorCmd::PlanTurn {
                 model,
+                effort,
                 user_prompt,
                 image_data_urls,
                 delta_tx,
@@ -528,6 +531,7 @@ impl ActorState {
     async fn handle_plan_turn(
         &mut self,
         model: String,
+        effort: Option<String>,
         user_prompt: String,
         image_data_urls: Vec<String>,
         delta_tx: mpsc::UnboundedSender<GlideResult<String>>,
@@ -558,13 +562,37 @@ impl ActorState {
         if !model.trim().is_empty() && model != "default" {
             params["model"] = json!(model);
         }
+        let has_effort =
+            if let Some(eff) = effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                params["effort"] = json!(eff);
+                true
+            } else {
+                false
+            };
 
         self.pending_turn_tx = Some((thread_id.clone(), delta_tx));
-        let res = match self.rpc_call("turn/start", params).await {
+        let res = match self.rpc_call("turn/start", params.clone()).await {
             Ok(res) => res,
             Err(err) => {
-                self.pending_turn_tx = None;
-                return Err(err);
+                let err_msg = err.to_string();
+                let is_effort_err = has_effort
+                    && (err_msg.contains("-32602")
+                        || err_msg.to_ascii_lowercase().contains("effort"));
+                if is_effort_err {
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.remove("effort");
+                    }
+                    match self.rpc_call("turn/start", params).await {
+                        Ok(res) => res,
+                        Err(retry_err) => {
+                            self.pending_turn_tx = None;
+                            return Err(retry_err);
+                        }
+                    }
+                } else {
+                    self.pending_turn_tx = None;
+                    return Err(err);
+                }
             }
         };
         let turn_id = res
@@ -794,8 +822,8 @@ async fn run_actor(config: CodexAppServerConfig, mut cmd_rx: mpsc::Receiver<Acto
             tokio::select! {
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        Some(ActorCmd::PlanTurn { model, user_prompt, image_data_urls, delta_tx, ack_tx, cancelled }) => {
-                            let res = state.handle_plan_turn(model, user_prompt, image_data_urls, delta_tx).await;
+                        Some(ActorCmd::PlanTurn { model, effort, user_prompt, image_data_urls, delta_tx, ack_tx, cancelled }) => {
+                            let res = state.handle_plan_turn(model, effort, user_prompt, image_data_urls, delta_tx).await;
                             if let Ok((thread_id, turn_id)) = &res
                                 && cancelled.load(std::sync::atomic::Ordering::Acquire)
                             {
@@ -854,6 +882,7 @@ async fn run_actor(config: CodexAppServerConfig, mut cmd_rx: mpsc::Receiver<Acto
             match cmd_rx.recv().await {
                 Some(ActorCmd::PlanTurn {
                     model,
+                    effort,
                     user_prompt,
                     image_data_urls,
                     delta_tx,
@@ -864,7 +893,7 @@ async fn run_actor(config: CodexAppServerConfig, mut cmd_rx: mpsc::Receiver<Acto
                         let _ = ack_tx.send(Err(GlideError::Cancelled));
                     } else {
                         let res = state
-                            .handle_plan_turn(model, user_prompt, image_data_urls, delta_tx)
+                            .handle_plan_turn(model, effort, user_prompt, image_data_urls, delta_tx)
                             .await;
                         if let Ok((tid, turn_id)) = &res
                             && cancelled.load(std::sync::atomic::Ordering::Acquire)
@@ -967,7 +996,7 @@ for raw in sys.stdin:
 
         // Turn 1
         let (mut rx1, mut guard1) = handle
-            .start_turn("default".to_string(), "hello".to_string(), Vec::new())
+            .start_turn("default".to_string(), None, "hello".to_string(), Vec::new())
             .await
             .expect("turn 1");
         let mut out1 = String::new();
@@ -979,7 +1008,12 @@ for raw in sys.stdin:
 
         // Turn 2 reuses thread, then drop guard without mark_completed to exercise turn/interrupt
         let (mut rx2, guard2) = handle
-            .start_turn("default".to_string(), "hello 2".to_string(), Vec::new())
+            .start_turn(
+                "default".to_string(),
+                None,
+                "hello 2".to_string(),
+                Vec::new(),
+            )
             .await
             .expect("turn 2");
         drop(guard2);
@@ -988,7 +1022,12 @@ for raw in sys.stdin:
         // Reset session clears cached thread_id
         handle.reset_session();
         let (mut rx3, mut guard3) = handle
-            .start_turn("default".to_string(), "hello 3".to_string(), Vec::new())
+            .start_turn(
+                "default".to_string(),
+                None,
+                "hello 3".to_string(),
+                Vec::new(),
+            )
             .await
             .expect("turn 3");
         let mut out3 = String::new();

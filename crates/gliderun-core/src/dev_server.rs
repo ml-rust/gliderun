@@ -599,6 +599,7 @@ impl Planner for ScriptedDevPlanner {
             kind: "scripted".into(),
             available: true,
             source: "dev-server".into(),
+            detail_hint: None,
         }
     }
 
