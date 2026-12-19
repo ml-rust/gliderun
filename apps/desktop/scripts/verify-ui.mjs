@@ -154,6 +154,8 @@ function checkTauriIpcContracts() {
     "take_pending_settings_tab",
     "open_settings_tab",
     "sync_tray_mode",
+    "get_boot_id",
+    "show_mode_menu",
   ];
   const missingRequired = requiredCommands.filter((cmd) => !registered.has(cmd));
   assert.equal(

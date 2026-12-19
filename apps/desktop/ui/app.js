@@ -237,6 +237,97 @@ function friendlyAppName(raw) {
   return base;
 }
 
+const DEFAULT_SCREEN_CAPTURE = {
+  kind: "auto",
+  monitorId: "auto",
+  monitorIds: [],
+  label: "Auto",
+  labels: [],
+  allDisplaysMode: "foveated",
+};
+
+let currentBootId = null;
+let bootIdReady = null;
+
+function readLastScreenCapture() {
+  try {
+    const raw = JSON.parse(localStorage.getItem("gliderun.lastScreenCapture") || "null");
+    if (raw && typeof raw === "object" && raw.kind) {
+      return {
+        kind: String(raw.kind),
+        monitorId: raw.monitorId || "auto",
+        monitorIds: Array.isArray(raw.monitorIds) ? raw.monitorIds : [],
+        label: String(raw.label || "Auto"),
+        labels: Array.isArray(raw.labels) ? raw.labels : [],
+        allDisplaysMode: raw.allDisplaysMode === "all" ? "all" : "foveated",
+      };
+    }
+  } catch {}
+  return { ...DEFAULT_SCREEN_CAPTURE };
+}
+
+function writeScreenCaptureToStorage(screen) {
+  const s = screen || DEFAULT_SCREEN_CAPTURE;
+  const kind = s.kind || "auto";
+  localStorage.setItem("gliderun.captureKind", kind);
+  localStorage.setItem("gliderun.captureLabel", s.label || "Auto");
+  localStorage.setItem("gliderun.captureLabels", JSON.stringify(Array.isArray(s.labels) ? s.labels : []));
+  if (kind === "all_monitors") {
+    localStorage.setItem("gliderun.monitorId", "__all__");
+    localStorage.setItem("gliderun.monitorIds", JSON.stringify(Array.isArray(s.monitorIds) ? s.monitorIds : []));
+  } else if (kind === "monitor" || kind === "monitors") {
+    const ids = Array.isArray(s.monitorIds) && s.monitorIds.length > 0
+      ? s.monitorIds
+      : (s.monitorId && s.monitorId !== "auto" && s.monitorId !== "__all__" ? [s.monitorId] : []);
+    localStorage.setItem("gliderun.monitorId", ids.length === 1 ? ids[0] : (ids[0] || "auto"));
+    localStorage.setItem("gliderun.monitorIds", JSON.stringify(ids));
+  } else {
+    localStorage.setItem("gliderun.monitorId", "auto");
+    localStorage.setItem("gliderun.monitorIds", "[]");
+  }
+  localStorage.setItem("gliderun.allDisplaysMode", s.allDisplaysMode === "all" ? "all" : "foveated");
+  localStorage.removeItem("gliderun.bgWindowId");
+  localStorage.removeItem("gliderun.bgWindowIds");
+  localStorage.removeItem("gliderun.bgWindowTitle");
+  localStorage.removeItem("gliderun.captureBootId");
+}
+
+function applyAutoCaptureReset() {
+  writeScreenCaptureToStorage(DEFAULT_SCREEN_CAPTURE);
+  updateTargetPill();
+}
+
+function ensureBootId() {
+  if (bootIdReady) return bootIdReady;
+  bootIdReady = (async () => {
+    if (!invoke) return null;
+    try {
+      currentBootId = await invoke("get_boot_id");
+    } catch {
+      return null;
+    }
+    const rawKind = localStorage.getItem("gliderun.captureKind");
+    const isWindowPin = rawKind === "window" || rawKind === "windows";
+    const storedBootId = localStorage.getItem("gliderun.captureBootId");
+    if (isWindowPin && storedBootId !== currentBootId) {
+      const restored = readLastScreenCapture();
+      writeScreenCaptureToStorage(restored);
+      try {
+        await invoke("set_active_capture_scope", {
+          captureKind: restored.kind,
+          monitorId: restored.kind === "all_monitors" ? "__all__" : (restored.monitorId !== "auto" ? restored.monitorId : null),
+          monitorIds: restored.monitorIds || [],
+          targetWindowId: null,
+          targetWindowIds: [],
+          allowFocusFallback: false,
+        });
+      } catch {}
+    }
+    return currentBootId;
+  })();
+  return bootIdReady;
+}
+
 function updateTargetPill() {
   if (!targetPill) return;
   const { captureKind, label, labels } = getCaptureSelection();
@@ -256,10 +347,27 @@ function updateTargetPill() {
     text = `${labels.length} Displays`;
     tooltip = `Targets (${labels.length}):\n${labels.map((l) => "• " + l).join("\n")}\nClick to change`;
   }
-  targetPill.textContent = text;
+  const labelEl = targetPill.querySelector(".target-label");
+  if (labelEl) {
+    labelEl.textContent = text;
+  } else {
+    targetPill.textContent = text;
+  }
   targetPill.title = tooltip;
   targetPill.classList.toggle("target-pinned", captureKind !== "auto");
 }
+
+modeBadge?.addEventListener("click", async (e) => {
+  e.stopPropagation();
+  if (!invoke) return;
+  try {
+    await invoke("show_mode_menu", { currentMode: activeMode });
+  } catch {
+    try {
+      await invoke("open_settings_tab", { tab: "execution" });
+    } catch {}
+  }
+});
 
 targetPill?.addEventListener("click", async (e) => {
   e.stopPropagation();
@@ -1173,6 +1281,9 @@ if (listen) {
   listen("gliderun://session-updated", () => {
     void refreshSessionTurns();
   });
+  listen("gliderun://capture-scope-reset", () => {
+    applyAutoCaptureReset();
+  });
   listen("gliderun://set-mode", (event) => {
     const next = typeof event?.payload === "string" ? event.payload : null;
     if (!next || !VALID_MODES.has(next)) return;
@@ -1219,6 +1330,7 @@ form.addEventListener("submit", async (event) => {
   setExecutionState("running", "Working…", override);
   const runId = activeRunId;
   try {
+    await ensureBootId();
     const captureSel = getCaptureSelection();
     const outcome = await invoke("run_prompt", {
       prompt,
@@ -1460,6 +1572,7 @@ async function dispatchVoiceTranscript(transcribedText, { wakeWordAddressed = fa
 async function enableListening() {
   if (!invoke || micPending || listeningEnabled) return;
   micPending = true;
+  await ensureBootId();
   document.body.classList.toggle("listening", true);
   updateSubtitle();
   try {
@@ -1738,7 +1851,7 @@ function resizePill() {
   const height = collapsed
     ? 96
     : Math.min(680, Math.ceil(Math.max(mainEl.scrollHeight, mainEl.getBoundingClientRect().height)) + 26);
-  const width = collapsed ? 96 : 560;
+  const width = collapsed ? 96 : 600;
   const key = width + "x" + height;
   if (key === lastSize) return;
   lastSize = key;
@@ -1894,7 +2007,39 @@ const CAPTURE_STORAGE_KEYS = new Set([
   "gliderun.bgWindowIds",
   "gliderun.bgAllowFocusFallback",
   "gliderun.allDisplaysMode",
+  "gliderun.captureBootId",
+  "gliderun.lastScreenCapture",
 ]);
+
+let focusPruneTimer = null;
+window.addEventListener("focus", () => {
+  if (!invoke) return;
+  clearTimeout(focusPruneTimer);
+  focusPruneTimer = setTimeout(async () => {
+    await ensureBootId();
+    const sel = getCaptureSelection();
+    if (sel.captureKind !== "windows" || sel.windowIds.length === 0) return;
+    try {
+      const liveWindows = await invoke("list_windows");
+      if (!Array.isArray(liveWindows) || liveWindows.length === 0) return;
+      const liveIds = new Set(
+        liveWindows.map((w) => String(w?.window_id || "").trim().toLowerCase()).filter(Boolean)
+      );
+      const anyAlive = sel.windowIds.some((id) => liveIds.has(String(id).trim().toLowerCase()));
+      if (!anyAlive) {
+        applyAutoCaptureReset();
+        await invoke("set_active_capture_scope", {
+          captureKind: "auto",
+          monitorId: null,
+          monitorIds: [],
+          targetWindowId: null,
+          targetWindowIds: [],
+          allowFocusFallback: false,
+        }).catch(() => {});
+      }
+    } catch {}
+  }, 250);
+});
 
 window.addEventListener("storage", (e) => {
   const key = e ? e.key : null;
@@ -1926,7 +2071,6 @@ window.addEventListener("storage", (e) => {
   updateSubtitle();
 });
 
-updateTargetPill();
 updateSubtitle();
 initProvider();
 refreshSessionTurns();
@@ -1937,7 +2081,10 @@ if (invoke) {
     invoke("sync_tray_mode", { mode: activeMode }).catch(() => {});
   }
 }
-if (localStorage.getItem("gliderun.default_mic") === "1") enableListening();
+ensureBootId().then(() => {
+  updateTargetPill();
+  if (localStorage.getItem("gliderun.default_mic") === "1") enableListening();
+});
 function markOnboarded() {
   localStorage.setItem("gliderun.onboarded", "1");
   if (onboardingCard) onboardingCard.classList.add("hidden");

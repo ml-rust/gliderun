@@ -250,17 +250,24 @@ async function runInstallWhisper(btn, statusEl) {
   }
 }
 
+function renderModeRadios() {
+  const checked = document.querySelector('input[name="mode"]:checked');
+  const label = checked?.parentElement?.querySelector("b")?.textContent;
+  const currentModeEl = byId("current-mode");
+  if (currentModeEl && label) currentModeEl.textContent = label;
+}
+
 for (const radio of document.querySelectorAll("input[type=radio]")) {
   const key = radio.name;
   radio.checked = radio.value === (get(key) || (key === "theme" ? "system" : "confirm"));
-  function render() {
+  if (radio.checked) {
     if (key === "theme") syncTheme();
-    else byId("current-mode").textContent = radio.parentElement.querySelector("b").textContent;
+    else renderModeRadios();
   }
-  if (radio.checked) render();
   radio.onchange = () => {
     save(key, radio.value);
-    render();
+    if (key === "theme") syncTheme();
+    else renderModeRadios();
     if (key === "mode" && invoke) {
       invoke("sync_tray_mode", { mode: radio.value }).catch(() => {});
     }
@@ -553,6 +560,110 @@ function captureStatesEqual(a, b) {
   );
 }
 
+const DEFAULT_SCREEN_CAPTURE = {
+  kind: "auto",
+  monitorId: "auto",
+  monitorIds: [],
+  label: "Auto",
+  labels: [],
+  allDisplaysMode: "foveated",
+};
+
+const CAPTURE_STORAGE_KEYS = new Set([
+  "gliderun.captureKind",
+  "gliderun.captureLabel",
+  "gliderun.captureLabels",
+  "gliderun.monitorId",
+  "gliderun.monitorIds",
+  "gliderun.bgWindowId",
+  "gliderun.bgWindowIds",
+  "gliderun.bgAllowFocusFallback",
+  "gliderun.allDisplaysMode",
+  "gliderun.captureBootId",
+  "gliderun.lastScreenCapture",
+]);
+
+let currentBootId = null;
+let bootIdReady = null;
+let consecutiveEmptyWindowPolls = 0;
+
+function readLastScreenCapture() {
+  try {
+    const raw = JSON.parse(localStorage.getItem("gliderun.lastScreenCapture") || "null");
+    if (raw && typeof raw === "object" && raw.kind) {
+      return {
+        kind: String(raw.kind),
+        monitorId: raw.monitorId || "auto",
+        monitorIds: Array.isArray(raw.monitorIds) ? raw.monitorIds : [],
+        label: String(raw.label || "Auto"),
+        labels: Array.isArray(raw.labels) ? raw.labels : [],
+        allDisplaysMode: normalizeAllDisplaysMode(raw.allDisplaysMode),
+      };
+    }
+  } catch {}
+  return { ...DEFAULT_SCREEN_CAPTURE };
+}
+
+function writeScreenCaptureState(screen) {
+  const s = screen || DEFAULT_SCREEN_CAPTURE;
+  const kind = s.kind || "auto";
+  const monitorIds = (kind === "monitor" || kind === "monitors" || kind === "all_monitors")
+    ? (Array.isArray(s.monitorIds) ? s.monitorIds : [])
+    : [];
+  const monitorId = kind === "all_monitors" ? "__all__" : (kind === "monitor" ? (monitorIds[0] || "") : "");
+  save("captureKind", kind);
+  save("monitorId", monitorId);
+  save("monitorIds", JSON.stringify(monitorIds));
+  save("captureLabel", s.label || "Auto");
+  save("captureLabels", JSON.stringify(Array.isArray(s.labels) ? s.labels : []));
+  save("allDisplaysMode", normalizeAllDisplaysMode(s.allDisplaysMode));
+  save("bgAllowFocusFallback", "false");
+  localStorage.removeItem("gliderun.bgWindowId");
+  localStorage.removeItem("gliderun.bgWindowIds");
+  localStorage.removeItem("gliderun.bgWindowTitle");
+  localStorage.removeItem("gliderun.captureBootId");
+  return {
+    kind,
+    monitorIds,
+    windowIds: [],
+    allDisplaysMode: normalizeAllDisplaysMode(s.allDisplaysMode),
+    allowFocusFallback: false,
+  };
+}
+
+function ensureBootId() {
+  if (bootIdReady) return bootIdReady;
+  bootIdReady = (async () => {
+    if (!invoke) return null;
+    try {
+      currentBootId = await invoke("get_boot_id");
+    } catch {
+      return null;
+    }
+    const rawKind = get("captureKind");
+    const isWindowPin = rawKind === "window" || rawKind === "windows";
+    const storedBootId = localStorage.getItem("gliderun.captureBootId");
+    if (isWindowPin && storedBootId !== currentBootId) {
+      const restored = readLastScreenCapture();
+      const restoredState = writeScreenCaptureState(restored);
+      appliedCapture = cloneCaptureState(restoredState);
+      stagedCapture = cloneCaptureState(restoredState);
+      try {
+        await invoke("set_active_capture_scope", {
+          captureKind: restoredState.kind,
+          monitorId: restoredState.kind === "all_monitors" ? "__all__" : (restoredState.monitorIds[0] || null),
+          monitorIds: restoredState.kind === "monitors" ? restoredState.monitorIds : null,
+          targetWindowId: null,
+          targetWindowIds: null,
+          allowFocusFallback: false,
+        });
+      } catch {}
+    }
+    return currentBootId;
+  })();
+  return bootIdReady;
+}
+
 let appliedCapture = readAppliedCaptureState();
 let stagedCapture = cloneCaptureState(appliedCapture);
 
@@ -562,6 +673,17 @@ let lastCaptureSignature = "";
 let capturePollTimer = null;
 let capturePreviewSeq = 0;
 let activeCaptureTab = "displays";
+
+function applyAutoCaptureResetInSettings() {
+  const next = writeScreenCaptureState(DEFAULT_SCREEN_CAPTURE);
+  appliedCapture = cloneCaptureState(next);
+  stagedCapture = cloneCaptureState(next);
+  setCaptureTab("displays");
+  updateActiveCardHighlight();
+  syncCaptureControlsUi();
+  updateCaptureCaption(stagedCapture);
+  void refreshActivePreview();
+}
 
 function isCaptureDirty() {
   return !captureStatesEqual(appliedCapture, stagedCapture);
@@ -667,13 +789,36 @@ function syncCaptureControlsUi() {
   }
 }
 
-function commitStagedCapture() {
+async function commitStagedCapture() {
+  const prevApplied = cloneCaptureState(appliedCapture);
   const modeChanged = stagedCapture.allDisplaysMode !== appliedCapture.allDisplaysMode;
   const next = cloneCaptureState(stagedCapture);
   const label = formatCaptureLabel(next);
   const labels = formatCaptureLabels(next);
   const monitorId = next.kind === "all_monitors" ? "__all__" : (next.kind === "monitor" ? (next.monitorIds[0] || "") : "");
   const bgWindowId = next.kind === "windows" ? (next.windowIds[0] || "") : "";
+
+  if (invoke) {
+    try {
+      await invoke("set_active_capture_scope", {
+        captureKind: next.kind,
+        monitorId: monitorId || null,
+        monitorIds: next.kind === "monitors" ? next.monitorIds : null,
+        targetWindowId: bgWindowId || null,
+        targetWindowIds: next.kind === "windows" ? next.windowIds : null,
+        allowFocusFallback: Boolean(next.allowFocusFallback),
+      });
+    } catch (err) {
+      console.warn("set_active_capture_scope:", err);
+      appliedCapture = prevApplied;
+      syncCaptureControlsUi();
+      if (capturePreviewMetaEl) {
+        capturePreviewMetaEl.textContent = window.formatUserError(err, "Could not apply capture target.");
+      }
+      return;
+    }
+  }
+
   save("captureKind", next.kind);
   save("monitorId", monitorId);
   save("monitorIds", JSON.stringify(next.monitorIds));
@@ -683,16 +828,22 @@ function commitStagedCapture() {
   save("captureLabel", label);
   save("captureLabels", JSON.stringify(labels));
   save("allDisplaysMode", next.allDisplaysMode);
-  if (invoke) {
-    invoke("set_active_capture_scope", {
-      captureKind: next.kind,
-      monitorId: monitorId || null,
-      monitorIds: next.kind === "monitors" ? next.monitorIds : null,
-      targetWindowId: bgWindowId || null,
-      targetWindowIds: next.kind === "windows" ? next.windowIds : null,
-      allowFocusFallback: Boolean(next.allowFocusFallback),
-    }).catch((err) => console.warn("set_active_capture_scope:", err));
+
+  if (next.kind === "windows") {
+    const bid = await ensureBootId();
+    if (bid) localStorage.setItem("gliderun.captureBootId", bid);
+  } else {
+    localStorage.removeItem("gliderun.captureBootId");
+    localStorage.setItem("gliderun.lastScreenCapture", JSON.stringify({
+      kind: next.kind,
+      monitorId: monitorId || "auto",
+      monitorIds: next.monitorIds || [],
+      label,
+      labels,
+      allDisplaysMode: next.allDisplaysMode,
+    }));
   }
+
   appliedCapture = next;
   syncCaptureControlsUi();
   updateCaptureCaption(stagedCapture);
@@ -818,7 +969,7 @@ function buildCaptureSignature(monitors, windows) {
   return `${mSig}--${wSig}`;
 }
 
-function applyPreviewResult(imgEl, placeholderEl, res, fallbackText = "Preview unavailable") {
+function applyPreviewResult(imgEl, placeholderEl, res, fallbackText = "Preview unavailable", { compactPlaceholder = false } = {}) {
   if (!imgEl || !placeholderEl) return;
   if (res && typeof res.data_url === "string" && res.data_url.length > 0) {
     imgEl.src = res.data_url;
@@ -828,7 +979,11 @@ function applyPreviewResult(imgEl, placeholderEl, res, fallbackText = "Preview u
     imgEl.removeAttribute("src");
     imgEl.hidden = true;
     placeholderEl.hidden = false;
-    placeholderEl.textContent = (res && res.hidden_reason) ? String(res.hidden_reason) : fallbackText;
+    if (compactPlaceholder) {
+      placeholderEl.textContent = "N/A";
+    } else {
+      placeholderEl.textContent = (res && res.hidden_reason) ? String(res.hidden_reason) : fallbackText;
+    }
   }
 }
 
@@ -897,7 +1052,7 @@ async function refreshActivePreview() {
     res = null;
   }
   if (seq !== capturePreviewSeq) return;
-  applyPreviewResult(capturePreviewImgEl, capturePreviewPlaceholderEl, res, "No preview available");
+  applyPreviewResult(capturePreviewImgEl, capturePreviewPlaceholderEl, res, "No preview available", { compactPlaceholder: true });
   updateCaptureCaption(state, res);
 }
 
@@ -1206,8 +1361,123 @@ function renderCaptureWindowsGrid() {
   captureWindowsGridEl.replaceChildren(frag);
 }
 
+function normalizeTargetId(id) {
+  return String(id || "").trim().toLowerCase();
+}
+
+async function pruneCaptureStateAgainstLive(nextMonitors, nextWindows, { force = false } = {}) {
+  const dirty = isCaptureDirty();
+  let appliedChanged = false;
+  let stagedChanged = false;
+
+  if (nextWindows.length === 0) {
+    consecutiveEmptyWindowPolls += 1;
+  } else {
+    consecutiveEmptyWindowPolls = 0;
+  }
+  const canPruneWindows = nextWindows.length > 0 || consecutiveEmptyWindowPolls >= 2 || force;
+  const liveWinIds = new Set(nextWindows.map((w) => normalizeTargetId(w?.window_id)).filter(Boolean));
+  const liveMonIds = new Set(nextMonitors.map((m) => normalizeTargetId(m?.id)).filter(Boolean));
+
+  if (canPruneWindows && appliedCapture.kind === "windows") {
+    const surviving = appliedCapture.windowIds.filter((id) => liveWinIds.has(normalizeTargetId(id)));
+    if (surviving.length === 0) {
+      const nextAuto = writeScreenCaptureState(DEFAULT_SCREEN_CAPTURE);
+      appliedCapture = cloneCaptureState(nextAuto);
+      if (!dirty) {
+        stagedCapture = cloneCaptureState(nextAuto);
+        stagedChanged = true;
+      }
+      setCaptureTab("displays");
+      appliedChanged = true;
+      if (invoke) {
+        invoke("set_active_capture_scope", {
+          captureKind: "auto",
+          monitorId: null,
+          monitorIds: [],
+          targetWindowId: null,
+          targetWindowIds: [],
+          allowFocusFallback: false,
+        }).catch(() => {});
+      }
+    } else if (surviving.length < appliedCapture.windowIds.length) {
+      appliedCapture = { ...appliedCapture, windowIds: surviving };
+      const label = formatCaptureLabel(appliedCapture);
+      const labels = formatCaptureLabels(appliedCapture);
+      save("bgWindowId", surviving[0] || "");
+      save("bgWindowIds", JSON.stringify(surviving));
+      save("captureLabel", label);
+      save("captureLabels", JSON.stringify(labels));
+      if (!dirty) {
+        stagedCapture = cloneCaptureState(appliedCapture);
+        stagedChanged = true;
+      }
+      appliedChanged = true;
+      if (invoke) {
+        invoke("set_active_capture_scope", {
+          captureKind: "windows",
+          monitorId: null,
+          monitorIds: null,
+          targetWindowId: surviving[0] || null,
+          targetWindowIds: surviving,
+          allowFocusFallback: Boolean(appliedCapture.allowFocusFallback),
+        }).catch(() => {});
+      }
+    }
+  }
+
+  if (canPruneWindows && stagedCapture.kind === "windows" && dirty) {
+    const surviving = stagedCapture.windowIds.filter((id) => liveWinIds.has(normalizeTargetId(id)));
+    if (surviving.length === 0) {
+      stagedCapture = cloneCaptureState(appliedCapture);
+      stagedChanged = true;
+    } else if (surviving.length < stagedCapture.windowIds.length) {
+      stagedCapture = { ...stagedCapture, windowIds: surviving };
+      stagedChanged = true;
+    }
+  }
+
+  if (nextMonitors.length > 0 && (appliedCapture.kind === "monitor" || appliedCapture.kind === "monitors")) {
+    const surviving = appliedCapture.monitorIds.filter((id) => liveMonIds.has(normalizeTargetId(id)));
+    if (surviving.length === 0) {
+      const nextAuto = writeScreenCaptureState(DEFAULT_SCREEN_CAPTURE);
+      appliedCapture = cloneCaptureState(nextAuto);
+      if (!dirty) {
+        stagedCapture = cloneCaptureState(nextAuto);
+        stagedChanged = true;
+      }
+      appliedChanged = true;
+      if (invoke) {
+        invoke("set_active_capture_scope", {
+          captureKind: "auto",
+          monitorId: null,
+          monitorIds: [],
+          targetWindowId: null,
+          targetWindowIds: [],
+          allowFocusFallback: false,
+        }).catch(() => {});
+      }
+    } else if (surviving.length < appliedCapture.monitorIds.length) {
+      const nextKind = surviving.length >= 2 ? "monitors" : "monitor";
+      appliedCapture = { ...appliedCapture, kind: nextKind, monitorIds: surviving };
+      if (!dirty) {
+        stagedCapture = cloneCaptureState(appliedCapture);
+        stagedChanged = true;
+      }
+      appliedChanged = true;
+    }
+  }
+
+  if (appliedChanged || stagedChanged) {
+    updateActiveCardHighlight();
+    syncCaptureControlsUi();
+    updateCaptureCaption(stagedCapture);
+  }
+}
+
 async function refreshCaptureTargets({ force = false } = {}) {
   if (!invoke) return;
+  await ensureBootId();
   const state = readCaptureState();
   updateCaptureCaption(state);
   try {
@@ -1216,12 +1486,14 @@ async function refreshCaptureTargets({ force = false } = {}) {
     const nextWindows = Array.isArray(res?.windows) ? res.windows : [];
     const sig = buildCaptureSignature(nextMonitors, nextWindows);
 
+    captureMonitors = nextMonitors;
+    captureWindows = nextWindows;
+    await pruneCaptureStateAgainstLive(nextMonitors, nextWindows, { force });
+
     if (!force && sig === lastCaptureSignature) {
       return;
     }
 
-    captureMonitors = nextMonitors;
-    captureWindows = nextWindows;
     lastCaptureSignature = sig;
 
     renderCaptureMonitorsGrid();
@@ -2943,6 +3215,12 @@ logsClearAllBtn?.addEventListener("click", async () => {
   }
 });
 
+if (window.__TAURI__?.event?.listen) {
+  window.__TAURI__.event.listen("gliderun://capture-scope-reset", () => {
+    applyAutoCaptureResetInSettings();
+  });
+}
+
 window.addEventListener("storage", (e) => {
   if (e.key === "gliderun_settings_tab" && e.newValue) {
     const tab = e.newValue;
@@ -2953,7 +3231,17 @@ window.addEventListener("storage", (e) => {
     for (const radio of document.querySelectorAll('input[name="mode"]')) {
       radio.checked = radio.value === e.newValue;
     }
-    render();
+    renderModeRadios();
+  }
+  if (e.key === null || CAPTURE_STORAGE_KEYS.has(e.key)) {
+    const next = readAppliedCaptureState();
+    appliedCapture = cloneCaptureState(next);
+    if (!isCaptureDirty()) {
+      stagedCapture = cloneCaptureState(next);
+    }
+    updateActiveCardHighlight();
+    syncCaptureControlsUi();
+    updateCaptureCaption(stagedCapture);
   }
 });
 

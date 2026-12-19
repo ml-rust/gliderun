@@ -53,7 +53,7 @@ pub use axp_cu::{
     A11yEvent, A11yEventKind, A11yEventSubscription, A11yFilter, A11yNode, A11yReader,
     A11ySnapshot, BoxFuture, DisplayGeometry, InputCoordSpace, InputInjector, MonitorInfo,
     ScreenCapture, WindowInfo, WindowManager, capture_jpeg, compact_a11y_snapshot,
-    encode_resized_jpeg, hash_frame, open_target,
+    encode_resized_jpeg, hash_frame, open_target, window_id_matches,
 };
 pub use backend::{BackendKind, DesktopBackend};
 pub use cdp::{

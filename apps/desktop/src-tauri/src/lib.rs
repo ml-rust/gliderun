@@ -480,6 +480,8 @@ impl SharedWhisperGate {
 
 struct SharedBackend(Option<Arc<DesktopBackend>>);
 
+struct AppBootId(String);
+
 struct ActiveExecutionScope(Arc<std::sync::RwLock<gliderun_core::ExecutionScope>>);
 
 struct SharedScreenHub(Option<Arc<gliderun_core::WarmScreenHub>>);
@@ -1593,6 +1595,11 @@ fn take_pending_settings_tab(state: State<'_, PendingSettingsTab>) -> Option<Str
 }
 
 #[tauri::command]
+fn get_boot_id(state: tauri::State<'_, AppBootId>) -> String {
+    state.0.clone()
+}
+
+#[tauri::command]
 async fn open_settings_tab(app: tauri::AppHandle, tab: String) -> Result<(), String> {
     open_settings_at_tab(&app, &tab)
 }
@@ -1600,6 +1607,7 @@ async fn open_settings_tab(app: tauri::AppHandle, tab: String) -> Result<(), Str
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn set_active_capture_scope(
+    app: tauri::AppHandle,
     backend: State<'_, SharedBackend>,
     scope_state: State<'_, ActiveExecutionScope>,
     capture_kind: Option<String>,
@@ -1623,6 +1631,8 @@ async fn set_active_capture_scope(
         .ok_or_else(|| "backend unavailable".to_string())?
         .as_ref();
     let (resolved_scope, _) = resolve_desktop_execution_scope(
+        &app,
+        &scope_state,
         b,
         norm_monitor_id,
         norm_monitor_ids,
@@ -1875,7 +1885,23 @@ async fn execute_live_action(
     }
 }
 
+fn reset_scope_to_auto_and_emit(app: &tauri::AppHandle, scope_state: &ActiveExecutionScope) {
+    if let Ok(mut guard) = scope_state.0.write() {
+        *guard = gliderun_core::ExecutionScope::FullDesktop;
+    }
+    let _ = app.emit(
+        "gliderun://capture-scope-reset",
+        serde_json::json!({
+            "kind": "auto",
+            "reason": "pinned_window_closed",
+        }),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn resolve_desktop_execution_scope(
+    app: &tauri::AppHandle,
+    scope_state: &ActiveExecutionScope,
     backend: &DesktopBackend,
     monitor_id: Option<String>,
     monitor_ids: Option<Vec<String>>,
@@ -1898,7 +1924,11 @@ async fn resolve_desktop_execution_scope(
             .filter_map(|id| {
                 all_windows
                     .iter()
-                    .find(|w| w.window_id.as_deref() == Some(id.as_str()))
+                    .find(|w| {
+                        w.window_id
+                            .as_deref()
+                            .is_some_and(|wid| gliderun_core::window_id_matches(wid, id))
+                    })
                     .and_then(|w| {
                         Some(gliderun_core::runner::PinnedWindowTarget {
                             window_id: w.window_id.clone()?,
@@ -1927,6 +1957,11 @@ async fn resolve_desktop_execution_scope(
             .map_err(|err| err.to_string())?;
             return Ok(gliderun_core::normalize_scope_and_monitor(scope, monitor_id));
         }
+        reset_scope_to_auto_and_emit(app, scope_state);
+        return Err(
+            "Pinned window was closed — capture target reset to Auto. Send again to run on Auto."
+                .to_string(),
+        );
     }
     let single_win = win_list.into_iter().next().or_else(|| {
         window_id
@@ -1936,6 +1971,21 @@ async fn resolve_desktop_execution_scope(
             .map(str::to_string)
     });
     if let Some(win_id) = single_win {
+        let all_windows = gliderun_core::WindowManager::list_windows(backend)
+            .await
+            .map_err(|e| e.to_string())?;
+        let exists = all_windows.iter().any(|w| {
+            w.window_id
+                .as_deref()
+                .is_some_and(|wid| gliderun_core::window_id_matches(wid, &win_id))
+        });
+        if !exists {
+            reset_scope_to_auto_and_emit(app, scope_state);
+            return Err(
+                "Pinned window was closed — capture target reset to Auto. Send again to run on Auto."
+                    .to_string(),
+            );
+        }
         let scope = gliderun_core::resolve_background_window_scope(
             backend,
             &win_id,
@@ -1984,6 +2034,7 @@ async fn start_live_session(
     warm: State<'_, WarmRegistries>,
     shared_backend: State<'_, SharedBackend>,
     shared_screen_hub: State<'_, SharedScreenHub>,
+    scope_state: State<'_, ActiveExecutionScope>,
     live_state: State<'_, LiveSessionState>,
     vad_gate: State<'_, SharedVadGate>,
     provider: Option<String>,
@@ -2070,6 +2121,8 @@ async fn start_live_session(
     );
 
     let (scope, norm_monitor_id) = resolve_desktop_execution_scope(
+        &app,
+        &scope_state,
         backend.as_ref(),
         monitor_id,
         monitor_ids,
@@ -4738,7 +4791,7 @@ fn resize_pill(app: tauri::AppHandle, width: u32, height: u32) -> Result<(), Str
         .get_webview_window("main")
         .ok_or("Missing command bar")?;
     let size = Size::Logical(LogicalSize::new(
-        width.clamp(76, 560) as f64,
+        width.clamp(76, 600) as f64,
         height.clamp(76, 680) as f64,
     ));
     // GTK ignores resize requests on non-resizable windows. Pin the bounds
@@ -4887,7 +4940,10 @@ async fn run_prompt_inner(
             .0
             .as_ref()
             .ok_or_else(|| "desktop backend unavailable".to_string())?;
+        let scope_state = app.state::<ActiveExecutionScope>();
         resolve_desktop_execution_scope(
+            app,
+            &scope_state,
             backend.as_ref(),
             monitor_id,
             monitor_ids,
@@ -6235,6 +6291,41 @@ async fn show_pill_context_menu(
 }
 
 #[tauri::command]
+async fn show_mode_menu(
+    app: tauri::AppHandle,
+    window: WebviewWindow,
+    current_mode: String,
+) -> Result<(), String> {
+    let cur = current_mode.as_str();
+    let dry_run = tauri::menu::CheckMenuItemBuilder::with_id("mode_menu_dry_run", "Preview")
+        .checked(cur == "dry_run")
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let guide = tauri::menu::CheckMenuItemBuilder::with_id("mode_menu_guide", "Guide")
+        .checked(cur == "guide")
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let confirm = tauri::menu::CheckMenuItemBuilder::with_id("mode_menu_confirm", "Confirm")
+        .checked(cur == "confirm")
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let live = tauri::menu::CheckMenuItemBuilder::with_id("mode_menu_live", "Live")
+        .checked(cur == "live")
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let menu = MenuBuilder::new(&app)
+        .item(&dry_run)
+        .item(&guide)
+        .item(&confirm)
+        .item(&live)
+        .separator()
+        .text("mode_menu_settings", "Execution Settings...")
+        .build()
+        .map_err(|e| e.to_string())?;
+    window.popup_menu(&menu).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn show_edit_context_menu(
     app: tauri::AppHandle,
     window: WebviewWindow,
@@ -6842,6 +6933,14 @@ pub fn run() {
         .manage(SharedVadGate(Arc::new(tokio::sync::Mutex::new(
             gliderun_core::VoicePreGate::try_new(None),
         ))))
+        .manage(AppBootId(format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        )))
         .manage(ActiveExecutionScope(Arc::new(std::sync::RwLock::new(
             gliderun_core::ExecutionScope::FullDesktop,
         ))))
@@ -6950,6 +7049,28 @@ pub fn run() {
                 }
                 "pill-quit" => {
                     app.exit(0);
+                }
+                "mode_menu_dry_run" => {
+                    set_tray_mode_checked(app, "dry_run");
+                    let _ = app.emit_to("main", "gliderun://set-mode", "dry_run".to_string());
+                }
+                "mode_menu_guide" => {
+                    set_tray_mode_checked(app, "guide");
+                    let _ = app.emit_to("main", "gliderun://set-mode", "guide".to_string());
+                }
+                "mode_menu_confirm" => {
+                    set_tray_mode_checked(app, "confirm");
+                    let _ = app.emit_to("main", "gliderun://set-mode", "confirm".to_string());
+                }
+                "mode_menu_live" => {
+                    set_tray_mode_checked(app, "live");
+                    let _ = app.emit_to("main", "gliderun://set-mode", "live".to_string());
+                }
+                "mode_menu_settings" => {
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = open_settings_at_tab(&app_handle, "execution");
+                    });
                 }
                 _ => {}
             });
@@ -7218,7 +7339,9 @@ pub fn run() {
             clear_annotations,
             open_settings,
             open_settings_tab,
+            get_boot_id,
             set_active_capture_scope,
+            show_mode_menu,
             take_pending_settings_tab,
             sync_tray_mode,
             close_settings,

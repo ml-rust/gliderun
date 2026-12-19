@@ -921,6 +921,10 @@ a.secondary-btn {
   padding: 4px;
   text-align: center;
 }
+.capture-active-thumb .capture-thumb-placeholder {
+  white-space: nowrap;
+  padding: 0 2px;
+}
 .capture-preview-caption {
   flex: 1;
   display: flex;
