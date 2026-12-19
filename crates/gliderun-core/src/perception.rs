@@ -190,6 +190,82 @@ pub fn display_geometry_from_window(w: &WindowInfo, frame_w: u32, frame_h: u32) 
     }
 }
 
+/// Returns `true` when `w` is Gliderun itself, a tiny helper/tooltip window, or
+/// known OS shell/overlay chrome that should not be presented as a user target.
+#[must_use]
+pub fn is_shell_noise_window(w: &WindowInfo) -> bool {
+    if crate::is_gliderun_window(w) {
+        return true;
+    }
+    if w.bounds.is_some_and(|b| b.width < 80 || b.height < 60) {
+        return true;
+    }
+    let title_lower = w.title.trim().to_ascii_lowercase();
+    let app_lower = w
+        .app_name
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    const SHELL_NOISE_NAMES: &[&str] = &[
+        // Windows
+        "program manager",
+        "default ime",
+        "msctfime ui",
+        "logi overlay",
+        "textinputhost",
+        "windows input experience",
+        "shell experience host",
+        "nvidia geforce overlay",
+        // macOS
+        "windowserver",
+        "dock",
+        "control center",
+        "spotlight",
+        "notification center",
+        // Linux
+        "gnome-shell",
+        "plasmashell",
+        "xfce4-panel",
+        "polybar",
+        "waybar",
+    ];
+
+    if SHELL_NOISE_NAMES
+        .iter()
+        .any(|&noise| title_lower == noise || app_lower == noise)
+    {
+        return true;
+    }
+
+    title_lower.is_empty() && (app_lower == "windows explorer" || app_lower.is_empty())
+}
+
+/// Splits a window's raw `app_name` and `title` into `(display_app, subtitle)`,
+/// stripping a redundant trailing ` - <app>`, ` — <app>`, or ` | <app>` suffix.
+#[must_use]
+pub fn format_window_display_title(app_name: &str, title: &str) -> (String, String) {
+    let clean_app = app_name.trim().to_string();
+    let mut clean_subtitle = title.trim();
+    if !clean_app.is_empty() {
+        let app_lower = clean_app.to_ascii_lowercase();
+        let title_lower = clean_subtitle.to_ascii_lowercase();
+        for sep in [" - ", " — ", " | "] {
+            if let Some(prefix_lower) = title_lower.strip_suffix(&app_lower)
+                && let Some(stripped_lower) = prefix_lower.strip_suffix(sep)
+            {
+                clean_subtitle = clean_subtitle[..stripped_lower.len()].trim();
+                break;
+            }
+        }
+        if clean_subtitle.eq_ignore_ascii_case(&clean_app) {
+            return (clean_app, String::new());
+        }
+    }
+    (clean_app, clean_subtitle.to_string())
+}
+
 /// Resolves target metadata for an [`Action`] from raw and compact accessibility snapshots.
 #[must_use]
 pub fn resolve_target_info(
@@ -1411,5 +1487,115 @@ mod tests {
         assert_eq!(rects.len(), 2);
         assert_eq!(rects[0].x + rects[0].width as i32, 1280);
         assert_eq!(rects[1].x, 1280);
+    }
+
+    #[test]
+    fn is_shell_noise_window_filters_chrome_and_keeps_user_apps() {
+        let make_win = |app: Option<&str>, title: &str, bounds: Option<Rect>| WindowInfo {
+            title: title.to_string(),
+            bounds,
+            focused: false,
+            coord_space: InputCoordSpace::PhysicalPixels,
+            window_id: Some("w".to_string()),
+            app_name: app.map(str::to_string),
+            pid: Some(100),
+            process_start_time_ms: None,
+        };
+        let normal = Some(Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        });
+
+        assert!(!super::is_shell_noise_window(&make_win(
+            Some("Code"),
+            "gliderun - Visual Studio Code",
+            normal,
+        )));
+        assert!(!super::is_shell_noise_window(&make_win(
+            Some("Windows Explorer"),
+            "Downloads",
+            normal,
+        )));
+        assert!(super::is_shell_noise_window(&make_win(
+            Some("Windows Explorer"),
+            "   ",
+            normal,
+        )));
+        assert!(super::is_shell_noise_window(&make_win(
+            Some("Logi Overlay"),
+            "Overlay",
+            normal,
+        )));
+        assert!(super::is_shell_noise_window(&make_win(
+            Some("Dock"),
+            "Dock",
+            normal,
+        )));
+        assert!(super::is_shell_noise_window(&make_win(
+            Some("gnome-shell"),
+            "Shell",
+            normal,
+        )));
+        assert!(super::is_shell_noise_window(&make_win(
+            Some("Chrome"),
+            "Tooltip",
+            Some(Rect {
+                x: 0,
+                y: 0,
+                width: 79,
+                height: 100,
+            }),
+        )));
+        assert!(super::is_shell_noise_window(&make_win(
+            Some("Chrome"),
+            "Tooltip",
+            Some(Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 59,
+            }),
+        )));
+        assert!(!super::is_shell_noise_window(&make_win(
+            Some("Chrome"),
+            "Mini",
+            Some(Rect {
+                x: 0,
+                y: 0,
+                width: 80,
+                height: 60,
+            }),
+        )));
+        assert!(super::is_shell_noise_window(&make_win(
+            Some("gliderun-desktop"),
+            "Main",
+            normal,
+        )));
+    }
+
+    #[test]
+    fn format_window_display_title_strips_redundant_app_suffix() {
+        assert_eq!(
+            super::format_window_display_title("Google Chrome", "New Tab - Google Chrome"),
+            ("Google Chrome".to_string(), "New Tab".to_string())
+        );
+        assert_eq!(
+            super::format_window_display_title("Notion", "Notes — notion"),
+            ("Notion".to_string(), "Notes".to_string())
+        );
+        assert_eq!(
+            super::format_window_display_title("Code", "main.rs | Code"),
+            ("Code".to_string(), "main.rs".to_string())
+        );
+        assert_eq!(
+            super::format_window_display_title("Google Chrome", "google chrome"),
+            ("Google Chrome".to_string(), String::new())
+        );
+        assert_eq!(
+            super::format_window_display_title("Google Chrome", "Google Chrome - Google Chrome"),
+            ("Google Chrome".to_string(), String::new())
+        );
     }
 }

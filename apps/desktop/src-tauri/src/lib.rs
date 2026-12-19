@@ -26,6 +26,7 @@ use tauri::{
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 struct SharedTaskSupervisor(Arc<gliderun_core::TaskSupervisor>);
+struct PreviewCaptureLimiter(Arc<tokio::sync::Semaphore>);
 
 struct PillCollapsed(AtomicBool);
 struct TrayCollapseItem(std::sync::Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>);
@@ -1065,11 +1066,7 @@ fn emit_hud_overlay(app: &tauri::AppHandle, status: impl Into<String>, caption: 
 async fn capture_last_target_window(app: &tauri::AppHandle, backend: &DesktopBackend) {
     if let Ok(Some(w)) = gliderun_core::ScreenCapture::active_window(backend).await {
         let title = w.title.trim();
-        if !is_gliderun_window(&w)
-            && !title.is_empty()
-            && title != "Program Manager"
-            && !matches!(title, "Default IME" | "MSCTFIME UI")
-        {
+        if !gliderun_core::is_shell_noise_window(&w) && !title.is_empty() {
             let target = w
                 .window_id
                 .as_deref()
@@ -2829,6 +2826,463 @@ async fn list_windows(
         .list_windows()
         .await
         .map_err(|err| err.to_string())
+}
+
+#[derive(Debug, Serialize)]
+struct CaptureMonitorTarget {
+    id: String,
+    name: String,
+    is_primary: bool,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+}
+
+#[derive(Debug, Serialize)]
+struct CaptureWindowTarget {
+    window_id: String,
+    app_name: String,
+    title: String,
+    subtitle: String,
+    pid: Option<u32>,
+    width: u32,
+    height: u32,
+    has_bounds: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct CaptureTargetsResponse {
+    monitors: Vec<CaptureMonitorTarget>,
+    windows: Vec<CaptureWindowTarget>,
+}
+
+#[derive(Debug, Serialize)]
+struct CapturePreviewResponse {
+    data_url: Option<String>,
+    hidden_reason: Option<String>,
+    width: u32,
+    height: u32,
+    masked: bool,
+}
+
+fn unavailable_preview(reason: &str) -> CapturePreviewResponse {
+    CapturePreviewResponse {
+        data_url: None,
+        hidden_reason: Some(reason.to_string()),
+        width: 0,
+        height: 0,
+        masked: false,
+    }
+}
+
+fn hidden_preview() -> CapturePreviewResponse {
+    CapturePreviewResponse {
+        data_url: None,
+        hidden_reason: Some("Preview hidden (protected/sensitive window)".to_string()),
+        width: 0,
+        height: 0,
+        masked: true,
+    }
+}
+
+#[tauri::command]
+async fn list_capture_targets(
+    backend: State<'_, SharedBackend>,
+) -> Result<CaptureTargetsResponse, String> {
+    let Some(backend) = &backend.0 else {
+        return Err("desktop backend unavailable".into());
+    };
+    let raw_monitors = gliderun_core::ScreenCapture::list_monitors(backend.as_ref())
+        .await
+        .map_err(|err| err.to_string())?;
+    let monitors = raw_monitors
+        .into_iter()
+        .map(|m| {
+            let g = m.geometry;
+            CaptureMonitorTarget {
+                id: m.id,
+                name: m.name,
+                is_primary: m.is_primary,
+                width: if g.physical_width > 0 {
+                    g.physical_width
+                } else {
+                    g.width_pt
+                },
+                height: if g.physical_height > 0 {
+                    g.physical_height
+                } else {
+                    g.height_pt
+                },
+                scale_factor: g.scale_factor,
+            }
+        })
+        .collect();
+
+    let raw_windows = backend
+        .list_windows()
+        .await
+        .map_err(|err| err.to_string())?;
+    let windows = raw_windows
+        .into_iter()
+        .filter_map(|w| {
+            if gliderun_core::is_shell_noise_window(&w) {
+                return None;
+            }
+            let window_id = w
+                .window_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let raw_app = w.app_name.as_deref().unwrap_or("");
+            let (app_name, subtitle) = gliderun_core::format_window_display_title(raw_app, &w.title);
+            if app_name.is_empty() && subtitle.is_empty() {
+                return None;
+            }
+            let (width, height) = w.bounds.map_or((0, 0), |b| (b.width, b.height));
+            Some(CaptureWindowTarget {
+                window_id,
+                app_name,
+                title: w.title.trim().to_string(),
+                subtitle,
+                pid: w.pid,
+                width,
+                height,
+                has_bounds: w.bounds.is_some(),
+            })
+        })
+        .collect();
+
+    Ok(CaptureTargetsResponse { monitors, windows })
+}
+
+async fn probe_foreground_a11y_for_preview(
+    backend: &DesktopBackend,
+    need_active_window: bool,
+) -> (
+    Option<gliderun_core::A11ySnapshot>,
+    Option<gliderun_core::A11yNode>,
+    bool,
+    Option<gliderun_core::WindowInfo>,
+) {
+    let raw_a11y = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        backend.read_a11y(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    let (focused, focused_probe_ok) =
+        match raw_a11y.as_ref().and_then(|s| s.focused_node().cloned()) {
+            Some(node) => (Some(node), true),
+            None if cfg!(target_os = "linux") && raw_a11y.is_some() => (None, true),
+            None => match tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                backend.focused_node(),
+            )
+            .await
+            {
+                Ok(Ok(node)) => (node, true),
+                _ => (None, false),
+            },
+        };
+    let active_win = if need_active_window && raw_a11y.as_ref().is_some_and(|a| a.truncated) {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            backend.active_window(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+    } else {
+        None
+    };
+    (raw_a11y, focused, focused_probe_ok, active_win)
+}
+
+#[tauri::command]
+async fn capture_target_preview(
+    kind: String,
+    id: Option<String>,
+    backend: State<'_, SharedBackend>,
+    runtime_cfg: State<'_, SharedRuntimeConfig>,
+    limiter: State<'_, PreviewCaptureLimiter>,
+) -> Result<CapturePreviewResponse, String> {
+    let _permit = limiter
+        .0
+        .acquire()
+        .await
+        .map_err(|_| "preview limiter closed".to_string())?;
+    let Some(backend) = backend.0.clone() else {
+        return Ok(unavailable_preview("Preview unavailable"));
+    };
+    let privacy = match runtime_cfg.0.read() {
+        Ok(guard) => guard.privacy.clone(),
+        Err(poisoned) => poisoned.into_inner().privacy.clone(),
+    };
+    let is_native_os = backend.is_native_os();
+    let enforce_fail_closed =
+        is_native_os && privacy.mask_secure_fields && privacy.fail_closed_remote_frames;
+
+    let kind_norm = kind.trim().to_ascii_lowercase();
+    let target_id = id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (frame, masked) = match kind_norm.as_str() {
+        "all" => {
+            let Ok((mut frame, layout)) =
+                gliderun_core::capture_all_monitors_composite(backend.as_ref(), 640).await
+            else {
+                return Ok(unavailable_preview("Preview unavailable"));
+            };
+            let (raw_a11y, focused, focused_probe_ok, active_win) =
+                probe_foreground_a11y_for_preview(backend.as_ref(), enforce_fail_closed).await;
+            if enforce_fail_closed {
+                let decision = gliderun_core::evaluate_truncation_fail_closed(
+                    &gliderun_core::TruncationContext {
+                        raw_a11y_present: raw_a11y.is_some(),
+                        raw_a11y_truncated: raw_a11y.as_ref().is_some_and(|a| a.truncated),
+                        cdp_inspected: false,
+                        focused_probe_ok,
+                        focused_node: focused.as_ref(),
+                        active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
+                        active_window_app: active_win
+                            .as_ref()
+                            .and_then(|w| w.app_name.as_deref()),
+                    },
+                );
+                if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
+                    return Ok(hidden_preview());
+                }
+            }
+            let masked = if privacy.mask_secure_fields {
+                let rects = gliderun_core::collect_secure_rects_composite(
+                    &layout,
+                    focused.as_ref(),
+                    raw_a11y.as_ref(),
+                );
+                !rects.is_empty()
+                    && gliderun_core::mask_raw_frame_rects(
+                        &mut frame,
+                        &rects,
+                        privacy.mask_padding_px,
+                    ) > 0
+            } else {
+                false
+            };
+            (frame, masked)
+        }
+        "monitor" => {
+            let Some(mon_id) = target_id else {
+                return Ok(unavailable_preview("Preview unavailable"));
+            };
+            let mut frame = match backend.capture_monitor_raw(mon_id).await {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    let Ok(shot) = backend.capture_monitor(mon_id).await else {
+                        return Ok(unavailable_preview("Preview unavailable"));
+                    };
+                    let Ok(f) = gliderun_core::decode_screenshot_to_raw_frame(&shot) else {
+                        return Ok(unavailable_preview("Preview unavailable"));
+                    };
+                    f
+                }
+                Err(_) => return Ok(unavailable_preview("Preview unavailable")),
+            };
+            let (raw_a11y, focused, focused_probe_ok, active_win) =
+                probe_foreground_a11y_for_preview(backend.as_ref(), enforce_fail_closed).await;
+            if enforce_fail_closed {
+                let decision = gliderun_core::evaluate_truncation_fail_closed(
+                    &gliderun_core::TruncationContext {
+                        raw_a11y_present: raw_a11y.is_some(),
+                        raw_a11y_truncated: raw_a11y.as_ref().is_some_and(|a| a.truncated),
+                        cdp_inspected: false,
+                        focused_probe_ok,
+                        focused_node: focused.as_ref(),
+                        active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
+                        active_window_app: active_win
+                            .as_ref()
+                            .and_then(|w| w.app_name.as_deref()),
+                    },
+                );
+                if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
+                    return Ok(hidden_preview());
+                }
+            }
+            let masked = if privacy.mask_secure_fields {
+                let rects = gliderun_core::collect_secure_rects_px(
+                    focused.as_ref(),
+                    raw_a11y.as_ref(),
+                    &[],
+                    frame.display.as_ref(),
+                    Some((frame.width, frame.height)),
+                );
+                !rects.is_empty()
+                    && gliderun_core::mask_raw_frame_rects(
+                        &mut frame,
+                        &rects,
+                        privacy.mask_padding_px,
+                    ) > 0
+            } else {
+                false
+            };
+            (frame, masked)
+        }
+        "auto" => {
+            let mut frame = match backend.capture_raw().await {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    let Ok(shot) = backend.capture_screen().await else {
+                        return Ok(unavailable_preview("Preview unavailable"));
+                    };
+                    let Ok(f) = gliderun_core::decode_screenshot_to_raw_frame(&shot) else {
+                        return Ok(unavailable_preview("Preview unavailable"));
+                    };
+                    f
+                }
+                Err(_) => return Ok(unavailable_preview("Preview unavailable")),
+            };
+            let (raw_a11y, focused, focused_probe_ok, active_win) =
+                probe_foreground_a11y_for_preview(backend.as_ref(), enforce_fail_closed).await;
+            if enforce_fail_closed {
+                let decision = gliderun_core::evaluate_truncation_fail_closed(
+                    &gliderun_core::TruncationContext {
+                        raw_a11y_present: raw_a11y.is_some(),
+                        raw_a11y_truncated: raw_a11y.as_ref().is_some_and(|a| a.truncated),
+                        cdp_inspected: false,
+                        focused_probe_ok,
+                        focused_node: focused.as_ref(),
+                        active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
+                        active_window_app: active_win
+                            .as_ref()
+                            .and_then(|w| w.app_name.as_deref()),
+                    },
+                );
+                if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
+                    return Ok(hidden_preview());
+                }
+            }
+            let masked = if privacy.mask_secure_fields {
+                let rects = gliderun_core::collect_secure_rects_px(
+                    focused.as_ref(),
+                    raw_a11y.as_ref(),
+                    &[],
+                    frame.display.as_ref(),
+                    Some((frame.width, frame.height)),
+                );
+                !rects.is_empty()
+                    && gliderun_core::mask_raw_frame_rects(
+                        &mut frame,
+                        &rects,
+                        privacy.mask_padding_px,
+                    ) > 0
+            } else {
+                false
+            };
+            (frame, masked)
+        }
+        "window" => {
+            let Some(win_id) = target_id else {
+                return Ok(unavailable_preview("Preview unavailable"));
+            };
+            let mut frame = match backend.capture_window_raw(win_id).await {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    let Ok(shot) = backend.capture_window(win_id).await else {
+                        return Ok(unavailable_preview("Preview unavailable"));
+                    };
+                    let Ok(f) = gliderun_core::decode_screenshot_to_raw_frame(&shot) else {
+                        return Ok(unavailable_preview("Preview unavailable"));
+                    };
+                    f
+                }
+                Err(_) => return Ok(unavailable_preview("Preview unavailable")),
+            };
+            let (raw_a11y_res, wins_res) = tokio::join!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    backend.read_a11y_for_window(win_id),
+                ),
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    backend.list_windows(),
+                ),
+            );
+            let raw_a11y = raw_a11y_res.ok().and_then(Result::ok);
+            let focused = raw_a11y.as_ref().and_then(|s| s.focused_node().cloned());
+            let focused_probe_ok = raw_a11y.is_some();
+            let target_win = wins_res
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|wins| {
+                    wins.into_iter()
+                        .find(|w| w.window_id.as_deref().map(str::trim) == Some(win_id))
+                });
+            if enforce_fail_closed {
+                let decision = gliderun_core::evaluate_truncation_fail_closed(
+                    &gliderun_core::TruncationContext {
+                        raw_a11y_present: raw_a11y.is_some(),
+                        raw_a11y_truncated: raw_a11y.as_ref().is_some_and(|a| a.truncated),
+                        cdp_inspected: false,
+                        focused_probe_ok,
+                        focused_node: focused.as_ref(),
+                        active_window_title: target_win.as_ref().map(|w| w.title.as_str()),
+                        active_window_app: target_win
+                            .as_ref()
+                            .and_then(|w| w.app_name.as_deref()),
+                    },
+                );
+                if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
+                    return Ok(hidden_preview());
+                }
+            }
+            let masked = if privacy.mask_secure_fields {
+                let window_display = target_win
+                    .as_ref()
+                    .map(|w| gliderun_core::display_geometry_from_window(w, frame.width, frame.height));
+                let effective_display = frame.display.as_ref().or(window_display.as_ref());
+                let rects = gliderun_core::collect_secure_rects_px(
+                    focused.as_ref(),
+                    raw_a11y.as_ref(),
+                    &[],
+                    effective_display,
+                    Some((frame.width, frame.height)),
+                );
+                !rects.is_empty()
+                    && gliderun_core::mask_raw_frame_rects(
+                        &mut frame,
+                        &rects,
+                        privacy.mask_padding_px,
+                    ) > 0
+            } else {
+                false
+            };
+            (frame, masked)
+        }
+        _ => return Ok(unavailable_preview("Preview unavailable")),
+    };
+
+    let encoded =
+        tokio::task::spawn_blocking(move || gliderun_core::encode_resized_jpeg(&frame, 320, 72))
+            .await
+            .map_err(|e| format!("preview encode join error: {e}"))?;
+    let Ok(encoded) = encoded else {
+        return Ok(unavailable_preview("Preview unavailable"));
+    };
+    if encoded.bytes.is_empty() {
+        return Ok(unavailable_preview("Preview unavailable"));
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&encoded.bytes);
+    Ok(CapturePreviewResponse {
+        data_url: Some(format!("data:image/jpeg;base64,{b64}")),
+        hidden_reason: None,
+        width: encoded.width,
+        height: encoded.height,
+        masked,
+    })
 }
 
 #[tauri::command]
@@ -4958,6 +5412,7 @@ pub fn run() {
         .manage(PendingOpenUpdates(AtomicBool::new(false)))
         .manage(LastTargetWindow(std::sync::Mutex::new(None)))
         .manage(shared_backend)
+        .manage(PreviewCaptureLimiter(Arc::new(tokio::sync::Semaphore::new(2))))
         .manage(shared_screen_hub)
         .manage(shared_session)
         .manage(LiveSessionState(Arc::new(tokio::sync::Mutex::new(None))))
@@ -5288,6 +5743,8 @@ pub fn run() {
             live_providers,
             list_monitors,
             list_windows,
+            list_capture_targets,
+            capture_target_preview,
             run_prompt,
             run_audio,
             run_audio_bytes,

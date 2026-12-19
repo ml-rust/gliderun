@@ -50,9 +50,10 @@ pub mod whisper_install;
 pub use action::{Action, ActionKind, AnnotationShape};
 pub use axp_cu::reactive::OcrEngine;
 pub use axp_cu::{
-    A11yEvent, A11yEventKind, A11yEventSubscription, A11yFilter, A11yReader, BoxFuture,
-    InputCoordSpace, InputInjector, MonitorInfo, ScreenCapture, WindowInfo, WindowManager,
-    capture_jpeg, compact_a11y_snapshot, encode_resized_jpeg, hash_frame, open_target,
+    A11yEvent, A11yEventKind, A11yEventSubscription, A11yFilter, A11yNode, A11yReader,
+    A11ySnapshot, BoxFuture, InputCoordSpace, InputInjector, MonitorInfo, ScreenCapture,
+    WindowInfo, WindowManager, capture_jpeg, compact_a11y_snapshot, encode_resized_jpeg,
+    hash_frame, open_target,
 };
 pub use backend::{BackendKind, DesktopBackend};
 pub use cdp::{
@@ -82,8 +83,8 @@ pub use memory::{
 pub use ocr_install::{install_ocr_dir, install_tiny_ocr_models};
 pub use perception::{
     CompositeMonitorLayout, CompositeMonitorPlacement, CoordTransform, compute_structural_hash,
-    decode_screenshot_to_raw_frame, detect_foreground_modal_bounds, resolve_target_info,
-    stitch_monitors,
+    decode_screenshot_to_raw_frame, detect_foreground_modal_bounds, display_geometry_from_window,
+    format_window_display_title, is_shell_noise_window, resolve_target_info, stitch_monitors,
 };
 pub use provider::{
     AnthropicPlanner, CodexPlanner, DemoPlanner, GeminiPlanner, Observation,

@@ -4550,10 +4550,9 @@ impl GlideRunner {
             if !focused
                 && let Ok(windows) = self.backend.list_windows().await
                 && let Some(target) = windows.into_iter().find(|w| {
-                    let title = w.title.trim();
                     !is_gliderun_protected_window(w, prompt_lower)
-                        && !title.is_empty()
-                        && !matches!(title, "Program Manager" | "Default IME" | "MSCTFIME UI")
+                        && !w.title.trim().is_empty()
+                        && (is_gliderun_window(w) || !crate::perception::is_shell_noise_window(w))
                 })
             {
                 let _ = self

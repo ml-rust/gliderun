@@ -13,6 +13,7 @@
     <nav aria-label="Settings">
       <button class="icon" data-page="setup">Setup <span id="setup-nav-badge" class="nav-badge hidden"></span></button>
       <button class="icon" data-page="general" aria-current="page">General</button>
+      <button class="icon" data-page="capture">Screen &amp; Capture</button>
       <button class="icon" data-page="connection">Connection</button>
       <button class="icon" data-page="voice">Voice</button>
       <button class="icon" data-page="execution">Execution</button>
@@ -77,6 +78,29 @@
           <span id="update-progress" class="update-progress"></span>
         </div>
       </div>
+    </section>
+    <section id="capture" hidden>
+      <h1>Screen &amp; Capture</h1>
+      <p>Choose which display or window Gliderun captures and targets.</p>
+      <div class="capture-banner">
+        <div class="capture-banner-thumb">
+          <img id="capture-preview-img" alt="Active capture target preview" hidden>
+          <div id="capture-preview-placeholder" class="capture-thumb-placeholder">No preview</div>
+        </div>
+        <div class="capture-banner-meta">
+          <small>Currently sharing</small>
+          <b id="capture-active-label">Auto</b>
+        </div>
+        <button type="button" id="capture-refresh-btn" class="secondary-btn">Refresh</button>
+      </div>
+      <h2>Displays</h2>
+      <div id="capture-monitors-grid" class="capture-grid"></div>
+      <h2>Pinned Background Window</h2>
+      <div class="capture-window-controls">
+        <input type="search" id="capture-window-search" placeholder="Filter windows..." aria-label="Filter windows">
+        <label class="checkbox-row"><input type="checkbox" id="bg-allow-focus-fallback"><span>Allow focus fallback when A11y unavailable</span></label>
+      </div>
+      <div id="capture-windows-grid" class="capture-grid"></div>
     </section>
     <section id="connection" hidden>
       <h1>Connection</h1>
@@ -294,18 +318,6 @@
           <button type="button" id="save-runtime-config" class="primary-btn">Save Runtime Config</button>
           <span id="runtime-config-status"></span>
         </div>
-      </div>
-      <h2>Background Window Pin</h2>
-      <div class="group provider-form">
-        <label><b>Target window</b>
-          <select id="bg-window-select">
-            <option value="">Full Desktop (Default)</option>
-          </select>
-        </label>
-        <div class="form-actions">
-          <button type="button" id="bg-window-refresh" class="secondary-btn">Refresh Windows</button>
-        </div>
-        <label class="checkbox-row"><input type="checkbox" id="bg-allow-focus-fallback"><span>Allow focus fallback if background action is unsupported</span></label>
       </div>
     </section>
     <section id="access" hidden>
