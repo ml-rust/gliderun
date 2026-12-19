@@ -395,65 +395,101 @@ function applyRuntimeConfigToUi(cfg) {
     engagementTimeoutSecsEl.value = String(secs);
     save("engagementTimeoutSecs", String(secs));
   }
+  const serverLangs = Array.isArray(cfg.voice?.preferred_languages)
+    ? cfg.voice.preferred_languages.map(normalizeLanguageCode).filter(Boolean)
+    : [];
+  const serverPolicy = cfg.voice?.response_language_policy === "primary_only" ? "primary_only" : "match_user";
+  preferredLanguages = serverLangs;
+  responseLanguagePolicy = serverPolicy;
+  if (localStorage.getItem("gliderun.language_migrated_v1") !== "1") {
+    const legacy = normalizeLanguageCode(get("language") || "");
+    localStorage.setItem("gliderun.language_migrated_v1", "1");
+    if (serverLangs.length === 0 && legacy) {
+      preferredLanguages = [legacy];
+      loadedRuntimeConfig = {
+        ...loadedRuntimeConfig,
+        voice: {
+          ...loadedRuntimeConfig.voice,
+          preferred_languages: preferredLanguages,
+          response_language_policy: responseLanguagePolicy,
+        },
+      };
+      mirrorLanguageStorage(preferredLanguages);
+      renderPreferredLanguagesUi();
+      if (invoke) saveRuntimeConfig();
+      return;
+    }
+  }
+  mirrorLanguageStorage(preferredLanguages);
+  renderPreferredLanguagesUi();
 }
 
-async function saveRuntimeConfig() {
-  if (!invoke || !loadedRuntimeConfig) return;
-  const parseFiniteNumber = (el, fallback) => {
-    if (!el) return fallback;
-    const raw = String(el.value ?? "").trim();
-    if (raw === "") return fallback;
-    const n = Number(raw);
-    return Number.isFinite(n) ? n : fallback;
+let runtimeConfigSaveChain = Promise.resolve();
+
+function saveRuntimeConfig() {
+  if (!invoke || !loadedRuntimeConfig) return runtimeConfigSaveChain;
+  const run = async () => {
+    if (!invoke || !loadedRuntimeConfig) return;
+    const parseFiniteNumber = (el, fallback) => {
+      if (!el) return fallback;
+      const raw = String(el.value ?? "").trim();
+      if (raw === "") return fallback;
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : fallback;
+    };
+    const config = {
+      ...loadedRuntimeConfig,
+      system1: {
+        ...loadedRuntimeConfig.system1,
+        enabled: system1EnabledEl ? system1EnabledEl.checked : loadedRuntimeConfig.system1?.enabled,
+        act_threshold: parseFiniteNumber(system1ActThresholdEl, loadedRuntimeConfig.system1?.act_threshold),
+        margin_threshold: parseFiniteNumber(system1MarginThresholdEl, loadedRuntimeConfig.system1?.margin_threshold),
+      },
+      execution: {
+        ...loadedRuntimeConfig.execution,
+        speed: actionSpeedEl ? actionSpeedEl.value : loadedRuntimeConfig.execution?.speed,
+        all_displays_mode: appliedCapture.allDisplaysMode || get("allDisplaysMode") || "foveated",
+        max_turns: Math.min(200, Math.max(1, Math.round(parseFiniteNumber(executionMaxTurnsEl, loadedRuntimeConfig.execution?.max_turns ?? 30)))),
+        routing_profile: routingProfileEl ? routingProfileEl.value : (loadedRuntimeConfig.execution?.routing_profile ?? "hybrid"),
+        progressive_perception: progressivePerceptionEl ? progressivePerceptionEl.checked : (loadedRuntimeConfig.execution?.progressive_perception ?? true),
+      },
+      cdp: {
+        ...loadedRuntimeConfig.cdp,
+        enabled: cdpEnabledEl ? cdpEnabledEl.checked : loadedRuntimeConfig.cdp?.enabled,
+        port: parseFiniteNumber(cdpPortEl, loadedRuntimeConfig.cdp?.port),
+        max_nodes: parseFiniteNumber(cdpMaxNodesEl, loadedRuntimeConfig.cdp?.max_nodes),
+      },
+      privacy: {
+        ...loadedRuntimeConfig.privacy,
+        mask_secure_fields: privacyMaskSecureEl ? privacyMaskSecureEl.checked : loadedRuntimeConfig.privacy?.mask_secure_fields,
+        fail_closed_remote_frames: privacyFailClosedEl ? privacyFailClosedEl.checked : loadedRuntimeConfig.privacy?.fail_closed_remote_frames,
+      },
+      speculation: {
+        ...loadedRuntimeConfig.speculation,
+        prefetch_on_speech_onset: speculationPrefetchEl ? speculationPrefetchEl.checked : loadedRuntimeConfig.speculation?.prefetch_on_speech_onset,
+        mid_utterance_enabled: speculationMidUtteranceEl ? speculationMidUtteranceEl.checked : loadedRuntimeConfig.speculation?.mid_utterance_enabled,
+      },
+      voice: {
+        ...loadedRuntimeConfig.voice,
+        engagement_timeout_secs: Math.min(60, Math.max(5, Math.round(parseFiniteNumber(engagementTimeoutSecsEl, loadedRuntimeConfig.voice?.engagement_timeout_secs ?? 15)))),
+        preferred_languages: [...preferredLanguages],
+        response_language_policy: responseLanguagePolicy,
+      },
+    };
+    if (saveRuntimeConfigBtn) saveRuntimeConfigBtn.disabled = true;
+    if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = "Saving…";
+    try {
+      const saved = await invoke("save_runtime_config", { config });
+      applyRuntimeConfigToUi(saved || config);
+      if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = "Saved";
+    } catch (err) {
+      if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = window.formatUserError(err, "Could not save runtime config.");
+    } finally {
+      if (saveRuntimeConfigBtn) saveRuntimeConfigBtn.disabled = false;
+    }
   };
-  const config = {
-    ...loadedRuntimeConfig,
-    system1: {
-      ...loadedRuntimeConfig.system1,
-      enabled: system1EnabledEl ? system1EnabledEl.checked : loadedRuntimeConfig.system1?.enabled,
-      act_threshold: parseFiniteNumber(system1ActThresholdEl, loadedRuntimeConfig.system1?.act_threshold),
-      margin_threshold: parseFiniteNumber(system1MarginThresholdEl, loadedRuntimeConfig.system1?.margin_threshold),
-    },
-    execution: {
-      ...loadedRuntimeConfig.execution,
-      speed: actionSpeedEl ? actionSpeedEl.value : loadedRuntimeConfig.execution?.speed,
-      all_displays_mode: appliedCapture.allDisplaysMode || get("allDisplaysMode") || "foveated",
-      max_turns: Math.min(200, Math.max(1, Math.round(parseFiniteNumber(executionMaxTurnsEl, loadedRuntimeConfig.execution?.max_turns ?? 30)))),
-      routing_profile: routingProfileEl ? routingProfileEl.value : (loadedRuntimeConfig.execution?.routing_profile ?? "hybrid"),
-      progressive_perception: progressivePerceptionEl ? progressivePerceptionEl.checked : (loadedRuntimeConfig.execution?.progressive_perception ?? true),
-    },
-    cdp: {
-      ...loadedRuntimeConfig.cdp,
-      enabled: cdpEnabledEl ? cdpEnabledEl.checked : loadedRuntimeConfig.cdp?.enabled,
-      port: parseFiniteNumber(cdpPortEl, loadedRuntimeConfig.cdp?.port),
-      max_nodes: parseFiniteNumber(cdpMaxNodesEl, loadedRuntimeConfig.cdp?.max_nodes),
-    },
-    privacy: {
-      ...loadedRuntimeConfig.privacy,
-      mask_secure_fields: privacyMaskSecureEl ? privacyMaskSecureEl.checked : loadedRuntimeConfig.privacy?.mask_secure_fields,
-      fail_closed_remote_frames: privacyFailClosedEl ? privacyFailClosedEl.checked : loadedRuntimeConfig.privacy?.fail_closed_remote_frames,
-    },
-    speculation: {
-      ...loadedRuntimeConfig.speculation,
-      prefetch_on_speech_onset: speculationPrefetchEl ? speculationPrefetchEl.checked : loadedRuntimeConfig.speculation?.prefetch_on_speech_onset,
-      mid_utterance_enabled: speculationMidUtteranceEl ? speculationMidUtteranceEl.checked : loadedRuntimeConfig.speculation?.mid_utterance_enabled,
-    },
-    voice: {
-      ...loadedRuntimeConfig.voice,
-      engagement_timeout_secs: Math.min(60, Math.max(5, Math.round(parseFiniteNumber(engagementTimeoutSecsEl, loadedRuntimeConfig.voice?.engagement_timeout_secs ?? 15)))),
-    },
-  };
-  if (saveRuntimeConfigBtn) saveRuntimeConfigBtn.disabled = true;
-  if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = "Saving…";
-  try {
-    const saved = await invoke("save_runtime_config", { config });
-    applyRuntimeConfigToUi(saved || config);
-    if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = "Saved";
-  } catch (err) {
-    if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = window.formatUserError(err, "Could not save runtime config.");
-  } finally {
-    if (saveRuntimeConfigBtn) saveRuntimeConfigBtn.disabled = false;
-  }
+  runtimeConfigSaveChain = runtimeConfigSaveChain.then(run, run);
+  return runtimeConfigSaveChain;
 }
 
 if (routingProfileEl) {
@@ -1824,12 +1860,158 @@ if (voiceModelDir) {
   voiceModelDir.oninput = () => save("voiceModelDir", voiceModelDir.value);
 }
 
-const voiceLanguage = byId("voice-language");
-if (voiceLanguage) {
-  voiceLanguage.value = get("language") || "";
-  voiceLanguage.oninput = () => save("language", voiceLanguage.value.trim());
-  voiceLanguage.onchange = () => save("language", voiceLanguage.value.trim());
+const LANGUAGE_LABELS = {
+  en: "English",
+  ms: "Malay",
+  id: "Indonesian",
+  zh: "Chinese",
+  yue: "Cantonese",
+  ja: "Japanese",
+  ko: "Korean",
+  ar: "Arabic",
+  hi: "Hindi",
+  ta: "Tamil",
+  th: "Thai",
+  vi: "Vietnamese",
+  es: "Spanish",
+  fr: "French",
+  de: "German",
+  pt: "Portuguese",
+  it: "Italian",
+  nl: "Dutch",
+  ru: "Russian",
+  tr: "Turkish",
+  pl: "Polish",
+  tl: "Tagalog",
+  sv: "Swedish",
+  bn: "Bengali",
+  ur: "Urdu",
+};
+const voiceLanguagesListEl = byId("voice-languages-list");
+const voiceLanguageSelectEl = byId("voice-language-select");
+const voiceLanguageAddBtn = byId("voice-language-add");
+const voiceLanguageHintEl = byId("voice-language-hint");
+const voiceResponseLanguagePolicyEl = byId("voice-response-language-policy");
+let preferredLanguages = [];
+let responseLanguagePolicy = "match_user";
+
+function normalizeLanguageCode(raw) {
+  const s = String(raw || "").trim().replace(/_/g, "-").toLowerCase();
+  if (!s || s === "auto" || s.length < 2 || s.length > 15) return "";
+  const parts = s.split("-");
+  if (parts.length < 1 || parts.length > 3) return "";
+  if (!/^[a-z]{2,3}$/.test(parts[0])) return "";
+  for (let i = 1; i < parts.length; i += 1) {
+    if (!/^[a-z0-9]{2,4}$/.test(parts[i])) return "";
+  }
+  return s;
 }
+
+function formatLanguageLabel(code) {
+  const name = LANGUAGE_LABELS[code];
+  return name ? `${name} (${code})` : code;
+}
+
+function mirrorLanguageStorage(list) {
+  save("language", list.length === 1 ? list[0] : "");
+  save("primaryLanguage", list.length > 0 ? list[0] : "");
+}
+
+function commitPreferredLanguages(nextList) {
+  preferredLanguages = nextList.slice(0, 10);
+  mirrorLanguageStorage(preferredLanguages);
+  renderPreferredLanguagesUi();
+  if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
+}
+
+function renderPreferredLanguagesUi() {
+  if (voiceLanguagesListEl) {
+    voiceLanguagesListEl.textContent = "";
+    preferredLanguages.forEach((code, idx) => {
+      const rowEl = document.createElement("div");
+      rowEl.className = "lang-rank-row";
+
+      const badge = document.createElement("span");
+      badge.className = "lang-rank-badge";
+      badge.textContent = idx === 0 ? "#1 Primary" : `#${idx + 1}`;
+
+      const label = document.createElement("span");
+      label.textContent = formatLanguageLabel(code);
+
+      const actions = document.createElement("div");
+      actions.className = "lang-rank-actions";
+
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.textContent = "↑";
+      upBtn.title = "Move up";
+      upBtn.setAttribute("aria-label", `Move ${formatLanguageLabel(code)} up`);
+      upBtn.disabled = idx === 0;
+      upBtn.onclick = () => {
+        const next = [...preferredLanguages];
+        [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+        commitPreferredLanguages(next);
+      };
+
+      const downBtn = document.createElement("button");
+      downBtn.type = "button";
+      downBtn.textContent = "↓";
+      downBtn.title = "Move down";
+      downBtn.setAttribute("aria-label", `Move ${formatLanguageLabel(code)} down`);
+      downBtn.disabled = idx === preferredLanguages.length - 1;
+      downBtn.onclick = () => {
+        const next = [...preferredLanguages];
+        [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+        commitPreferredLanguages(next);
+      };
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.textContent = "×";
+      removeBtn.title = "Remove";
+      removeBtn.setAttribute("aria-label", `Remove ${formatLanguageLabel(code)}`);
+      removeBtn.onclick = () => {
+        const next = preferredLanguages.filter((_, i) => i !== idx);
+        commitPreferredLanguages(next);
+      };
+
+      actions.append(upBtn, downBtn, removeBtn);
+      rowEl.append(badge, label, actions);
+      voiceLanguagesListEl.append(rowEl);
+    });
+  }
+  if (voiceLanguageHintEl) {
+    if (preferredLanguages.length === 0) {
+      voiceLanguageHintEl.textContent = "Automatic — detects any language. Add your languages below to avoid cross-language confusion.";
+    } else if (preferredLanguages.length === 1) {
+      voiceLanguageHintEl.textContent = `Pinned to ${formatLanguageLabel(preferredLanguages[0])} for speech recognition and replies.`;
+    } else {
+      voiceLanguageHintEl.textContent = "Cloud STT & AI replies are restricted to your ranked list (defaulting to #1 Primary). Local Whisper candidate restriction activates with axp-cu-plugin-voice 0.18+.";
+    }
+  }
+  if (voiceResponseLanguagePolicyEl) {
+    voiceResponseLanguagePolicyEl.value = responseLanguagePolicy;
+  }
+  if (voiceLanguageAddBtn) {
+    voiceLanguageAddBtn.disabled = preferredLanguages.length >= 10;
+  }
+}
+
+if (voiceLanguageAddBtn && voiceLanguageSelectEl) {
+  voiceLanguageAddBtn.onclick = () => {
+    const code = normalizeLanguageCode(voiceLanguageSelectEl.value);
+    if (!code || preferredLanguages.includes(code) || preferredLanguages.length >= 10) return;
+    commitPreferredLanguages([...preferredLanguages, code]);
+  };
+}
+if (voiceResponseLanguagePolicyEl) {
+  voiceResponseLanguagePolicyEl.value = responseLanguagePolicy;
+  voiceResponseLanguagePolicyEl.onchange = () => {
+    responseLanguagePolicy = voiceResponseLanguagePolicyEl.value === "primary_only" ? "primary_only" : "match_user";
+    if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
+  };
+}
+renderPreferredLanguagesUi();
 
 const voiceMode = byId("voice-mode");
 if (voiceMode) {

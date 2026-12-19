@@ -755,6 +755,31 @@ function speakWithBrowser(text, speed) {
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.rate = speed;
+    const primaryLang = (localStorage.getItem("gliderun.primaryLanguage") || "").trim().toLowerCase();
+    const applyPrimaryVoice = (voices) => {
+      if (!primaryLang || !Array.isArray(voices) || voices.length === 0) return false;
+      const exact = voices.find((v) => (v.lang || "").toLowerCase() === primaryLang);
+      const prefix = voices.find((v) => (v.lang || "").toLowerCase().startsWith(`${primaryLang}-`));
+      const match = exact || prefix;
+      if (match) {
+        utterance.voice = match;
+        return true;
+      }
+      return false;
+    };
+    if (primaryLang) {
+      utterance.lang = primaryLang;
+      const voices = window.speechSynthesis.getVoices();
+      if (voices.length > 0) {
+        applyPrimaryVoice(voices);
+      } else {
+        const onVoicesChanged = () => {
+          if (mySeq !== browserSpeakSeq) return;
+          applyPrimaryVoice(window.speechSynthesis.getVoices());
+        };
+        window.speechSynthesis.addEventListener("voiceschanged", onVoicesChanged, { once: true });
+      }
+    }
     clearCooldownPreRoll();
     voiceOutputState = "speaking";
     syncVoiceOutputState("speaking", text);

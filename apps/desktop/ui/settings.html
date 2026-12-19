@@ -223,22 +223,44 @@
       <div class="group provider-form">
         <label><b>Whisper model dir</b><input id="voice-model-dir" type="text" placeholder="Optional — custom Whisper dir"></label>
       </div>
-      <h2><label for="voice-language">Speech language</label></h2>
-      <input id="voice-language" type="text" list="voice-language-list" placeholder="Automatic (or any BCP-47 code, e.g. en, ms, ja)">
-      <datalist id="voice-language-list">
-        <option value="en">English</option>
-        <option value="es">Spanish</option>
-        <option value="fr">French</option>
-        <option value="de">German</option>
-        <option value="ja">Japanese</option>
-        <option value="zh">Chinese</option>
-        <option value="ko">Korean</option>
-        <option value="ms">Malay</option>
-        <option value="id">Indonesian</option>
-        <option value="pt">Portuguese</option>
-        <option value="ar">Arabic</option>
-        <option value="hi">Hindi</option>
-      </datalist>
+      <h2><label for="voice-language-select">Preferred languages (ranked)</label></h2>
+      <div id="voice-languages-list" class="lang-rank-list"></div>
+      <div class="lang-add-row">
+        <select id="voice-language-select" aria-label="Add preferred language">
+          <option value="en">English (en)</option>
+          <option value="ms">Malay (ms)</option>
+          <option value="id">Indonesian (id)</option>
+          <option value="zh">Chinese (zh)</option>
+          <option value="yue">Cantonese (yue)</option>
+          <option value="ja">Japanese (ja)</option>
+          <option value="ko">Korean (ko)</option>
+          <option value="ar">Arabic (ar)</option>
+          <option value="hi">Hindi (hi)</option>
+          <option value="ta">Tamil (ta)</option>
+          <option value="th">Thai (th)</option>
+          <option value="vi">Vietnamese (vi)</option>
+          <option value="es">Spanish (es)</option>
+          <option value="fr">French (fr)</option>
+          <option value="de">German (de)</option>
+          <option value="pt">Portuguese (pt)</option>
+          <option value="it">Italian (it)</option>
+          <option value="nl">Dutch (nl)</option>
+          <option value="ru">Russian (ru)</option>
+          <option value="tr">Turkish (tr)</option>
+          <option value="pl">Polish (pl)</option>
+          <option value="tl">Tagalog (tl)</option>
+          <option value="sv">Swedish (sv)</option>
+          <option value="bn">Bengali (bn)</option>
+          <option value="ur">Urdu (ur)</option>
+        </select>
+        <button id="voice-language-add" type="button">Add</button>
+      </div>
+      <p id="voice-language-hint" class="hint"></p>
+      <h2><label for="voice-response-language-policy">Response language</label></h2>
+      <select id="voice-response-language-policy">
+        <option value="match_user">Match user's spoken language (default to #1 Primary)</option>
+        <option value="primary_only">Always respond in #1 Primary language</option>
+      </select>
       <p>Pause briefly after speaking to submit. Voice commands pause while a task runs.</p>
     </section>
     <section id="models" hidden>

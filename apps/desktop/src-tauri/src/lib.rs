@@ -341,7 +341,9 @@ fn translate_scaled_action_to_desktop(
 }
 
 struct TrayModeItems(
-    std::sync::Mutex<std::collections::HashMap<&'static str, tauri::menu::CheckMenuItem<tauri::Wry>>>,
+    std::sync::Mutex<
+        std::collections::HashMap<&'static str, tauri::menu::CheckMenuItem<tauri::Wry>>,
+    >,
 );
 
 struct LastTargetWindow(std::sync::Mutex<Option<String>>);
@@ -498,10 +500,7 @@ impl SharedSpeculationController {
         }
     }
 
-    fn reconcile_final(
-        &self,
-        final_text: &str,
-    ) -> Option<gliderun_core::TailReconciliation> {
+    fn reconcile_final(&self, final_text: &str) -> Option<gliderun_core::TailReconciliation> {
         let mut g = self.inner.lock().ok()?;
         g.ledger.reconcile(final_text, std::time::Instant::now())
     }
@@ -532,10 +531,7 @@ impl SharedWhisperGate {
     }
 
     fn is_disabled(&self) -> bool {
-        self.0
-            .breaker
-            .lock()
-            .is_ok_and(|g| g.disabled_for_session)
+        self.0.breaker.lock().is_ok_and(|g| g.disabled_for_session)
     }
 
     fn record_partial_latency_ms(&self, elapsed_ms: u64) {
@@ -783,10 +779,7 @@ fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String
     Ok(win)
 }
 
-fn ensure_annotations_window(
-    app: &tauri::AppHandle,
-    label: &str,
-) -> Result<WebviewWindow, String> {
+fn ensure_annotations_window(app: &tauri::AppHandle, label: &str) -> Result<WebviewWindow, String> {
     if let Some(win) = app.get_webview_window(label) {
         return Ok(win);
     }
@@ -798,23 +791,19 @@ fn ensure_annotations_window(
     let hide = app
         .try_state::<HideFromCapture>()
         .is_some_and(|s| s.0.load(Ordering::Acquire));
-    let builder = WebviewWindowBuilder::new(
-        app,
-        label,
-        WebviewUrl::App("annotations.html".into()),
-    )
-    .title("GlideRun Annotations")
-    .decorations(false)
-    .transparent(true)
-    .shadow(false)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .focusable(false)
-    .resizable(false)
-    .visible(false)
-    .content_protected(hide)
-    .browser_accelerator_keys(false)
-    .initialization_script(INIT_DISABLE_CONTEXT_MENU_JS);
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("annotations.html".into()))
+        .title("GlideRun Annotations")
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focusable(false)
+        .resizable(false)
+        .visible(false)
+        .content_protected(hide)
+        .browser_accelerator_keys(false)
+        .initialization_script(INIT_DISABLE_CONTEXT_MENU_JS);
     #[cfg(target_os = "windows")]
     let builder = builder.additional_browser_args(WIN_WEBVIEW2_ARGS);
     let win = builder.build().map_err(|err| err.to_string())?;
@@ -831,7 +820,9 @@ fn ensure_annotations_window(
         false
     };
     if let Some(protected_state) = app.try_state::<AnnotationsContentProtected>() {
-        protected_state.0.store(hide && protected_ok, Ordering::Release);
+        protected_state
+            .0
+            .store(hide && protected_ok, Ordering::Release);
     }
     let _ = win.set_ignore_cursor_events(true);
     Ok(win)
@@ -853,7 +844,9 @@ fn position_annotations_window(win: &WebviewWindow, target_monitor: Option<&taur
             win.set_position(Position::Physical(PhysicalPosition::new(mpos.x, mpos.y)))
             && !WARNED_ANNOTATION_POSITION.swap(true, Ordering::Relaxed)
         {
-            eprintln!("gliderun: failed to position annotations window (may be unsupported on Wayland): {err}");
+            eprintln!(
+                "gliderun: failed to position annotations window (may be unsupported on Wayland): {err}"
+            );
         }
         let target_size = tauri::PhysicalSize::new(msize.width, msize.height);
         let _ = win.set_size(Size::Physical(target_size));
@@ -986,7 +979,11 @@ fn annotations_empty(app: tauri::AppHandle, window: tauri::WebviewWindow) {
         if let Some(visible) = app.try_state::<AnnotationsVisible>() {
             visible.0.store(false, Ordering::Release);
         }
-        let _ = app.emit_to("main", "gliderun://annotations-clear", serde_json::json!({}));
+        let _ = app.emit_to(
+            "main",
+            "gliderun://annotations-clear",
+            serde_json::json!({}),
+        );
     }
 }
 
@@ -1000,7 +997,11 @@ fn clear_annotations_inner(app: &tauri::AppHandle) {
         guard.visible_windows.clear();
         guard.pending.clear();
     }
-    let _ = app.emit_to("main", "gliderun://annotations-clear", serde_json::json!({}));
+    let _ = app.emit_to(
+        "main",
+        "gliderun://annotations-clear",
+        serde_json::json!({}),
+    );
     let labels: Vec<String> = app
         .try_state::<SharedAnnotationWindows>()
         .and_then(|s| s.0.lock().ok().map(|g| g.clone()))
@@ -2005,11 +2006,7 @@ async fn execute_live_action(
             Ok(format!("label displayed: {text}"))
         }
         Action::Annotate {
-            shape,
-            x,
-            y,
-            label,
-            ..
+            shape, x, y, label, ..
         } => {
             emit_annotation_for_action(app, Some(backend), action).await;
             Ok(format!(
@@ -2122,7 +2119,9 @@ async fn resolve_desktop_execution_scope(
             )
             .await
             .map_err(|err| err.to_string())?;
-            return Ok(gliderun_core::normalize_scope_and_monitor(scope, monitor_id));
+            return Ok(gliderun_core::normalize_scope_and_monitor(
+                scope, monitor_id,
+            ));
         }
         reset_scope_to_auto_and_emit(app, scope_state);
         return Err(
@@ -2153,14 +2152,13 @@ async fn resolve_desktop_execution_scope(
                     .to_string(),
             );
         }
-        let scope = gliderun_core::resolve_background_window_scope(
-            backend,
-            &win_id,
-            allow_focus_fallback,
-        )
-        .await
-        .map_err(|err| err.to_string())?;
-        return Ok(gliderun_core::normalize_scope_and_monitor(scope, monitor_id));
+        let scope =
+            gliderun_core::resolve_background_window_scope(backend, &win_id, allow_focus_fallback)
+                .await
+                .map_err(|err| err.to_string())?;
+        return Ok(gliderun_core::normalize_scope_and_monitor(
+            scope, monitor_id,
+        ));
     }
 
     let mon_list: Vec<String> = monitor_ids
@@ -2204,6 +2202,7 @@ async fn start_live_session(
     scope_state: State<'_, ActiveExecutionScope>,
     live_state: State<'_, LiveSessionState>,
     vad_gate: State<'_, SharedVadGate>,
+    runtime_cfg: State<'_, SharedRuntimeConfig>,
     provider: Option<String>,
     model: Option<String>,
     model_override: Option<String>,
@@ -2253,9 +2252,14 @@ async fn start_live_session(
         .map(str::to_string)
         .or(model)
         .unwrap_or_default();
+    let voice_cfg = runtime_cfg
+        .0
+        .read()
+        .map(|g| g.voice.clone())
+        .unwrap_or_default();
     let config = gliderun_core::LiveSessionConfig {
         model: resolved_model,
-        system_prompt,
+        system_prompt: gliderun_core::live::append_language_directive(system_prompt, &voice_cfg),
         speak_replies: speak_replies.unwrap_or(false),
         sample_rate_hz: sample_rate_hz.unwrap_or(16000),
     };
@@ -2367,9 +2371,11 @@ async fn start_live_session(
                 gliderun_core::ExecutionScope::AllMonitors => {
                     let guard = TauriCaptureVisibilityGuard::new(app_frames.clone());
                     gliderun_core::CaptureVisibilityGuard::before_observation_capture(&guard).await;
-                    let capture_res =
-                        gliderun_core::capture_all_monitors_composite(backend_frames.as_ref(), 1280)
-                            .await;
+                    let capture_res = gliderun_core::capture_all_monitors_composite(
+                        backend_frames.as_ref(),
+                        1280,
+                    )
+                    .await;
                     gliderun_core::CaptureVisibilityGuard::after_observation_capture(&guard).await;
                     let Ok((mut raw, layout)) = capture_res else {
                         continue;
@@ -2405,7 +2411,9 @@ async fn start_live_session(
                         {
                             tokio::time::timeout(
                                 std::time::Duration::from_millis(150),
-                                gliderun_core::ScreenCapture::active_window(backend_frames.as_ref()),
+                                gliderun_core::ScreenCapture::active_window(
+                                    backend_frames.as_ref(),
+                                ),
                             )
                             .await
                             .ok()
@@ -2417,9 +2425,7 @@ async fn start_live_session(
                         let decision = gliderun_core::evaluate_truncation_fail_closed(
                             &gliderun_core::TruncationContext {
                                 raw_a11y_present: raw_a11y.is_some(),
-                                raw_a11y_truncated: raw_a11y
-                                    .as_ref()
-                                    .is_some_and(|a| a.truncated),
+                                raw_a11y_truncated: raw_a11y.as_ref().is_some_and(|a| a.truncated),
                                 cdp_inspected: false,
                                 focused_probe_ok,
                                 focused_node: focused.as_ref(),
@@ -2490,9 +2496,7 @@ async fn start_live_session(
                         )
                         .await
                         {
-                            Ok(shot) => {
-                                gliderun_core::decode_screenshot_to_raw_frame(&shot).ok()
-                            }
+                            Ok(shot) => gliderun_core::decode_screenshot_to_raw_frame(&shot).ok(),
                             Err(_) => None,
                         },
                     };
@@ -2506,16 +2510,16 @@ async fn start_live_session(
                     }
                     let effective_display = match raw.display {
                         Some(d) => Some(d),
-                        None => gliderun_core::ScreenCapture::list_monitors(
-                            backend_frames.as_ref(),
-                        )
-                        .await
-                        .ok()
-                        .and_then(|ms| {
-                            ms.into_iter()
-                                .find(|m| m.id == *monitor_id)
-                                .map(|m| m.geometry)
-                        }),
+                        None => {
+                            gliderun_core::ScreenCapture::list_monitors(backend_frames.as_ref())
+                                .await
+                                .ok()
+                                .and_then(|ms| {
+                                    ms.into_iter()
+                                        .find(|m| m.id == *monitor_id)
+                                        .map(|m| m.geometry)
+                                })
+                        }
                     };
                     let raw_a11y = tokio::time::timeout(
                         std::time::Duration::from_millis(250),
@@ -2544,7 +2548,9 @@ async fn start_live_session(
                         {
                             tokio::time::timeout(
                                 std::time::Duration::from_millis(150),
-                                gliderun_core::ScreenCapture::active_window(backend_frames.as_ref()),
+                                gliderun_core::ScreenCapture::active_window(
+                                    backend_frames.as_ref(),
+                                ),
                             )
                             .await
                             .ok()
@@ -2556,9 +2562,7 @@ async fn start_live_session(
                         let decision = gliderun_core::evaluate_truncation_fail_closed(
                             &gliderun_core::TruncationContext {
                                 raw_a11y_present: raw_a11y.is_some(),
-                                raw_a11y_truncated: raw_a11y
-                                    .as_ref()
-                                    .is_some_and(|a| a.truncated),
+                                raw_a11y_truncated: raw_a11y.as_ref().is_some_and(|a| a.truncated),
                                 cdp_inspected: false,
                                 focused_probe_ok,
                                 focused_node: focused.as_ref(),
@@ -2639,9 +2643,7 @@ async fn start_live_session(
                         )
                         .await
                         {
-                            Ok(shot) => {
-                                gliderun_core::decode_screenshot_to_raw_frame(&shot).ok()
-                            }
+                            Ok(shot) => gliderun_core::decode_screenshot_to_raw_frame(&shot).ok(),
                             Err(_) => None,
                         },
                     };
@@ -2653,13 +2655,14 @@ async fn start_live_session(
                     if last_hash == Some(hash) {
                         continue;
                     }
-                    let win_info = gliderun_core::WindowManager::list_windows(backend_frames.as_ref())
-                        .await
-                        .ok()
-                        .and_then(|ws| {
-                            ws.into_iter()
-                                .find(|w| w.window_id.as_deref() == Some(window_id.as_str()))
-                        });
+                    let win_info =
+                        gliderun_core::WindowManager::list_windows(backend_frames.as_ref())
+                            .await
+                            .ok()
+                            .and_then(|ws| {
+                                ws.into_iter()
+                                    .find(|w| w.window_id.as_deref() == Some(window_id.as_str()))
+                            });
                     if let Some(wi) = &win_info
                         && let Ok(mut guard) = frames_bg_window.lock()
                     {
@@ -2683,9 +2686,7 @@ async fn start_live_session(
                         let decision = gliderun_core::evaluate_truncation_fail_closed(
                             &gliderun_core::TruncationContext {
                                 raw_a11y_present: raw_a11y.is_some(),
-                                raw_a11y_truncated: raw_a11y
-                                    .as_ref()
-                                    .is_some_and(|a| a.truncated),
+                                raw_a11y_truncated: raw_a11y.as_ref().is_some_and(|a| a.truncated),
                                 cdp_inspected: false,
                                 focused_probe_ok,
                                 focused_node: focused.as_ref(),
@@ -2930,9 +2931,7 @@ async fn start_live_session(
                     .await
                     .ok()
                     .and_then(Result::ok);
-                    let focused = raw_a11y
-                        .as_ref()
-                        .and_then(|s| s.focused_node().cloned());
+                    let focused = raw_a11y.as_ref().and_then(|s| s.focused_node().cloned());
                     let (focused, focused_probe_ok) =
                         if focused.is_some() || cfg!(target_os = "linux") && raw_a11y.is_some() {
                             (focused, raw_a11y.is_some())
@@ -2953,7 +2952,9 @@ async fn start_live_session(
                         {
                             tokio::time::timeout(
                                 std::time::Duration::from_millis(150),
-                                gliderun_core::ScreenCapture::active_window(backend_frames.as_ref()),
+                                gliderun_core::ScreenCapture::active_window(
+                                    backend_frames.as_ref(),
+                                ),
                             )
                             .await
                             .ok()
@@ -2965,9 +2966,7 @@ async fn start_live_session(
                         let decision = gliderun_core::evaluate_truncation_fail_closed(
                             &gliderun_core::TruncationContext {
                                 raw_a11y_present: raw_a11y.is_some(),
-                                raw_a11y_truncated: raw_a11y
-                                    .as_ref()
-                                    .is_some_and(|a| a.truncated),
+                                raw_a11y_truncated: raw_a11y.as_ref().is_some_and(|a| a.truncated),
                                 cdp_inspected: false,
                                 focused_probe_ok,
                                 focused_node: focused.as_ref(),
@@ -3026,10 +3025,8 @@ async fn start_live_session(
                         if let Ok(mons) =
                             gliderun_core::ScreenCapture::list_monitors(backend_frames.as_ref())
                                 .await
-                            && let Some(mon) = mons
-                                .iter()
-                                .find(|m| m.is_primary)
-                                .or_else(|| mons.first())
+                            && let Some(mon) =
+                                mons.iter().find(|m| m.is_primary).or_else(|| mons.first())
                             && let Ok(mut guard) = frames_full_desktop_mon_id.lock()
                         {
                             *guard = Some(mon.id.clone());
@@ -3157,10 +3154,8 @@ async fn start_live_session(
                     }
                     if let Ok(mons) =
                         gliderun_core::ScreenCapture::list_monitors(backend_frames.as_ref()).await
-                        && let Some(mon) = mons
-                            .iter()
-                            .find(|m| m.is_primary)
-                            .or_else(|| mons.first())
+                        && let Some(mon) =
+                            mons.iter().find(|m| m.is_primary).or_else(|| mons.first())
                         && let Ok(mut guard) = frames_full_desktop_mon_id.lock()
                     {
                         *guard = Some(mon.id.clone());
@@ -3503,8 +3498,10 @@ async fn start_live_session(
                     raw_a11y.as_ref(),
                     compact_a11y.as_ref(),
                 );
-                let recent_copy_snapshot =
-                    worker_recent_copy_window.lock().ok().and_then(|g| g.clone());
+                let recent_copy_snapshot = worker_recent_copy_window
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
                 let recent_typed_snapshot = worker_recent_typed_in_shell
                     .lock()
                     .ok()
@@ -3526,8 +3523,7 @@ async fn start_live_session(
                         .unwrap_or_else(gliderun_core::TrustPolicy::load_default),
                     execution_mode: mode,
                 };
-                let mut safety =
-                    gliderun_core::evaluate_action_with_context(&action, &safety_ctx);
+                let mut safety = gliderun_core::evaluate_action_with_context(&action, &safety_ctx);
                 if safety.risk == gliderun_core::RiskLevel::Safe
                     && gliderun_core::needs_semantic_review(&action, &safety_ctx)
                     && let gliderun_core::SemanticJudgeVerdict::ConfirmStrict { reason } =
@@ -4456,10 +4452,7 @@ async fn list_windows(
     let Some(backend) = &backend.0 else {
         return Err("desktop backend unavailable".into());
     };
-    backend
-        .list_windows()
-        .await
-        .map_err(|err| err.to_string())
+    backend.list_windows().await.map_err(|err| err.to_string())
 }
 
 #[derive(Debug, Serialize)]
@@ -4569,7 +4562,8 @@ async fn list_capture_targets(
                 .filter(|s| !s.is_empty())?
                 .to_string();
             let raw_app = w.app_name.as_deref().unwrap_or("");
-            let (app_name, subtitle) = gliderun_core::format_window_display_title(raw_app, &w.title);
+            let (app_name, subtitle) =
+                gliderun_core::format_window_display_title(raw_app, &w.title);
             if app_name.is_empty() && subtitle.is_empty() {
                 return None;
             }
@@ -4599,13 +4593,10 @@ async fn probe_foreground_a11y_for_preview(
     bool,
     Option<gliderun_core::WindowInfo>,
 ) {
-    let raw_a11y = tokio::time::timeout(
-        std::time::Duration::from_millis(250),
-        backend.read_a11y(),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok);
+    let raw_a11y = tokio::time::timeout(std::time::Duration::from_millis(250), backend.read_a11y())
+        .await
+        .ok()
+        .and_then(Result::ok);
     let (focused, focused_probe_ok) =
         match raw_a11y.as_ref().and_then(|s| s.focused_node().cloned()) {
             Some(node) => (Some(node), true),
@@ -4663,10 +4654,7 @@ async fn capture_target_preview(
         is_native_os && privacy.mask_secure_fields && privacy.fail_closed_remote_frames;
 
     let kind_norm = kind.trim().to_ascii_lowercase();
-    let target_id = id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let target_id = id.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
     let (frame, masked) = match kind_norm.as_str() {
         "all" => {
@@ -4689,9 +4677,7 @@ async fn capture_target_preview(
                         focused_probe_ok,
                         focused_node: focused.as_ref(),
                         active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
-                        active_window_app: active_win
-                            .as_ref()
-                            .and_then(|w| w.app_name.as_deref()),
+                        active_window_app: active_win.as_ref().and_then(|w| w.app_name.as_deref()),
                         active_window_safe_for_degraded_a11y:
                             gliderun_core::is_active_window_safe_for_degraded_a11y(
                                 active_win.as_ref(),
@@ -4751,9 +4737,7 @@ async fn capture_target_preview(
                         focused_probe_ok,
                         focused_node: focused.as_ref(),
                         active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
-                        active_window_app: active_win
-                            .as_ref()
-                            .and_then(|w| w.app_name.as_deref()),
+                        active_window_app: active_win.as_ref().and_then(|w| w.app_name.as_deref()),
                         active_window_safe_for_degraded_a11y:
                             gliderun_core::is_active_window_safe_for_degraded_a11y(
                                 active_win.as_ref(),
@@ -4765,18 +4749,13 @@ async fn capture_target_preview(
                 }
             }
             let masked = if privacy.mask_secure_fields {
-                let effective_display = match frame.display {
-                    Some(d) => Some(d),
-                    None => backend
-                        .list_monitors()
-                        .await
-                        .ok()
-                        .and_then(|ms| {
-                            ms.into_iter()
-                                .find(|m| m.id == mon_id)
-                                .map(|m| m.geometry)
+                let effective_display =
+                    match frame.display {
+                        Some(d) => Some(d),
+                        None => backend.list_monitors().await.ok().and_then(|ms| {
+                            ms.into_iter().find(|m| m.id == mon_id).map(|m| m.geometry)
                         }),
-                };
+                    };
                 let rects = gliderun_core::collect_secure_rects_px(
                     focused.as_ref(),
                     raw_a11y.as_ref(),
@@ -4824,9 +4803,7 @@ async fn capture_target_preview(
                         focused_probe_ok,
                         focused_node: focused.as_ref(),
                         active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
-                        active_window_app: active_win
-                            .as_ref()
-                            .and_then(|w| w.app_name.as_deref()),
+                        active_window_app: active_win.as_ref().and_then(|w| w.app_name.as_deref()),
                         active_window_safe_for_degraded_a11y:
                             gliderun_core::is_active_window_safe_for_degraded_a11y(
                                 active_win.as_ref(),
@@ -4890,13 +4867,10 @@ async fn capture_target_preview(
             let raw_a11y = raw_a11y_res.ok().and_then(Result::ok);
             let focused = raw_a11y.as_ref().and_then(|s| s.focused_node().cloned());
             let focused_probe_ok = raw_a11y.is_some();
-            let target_win = wins_res
-                .ok()
-                .and_then(Result::ok)
-                .and_then(|wins| {
-                    wins.into_iter()
-                        .find(|w| w.window_id.as_deref().map(str::trim) == Some(win_id))
-                });
+            let target_win = wins_res.ok().and_then(Result::ok).and_then(|wins| {
+                wins.into_iter()
+                    .find(|w| w.window_id.as_deref().map(str::trim) == Some(win_id))
+            });
             if enforce_fail_closed {
                 let decision = gliderun_core::evaluate_truncation_fail_closed(
                     &gliderun_core::TruncationContext {
@@ -4906,9 +4880,7 @@ async fn capture_target_preview(
                         focused_probe_ok,
                         focused_node: focused.as_ref(),
                         active_window_title: target_win.as_ref().map(|w| w.title.as_str()),
-                        active_window_app: target_win
-                            .as_ref()
-                            .and_then(|w| w.app_name.as_deref()),
+                        active_window_app: target_win.as_ref().and_then(|w| w.app_name.as_deref()),
                         active_window_safe_for_degraded_a11y:
                             gliderun_core::is_active_window_safe_for_degraded_a11y(
                                 target_win.as_ref(),
@@ -4920,9 +4892,9 @@ async fn capture_target_preview(
                 }
             }
             let masked = if privacy.mask_secure_fields {
-                let window_display = target_win
-                    .as_ref()
-                    .map(|w| gliderun_core::display_geometry_from_window(w, frame.width, frame.height));
+                let window_display = target_win.as_ref().map(|w| {
+                    gliderun_core::display_geometry_from_window(w, frame.width, frame.height)
+                });
                 let effective_display = frame.display.as_ref().or(window_display.as_ref());
                 let rects = gliderun_core::collect_secure_rects_px(
                     focused.as_ref(),
@@ -5101,11 +5073,7 @@ fn spawn_session_trace_capture(
             match trace_rx.recv().await {
                 Ok(ev) => {
                     if let Ok(_write_guard) = session_trace.write_lock.lock() {
-                        let path = session_trace
-                            .jsonl_path
-                            .lock()
-                            .ok()
-                            .map(|g| g.clone());
+                        let path = session_trace.jsonl_path.lock().ok().map(|g| g.clone());
                         if let Ok(mut guard) = session_trace.events.lock() {
                             if guard.len() >= 2000 {
                                 guard.pop_front();
@@ -5137,11 +5105,7 @@ fn record_live_trace_event(app: &tauri::AppHandle, ev: gliderun_core::TraceEvent
     if let Some(session_trace) = app.try_state::<SessionTraceState>()
         && let Ok(_write_guard) = session_trace.write_lock.lock()
     {
-        let path = session_trace
-            .jsonl_path
-            .lock()
-            .ok()
-            .map(|g| g.clone());
+        let path = session_trace.jsonl_path.lock().ok().map(|g| g.clone());
         if let Ok(mut guard) = session_trace.events.lock() {
             if guard.len() >= 2000 {
                 guard.pop_front();
@@ -5202,20 +5166,19 @@ async fn run_prompt_inner(
         capture_last_target_window(app, backend.as_ref()).await;
     }
     let target_window = last_target.0.lock().ok().and_then(|g| g.clone());
-    let runtime_cfg = gliderun_core::load_runtime_config(None)
-        .ok()
-        .flatten()
+    let runtime_cfg = app
+        .try_state::<SharedRuntimeConfig>()
+        .and_then(|s| s.0.read().ok().map(|g| g.clone()))
         .unwrap_or_default();
     let providers_cfg = gliderun_core::load_providers_config(None).unwrap_or_default();
-    let has_window_scope = window_id
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
+    let has_window_scope = window_id.as_deref().is_some_and(|s| !s.trim().is_empty())
         || window_ids
             .as_ref()
             .is_some_and(|v| v.iter().any(|s| !s.trim().is_empty()));
-    let (scope, monitor_id) = if has_window_scope || monitor_ids.as_ref().is_some_and(|v| !v.is_empty()) {
-        if has_window_scope
-            && let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>()
+    let (scope, monitor_id) = if has_window_scope
+        || monitor_ids.as_ref().is_some_and(|v| !v.is_empty())
+    {
+        if has_window_scope && let Some(spec_ctrl) = app.try_state::<SharedSpeculationController>()
         {
             spec_ctrl.clear_ledger();
         }
@@ -5250,8 +5213,7 @@ async fn run_prompt_inner(
         }
         Arc::clone(&s.0)
     });
-    let hub_eligible =
-        gliderun_core::is_single_monitor_hub_eligible(&scope, monitor_id.as_deref());
+    let hub_eligible = gliderun_core::is_single_monitor_hub_eligible(&scope, monitor_id.as_deref());
     let mut prompt = prompt;
     if hub_eligible
         && source == gliderun_core::InputSource::Voice
@@ -5353,6 +5315,8 @@ async fn run_prompt_inner(
             cdp: runtime_cfg.cdp,
             privacy: runtime_cfg.privacy,
             all_displays_mode: runtime_cfg.execution.all_displays_mode,
+            preferred_languages: runtime_cfg.voice.preferred_languages,
+            response_language_policy: runtime_cfg.voice.response_language_policy,
             ..Default::default()
         },
         trust_policy: Some(
@@ -5368,7 +5332,11 @@ async fn run_prompt_inner(
         voice: Some(warm.voice_snapshot()),
         cached_ocr: Some(warm.ocr_snapshot().await),
         trace_bus: Some(trace_bus),
-        screen_hub: if use_demo_backend || !hub_eligible { None } else { shared_hub },
+        screen_hub: if use_demo_backend || !hub_eligible {
+            None
+        } else {
+            shared_hub
+        },
         scope_override,
         capture_guard: Some(Arc::new(TauriCaptureVisibilityGuard::new(app.clone()))),
     };
@@ -5397,9 +5365,7 @@ async fn run_prompt_inner(
     let handle = match supervisor.0.submit_computer_use(run_spec) {
         Ok(h) => h,
         Err(err) => {
-            if engaged_started
-                && let Some(eng_state) = app.try_state::<SharedEngagement>()
-            {
+            if engaged_started && let Some(eng_state) = app.try_state::<SharedEngagement>() {
                 let now = std::time::Instant::now();
                 let snap = {
                     let mut guard = eng_state.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -5465,6 +5431,7 @@ async fn run_audio(
     warm: State<'_, WarmRegistries>,
     last_target: State<'_, LastTargetWindow>,
     session_trace: State<'_, SessionTraceState>,
+    runtime_cfg: State<'_, SharedRuntimeConfig>,
     audio_path: String,
     voice_engine: Option<String>,
     model_dir: Option<String>,
@@ -5495,11 +5462,17 @@ async fn run_audio(
             .default_stt_engine()
             .ok_or_else(|| "no available voice engine".to_string())?,
     };
+    let preferred_languages = runtime_cfg
+        .0
+        .read()
+        .map(|g| g.voice.preferred_languages.clone())
+        .unwrap_or_default();
     let raw = match engine
         .transcribe(&TranscribeRequest {
             audio_path,
             model_dir,
             language,
+            preferred_languages,
         })
         .await
     {
@@ -5705,6 +5678,7 @@ async fn transcribe_wav_bytes_inner(
     voice_engine: Option<&str>,
     model_dir: Option<&str>,
     language: Option<&str>,
+    preferred_languages: &[String],
     wav_bytes: Vec<u8>,
     skip_vad: bool,
 ) -> Result<Option<String>, String> {
@@ -5742,11 +5716,13 @@ async fn transcribe_wav_bytes_inner(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let prefs_for_stt = preferred_languages.to_vec();
         let in_memory = tokio::task::spawn_blocking(move || {
-            gliderun_core::transcribe_local_wav_bytes(
+            gliderun_core::transcribe_local_wav_bytes_with_prefs(
                 &bytes_for_stt,
                 model_dir_path.as_deref(),
                 lang_opt.as_deref(),
+                &prefs_for_stt,
             )
         })
         .await
@@ -5795,6 +5771,7 @@ async fn transcribe_wav_bytes_inner(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
+                preferred_languages: preferred_languages.to_vec(),
             })
             .await
             .map_err(|e| e.to_string());
@@ -5893,12 +5870,7 @@ fn evaluate_and_emit_engagement(
             })
         }
         gliderun_core::EngagementDecision::WakeOnly => {
-            record_voice_engagement_trace(
-                app,
-                "intent",
-                "engaged_wake",
-                Some(clean.to_string()),
-            );
+            record_voice_engagement_trace(app, "intent", "engaged_wake", Some(clean.to_string()));
             emit_engagement_state(app, snap.0, snap.1);
             None
         }
@@ -5925,6 +5897,7 @@ async fn transcribe_audio_bytes(
     warm: State<'_, WarmRegistries>,
     vad_gate: State<'_, SharedVadGate>,
     engagement: State<'_, SharedEngagement>,
+    runtime_cfg: State<'_, SharedRuntimeConfig>,
     wav_base64: String,
     voice_engine: Option<String>,
     model_dir: Option<String>,
@@ -5936,6 +5909,11 @@ async fn transcribe_audio_bytes(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(wav_base64.trim())
         .map_err(|err| format!("invalid base64 WAV: {err}"))?;
+    let preferred_languages = runtime_cfg
+        .0
+        .read()
+        .map(|g| g.voice.preferred_languages.clone())
+        .unwrap_or_default();
     let Some(clean) = transcribe_wav_bytes_inner(
         Some(&app),
         &vad_gate,
@@ -5943,6 +5921,7 @@ async fn transcribe_audio_bytes(
         voice_engine.as_deref(),
         model_dir.as_deref(),
         language.as_deref(),
+        &preferred_languages,
         bytes,
         skip_vad.unwrap_or(false),
     )
@@ -5970,6 +5949,7 @@ async fn run_audio_bytes(
     session_trace: State<'_, SessionTraceState>,
     vad_gate: State<'_, SharedVadGate>,
     engagement: State<'_, SharedEngagement>,
+    runtime_cfg: State<'_, SharedRuntimeConfig>,
     wav_base64: String,
     voice_engine: Option<String>,
     model_dir: Option<String>,
@@ -5985,6 +5965,11 @@ async fn run_audio_bytes(
         .decode(wav_base64.trim())
         .map_err(|err| format!("invalid base64 WAV: {err}"))?;
 
+    let preferred_languages = runtime_cfg
+        .0
+        .read()
+        .map(|g| g.voice.preferred_languages.clone())
+        .unwrap_or_default();
     let Some(clean) = transcribe_wav_bytes_inner(
         Some(&app),
         &vad_gate,
@@ -5992,6 +5977,7 @@ async fn run_audio_bytes(
         voice_engine.as_deref(),
         model_dir.as_deref(),
         language.as_deref(),
+        &preferred_languages,
         bytes,
         false,
     )
@@ -6050,15 +6036,23 @@ async fn get_runtime_config() -> Result<gliderun_core::RuntimeConfig, String> {
         .map_err(|e| e.to_string())
 }
 
+static RUNTIME_CONFIG_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[tauri::command]
 async fn save_runtime_config(
     app: tauri::AppHandle,
-    config: gliderun_core::RuntimeConfig,
+    mut config: gliderun_core::RuntimeConfig,
     runtime_cfg: State<'_, SharedRuntimeConfig>,
 ) -> Result<gliderun_core::RuntimeConfig, String> {
-    gliderun_core::save_runtime_config(&config, None).map_err(|e| e.to_string())?;
-    if let Ok(mut guard) = runtime_cfg.0.write() {
-        *guard = config.clone();
+    config.normalize();
+    {
+        let _save_guard = RUNTIME_CONFIG_SAVE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        gliderun_core::save_runtime_config(&config, None).map_err(|e| e.to_string())?;
+        if let Ok(mut guard) = runtime_cfg.0.write() {
+            *guard = config.clone();
+        }
     }
     if let Some(pipeline) = app.try_state::<SharedVoicePipeline>() {
         let mut guard = pipeline.0.lock().await;
@@ -6306,7 +6300,11 @@ async fn push_voice_pcm(
     .await
     .map_err(|e| format!("voice pipeline task failed: {e}"))?;
 
-    let parsed_mode = match mode.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    let parsed_mode = match mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
         Some("dry_run") | Some("preview") => ExecutionMode::DryRun,
         Some("guide") => ExecutionMode::Guide,
         Some("live") => ExecutionMode::Live,
@@ -6326,7 +6324,12 @@ async fn push_voice_pcm(
             capture_kind.as_deref(),
             Some("all" | "monitor" | "monitors" | "window" | "windows")
         );
-    let lang = language.unwrap_or_else(|| "auto".to_string());
+    let lang = language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let preferred_languages = runtime_cfg.voice.preferred_languages.clone();
 
     for action in &actions {
         match action {
@@ -6386,6 +6389,7 @@ async fn push_voice_pcm(
                 let elapsed_ms = *elapsed_ms;
                 let model_dir = model_dir.clone();
                 let lang = lang.clone();
+                let preferred_languages = preferred_languages.clone();
                 tauri::async_runtime::spawn(async move {
                     let _permit = permit;
                     let start = std::time::Instant::now();
@@ -6405,7 +6409,8 @@ async fn push_voice_pcm(
                         Arc::clone(&voice_reg),
                         Some("axp-voice"),
                         model_dir.as_deref(),
-                        Some(lang.as_str()),
+                        lang.as_deref(),
+                        &preferred_languages,
                         wav,
                         true,
                     )
@@ -6451,8 +6456,17 @@ async fn push_voice_pcm(
                                 );
                             }
                         }
-                        g.speculator
-                            .evaluate_partial(&text, elapsed_ms, parsed_mode, &lang)
+                        g.speculator.evaluate_partial_with_context(
+                            &text,
+                            elapsed_ms,
+                            &gliderun_core::SpeculationContext {
+                                mode: parsed_mode,
+                                listen_mode: gliderun_core::VoiceListenMode::Full,
+                                language: lang.clone(),
+                                preferred_languages: preferred_languages.clone(),
+                                window_id: None,
+                            },
+                        )
                     };
                     if let gliderun_core::SpeculationDecision::ActNow {
                         action,
@@ -7418,7 +7432,9 @@ pub fn run() {
         )))
         .manage(LastTargetWindow(std::sync::Mutex::new(None)))
         .manage(shared_backend)
-        .manage(PreviewCaptureLimiter(Arc::new(tokio::sync::Semaphore::new(2))))
+        .manage(PreviewCaptureLimiter(Arc::new(
+            tokio::sync::Semaphore::new(2),
+        )))
         .manage(shared_screen_hub)
         .manage(shared_session)
         .manage(LiveSessionState(Arc::new(tokio::sync::Mutex::new(None))))
@@ -7847,7 +7863,9 @@ pub fn run() {
                 {
                     guard.ready.remove(label);
                     guard.visible_windows.remove(label);
-                    guard.pending.retain(|(target_label, _)| target_label != label);
+                    guard
+                        .pending
+                        .retain(|(target_label, _)| target_label != label);
                     guard.visible_windows.is_empty() && guard.pending.is_empty()
                 } else {
                     false
@@ -7856,7 +7874,11 @@ pub fn run() {
                     if let Some(visible) = app.try_state::<AnnotationsVisible>() {
                         visible.0.store(false, Ordering::Release);
                     }
-                    let _ = app.emit_to("main", "gliderun://annotations-clear", serde_json::json!({}));
+                    let _ = app.emit_to(
+                        "main",
+                        "gliderun://annotations-clear",
+                        serde_json::json!({}),
+                    );
                 }
                 if let Some(tracked) = app.try_state::<SharedAnnotationWindows>()
                     && let Ok(mut guard) = tracked.0.lock()
@@ -8043,7 +8065,9 @@ fn ui_bridge_token_path() -> std::path::PathBuf {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    home.join(".config").join("gliderun").join("ui-bridge.token")
+    home.join(".config")
+        .join("gliderun")
+        .join("ui-bridge.token")
 }
 
 fn write_ui_bridge_token(token: &str) -> std::io::Result<()> {
@@ -8171,7 +8195,8 @@ fn spawn_loopback_ui_bridge(app: tauri::AppHandle, backend: Option<Arc<DesktopBa
                             }
                             Ok(n) => {
                                 if pending.len() + n > MAX_LINE_BYTES + 1 {
-                                    if let Some(nl_pos) = chunk[..n].iter().position(|&b| b == b'\n')
+                                    if let Some(nl_pos) =
+                                        chunk[..n].iter().position(|&b| b == b'\n')
                                         && pending.len() + nl_pos <= MAX_LINE_BYTES
                                     {
                                         pending.extend_from_slice(&chunk[..=nl_pos]);
@@ -8201,12 +8226,13 @@ fn spawn_loopback_ui_bridge(app: tauri::AppHandle, backend: Option<Arc<DesktopBa
                     let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(trimmed) else {
                         break;
                     };
-                    let valid_token = payload
-                        .get("token")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|tok| {
-                            constant_time_eq(tok.as_bytes(), bridge_token.as_bytes())
-                        });
+                    let valid_token =
+                        payload
+                            .get("token")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|tok| {
+                                constant_time_eq(tok.as_bytes(), bridge_token.as_bytes())
+                            });
                     if !valid_token {
                         break;
                     }
@@ -8223,10 +8249,7 @@ fn spawn_loopback_ui_bridge(app: tauri::AppHandle, backend: Option<Arc<DesktopBa
                                 serde_json::from_value::<Vec<Action>>(actions_val.clone())
                                 && (1..=16).contains(&actions.len())
                                 && actions.iter().all(|a| {
-                                    matches!(
-                                        a,
-                                        Action::Annotate { .. } | Action::ClearAnnotations
-                                    )
+                                    matches!(a, Action::Annotate { .. } | Action::ClearAnnotations)
                                 })
                             {
                                 for action in &actions {
@@ -8287,36 +8310,31 @@ fn setup_tray(app: &tauri::App) {
     {
         *guard = Some(collapse_item.clone());
     }
-    let Ok(mode_dry_run) = tauri::menu::CheckMenuItemBuilder::with_id(
-        "tray-mode-dry_run",
-        "Mode: Preview",
-    )
-    .checked(false)
-    .build(app) else {
+    let Ok(mode_dry_run) =
+        tauri::menu::CheckMenuItemBuilder::with_id("tray-mode-dry_run", "Mode: Preview")
+            .checked(false)
+            .build(app)
+    else {
         return;
     };
-    let Ok(mode_confirm) = tauri::menu::CheckMenuItemBuilder::with_id(
-        "tray-mode-confirm",
-        "Mode: Confirm",
-    )
-    .checked(true)
-    .build(app) else {
+    let Ok(mode_confirm) =
+        tauri::menu::CheckMenuItemBuilder::with_id("tray-mode-confirm", "Mode: Confirm")
+            .checked(true)
+            .build(app)
+    else {
         return;
     };
-    let Ok(mode_guide) = tauri::menu::CheckMenuItemBuilder::with_id(
-        "tray-mode-guide",
-        "Mode: Guide",
-    )
-    .checked(false)
-    .build(app) else {
+    let Ok(mode_guide) =
+        tauri::menu::CheckMenuItemBuilder::with_id("tray-mode-guide", "Mode: Guide")
+            .checked(false)
+            .build(app)
+    else {
         return;
     };
-    let Ok(mode_live) = tauri::menu::CheckMenuItemBuilder::with_id(
-        "tray-mode-live",
-        "Mode: Live",
-    )
-    .checked(false)
-    .build(app) else {
+    let Ok(mode_live) = tauri::menu::CheckMenuItemBuilder::with_id("tray-mode-live", "Mode: Live")
+        .checked(false)
+        .build(app)
+    else {
         return;
     };
     if let Some(items) = app.try_state::<TrayModeItems>()
