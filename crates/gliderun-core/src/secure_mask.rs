@@ -62,6 +62,117 @@ fn contains_word_boundary_token(haystack_lower: &str, token: &str) -> bool {
     false
 }
 
+/// Decision returned by [`evaluate_truncation_fail_closed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TruncationDecision {
+    AllowWithMasking,
+    FailClosed(&'static str),
+}
+
+/// Inputs used to decide whether a frame may be sent when A11y is unavailable or truncated.
+#[derive(Debug, Clone, Copy)]
+pub struct TruncationContext<'a> {
+    pub raw_a11y_present: bool,
+    pub raw_a11y_truncated: bool,
+    pub cdp_inspected: bool,
+    pub focused_probe_ok: bool,
+    pub focused_node: Option<&'a A11yNode>,
+    pub active_window_title: Option<&'a str>,
+    pub active_window_app: Option<&'a str>,
+}
+
+const SENSITIVE_SUBSTRINGS: &[&str] = &[".env", "id_rsa", "id_ed25519", "2fa", "mfa", "api_key"];
+
+const SENSITIVE_WORD_TOKENS: &[&str] = &[
+    // Vaults / OS auth apps
+    "1password",
+    "bitwarden",
+    "keepass",
+    "lastpass",
+    "dashlane",
+    "enpass",
+    "proton pass",
+    "protonpass",
+    "nordpass",
+    "authy",
+    "keychain",
+    "credential manager",
+    "windows security",
+    "creduibroker",
+    "ssh-askpass",
+    // Auth / payment titles
+    "sign in",
+    "signin",
+    "log in",
+    "login",
+    "authenticate",
+    "two-factor",
+    "passkey",
+    "password",
+    "reset password",
+    "checkout",
+    "payment",
+    "credit card",
+    "seed phrase",
+    "recovery phrase",
+    // Secret editor/terminal titles
+    "credentials",
+    "private key",
+    "api key",
+    "access token",
+    "api token",
+];
+
+fn contains_sensitive_surface_token(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if SENSITIVE_SUBSTRINGS.iter().any(|t| lower.contains(t)) {
+        return true;
+    }
+    SENSITIVE_WORD_TOKENS
+        .iter()
+        .any(|t| contains_word_boundary_token(&lower, t))
+}
+
+/// Evaluates whether a frame should be withheld (fail-closed) when the A11y tree is missing
+/// or truncated. Rules run in strict priority order.
+#[must_use]
+pub fn evaluate_truncation_fail_closed(ctx: &TruncationContext<'_>) -> TruncationDecision {
+    if !ctx.raw_a11y_present {
+        return TruncationDecision::FailClosed("a11y_unavailable_fail_closed");
+    }
+    if !ctx.raw_a11y_truncated {
+        return TruncationDecision::AllowWithMasking;
+    }
+    // Check unbounded focused secret BEFORE trusting cdp_inspected.
+    if ctx
+        .focused_node
+        .is_some_and(|n| is_secure_a11y_node(n) && node_rect(n).is_none())
+    {
+        return TruncationDecision::FailClosed("a11y_truncated_focused_secret_unbounded");
+    }
+    if ctx.cdp_inspected {
+        return TruncationDecision::AllowWithMasking;
+    }
+    if !ctx.focused_probe_ok {
+        return TruncationDecision::FailClosed("a11y_truncated_focus_probe_failed");
+    }
+    let sensitive_window = ctx
+        .active_window_title
+        .is_some_and(contains_sensitive_surface_token)
+        || ctx
+            .active_window_app
+            .is_some_and(contains_sensitive_surface_token);
+    let sensitive_focus = ctx.focused_node.is_some_and(|n| {
+        contains_sensitive_surface_token(&n.name)
+            || contains_sensitive_surface_token(&n.role)
+            || contains_sensitive_surface_token(&n.text)
+    });
+    if sensitive_window || sensitive_focus {
+        return TruncationDecision::FailClosed("a11y_truncated_sensitive_surface_fail_closed");
+    }
+    TruncationDecision::AllowWithMasking
+}
+
 /// Returns `true` when `role` or `name` (never `text`) indicates a secure input field.
 #[must_use]
 pub fn is_secure_role_or_name(role: &str, name: &str, editable: bool) -> bool {
@@ -605,6 +716,144 @@ mod tests {
                 width: 80,
                 height: 20,
             }
+        );
+    }
+
+    #[test]
+    fn evaluate_truncation_fail_closed_rules() {
+        let bounded_pw = node(
+            "password",
+            "Password",
+            "",
+            true,
+            Rect {
+                x: 10,
+                y: 10,
+                width: 100,
+                height: 24,
+            },
+        );
+        let unbounded_pw = node(
+            "password",
+            "Password",
+            "",
+            true,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+        );
+
+        // Chrome New Tab truncated -> AllowWithMasking.
+        assert_eq!(
+            evaluate_truncation_fail_closed(&TruncationContext {
+                raw_a11y_present: true,
+                raw_a11y_truncated: true,
+                cdp_inspected: false,
+                focused_probe_ok: true,
+                focused_node: None,
+                active_window_title: Some("New Tab - Google Chrome"),
+                active_window_app: Some("Google Chrome"),
+            }),
+            TruncationDecision::AllowWithMasking
+        );
+
+        // Chrome "Sign in - Google Accounts" truncated without CDP -> FailClosed.
+        assert_eq!(
+            evaluate_truncation_fail_closed(&TruncationContext {
+                raw_a11y_present: true,
+                raw_a11y_truncated: true,
+                cdp_inspected: false,
+                focused_probe_ok: true,
+                focused_node: None,
+                active_window_title: Some("Sign in - Google Accounts"),
+                active_window_app: Some("Google Chrome"),
+            }),
+            TruncationDecision::FailClosed("a11y_truncated_sensitive_surface_fail_closed")
+        );
+
+        // Chrome "Sign in" truncated WITH cdp_inspected=true -> AllowWithMasking.
+        assert_eq!(
+            evaluate_truncation_fail_closed(&TruncationContext {
+                raw_a11y_present: true,
+                raw_a11y_truncated: true,
+                cdp_inspected: true,
+                focused_probe_ok: true,
+                focused_node: Some(&bounded_pw),
+                active_window_title: Some("Sign in - Google Accounts"),
+                active_window_app: Some("Google Chrome"),
+            }),
+            TruncationDecision::AllowWithMasking
+        );
+
+        // Unbounded focused password WITH cdp_inspected=true -> FailClosed (Rule 3 before Rule 4).
+        assert_eq!(
+            evaluate_truncation_fail_closed(&TruncationContext {
+                raw_a11y_present: true,
+                raw_a11y_truncated: true,
+                cdp_inspected: true,
+                focused_probe_ok: true,
+                focused_node: Some(&unbounded_pw),
+                active_window_title: Some("New Tab - Google Chrome"),
+                active_window_app: Some("Google Chrome"),
+            }),
+            TruncationDecision::FailClosed("a11y_truncated_focused_secret_unbounded")
+        );
+
+        // VS Code .env truncated -> FailClosed.
+        assert_eq!(
+            evaluate_truncation_fail_closed(&TruncationContext {
+                raw_a11y_present: true,
+                raw_a11y_truncated: true,
+                cdp_inspected: false,
+                focused_probe_ok: true,
+                focused_node: None,
+                active_window_title: Some(".env - gliderun - Visual Studio Code"),
+                active_window_app: Some("Code"),
+            }),
+            TruncationDecision::FailClosed("a11y_truncated_sensitive_surface_fail_closed")
+        );
+
+        // 1Password / Windows Security truncated -> FailClosed.
+        assert_eq!(
+            evaluate_truncation_fail_closed(&TruncationContext {
+                raw_a11y_present: true,
+                raw_a11y_truncated: true,
+                cdp_inspected: false,
+                focused_probe_ok: true,
+                focused_node: None,
+                active_window_title: Some("Vault"),
+                active_window_app: Some("1Password"),
+            }),
+            TruncationDecision::FailClosed("a11y_truncated_sensitive_surface_fail_closed")
+        );
+        assert_eq!(
+            evaluate_truncation_fail_closed(&TruncationContext {
+                raw_a11y_present: true,
+                raw_a11y_truncated: true,
+                cdp_inspected: false,
+                focused_probe_ok: true,
+                focused_node: None,
+                active_window_title: Some("Windows Security"),
+                active_window_app: Some("CredentialUIBroker"),
+            }),
+            TruncationDecision::FailClosed("a11y_truncated_sensitive_surface_fail_closed")
+        );
+
+        // focused_probe_ok=false truncated -> FailClosed.
+        assert_eq!(
+            evaluate_truncation_fail_closed(&TruncationContext {
+                raw_a11y_present: true,
+                raw_a11y_truncated: true,
+                cdp_inspected: false,
+                focused_probe_ok: false,
+                focused_node: None,
+                active_window_title: Some("New Tab - Google Chrome"),
+                active_window_app: Some("Google Chrome"),
+            }),
+            TruncationDecision::FailClosed("a11y_truncated_focus_probe_failed")
         );
     }
 }

@@ -1673,6 +1673,7 @@ impl GlideRunner {
                 mut raw_frame,
                 fallback_frame,
                 focused_node,
+                focused_probe_ok,
                 a11y_tree_ok,
                 mut active_win,
                 resolved_monitor_id,
@@ -1707,6 +1708,7 @@ impl GlideRunner {
 
             // Run CDP extraction BEFORE masking, OCR, and JPEG encoding so password rects are included.
             let mut cdp_secure_rects: Vec<axp_cu::Rect> = Vec::new();
+            let mut cdp_inspected = false;
             if self.config.cdp.enabled
                 && let Some(win) = active_win.as_ref()
                 && let Some(cdp) = crate::cdp::try_extract_cdp_candidates(
@@ -1717,6 +1719,7 @@ impl GlideRunner {
                 )
                 .await
             {
+                cdp_inspected = true;
                 let summary = cdp.sanitized_summary().to_string();
                 cdp_secure_rects = cdp.secure_rects;
                 candidates.extend(cdp.candidates);
@@ -1772,24 +1775,29 @@ impl GlideRunner {
                 );
 
             let mut held_frame = false;
-            let cdp_had_coverage = !cdp_secure_rects.is_empty();
-            let truncated_uncovered =
-                raw_a11y.as_ref().is_some_and(|r| r.truncated) && !cdp_had_coverage;
+            let truncation_decision = crate::secure_mask::evaluate_truncation_fail_closed(
+                &crate::secure_mask::TruncationContext {
+                    raw_a11y_present: a11y_tree_ok,
+                    raw_a11y_truncated: raw_a11y.as_ref().is_some_and(|r| r.truncated),
+                    cdp_inspected,
+                    focused_probe_ok,
+                    focused_node: focused_node.as_ref(),
+                    active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
+                    active_window_app: active_win.as_ref().and_then(|w| w.app_name.as_deref()),
+                },
+            );
             if any_remote
                 && is_native_os
                 && self.config.privacy.fail_closed_remote_frames
-                && (!a11y_tree_ok || truncated_uncovered)
+                && let crate::secure_mask::TruncationDecision::FailClosed(reason) =
+                    truncation_decision
             {
                 held_frame = true;
                 self.emit_trace(TraceEvent::SecureFieldMasked {
                     turn,
                     masked_rects: 0,
                     held_frame: true,
-                    reason: if !a11y_tree_ok {
-                        "a11y_unavailable_fail_closed".into()
-                    } else {
-                        "a11y_truncated_no_focus_or_cdp_fail_closed".into()
-                    },
+                    reason: reason.into(),
                     timestamp_ms: now_timestamp_ms(),
                 });
             } else if any_remote
@@ -3476,6 +3484,7 @@ impl GlideRunner {
         Option<FallbackFrame>,
         Option<axp_cu::A11yNode>,
         bool,
+        bool,
         Option<WindowInfo>,
         Option<String>,
         (Option<String>, u64),
@@ -3569,12 +3578,10 @@ impl GlideRunner {
             };
             (a11y_res, None)
         };
-        let (focused_node, active_win) = if bg_scope.is_some() {
-            let from_a11y = raw_a11y_res
-                .as_ref()
-                .and_then(|r| r.as_ref().ok())
-                .and_then(|s| s.focused_node().cloned());
-            (from_a11y, pinned_win.clone())
+        let (focused_node, focused_probe_ok, active_win) = if bg_scope.is_some() {
+            let raw_ok = raw_a11y_res.as_ref().and_then(|r| r.as_ref().ok());
+            let from_a11y = raw_ok.and_then(|s| s.focused_node().cloned());
+            (from_a11y, raw_ok.is_some(), pinned_win.clone())
         } else if self.config.privacy.mask_secure_fields {
             let raw_ok = raw_a11y_res.as_ref().and_then(|r| r.as_ref().ok());
             let from_a11y = raw_ok.and_then(|s| s.focused_node().cloned());
@@ -3585,13 +3592,14 @@ impl GlideRunner {
             if need_focused_rpc {
                 let (f_res, w_res) =
                     tokio::join!(self.backend.focused_node(), self.backend.active_window());
-                (f_res.ok().flatten(), w_res.ok().flatten())
+                let ok = f_res.is_ok();
+                (f_res.ok().flatten(), ok, w_res.ok().flatten())
             } else {
                 let w_res = self.backend.active_window().await;
-                (from_a11y, w_res.ok().flatten())
+                (from_a11y, raw_ok.is_some(), w_res.ok().flatten())
             }
         } else {
-            (None, None)
+            (None, false, None)
         };
         if let Some(Ok(mut raw_a11y)) = raw_a11y_res {
             a11y_read_ok = true;
@@ -3701,6 +3709,7 @@ impl GlideRunner {
             raw_frame,
             fallback_frame,
             focused_node,
+            focused_probe_ok,
             a11y_tree_ok,
             active_win,
             resolved_monitor_id,

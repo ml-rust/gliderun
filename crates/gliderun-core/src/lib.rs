@@ -109,7 +109,8 @@ pub use safety::{
 };
 pub use screen_hub::{HubCadence, WarmA11ySnapshot, WarmFrameState, WarmScreenHub};
 pub use secure_mask::{
-    collect_secure_rects_px, has_any_secure_field, is_remote_provider, is_secure_a11y_node,
+    TruncationContext, TruncationDecision, collect_secure_rects_px,
+    evaluate_truncation_fail_closed, has_any_secure_field, is_remote_provider, is_secure_a11y_node,
     is_secure_role_or_name, mask_raw_frame_rects, redact_secure_a11y_snapshot,
 };
 pub use session::{ConversationSession, ConversationTurn, InputSource, SharedSession, TurnOutcome};

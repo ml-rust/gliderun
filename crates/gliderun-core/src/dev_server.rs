@@ -1315,15 +1315,55 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     let modal_detected = scene.modal_detected;
                     let mut masked_frame_for_ocr: Option<axp_cu::RawFrame> = None;
                     let screenshot_base64 = if parsed.include_screenshot {
-                        let a11y_truncated = raw_a11y.as_ref().is_some_and(|a| a.truncated);
                         if !is_demo
                             && privacy.mask_secure_fields
                             && privacy.fail_closed_remote_frames
-                            && (raw_a11y.is_none() || a11y_truncated)
                         {
-                            return Err(axp_exec_err(
-                                "screenshot withheld: fail-closed privacy requires a complete accessibility tree",
-                            ));
+                            let (focused_node, focused_probe_ok) = if parsed.window_id.is_some() {
+                                (
+                                    raw_a11y.as_ref().and_then(|a| a.focused_node().cloned()),
+                                    raw_a11y.is_some(),
+                                )
+                            } else if cfg!(target_os = "linux") && raw_a11y.is_some() {
+                                (
+                                    raw_a11y.as_ref().and_then(|a| a.focused_node().cloned()),
+                                    true,
+                                )
+                            } else {
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_millis(500),
+                                    backend.focused_node(),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(node)) => (node, true),
+                                    _ => (None, false),
+                                }
+                            };
+                            let decision = crate::secure_mask::evaluate_truncation_fail_closed(
+                                &crate::secure_mask::TruncationContext {
+                                    raw_a11y_present: raw_a11y.is_some(),
+                                    raw_a11y_truncated: raw_a11y
+                                        .as_ref()
+                                        .is_some_and(|a| a.truncated),
+                                    cdp_inspected: false,
+                                    focused_probe_ok,
+                                    focused_node: focused_node.as_ref(),
+                                    active_window_title: active_window
+                                        .as_ref()
+                                        .map(|w| w.title.as_str()),
+                                    active_window_app: active_window
+                                        .as_ref()
+                                        .and_then(|w| w.app_name.as_deref()),
+                                },
+                            );
+                            if let crate::secure_mask::TruncationDecision::FailClosed(reason) =
+                                decision
+                            {
+                                return Err(axp_exec_err(format!(
+                                    "screenshot withheld: {reason}"
+                                )));
+                            }
                         }
                         let raw_shot_res = if let Some(win_id) = &parsed.window_id {
                             backend.capture_window_raw(win_id).await

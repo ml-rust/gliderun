@@ -1634,21 +1634,51 @@ async fn start_live_session(
                     let focused = raw_a11y
                         .as_ref()
                         .and_then(|s| s.focused_node().cloned());
-                    let focused = if focused.is_some() || cfg!(target_os = "linux") && raw_a11y.is_some() {
-                        focused
-                    } else {
-                        tokio::time::timeout(
-                            std::time::Duration::from_millis(150),
-                            gliderun_core::A11yReader::focused_node(backend_frames.as_ref()),
-                        )
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .flatten()
-                    };
-                    if is_native_os && live_privacy.fail_closed_remote_frames && raw_a11y.is_none()
-                    {
-                        continue;
+                    let (focused, focused_probe_ok) =
+                        if focused.is_some() || cfg!(target_os = "linux") && raw_a11y.is_some() {
+                            (focused, raw_a11y.is_some())
+                        } else {
+                            match tokio::time::timeout(
+                                std::time::Duration::from_millis(150),
+                                gliderun_core::A11yReader::focused_node(backend_frames.as_ref()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(node)) => (node, true),
+                                _ => (None, false),
+                            }
+                        };
+                    if is_native_os && live_privacy.fail_closed_remote_frames {
+                        let active_win = if raw_a11y.as_ref().is_some_and(|a| a.truncated) {
+                            tokio::time::timeout(
+                                std::time::Duration::from_millis(150),
+                                gliderun_core::ScreenCapture::active_window(backend_frames.as_ref()),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .flatten()
+                        } else {
+                            None
+                        };
+                        let decision = gliderun_core::evaluate_truncation_fail_closed(
+                            &gliderun_core::TruncationContext {
+                                raw_a11y_present: raw_a11y.is_some(),
+                                raw_a11y_truncated: raw_a11y
+                                    .as_ref()
+                                    .is_some_and(|a| a.truncated),
+                                cdp_inspected: false,
+                                focused_probe_ok,
+                                focused_node: focused.as_ref(),
+                                active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
+                                active_window_app: active_win
+                                    .as_ref()
+                                    .and_then(|w| w.app_name.as_deref()),
+                            },
+                        );
+                        if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
+                            continue;
+                        }
                     }
                     let mut raw = stream_frame.frame.as_ref().clone();
                     if live_privacy.mask_secure_fields {
@@ -1705,20 +1735,49 @@ async fn start_live_session(
                 .await
                 .ok()
                 .and_then(Result::ok);
-                let focused = match raw_a11y.as_ref().and_then(|s| s.focused_node().cloned()) {
-                    Some(node) => Some(node),
-                    None if cfg!(target_os = "linux") && raw_a11y.is_some() => None,
-                    None => tokio::time::timeout(
-                        std::time::Duration::from_millis(150),
-                        gliderun_core::A11yReader::focused_node(backend_frames.as_ref()),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten(),
-                };
-                if is_native_os && live_privacy.fail_closed_remote_frames && raw_a11y.is_none() {
-                    continue;
+                let (focused, focused_probe_ok) =
+                    match raw_a11y.as_ref().and_then(|s| s.focused_node().cloned()) {
+                        Some(node) => (Some(node), true),
+                        None if cfg!(target_os = "linux") && raw_a11y.is_some() => (None, true),
+                        None => match tokio::time::timeout(
+                            std::time::Duration::from_millis(150),
+                            gliderun_core::A11yReader::focused_node(backend_frames.as_ref()),
+                        )
+                        .await
+                        {
+                            Ok(Ok(node)) => (node, true),
+                            _ => (None, false),
+                        },
+                    };
+                if is_native_os && live_privacy.fail_closed_remote_frames {
+                    let active_win = if raw_a11y.as_ref().is_some_and(|a| a.truncated) {
+                        tokio::time::timeout(
+                            std::time::Duration::from_millis(150),
+                            gliderun_core::ScreenCapture::active_window(backend_frames.as_ref()),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    let decision = gliderun_core::evaluate_truncation_fail_closed(
+                        &gliderun_core::TruncationContext {
+                            raw_a11y_present: raw_a11y.is_some(),
+                            raw_a11y_truncated: raw_a11y.as_ref().is_some_and(|a| a.truncated),
+                            cdp_inspected: false,
+                            focused_probe_ok,
+                            focused_node: focused.as_ref(),
+                            active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
+                            active_window_app: active_win
+                                .as_ref()
+                                .and_then(|w| w.app_name.as_deref()),
+                        },
+                    );
+                    if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
+                        continue;
+                    }
                 }
                 if live_privacy.mask_secure_fields {
                     let rects = gliderun_core::collect_secure_rects_px(
@@ -1778,20 +1837,49 @@ async fn start_live_session(
                 .await
                 .ok()
                 .and_then(Result::ok);
-                let focused = match raw_a11y.as_ref().and_then(|s| s.focused_node().cloned()) {
-                    Some(node) => Some(node),
-                    None if cfg!(target_os = "linux") && raw_a11y.is_some() => None,
-                    None => tokio::time::timeout(
-                        std::time::Duration::from_millis(150),
-                        gliderun_core::A11yReader::focused_node(backend_frames.as_ref()),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten(),
-                };
-                if live_privacy.fail_closed_remote_frames && raw_a11y.is_none() {
-                    continue;
+                let (focused, focused_probe_ok) =
+                    match raw_a11y.as_ref().and_then(|s| s.focused_node().cloned()) {
+                        Some(node) => (Some(node), true),
+                        None if cfg!(target_os = "linux") && raw_a11y.is_some() => (None, true),
+                        None => match tokio::time::timeout(
+                            std::time::Duration::from_millis(150),
+                            gliderun_core::A11yReader::focused_node(backend_frames.as_ref()),
+                        )
+                        .await
+                        {
+                            Ok(Ok(node)) => (node, true),
+                            _ => (None, false),
+                        },
+                    };
+                if live_privacy.fail_closed_remote_frames {
+                    let active_win = if raw_a11y.as_ref().is_some_and(|a| a.truncated) {
+                        tokio::time::timeout(
+                            std::time::Duration::from_millis(150),
+                            gliderun_core::ScreenCapture::active_window(backend_frames.as_ref()),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    let decision = gliderun_core::evaluate_truncation_fail_closed(
+                        &gliderun_core::TruncationContext {
+                            raw_a11y_present: raw_a11y.is_some(),
+                            raw_a11y_truncated: raw_a11y.as_ref().is_some_and(|a| a.truncated),
+                            cdp_inspected: false,
+                            focused_probe_ok,
+                            focused_node: focused.as_ref(),
+                            active_window_title: active_win.as_ref().map(|w| w.title.as_str()),
+                            active_window_app: active_win
+                                .as_ref()
+                                .and_then(|w| w.app_name.as_deref()),
+                        },
+                    );
+                    if matches!(decision, gliderun_core::TruncationDecision::FailClosed(_)) {
+                        continue;
+                    }
                 }
                 if live_privacy.mask_secure_fields
                     && gliderun_core::has_any_secure_field(focused.as_ref(), raw_a11y.as_ref(), &[])
