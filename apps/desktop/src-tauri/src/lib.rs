@@ -4314,6 +4314,22 @@ async fn install_whisper_models(
 }
 
 #[tauri::command]
+async fn select_whisper_model(
+    model: String,
+    warm: State<'_, WarmRegistries>,
+) -> Result<serde_json::Value, String> {
+    let kind = WhisperModelKind::from_id(&model);
+    gliderun_core::set_preferred_whisper_model(kind);
+    gliderun_core::clear_voice_caches_async().await;
+    warm.reload_voice();
+    let installed = kind.is_some_and(gliderun_core::is_whisper_model_installed);
+    Ok(serde_json::json!({
+        "installed": installed,
+        "model": kind.map(|k| k.id()),
+    }))
+}
+
+#[tauri::command]
 async fn list_monitors(
     shared_backend: State<'_, SharedBackend>,
 ) -> Result<Vec<gliderun_core::MonitorInfo>, String> {
@@ -7566,6 +7582,7 @@ pub fn run() {
             install_ocr_models,
             install_vad_model,
             install_whisper_models,
+            select_whisper_model,
             smart_turn_status,
             install_smart_turn,
             prewarm_voice,

@@ -56,7 +56,25 @@ const whisperModelSelect = byId("whisper-model-select");
 if (whisperModelSelect) {
   whisperModelSelect.value = get("whisperModel") || "base.en-q6";
   if (whisperModelSelect.selectedIndex < 0) whisperModelSelect.value = "base.en-q6";
-  whisperModelSelect.onchange = () => save("whisperModel", whisperModelSelect.value);
+  whisperModelSelect.onchange = async () => {
+    save("whisperModel", whisperModelSelect.value);
+    if (!invoke) return;
+    try {
+      const res = await invoke("select_whisper_model", { model: whisperModelSelect.value });
+      const statusEl = byId("whisper-install-status");
+      const btn = byId("install-whisper-btn");
+      const installed = Boolean(res?.installed);
+      if (statusEl) {
+        statusEl.textContent = installed ? "Ready" : "Missing";
+        statusEl.classList.toggle("warn", !installed);
+      }
+      if (btn && !installingWhisper) {
+        btn.disabled = false;
+        btn.className = installed ? "secondary-btn" : "open-settings-btn";
+        btn.textContent = installed ? "Reinstall" : "Install Local Whisper";
+      }
+    } catch (_) {}
+  };
 }
 
 let installingSmartTurn = false;
@@ -1881,6 +1899,9 @@ async function load() {
   if (quickStart) quickStart.textContent = "Checking…";
   try {
     if (!invoke) throw Error("Open Settings in the desktop app.");
+    if (whisperModelSelect) {
+      await invoke("select_whisper_model", { model: whisperModelSelect.value }).catch(() => {});
+    }
     const [report, voiceList, liveList, providersCfg, smartTurnStatus] = await Promise.all([
       invoke("doctor"),
       invoke("voice_engines"),

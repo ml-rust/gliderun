@@ -180,4 +180,5 @@ pub use voice_pipeline::{
 pub use whisper_install::{
     WhisperModelKind, default_whisper_models_dir, has_whisper_models, install_whisper_dir,
     install_whisper_dir_for, install_whisper_model, install_whisper_tiny,
+    is_whisper_model_installed, set_preferred_whisper_model,
 };

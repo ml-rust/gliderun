@@ -10,8 +10,12 @@ use crate::error::{GlideError, GlideResult};
 
 const MODELS_V1_BASE_URL: &str = "https://github.com/ml-rust/gliderun/releases/download/models-v1";
 
-const WHISPER_METADATA_FILES: [&str; 3] =
-    ["config.json", "generation_config.json", "tokenizer.json"];
+const WHISPER_METADATA_FILES: [&str; 4] = [
+    "config.json",
+    "generation_config.json",
+    "tokenizer.json",
+    "preprocessor_config.json",
+];
 
 const WHISPER_FILES: [&str; 4] = [
     "config.json",
@@ -28,9 +32,13 @@ pub enum WhisperModelKind {
     Base,
     BaseEn,
     Small,
-    BaseEnQ6,
-    BaseQ6,
+    TinyQ8,
     TinyEnQ8,
+    BaseQ6,
+    BaseEnQ6,
+    SmallQ6,
+    SmallEnQ6,
+    LargeV3TurboQ6,
 }
 
 impl WhisperModelKind {
@@ -41,9 +49,15 @@ impl WhisperModelKind {
             "base" | "whisper-base" => Some(Self::Base),
             "base.en" | "base-en" | "whisper-base.en" => Some(Self::BaseEn),
             "small" | "whisper-small" => Some(Self::Small),
-            "base.en-q6" | "whisper-base.en-q6_k" => Some(Self::BaseEnQ6),
-            "base-q6" | "whisper-base-q6_k" => Some(Self::BaseQ6),
+            "tiny-q8" | "whisper-tiny-q8_0" => Some(Self::TinyQ8),
             "tiny.en-q8" | "whisper-tiny.en-q8_0" => Some(Self::TinyEnQ8),
+            "base-q6" | "whisper-base-q6_k" => Some(Self::BaseQ6),
+            "base.en-q6" | "whisper-base.en-q6_k" => Some(Self::BaseEnQ6),
+            "small-q6" | "whisper-small-q6_k" => Some(Self::SmallQ6),
+            "small.en-q6" | "small-en-q6" | "whisper-small.en-q6_k" => Some(Self::SmallEnQ6),
+            "large-v3-turbo-q6" | "turbo-q6" | "whisper-large-v3-turbo-q6_k" => {
+                Some(Self::LargeV3TurboQ6)
+            }
             _ => None,
         }
     }
@@ -60,9 +74,13 @@ impl WhisperModelKind {
             Self::Base => "base",
             Self::BaseEn => "base.en",
             Self::Small => "small",
-            Self::BaseEnQ6 => "base.en-q6",
-            Self::BaseQ6 => "base-q6",
+            Self::TinyQ8 => "tiny-q8",
             Self::TinyEnQ8 => "tiny.en-q8",
+            Self::BaseQ6 => "base-q6",
+            Self::BaseEnQ6 => "base.en-q6",
+            Self::SmallQ6 => "small-q6",
+            Self::SmallEnQ6 => "small.en-q6",
+            Self::LargeV3TurboQ6 => "large-v3-turbo-q6",
         }
     }
 
@@ -73,9 +91,13 @@ impl WhisperModelKind {
             Self::Base => "Whisper Base Multilingual (~290 MB)",
             Self::BaseEn => "Whisper Base English (~290 MB)",
             Self::Small => "Whisper Small (~970 MB)",
-            Self::BaseEnQ6 => "Whisper Base English Q6_K (~63 MB)",
-            Self::BaseQ6 => "Whisper Base Multilingual Q6_K (~63 MB)",
+            Self::TinyQ8 => "Whisper Tiny (Multi) Q8_0 (~40 MB)",
             Self::TinyEnQ8 => "Whisper Tiny English Q8_0 (~42 MB)",
+            Self::BaseQ6 => "Whisper Base Multilingual Q6_K (~63 MB)",
+            Self::BaseEnQ6 => "Whisper Base English Q6_K (~63 MB)",
+            Self::SmallQ6 => "Whisper Small (Multi) Q6_K (~196 MB)",
+            Self::SmallEnQ6 => "Whisper Small (EN) Q6_K (~196 MB)",
+            Self::LargeV3TurboQ6 => "Whisper Large-v3 Turbo (Multi) Q6_K (~652 MB)",
         }
     }
 
@@ -86,9 +108,13 @@ impl WhisperModelKind {
             Self::Base => "openai/whisper-base",
             Self::BaseEn => "openai/whisper-base.en",
             Self::Small => "openai/whisper-small",
-            Self::BaseEnQ6 => "openai/whisper-base.en",
-            Self::BaseQ6 => "openai/whisper-base",
+            Self::TinyQ8 => "openai/whisper-tiny",
             Self::TinyEnQ8 => "openai/whisper-tiny.en",
+            Self::BaseQ6 => "openai/whisper-base",
+            Self::BaseEnQ6 => "openai/whisper-base.en",
+            Self::SmallQ6 => "openai/whisper-small",
+            Self::SmallEnQ6 => "openai/whisper-small.en",
+            Self::LargeV3TurboQ6 => "openai/whisper-large-v3-turbo",
         }
     }
 
@@ -99,9 +125,13 @@ impl WhisperModelKind {
             Self::Base => "whisper-base",
             Self::BaseEn => "whisper-base.en",
             Self::Small => "whisper-small",
-            Self::BaseEnQ6 => "whisper-base.en-q6_k",
-            Self::BaseQ6 => "whisper-base-q6_k",
+            Self::TinyQ8 => "whisper-tiny-q8_0",
             Self::TinyEnQ8 => "whisper-tiny.en-q8_0",
+            Self::BaseQ6 => "whisper-base-q6_k",
+            Self::BaseEnQ6 => "whisper-base.en-q6_k",
+            Self::SmallQ6 => "whisper-small-q6_k",
+            Self::SmallEnQ6 => "whisper-small.en-q6_k",
+            Self::LargeV3TurboQ6 => "whisper-large-v3-turbo-q6_k",
         }
     }
 
@@ -116,9 +146,25 @@ impl WhisperModelKind {
                 "whisper-base-q6_k.gguf",
                 "8de16d9708ab142fe46e49eb63f2f892f5f2c82d4c165353381fcd0c988726a6",
             )),
+            Self::TinyQ8 => Some((
+                "whisper-tiny-q8_0.gguf",
+                "bdb1d77ead6f608aba31cb20359094c0f811805048208ef5045beee4ec451158",
+            )),
             Self::TinyEnQ8 => Some((
                 "whisper-tiny.en-q8_0.gguf",
                 "04dc65ad0469e93b0fd144b1238e5d532615f7c0740312d7c78d016c6d2263a1",
+            )),
+            Self::SmallQ6 => Some((
+                "whisper-small-q6_k.gguf",
+                "7053a357c071c919755a96049ac0b9462739b1ff187c4ab881cab0091f19796e",
+            )),
+            Self::SmallEnQ6 => Some((
+                "whisper-small.en-q6_k.gguf",
+                "6377f57f42e0f78447c1bf6cffb52a443ded9e2f5ec5826990679241bd28e4f6",
+            )),
+            Self::LargeV3TurboQ6 => Some((
+                "whisper-large-v3-turbo-q6_k.gguf",
+                "dc78ab6f5688061356ff02b907ddcd3f931efe3fa4c40686fe1a6364770dc2dc",
             )),
             Self::Tiny | Self::Base | Self::BaseEn | Self::Small => None,
         }
@@ -210,8 +256,27 @@ pub fn has_whisper_models(path: &Path) -> bool {
     false
 }
 
+static PREFERRED_WHISPER_MODEL: std::sync::RwLock<Option<WhisperModelKind>> =
+    std::sync::RwLock::new(None);
+
+/// Sets the preferred Whisper model variant checked after `AXP_CU_VOICE_WHISPER_DIR`.
+pub fn set_preferred_whisper_model(kind: Option<WhisperModelKind>) {
+    if let Ok(mut slot) = PREFERRED_WHISPER_MODEL.write() {
+        *slot = kind;
+    }
+}
+
+/// Returns `true` if `kind` is installed in its default Whisper model directory.
+pub fn is_whisper_model_installed(kind: WhisperModelKind) -> bool {
+    install_whisper_dir_for(kind)
+        .ok()
+        .is_some_and(|d| has_whisper_models(&d))
+}
+
 /// Returns the resolved Whisper model directory if all required files are present.
-/// Checks `AXP_CU_VOICE_WHISPER_DIR` first, then `BaseEnQ6`, `BaseQ6`, `TinyEnQ8`, `BaseEn`, `Base`, `Small`, and `Tiny`.
+/// Checks `AXP_CU_VOICE_WHISPER_DIR` first, then `PREFERRED_WHISPER_MODEL`, then quantized
+/// variants (`LargeV3TurboQ6`, `SmallEnQ6`, `SmallQ6`, `BaseEnQ6`, `BaseQ6`, `TinyEnQ8`,
+/// `TinyQ8`), then legacy F32 variants.
 pub fn default_whisper_models_dir() -> Option<PathBuf> {
     if let Ok(env_dir) = std::env::var("AXP_CU_VOICE_WHISPER_DIR") {
         let trimmed = env_dir.trim();
@@ -222,10 +287,21 @@ pub fn default_whisper_models_dir() -> Option<PathBuf> {
             }
         }
     }
+    if let Ok(slot) = PREFERRED_WHISPER_MODEL.read()
+        && let Some(kind) = *slot
+        && let Ok(dir) = install_whisper_dir_for(kind)
+        && has_whisper_models(&dir)
+    {
+        return Some(dir);
+    }
     for kind in [
+        WhisperModelKind::LargeV3TurboQ6,
+        WhisperModelKind::SmallEnQ6,
+        WhisperModelKind::SmallQ6,
         WhisperModelKind::BaseEnQ6,
         WhisperModelKind::BaseQ6,
         WhisperModelKind::TinyEnQ8,
+        WhisperModelKind::TinyQ8,
         WhisperModelKind::BaseEn,
         WhisperModelKind::Base,
         WhisperModelKind::Small,
@@ -482,6 +558,74 @@ mod tests {
         assert_eq!(
             WhisperModelKind::TinyEnQ8.dir_slug(),
             "whisper-tiny.en-q8_0"
+        );
+
+        assert_eq!(
+            WhisperModelKind::from_id("tiny-q8"),
+            Some(WhisperModelKind::TinyQ8)
+        );
+        assert_eq!(
+            WhisperModelKind::from_id("whisper-tiny-q8_0"),
+            Some(WhisperModelKind::TinyQ8)
+        );
+        assert_eq!(WhisperModelKind::TinyQ8.id(), "tiny-q8");
+        assert_eq!(WhisperModelKind::TinyQ8.dir_slug(), "whisper-tiny-q8_0");
+        assert_eq!(WhisperModelKind::TinyQ8.hf_repo(), "openai/whisper-tiny");
+
+        assert_eq!(
+            WhisperModelKind::from_id("small.en-q6"),
+            Some(WhisperModelKind::SmallEnQ6)
+        );
+        assert_eq!(
+            WhisperModelKind::from_id("small-en-q6"),
+            Some(WhisperModelKind::SmallEnQ6)
+        );
+        assert_eq!(
+            WhisperModelKind::from_id("whisper-small.en-q6_k"),
+            Some(WhisperModelKind::SmallEnQ6)
+        );
+        assert_eq!(WhisperModelKind::SmallEnQ6.id(), "small.en-q6");
+        assert_eq!(
+            WhisperModelKind::SmallEnQ6.dir_slug(),
+            "whisper-small.en-q6_k"
+        );
+        assert_eq!(
+            WhisperModelKind::SmallEnQ6.hf_repo(),
+            "openai/whisper-small.en"
+        );
+
+        assert_eq!(
+            WhisperModelKind::from_id("small-q6"),
+            Some(WhisperModelKind::SmallQ6)
+        );
+        assert_eq!(
+            WhisperModelKind::from_id("whisper-small-q6_k"),
+            Some(WhisperModelKind::SmallQ6)
+        );
+        assert_eq!(WhisperModelKind::SmallQ6.id(), "small-q6");
+        assert_eq!(WhisperModelKind::SmallQ6.dir_slug(), "whisper-small-q6_k");
+        assert_eq!(WhisperModelKind::SmallQ6.hf_repo(), "openai/whisper-small");
+
+        assert_eq!(
+            WhisperModelKind::from_id("large-v3-turbo-q6"),
+            Some(WhisperModelKind::LargeV3TurboQ6)
+        );
+        assert_eq!(
+            WhisperModelKind::from_id("turbo-q6"),
+            Some(WhisperModelKind::LargeV3TurboQ6)
+        );
+        assert_eq!(
+            WhisperModelKind::from_id("whisper-large-v3-turbo-q6_k"),
+            Some(WhisperModelKind::LargeV3TurboQ6)
+        );
+        assert_eq!(WhisperModelKind::LargeV3TurboQ6.id(), "large-v3-turbo-q6");
+        assert_eq!(
+            WhisperModelKind::LargeV3TurboQ6.dir_slug(),
+            "whisper-large-v3-turbo-q6_k"
+        );
+        assert_eq!(
+            WhisperModelKind::LargeV3TurboQ6.hf_repo(),
+            "openai/whisper-large-v3-turbo"
         );
     }
 

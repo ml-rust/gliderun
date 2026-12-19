@@ -245,16 +245,16 @@
       <div class="group" id="local-voice-models">
         <div class="row">
           <div>
-            <span class="lbl"><b>Local Whisper</b><small>On-device speech-to-text model</small></span>
+            <span class="lbl"><b>Local Whisper</b><small>On-device speech-to-text · GPU (wgpu) with CPU fallback</small></span>
             <div class="setup-row-actions">
               <select id="whisper-model-select" aria-label="Local Whisper model">
-                <option value="base.en-q6" selected>Base EN Q6_K · 63 MB (Rec)</option>
-                <option value="base-q6">Base Multi Q6_K · 63 MB</option>
-                <option value="tiny.en-q8">Tiny EN Q8_0 · 42 MB (Fast)</option>
-                <option value="base.en">Base EN · 290 MB</option>
-                <option value="base">Base Multi · 290 MB</option>
-                <option value="tiny">Tiny · 151 MB</option>
-                <option value="small">Small · 970 MB</option>
+                <option value="base.en-q6" selected>Base (EN) · 63 MB · Rec</option>
+                <option value="base-q6">Base (Multi) · 63 MB</option>
+                <option value="tiny.en-q8">Tiny (EN) · 42 MB · Fast</option>
+                <option value="tiny-q8">Tiny (Multi) · 40 MB · Fast</option>
+                <option value="small.en-q6">Small (EN) · 196 MB · Accurate</option>
+                <option value="small-q6">Small (Multi) · 196 MB · Accurate</option>
+                <option value="large-v3-turbo-q6">Large-v3 Turbo (Multi) · 652 MB · Best</option>
               </select>
             </div>
           </div>
