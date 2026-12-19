@@ -426,6 +426,7 @@ async function refreshBgWindows() {
     bgWindowSelectEl.value = savedId;
     if (bgWindowSelectEl.value !== savedId) {
       bgWindowSelectEl.value = "";
+      if (savedId) save("bgWindowId", "");
     }
   } catch {
     // Keep existing options on error

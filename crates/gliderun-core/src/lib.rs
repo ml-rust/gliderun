@@ -80,7 +80,9 @@ pub use memory::{
     default_trajectory_path,
 };
 pub use ocr_install::{install_ocr_dir, install_tiny_ocr_models};
-pub use perception::{CoordTransform, compute_structural_hash, resolve_target_info};
+pub use perception::{
+    CoordTransform, compute_structural_hash, detect_foreground_modal_bounds, resolve_target_info,
+};
 pub use provider::{
     AnthropicPlanner, CodexPlanner, DemoPlanner, GeminiPlanner, Observation,
     OpenAiCompatiblePlanner, PlanContext, Planner, PlannerRegistry, ProviderSpec, ProviderStatus,

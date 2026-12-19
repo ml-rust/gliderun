@@ -866,6 +866,8 @@ async fn execute_run(
     } else {
         state.screen_hub_for_backend(params.backend_kind)
     };
+    // `auto_yes` is intentionally ignored here: `Confirm`-risk actions always
+    // require explicit user approval via `gliderun.confirm`.
     let _ = params.auto_yes;
     let spec = crate::task_runtime::RunSpec {
         prompt: params.prompt,
@@ -1262,7 +1264,11 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     } else {
                         backend.active_window().await.ok().flatten()
                     };
-                    let runtime_cfg = RunConfig::default();
+                    let privacy = crate::config::load_runtime_config(None)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                        .privacy;
                     let raw_a11y = if is_demo {
                         None
                     } else {
@@ -1307,14 +1313,16 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         Some(compact_scene)
                     };
                     let modal_detected = scene.modal_detected;
+                    let mut masked_frame_for_ocr: Option<axp_cu::RawFrame> = None;
                     let screenshot_base64 = if parsed.include_screenshot {
+                        let a11y_truncated = raw_a11y.as_ref().is_some_and(|a| a.truncated);
                         if !is_demo
-                            && runtime_cfg.privacy.mask_secure_fields
-                            && runtime_cfg.privacy.fail_closed_remote_frames
-                            && raw_a11y.is_none()
+                            && privacy.mask_secure_fields
+                            && privacy.fail_closed_remote_frames
+                            && (raw_a11y.is_none() || a11y_truncated)
                         {
                             return Err(axp_exec_err(
-                                "screenshot withheld: fail-closed privacy requires a readable accessibility tree",
+                                "screenshot withheld: fail-closed privacy requires a complete accessibility tree",
                             ));
                         }
                         let raw_shot_res = if let Some(win_id) = &parsed.window_id {
@@ -1325,7 +1333,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         match raw_shot_res {
                             Ok(Some(mut raw)) => {
                                 if let Some(a11y) = raw_a11y.as_ref()
-                                    && runtime_cfg.privacy.mask_secure_fields
+                                    && privacy.mask_secure_fields
                                 {
                                     let rects = crate::secure_mask::collect_secure_rects_px(
                                         None,
@@ -1338,9 +1346,12 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                                         let _ = crate::secure_mask::mask_raw_frame_rects(
                                             &mut raw,
                                             &rects,
-                                            runtime_cfg.privacy.mask_padding_px,
+                                            privacy.mask_padding_px,
                                         );
                                     }
+                                }
+                                if parsed.include_ocr {
+                                    masked_frame_for_ocr = Some(raw.clone());
                                 }
                                 let encoded = tokio::task::spawn_blocking(move || {
                                     axp_cu::encode_resized_jpeg(&raw, 1280, 75)
@@ -1360,19 +1371,46 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         None
                     };
                     let ocr_candidates: Option<Vec<Value>> = if parsed.include_ocr {
-                        let ready = crate::ocr_install::install_ocr_dir()
-                            .map(|dir| {
-                                dir.join("det.onnx").is_file()
-                                    && dir.join("rec.onnx").is_file()
-                                    && dir.join("dict.txt").is_file()
-                            })
-                            .unwrap_or(false);
-                        if !ready {
+                        let ocr_dir = crate::ocr_install::install_ocr_dir().ok().filter(|dir| {
+                            dir.join("det.onnx").is_file()
+                                && dir.join("rec.onnx").is_file()
+                                && dir.join("dict.txt").is_file()
+                        });
+                        let Some(models_dir) = ocr_dir else {
                             return Err(axp_exec_err(
                                 "OCR requested but local OCR models are not installed",
                             ));
+                        };
+                        let ocr_frame = masked_frame_for_ocr.or(raw_frame.clone());
+                        if let Some(frame) = ocr_frame {
+                            let cfg = axp_cu::reactive::QppOcrConfig {
+                                models_dir,
+                                tier: axp_cu::reactive::QppOcrTier::Tiny,
+                                ..axp_cu::reactive::QppOcrConfig::default()
+                            };
+                            let engine = tokio::task::spawn_blocking(move || {
+                                axp_cu::reactive::QppOcrEngine::new(cfg)
+                                    .map_err(|e| format!("ocr init error: {e}"))
+                            })
+                            .await
+                            .map_err(|e| axp_exec_err(format!("ocr join error: {e}")))?
+                            .map_err(axp_exec_err)?;
+                            let lines = axp_cu::reactive::extract_and_merge_ocr(
+                                &engine,
+                                &frame,
+                                Vec::new(),
+                                0.5,
+                            )
+                            .await
+                            .map_err(|e| axp_exec_err(format!("ocr run error: {e}")))?;
+                            let vals = lines
+                                .into_iter()
+                                .filter_map(|l| serde_json::to_value(l).ok())
+                                .collect();
+                            Some(vals)
+                        } else {
+                            Some(Vec::new())
                         }
-                        Some(Vec::new())
                     } else {
                         None
                     };
@@ -1441,7 +1479,9 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     }
                     {
                         let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        if inner.status != "idle" {
+                        if inner.status != "idle"
+                            || state.supervisor.snapshot().active_run_id.is_some()
+                        {
                             return Err(axp_exec_err(format!(
                                 "cannot execute act while server status is '{}'",
                                 inner.status
@@ -1641,11 +1681,12 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         }));
                     };
                     use tokio::io::AsyncWriteExt as _;
-                    if stream
-                        .write_all(format!("{line}\n").as_bytes())
-                        .await
-                        .is_err()
-                    {
+                    let write_res = tokio::time::timeout(
+                        std::time::Duration::from_millis(400),
+                        stream.write_all(format!("{line}\n").as_bytes()),
+                    )
+                    .await;
+                    if !matches!(write_res, Ok(Ok(()))) {
                         return json_out(&json!({
                             "rendered": false,
                             "reason": "desktop_overlay_not_running",

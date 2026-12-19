@@ -45,7 +45,10 @@ pub enum LiveEvent {
     /// Partial or final transcript of user speech.
     Transcript { text: String, is_final: bool },
     /// One or more desktop actions to execute immediately.
-    Actions { actions: Vec<Action> },
+    Actions {
+        actions: Vec<Action>,
+        call_id: Option<String>,
+    },
     /// Optional text reply for the pill chat strip.
     ReplyText { text: String },
     /// Optional PCM/WAV audio reply when `speak_replies` is enabled.
@@ -541,13 +544,20 @@ fn parse_gemini_event(val: &Value) -> Vec<LiveEvent> {
         .and_then(Value::as_array)
     {
         let mut actions = Vec::new();
+        let mut call_id = None;
         for call in calls {
+            if call_id.is_none() {
+                call_id = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+            }
             if let Some(args) = call.get("args") {
                 actions.extend(parse_action_value(args));
             }
         }
         if !actions.is_empty() {
-            events.push(LiveEvent::Actions { actions });
+            events.push(LiveEvent::Actions { actions, call_id });
         }
     }
     events
@@ -616,9 +626,11 @@ impl LiveProvider for OpenAiRealtimeProvider {
                 GlideError::Provider(format!("openai realtime invalid auth header: {e}"))
             })?;
             request.headers_mut().insert("Authorization", auth_header);
-            request
-                .headers_mut()
-                .insert("OpenAI-Beta", HeaderValue::from_static("realtime=v1"));
+            if model.contains("preview") {
+                request
+                    .headers_mut()
+                    .insert("OpenAI-Beta", HeaderValue::from_static("realtime=v1"));
+            }
 
             let (ws_stream, _) = connect_async(request).await.map_err(|e| {
                 GlideError::Provider(format!("openai realtime connect failed: {e}"))
@@ -780,7 +792,8 @@ impl LiveSession for OpenAiRealtimeSession {
                         "output": result_json,
                     }
                 }),
-            )
+            )?;
+            send_json_msg(&self.tx, &json!({ "type": "response.create" }))
         })
     }
 
@@ -870,18 +883,28 @@ fn parse_openai_event(val: &Value) -> Option<LiveEvent> {
                 .and_then(|r| r.get("output"))
                 .and_then(Value::as_array)?;
             let mut actions = Vec::new();
+            let mut call_id = val
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
             for item in output {
                 if item.get("type").and_then(Value::as_str) == Some("function_call")
                     && let Some(args_str) = item.get("arguments").and_then(Value::as_str)
                     && let Ok(args_val) = serde_json::from_str::<Value>(args_str)
                 {
+                    if call_id.is_none() {
+                        call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                    }
                     actions.extend(parse_action_value(&args_val));
                 }
             }
             if actions.is_empty() {
                 None
             } else {
-                Some(LiveEvent::Actions { actions })
+                Some(LiveEvent::Actions { actions, call_id })
             }
         }
         _ => None,
@@ -1067,7 +1090,7 @@ mod tests {
             .expect("ev2")
             .expect("some");
         match ev2 {
-            LiveEvent::Actions { actions } => assert_eq!(actions.len(), 1),
+            LiveEvent::Actions { actions, .. } => assert_eq!(actions.len(), 1),
             other => panic!("expected Actions, got {other:?}"),
         }
 
@@ -1214,7 +1237,7 @@ mod tests {
             .expect("ev2")
             .expect("some");
         match ev2 {
-            LiveEvent::Actions { actions } => assert_eq!(actions.len(), 1),
+            LiveEvent::Actions { actions, .. } => assert_eq!(actions.len(), 1),
             other => panic!("expected Actions, got {other:?}"),
         }
 
@@ -1256,6 +1279,6 @@ mod tests {
             &events[1],
             LiveEvent::ReplyText { text } if text == "hello world"
         ));
-        assert!(matches!(&events[2], LiveEvent::Actions { actions } if actions.len() == 1));
+        assert!(matches!(&events[2], LiveEvent::Actions { actions, .. } if actions.len() == 1));
     }
 }

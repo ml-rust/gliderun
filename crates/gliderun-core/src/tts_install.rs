@@ -313,7 +313,7 @@ fn normalize_engine_filter(engine: Option<&str>) -> Option<&'static str> {
         return None;
     }
     match raw.to_ascii_lowercase().as_str() {
-        "auto" => None,
+        "auto" | "axp-tts" | "system" | "" => None,
         "kokoro" | "kokoro-82m" | "kokoro82m" => Some("kokoro"),
         "vits" | "vits-en" | "mms-tts-eng" | "mms" => Some("vits"),
         "voxcpm" | "voxcpm2" | "voxcpm-2" | "voxcpm-0.5b" => Some("voxcpm2"),
@@ -658,5 +658,15 @@ mod tests {
             Some(TtsModelKind::VoxCpm2)
         );
         assert_eq!(TtsModelKind::from_id("unknown"), None);
+    }
+
+    #[test]
+    fn normalize_engine_filter_maps_provider_ids_to_auto() {
+        assert_eq!(normalize_engine_filter(None), None);
+        assert_eq!(normalize_engine_filter(Some("")), None);
+        assert_eq!(normalize_engine_filter(Some("auto")), None);
+        assert_eq!(normalize_engine_filter(Some("axp-tts")), None);
+        assert_eq!(normalize_engine_filter(Some("system")), None);
+        assert_eq!(normalize_engine_filter(Some("kokoro")), Some("kokoro"));
     }
 }

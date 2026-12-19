@@ -1,7 +1,32 @@
+use axp_cu::reactive::{
+    ActionCandidate, BoundingBox, RegionKind, SceneConfig, SceneInput, analyze_scene,
+};
 use axp_cu::{
     A11ySnapshot, CompactA11ySnapshot, CoordSpace, DisplayGeometry, InputCoordSpace, LumaGrid,
     RawFrame, WindowInfo,
 };
+
+/// Detects the bounding box of any foreground modal dialog from a raw frame and candidates.
+pub fn detect_foreground_modal_bounds(
+    frame: Option<&RawFrame>,
+    candidates: &[ActionCandidate],
+) -> Option<BoundingBox> {
+    if frame.is_none() && candidates.is_empty() {
+        return None;
+    }
+    let scene_input = SceneInput {
+        frame,
+        active_window: None,
+        cursor: None,
+        dirty_rects: &[],
+    };
+    let scene = analyze_scene(&scene_input, candidates.to_vec(), &SceneConfig::default());
+    scene
+        .regions
+        .iter()
+        .find(|r| r.kind == RegionKind::ForegroundModal)
+        .map(|r| r.bounds)
+}
 
 use crate::action::Action;
 use crate::safety::{TargetInfo, TargetSource, sanitize_untrusted_text};

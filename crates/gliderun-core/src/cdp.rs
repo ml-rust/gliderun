@@ -691,7 +691,8 @@ fn build_extract_js(max_nodes: usize) -> String {
   const selector = 'a[href],button,input:not([type="hidden"]),textarea,select,summary,[role="button"],[role="link"],[role="textbox"],[role="searchbox"],[role="checkbox"],[role="radio"],[role="combobox"],[role="tab"],[role="menuitem"],[role="switch"],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
   const nonTextInputs = new Set(['button','submit','reset','checkbox','radio','file','image','range','color']);
   const secureAutocompletes = new Set(['current-password','new-password','one-time-code','cc-csc','cc-number','cc-exp']);
-  const sensitiveNameRe = /\b(password|passwd|passcode|secret|otp|pin|cvv|cvc|ssn|api_key|apikey|token|bearer|private_key|card|routing|iban|totp|mfa|seed|mnemonic|recovery)\b/i;
+  const sensitiveNameRe = /(password|passwd|passcode|secret|otp|cvv|cvc|ssn|apikey|api[_-]?key|private[_-]?key|token|bearer|card[_-]?num|credit[_-]?card|routing|iban|totp|mfa|seed|mnemonic|recovery)/i;
+  const sensitivePinRe = /(^|[^a-z])pin($|[^a-z])/i;
   const nodes = [];
   const secureRects = [];
   let rawCount = 0;
@@ -724,7 +725,7 @@ fn build_extract_js(max_nodes: usize) -> String {
         el.getAttribute('placeholder') || '',
         autocomplete
       ].join(' ');
-      const isSecure = inputType === 'password' || secureAutocompletes.has(autocomplete) || sensitiveNameRe.test(metaText);
+      const isSecure = inputType === 'password' || secureAutocompletes.has(autocomplete) || sensitiveNameRe.test(metaText) || sensitivePinRe.test(metaText);
       if (isSecure) {{
         secureRects.push({{ x: left, y: top, w: r.width, h: r.height }});
       }}
@@ -771,7 +772,12 @@ fn build_extract_js(max_nodes: usize) -> String {
             const fr = el.getBoundingClientRect();
             walk(doc, cw, offsetX + fr.left, offsetY + fr.top);
           }}
-        }} catch (_e) {{}}
+        }} catch (_e) {{
+          const fr = el.getBoundingClientRect();
+          if (fr.width > 0 && fr.height > 0) {{
+            secureRects.push({{ x: fr.left + offsetX, y: fr.top + offsetY, w: fr.width, h: fr.height }});
+          }}
+        }}
       }}
     }}
   }}
@@ -1516,11 +1522,14 @@ mod tests {
     fn build_extract_js_masks_sensitive_names_omits_value_and_walks_frames() {
         let js = build_extract_js(64);
         assert!(js.contains("sensitiveNameRe"));
-        assert!(js.contains("api_key"));
+        assert!(js.contains("sensitivePinRe"));
+        assert!(js.contains("api[_-]?key"));
+        assert!(js.contains("card[_-]?num"));
         assert!(js.contains("mnemonic"));
         assert!(js.contains("shadowRoot"));
         assert!(js.contains("contentDocument"));
         assert!(js.contains("try {"));
+        assert!(js.contains("secureRects.push({ x: fr.left + offsetX"));
         assert!(!js.contains("el.value"));
     }
 }

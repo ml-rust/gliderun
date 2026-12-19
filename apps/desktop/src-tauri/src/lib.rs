@@ -46,6 +46,10 @@ struct AnnotationsReady(AtomicBool);
 
 struct AnnotationsContentProtected(AtomicBool);
 
+struct SharedAnnotationWindows(std::sync::Mutex<Vec<String>>);
+
+static WARNED_ANNOTATION_POSITION: AtomicBool = AtomicBool::new(false);
+
 struct SharedRuntimeConfig(Arc<std::sync::RwLock<gliderun_core::RuntimeConfig>>);
 
 struct SharedTtsCancel(std::sync::Mutex<Arc<AtomicBool>>);
@@ -73,7 +77,7 @@ struct PendingOverlayPayload(std::sync::Mutex<Option<serde_json::Value>>);
 
 struct PendingHudPayload(std::sync::Mutex<Option<serde_json::Value>>);
 
-struct PendingAnnotations(std::sync::Mutex<Vec<AnnotationPayload>>);
+struct PendingAnnotations(std::sync::Mutex<Vec<(String, AnnotationPayload)>>);
 
 #[derive(Debug, Clone, Serialize)]
 struct AnnotationPayload {
@@ -92,14 +96,14 @@ struct AnnotationPayload {
 
 struct TauriCaptureVisibilityGuard {
     app: tauri::AppHandle,
-    was_visible: AtomicBool,
+    hidden_labels: std::sync::Mutex<Vec<String>>,
 }
 
 impl TauriCaptureVisibilityGuard {
     fn new(app: tauri::AppHandle) -> Self {
         Self {
             app,
-            was_visible: AtomicBool::new(false),
+            hidden_labels: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -107,34 +111,52 @@ impl TauriCaptureVisibilityGuard {
 impl gliderun_core::CaptureVisibilityGuard for TauriCaptureVisibilityGuard {
     fn before_observation_capture(&self) -> gliderun_core::BoxFuture<'_, ()> {
         let app = self.app.clone();
-        let was_visible = &self.was_visible;
+        let hidden_labels = &self.hidden_labels;
         Box::pin(async move {
             let protected_ok = app
                 .try_state::<AnnotationsContentProtected>()
                 .is_some_and(|s| s.0.load(Ordering::Acquire));
             let must_hide = cfg!(target_os = "linux") || !protected_ok;
-            if must_hide
-                && let Some(win) = app.get_webview_window("annotations")
-                && win.is_visible().unwrap_or(false)
-            {
-                was_visible.store(true, Ordering::Release);
-                let _ = win.hide();
+            let mut hidden = Vec::new();
+            if must_hide {
+                let labels: Vec<String> = app
+                    .try_state::<SharedAnnotationWindows>()
+                    .and_then(|s| s.0.lock().ok().map(|g| g.clone()))
+                    .unwrap_or_default();
+                for label in labels {
+                    if let Some(win) = app.get_webview_window(&label)
+                        && win.is_visible().unwrap_or(false)
+                    {
+                        let _ = win.hide();
+                        hidden.push(label);
+                    }
+                }
+            }
+            let did_hide = !hidden.is_empty();
+            if let Ok(mut guard) = hidden_labels.lock() {
+                *guard = hidden;
+            }
+            if did_hide {
                 tokio::time::sleep(std::time::Duration::from_millis(24)).await;
-            } else {
-                was_visible.store(false, Ordering::Release);
             }
         })
     }
 
     fn after_observation_capture(&self) -> gliderun_core::BoxFuture<'_, ()> {
         let app = self.app.clone();
-        let restore = self.was_visible.swap(false, Ordering::AcqRel);
+        let to_restore = self
+            .hidden_labels
+            .lock()
+            .ok()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
         Box::pin(async move {
-            if restore
-                && let Some(win) = app.get_webview_window("annotations")
-                && win.show().is_ok()
-            {
-                let _ = win.set_ignore_cursor_events(true);
+            for label in to_restore {
+                if let Some(win) = app.get_webview_window(&label)
+                    && win.show().is_ok()
+                {
+                    let _ = win.set_ignore_cursor_events(true);
+                }
             }
         })
     }
@@ -443,8 +465,11 @@ fn ensure_overlay_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String
     Ok(win)
 }
 
-fn ensure_annotations_window(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
-    if let Some(win) = app.get_webview_window("annotations") {
+fn ensure_annotations_window(
+    app: &tauri::AppHandle,
+    label: &str,
+) -> Result<WebviewWindow, String> {
+    if let Some(win) = app.get_webview_window(label) {
         return Ok(win);
     }
     if let Some(ready) = app.try_state::<AnnotationsReady>() {
@@ -452,7 +477,7 @@ fn ensure_annotations_window(app: &tauri::AppHandle) -> Result<WebviewWindow, St
     }
     let builder = WebviewWindowBuilder::new(
         app,
-        "annotations",
+        label,
         WebviewUrl::App("annotations.html".into()),
     )
     .title("Gliderun Annotations")
@@ -482,14 +507,20 @@ fn ensure_annotations_window(app: &tauri::AppHandle) -> Result<WebviewWindow, St
                 .try_state::<PendingAnnotations>()
                 .and_then(|s| s.0.lock().ok().map(|mut g| std::mem::take(&mut *g)))
                 .unwrap_or_default();
-            for item in pending {
+            for (target_label, item) in pending {
                 let _ = window
                     .app_handle()
-                    .emit_to("annotations", "gliderun://annotation", item);
+                    .emit_to(&target_label, "gliderun://annotation", item);
             }
         })
         .build()
         .map_err(|err| err.to_string())?;
+    if let Some(tracked) = app.try_state::<SharedAnnotationWindows>()
+        && let Ok(mut guard) = tracked.0.lock()
+        && !guard.iter().any(|l| l == label)
+    {
+        guard.push(label.to_string());
+    }
     let protected_ok = win.set_content_protected(true).is_ok();
     if let Some(protected_state) = app.try_state::<AnnotationsContentProtected>() {
         protected_state.0.store(protected_ok, Ordering::Release);
@@ -510,7 +541,12 @@ fn position_annotations_window(win: &WebviewWindow, target_monitor: Option<&taur
     if let Some(mon) = target_monitor.or(fallback.as_ref()) {
         let mpos = mon.position();
         let msize = mon.size();
-        let _ = win.set_position(Position::Physical(PhysicalPosition::new(mpos.x, mpos.y)));
+        if let Err(err) =
+            win.set_position(Position::Physical(PhysicalPosition::new(mpos.x, mpos.y)))
+            && !WARNED_ANNOTATION_POSITION.swap(true, Ordering::Relaxed)
+        {
+            eprintln!("gliderun: failed to position annotations window (may be unsupported on Wayland): {err}");
+        }
         let _ = win.set_size(Size::Physical(tauri::PhysicalSize::new(
             msize.width,
             msize.height,
@@ -521,22 +557,28 @@ fn position_annotations_window(win: &WebviewWindow, target_monitor: Option<&taur
 fn find_matching_tauri_monitor(
     app: &tauri::AppHandle,
     mon_info: Option<&gliderun_core::MonitorInfo>,
-) -> Option<tauri::Monitor> {
+) -> Option<(usize, tauri::Monitor)> {
     let monitors = app.available_monitors().ok()?;
     if let Some(info) = mon_info {
         let gx = info.geometry.physical_origin_x;
         let gy = info.geometry.physical_origin_y;
-        if let Some(found) = monitors
+        if let Some((idx, found)) = monitors
             .iter()
-            .find(|m| m.position().x == gx && m.position().y == gy)
+            .enumerate()
+            .find(|(_, m)| m.position().x == gx && m.position().y == gy)
         {
-            return Some(found.clone());
+            return Some((idx, found.clone()));
         }
     }
-    app.primary_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| monitors.into_iter().next())
+    if let Some(primary) = app.primary_monitor().ok().flatten() {
+        let ppos = primary.position();
+        let idx = monitors
+            .iter()
+            .position(|m| m.position().x == ppos.x && m.position().y == ppos.y)
+            .unwrap_or(0);
+        return Some((idx, primary));
+    }
+    monitors.into_iter().next().map(|m| (0, m))
 }
 
 fn emit_annotation(
@@ -544,10 +586,15 @@ fn emit_annotation(
     payload: AnnotationPayload,
     mon_info: Option<&gliderun_core::MonitorInfo>,
 ) {
-    let Ok(win) = ensure_annotations_window(app) else {
+    let matched = find_matching_tauri_monitor(app, mon_info);
+    let (mon_idx, target_mon) = match matched {
+        Some((idx, m)) => (idx, Some(m)),
+        None => (0, None),
+    };
+    let label = format!("annotations-{mon_idx}");
+    let Ok(win) = ensure_annotations_window(app, &label) else {
         return;
     };
-    let target_mon = find_matching_tauri_monitor(app, mon_info);
     position_annotations_window(&win, target_mon.as_ref());
     if win.show().is_ok() {
         let _ = win.set_ignore_cursor_events(true);
@@ -560,10 +607,10 @@ fn emit_annotation(
         if let Some(pending) = app.try_state::<PendingAnnotations>()
             && let Ok(mut guard) = pending.0.lock()
         {
-            guard.push(payload);
+            guard.push((label, payload));
         }
     } else {
-        let _ = app.emit_to("annotations", "gliderun://annotation", payload);
+        let _ = app.emit_to(&label, "gliderun://annotation", payload);
     }
 }
 
@@ -574,13 +621,19 @@ fn clear_annotations_inner(app: &tauri::AppHandle) {
         guard.clear();
     }
     let _ = app.emit_to("main", "gliderun://annotations-clear", serde_json::json!({}));
-    if let Some(win) = app.get_webview_window("annotations") {
-        let _ = app.emit_to(
-            "annotations",
-            "gliderun://annotations-clear",
-            serde_json::json!({}),
-        );
-        let _ = win.hide();
+    let labels: Vec<String> = app
+        .try_state::<SharedAnnotationWindows>()
+        .and_then(|s| s.0.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default();
+    for label in labels {
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = app.emit_to(
+                &label,
+                "gliderun://annotations-clear",
+                serde_json::json!({}),
+            );
+            let _ = win.hide();
+        }
     }
 }
 
@@ -1779,7 +1832,7 @@ async fn start_live_session(
         let mut recent_typed_in_shell = String::new();
         loop {
             match session_clone.next_event().await {
-                Ok(Some(gliderun_core::LiveEvent::Actions { actions })) => {
+                Ok(Some(gliderun_core::LiveEvent::Actions { actions, call_id })) => {
                     let batch_gen = reader_generation_id.load(Ordering::Acquire);
                     let batch_cancel = gliderun_core::CancelSignal::new();
                     if let Ok(mut slot) = reader_active_cancel.lock() {
@@ -2037,14 +2090,15 @@ async fn start_live_session(
                         }
                         approved.push(action);
                     }
-                    if !tool_results.is_empty() {
-                        let call_id = format!("live-batch-{batch_gen}");
+                    if !tool_results.is_empty()
+                        && let Some(cid) = call_id.as_deref()
+                    {
                         let result_json = serde_json::json!({
                             "results": tool_results,
                         })
                         .to_string();
                         let _ = session_clone
-                            .send_tool_result(&call_id, "desktop_action", &result_json)
+                            .send_tool_result(cid, "desktop_action", &result_json)
                             .await;
                     }
                     if !approved.is_empty()
@@ -2053,7 +2107,10 @@ async fn start_live_session(
                     {
                         let _ = app.emit(
                             "gliderun://live-event",
-                            &gliderun_core::LiveEvent::Actions { actions: approved },
+                            &gliderun_core::LiveEvent::Actions {
+                                actions: approved,
+                                call_id,
+                            },
                         );
                     }
                     if let Ok(mut slot) = reader_active_cancel.lock() {
@@ -3927,10 +3984,14 @@ async fn push_voice_pcm(
                                 warm.active_window_id.as_deref(),
                             ) {
                                 let display = warm.frame.as_ref().and_then(|f| f.frame.display);
+                                let modal_bounds = gliderun_core::detect_foreground_modal_bounds(
+                                    warm.frame.as_ref().map(|f| f.frame.as_ref()),
+                                    &a11y.candidates,
+                                );
                                 g.speculator.prepare_candidates(
                                     a11y.candidates,
                                     a11y.active_window_title,
-                                    None,
+                                    modal_bounds,
                                     display,
                                 );
                             }
@@ -3954,6 +4015,34 @@ async fn push_voice_pcm(
                                 .and_then(|b| b.0.clone());
                             emit_annotation_for_action(&app_handle, backend.as_deref(), &action)
                                 .await;
+                            let action_desc = action.describe();
+                            let recorded = if let Ok(mut g) = spec_ctrl.inner.lock() {
+                                if spec_ctrl.utterance_gen.load(Ordering::SeqCst) != utt_gen {
+                                    false
+                                } else {
+                                    g.ledger.record(
+                                        consumed_prefix.clone(),
+                                        action.clone(),
+                                        source,
+                                        std::time::Instant::now(),
+                                    );
+                                    true
+                                }
+                            } else {
+                                false
+                            };
+                            if recorded {
+                                let _ = app_handle.emit(
+                                    "gliderun://speculation-fired",
+                                    serde_json::json!({
+                                        "label": action_desc,
+                                        "action": action_desc,
+                                        "consumed_prefix": consumed_prefix,
+                                        "source": source.label(),
+                                        "decode_ms": decode_ms,
+                                    }),
+                                );
+                            }
                         } else if let Some(sup) = app_handle.try_state::<SharedTaskSupervisor>()
                             && matches!(
                                 sup.0.try_execute_speculative_action(action.clone()).await,
@@ -4638,8 +4727,14 @@ fn set_hide_from_capture(
     if let Some(hud) = app.get_webview_window("hud") {
         let _ = hud.set_content_protected(hidden);
     }
-    if let Some(annotations) = app.get_webview_window("annotations") {
-        let _ = annotations.set_content_protected(hidden);
+    let labels: Vec<String> = app
+        .try_state::<SharedAnnotationWindows>()
+        .and_then(|s| s.0.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default();
+    for label in labels {
+        if let Some(annotations) = app.get_webview_window(&label) {
+            let _ = annotations.set_content_protected(hidden);
+        }
     }
     Ok(hidden)
 }
@@ -4740,6 +4835,7 @@ pub fn run() {
         .manage(HideFromCapture(AtomicBool::new(false)))
         .manage(AnnotationsReady(AtomicBool::new(false)))
         .manage(AnnotationsContentProtected(AtomicBool::new(false)))
+        .manage(SharedAnnotationWindows(std::sync::Mutex::new(Vec::new())))
         .manage(PendingOverlayPayload(std::sync::Mutex::new(None)))
         .manage(PendingHudPayload(std::sync::Mutex::new(None)))
         .manage(PendingAnnotations(std::sync::Mutex::new(Vec::new())))

@@ -571,7 +571,14 @@ impl TaskSupervisor {
             let _permit = if cancel.is_cancelled() {
                 None
             } else {
-                Some(desktop_lease.acquire_owned().await)
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => None,
+                    res = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        desktop_lease.acquire_owned(),
+                    ) => res.ok(),
+                }
             };
 
             let mut reducer = EventReducer::new(run_id);
@@ -859,15 +866,29 @@ impl TaskSupervisor {
                 }
             }
 
-            let _permit = if cancel.is_cancelled() {
-                None
+            let (_permit, lease_timed_out) = if cancel.is_cancelled() {
+                (None, false)
             } else {
-                Some(desktop_lease.acquire_owned().await)
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => (None, false),
+                    res = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        desktop_lease.acquire_owned(),
+                    ) => match res {
+                        Ok(p) => (Some(p), false),
+                        Err(_) => (None, true),
+                    },
+                }
             };
 
             let mut reducer = EventReducer::new(run_id);
             let result = if cancel.is_cancelled() {
                 Err(GlideError::Cancelled)
+            } else if lease_timed_out {
+                Err(GlideError::Provider(
+                    "timed out waiting for desktop lease after 10s".to_string(),
+                ))
             } else {
                 let backend = if spec.backend == BackendKind::Auto {
                     if let Some(b) = shared_backend {

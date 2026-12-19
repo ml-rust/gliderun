@@ -265,6 +265,9 @@ function stopSpeaking() {
   voiceOutputState = "silent";
   syncVoiceOutputState("silent");
   window.speechSynthesis?.cancel();
+  if (invoke) {
+    invoke("cancel_tts_stream").catch(() => {});
+  }
   if (activeReplyAudio) {
     activeReplyAudio.onended = null;
     activeReplyAudio.onerror = null;
@@ -467,6 +470,16 @@ async function speak(text) {
   const rawSpeed = parseFloat(localStorage.getItem("gliderun.ttsSpeed") || "1.0");
   const speed = Number.isFinite(rawSpeed) ? Math.min(2.0, Math.max(0.5, rawSpeed)) : 1.0;
   const ttsEngine = (localStorage.getItem("gliderun.ttsEngine") || "system").trim();
+  const localNeuralEngine = () => {
+    const modelEngine = (localStorage.getItem("gliderun.ttsModelEngine") || "").trim();
+    if (modelEngine === "kokoro" || modelEngine === "vits" || modelEngine === "voxcpm2") {
+      return modelEngine;
+    }
+    if (ttsEngine === "kokoro" || ttsEngine === "vits" || ttsEngine === "voxcpm2") {
+      return ttsEngine;
+    }
+    return null;
+  };
 
   if (ttsEngine && ttsEngine !== "system" && invoke) {
     const voice = localStorage.getItem("gliderun.ttsVoice")?.trim() || null;
@@ -497,7 +510,7 @@ async function speak(text) {
           text,
           voice,
           speed,
-          ttsEngine: localStorage.getItem("gliderun.ttsEngine") || null,
+          ttsEngine: localNeuralEngine(),
         });
         if (unlisten) unlisten();
         if (seq !== speakSeq) return;
@@ -518,7 +531,7 @@ async function speak(text) {
         voice,
         style,
         speed,
-        ttsEngine: localStorage.getItem("gliderun.ttsEngine") || null,
+        ttsEngine: localNeuralEngine(),
       });
       if (seq !== speakSeq) return;
       const b64 = typeof res === "string" ? res : (res && res.wav_base64) || "";

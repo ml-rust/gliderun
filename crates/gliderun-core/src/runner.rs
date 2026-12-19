@@ -418,6 +418,20 @@ fn translate_action_for_background_window(
             double,
         } => {
             let is_left_single = button.eq_ignore_ascii_case("left") && !double;
+            let (hx, hy) = match display {
+                Some(d) if d.input_space == axp_cu::InputCoordSpace::LogicalPoints => {
+                    let scale = if d.scale_factor > 0.0 {
+                        d.scale_factor
+                    } else {
+                        1.0
+                    };
+                    (
+                        (x as f32 * scale).round() as i32,
+                        (y as f32 * scale).round() as i32,
+                    )
+                }
+                _ => (x, y),
+            };
             if is_left_single
                 && let Some(hit) = candidates.iter().find(|c| {
                     if c.source != axp_cu::reactive::CandidateSource::A11y {
@@ -426,10 +440,10 @@ fn translate_action_for_background_window(
                     let Some(b) = c.bbox else {
                         return false;
                     };
-                    x >= b.x as i32
-                        && x <= (b.x + b.width) as i32
-                        && y >= b.y as i32
-                        && y <= (b.y + b.height) as i32
+                    hx >= b.x as i32
+                        && hx <= (b.x + b.width) as i32
+                        && hy >= b.y as i32
+                        && hy <= (b.y + b.height) as i32
                 })
             {
                 let node_id = hit
@@ -1662,6 +1676,7 @@ impl GlideRunner {
                 a11y_tree_ok,
                 mut active_win,
                 resolved_monitor_id,
+                observed_watch,
             ) = tokio::select! {
                 biased;
                 _ = self.cancel_signal.cancelled() => {
@@ -1757,9 +1772,9 @@ impl GlideRunner {
                 );
 
             let mut held_frame = false;
-            let truncated_uncovered = raw_a11y.as_ref().is_some_and(|r| r.truncated)
-                && cdp_secure_rects.is_empty()
-                && focused_node.is_none();
+            let cdp_had_coverage = !cdp_secure_rects.is_empty();
+            let truncated_uncovered =
+                raw_a11y.as_ref().is_some_and(|r| r.truncated) && !cdp_had_coverage;
             if any_remote
                 && is_native_os
                 && self.config.privacy.fail_closed_remote_frames
@@ -2568,14 +2583,10 @@ impl GlideRunner {
                 let mut takeover_rx = monitor.as_ref().map(UserTakeoverMonitor::subscribe);
                 let mut stale_aborted = false;
                 let mut hub_rx = self.screen_hub.as_ref().map(|h| h.subscribe());
-                let (mut watch_win_id, mut watch_frame_seq) = self
-                    .screen_hub
-                    .as_ref()
-                    .map(|h| {
-                        let st = h.latest();
-                        (st.active_window_id, st.frame_seq)
-                    })
-                    .unwrap_or((None, 0));
+                let (mut watch_win_id, mut watch_frame_seq) = observed_watch;
+                let observed_luma = raw_frame.as_ref().and_then(|rf| {
+                    axp_cu::LumaGrid::from_raw(&rf.bytes, rf.width, rf.height, rf.format).ok()
+                });
                 let mut watch_armed = !self.is_background_window()
                     && self.screen_hub.is_some()
                     && !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide)
@@ -2608,7 +2619,25 @@ impl GlideRunner {
                                         let st = hub.latest();
                                         let win_changed = st.active_window_id != watch_win_id;
                                         let seq_advanced = st.frame_seq > watch_frame_seq;
-                                        if win_changed || seq_advanced {
+                                        let frame_changed = seq_advanced
+                                            && match (observed_luma.as_ref(), st.frame.as_ref()) {
+                                                (Some(base), Some(cur)) => {
+                                                    axp_cu::LumaGrid::from_raw(
+                                                        &cur.frame.bytes,
+                                                        cur.frame.width,
+                                                        cur.frame.height,
+                                                        cur.frame.format,
+                                                    )
+                                                    .ok()
+                                                    .map(|g| {
+                                                        base.max_abs_diff(&g)
+                                                            > axp_cu::DEFAULT_LUMA_THRESHOLD
+                                                    })
+                                                    .unwrap_or(true)
+                                                }
+                                                _ => true,
+                                            };
+                                        if win_changed || frame_changed {
                                             let reason = if win_changed {
                                                 format!(
                                                     "active_window_changed ({:?} -> {:?})",
@@ -3449,6 +3478,7 @@ impl GlideRunner {
         bool,
         Option<WindowInfo>,
         Option<String>,
+        (Option<String>, u64),
     ) {
         let mut a11y_json = None;
         let mut a11y_count = 0;
@@ -3604,12 +3634,21 @@ impl GlideRunner {
         let skip_vision = self.config.a11y_first && turn == 1 && a11y_count > 0;
         let mut raw_frame: Option<RawFrame> = None;
         let mut fallback_frame: Option<FallbackFrame> = None;
+        let mut observed_watch: (Option<String>, u64) = (None, 0);
         if self.config.observe_screen && !skip_vision {
             let raw_res = match prefetched_raw {
                 Some(res) => res,
                 None => self.guarded_capture_raw(monitor_id).await,
             };
             if let Ok(Some(raw)) = raw_res {
+                observed_watch = self
+                    .screen_hub
+                    .as_ref()
+                    .map(|h| {
+                        let st = h.latest();
+                        (st.active_window_id, st.frame_seq)
+                    })
+                    .unwrap_or((None, 0));
                 raw_frame = Some(raw);
             } else if monitor_id.is_none()
                 && let Ok(encoded) = axp_cu::capture_jpeg(self.backend.as_ref(), 1280, 75).await
@@ -3665,6 +3704,7 @@ impl GlideRunner {
             a11y_tree_ok,
             active_win,
             resolved_monitor_id,
+            observed_watch,
         )
     }
 
@@ -8290,6 +8330,62 @@ mod tests {
             res,
             BackgroundActionTranslation::Execute(Action::A11yInvoke {
                 node_id: "btn-submit".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn translate_action_for_background_window_hidpi_logical_points() {
+        use axp_cu::reactive::{ActionCandidate, BoundingBox, CandidateAction, CandidateSource};
+        use axp_cu::{DisplayGeometry, InputCoordSpace};
+
+        let display = DisplayGeometry {
+            origin_x: 300,
+            origin_y: 200,
+            width_pt: 800,
+            height_pt: 600,
+            physical_origin_x: 600,
+            physical_origin_y: 400,
+            physical_width: 1600,
+            physical_height: 1200,
+            scale_factor: 2.0,
+            input_space: InputCoordSpace::LogicalPoints,
+        };
+        let candidates = vec![ActionCandidate {
+            id: "a11y:btn-hidpi".to_string(),
+            action: CandidateAction::Click { x: 760.0, y: 510.0 },
+            source: CandidateSource::A11y,
+            role: Some("button".to_string()),
+            label: Some("HiDPI".to_string()),
+            bbox: Some(BoundingBox {
+                x: 700.0,
+                y: 480.0,
+                width: 160.0,
+                height: 60.0,
+            }),
+            prior_confidence: 1.0,
+        }];
+        let mut last_editable = None;
+
+        // Window-relative physical click (160, 110) -> logical (80, 55) + origin (300, 200)
+        // = logical (380, 255) -> scaled 2.0x physical (760, 510), hitting bbox (700, 480, 160, 60).
+        let res = translate_action_for_background_window(
+            Action::Click {
+                x: 160,
+                y: 110,
+                button: "left".to_string(),
+                double: false,
+            },
+            ExecutionMode::Live,
+            false,
+            Some(&display),
+            &candidates,
+            &mut last_editable,
+        );
+        assert_eq!(
+            res,
+            BackgroundActionTranslation::Execute(Action::A11yInvoke {
+                node_id: "btn-hidpi".to_string(),
             })
         );
     }
