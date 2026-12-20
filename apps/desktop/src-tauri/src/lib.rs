@@ -4399,6 +4399,7 @@ async fn install_vad_model(
 #[tauri::command]
 async fn install_whisper_models(
     warm: State<'_, WarmRegistries>,
+    runtime_cfg: State<'_, SharedRuntimeConfig>,
     model: Option<String>,
     target_dir: Option<String>,
 ) -> Result<String, String> {
@@ -4411,6 +4412,9 @@ async fn install_whisper_models(
     let dir = install_whisper_model(kind, dir_opt)
         .await
         .map_err(|err| err.to_string())?;
+    let next_id = Some(kind.id().to_string());
+    gliderun_core::set_preferred_whisper_model(Some(kind));
+    persist_whisper_model_pref(&runtime_cfg, next_id).await?;
     gliderun_core::clear_voice_caches_async().await;
     warm.reload_voice();
     Ok(dir.display().to_string())
@@ -4420,15 +4424,26 @@ async fn install_whisper_models(
 async fn select_whisper_model(
     model: String,
     warm: State<'_, WarmRegistries>,
+    runtime_cfg: State<'_, SharedRuntimeConfig>,
 ) -> Result<serde_json::Value, String> {
     let kind = WhisperModelKind::from_id(&model);
+    let next_id = kind.map(|k| k.id().to_string());
+    let prev_id = runtime_cfg
+        .0
+        .read()
+        .ok()
+        .and_then(|g| g.voice.whisper_model.clone());
+    let changed = prev_id != next_id;
     gliderun_core::set_preferred_whisper_model(kind);
-    gliderun_core::clear_voice_caches_async().await;
-    warm.reload_voice();
+    if changed {
+        persist_whisper_model_pref(&runtime_cfg, next_id.clone()).await?;
+        gliderun_core::clear_voice_caches_async().await;
+        warm.reload_voice();
+    }
     let installed = kind.is_some_and(gliderun_core::is_whisper_model_installed);
     Ok(serde_json::json!({
         "installed": installed,
-        "model": kind.map(|k| k.id()),
+        "model": next_id,
     }))
 }
 
@@ -5674,6 +5689,7 @@ async fn install_tts_models(
 async fn transcribe_wav_bytes_inner(
     app: Option<&tauri::AppHandle>,
     vad_gate: &SharedVadGate,
+    whisper_gate: Option<&SharedWhisperGate>,
     voice_reg: Arc<VoiceRegistry>,
     voice_engine: Option<&str>,
     model_dir: Option<&str>,
@@ -5707,6 +5723,15 @@ async fn transcribe_wav_bytes_inner(
     };
 
     let (raw, detected_language) = if use_local_axp_voice {
+        let _whisper_permit = match whisper_gate {
+            Some(gate) => Some(
+                Arc::clone(&gate.0.sem)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "whisper semaphore closed".to_string())?,
+            ),
+            None => None,
+        };
         let bytes_for_stt = speech_wav.clone();
         let model_dir_path = model_dir
             .map(str::trim)
@@ -5921,6 +5946,7 @@ async fn transcribe_audio_bytes(
     app: tauri::AppHandle,
     warm: State<'_, WarmRegistries>,
     vad_gate: State<'_, SharedVadGate>,
+    whisper_gate: State<'_, SharedWhisperGate>,
     engagement: State<'_, SharedEngagement>,
     runtime_cfg: State<'_, SharedRuntimeConfig>,
     wav_base64: String,
@@ -5942,6 +5968,7 @@ async fn transcribe_audio_bytes(
     let Some(clean) = transcribe_wav_bytes_inner(
         Some(&app),
         &vad_gate,
+        Some(&whisper_gate),
         warm.voice_snapshot(),
         voice_engine.as_deref(),
         model_dir.as_deref(),
@@ -5973,6 +6000,7 @@ async fn run_audio_bytes(
     last_target: State<'_, LastTargetWindow>,
     session_trace: State<'_, SessionTraceState>,
     vad_gate: State<'_, SharedVadGate>,
+    whisper_gate: State<'_, SharedWhisperGate>,
     engagement: State<'_, SharedEngagement>,
     runtime_cfg: State<'_, SharedRuntimeConfig>,
     wav_base64: String,
@@ -5998,6 +6026,7 @@ async fn run_audio_bytes(
     let Some(clean) = transcribe_wav_bytes_inner(
         Some(&app),
         &vad_gate,
+        Some(&whisper_gate),
         warm.voice_snapshot(),
         voice_engine.as_deref(),
         model_dir.as_deref(),
@@ -6061,7 +6090,26 @@ async fn get_runtime_config() -> Result<gliderun_core::RuntimeConfig, String> {
         .map_err(|e| e.to_string())
 }
 
-static RUNTIME_CONFIG_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static RUNTIME_CONFIG_SAVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn persist_whisper_model_pref(
+    runtime_cfg: &SharedRuntimeConfig,
+    model: Option<String>,
+) -> Result<(), String> {
+    let _save_guard = RUNTIME_CONFIG_SAVE_LOCK.lock().await;
+    let mut cfg = runtime_cfg.0.read().map(|g| g.clone()).unwrap_or_default();
+    cfg.voice.whisper_model = model;
+    cfg.normalize();
+    let cfg_to_save = cfg.clone();
+    tokio::task::spawn_blocking(move || gliderun_core::save_runtime_config(&cfg_to_save, None))
+        .await
+        .map_err(|e| format!("save runtime config task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = runtime_cfg.0.write() {
+        *guard = cfg;
+    }
+    Ok(())
+}
 
 #[tauri::command]
 async fn save_runtime_config(
@@ -6071,10 +6119,12 @@ async fn save_runtime_config(
 ) -> Result<gliderun_core::RuntimeConfig, String> {
     config.normalize();
     {
-        let _save_guard = RUNTIME_CONFIG_SAVE_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        gliderun_core::save_runtime_config(&config, None).map_err(|e| e.to_string())?;
+        let _save_guard = RUNTIME_CONFIG_SAVE_LOCK.lock().await;
+        let cfg_to_save = config.clone();
+        tokio::task::spawn_blocking(move || gliderun_core::save_runtime_config(&cfg_to_save, None))
+            .await
+            .map_err(|e| format!("save runtime config task failed: {e}"))?
+            .map_err(|e| e.to_string())?;
         if let Ok(mut guard) = runtime_cfg.0.write() {
             *guard = config.clone();
         }
@@ -6341,6 +6391,9 @@ async fn push_voice_pcm(
     let is_wake_word_only = addressing_mode
         .as_deref()
         .is_some_and(|m| m.trim().eq_ignore_ascii_case("wake_word"));
+    let is_smart_mode = addressing_mode
+        .as_deref()
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("smart"));
     let scope_suppresses_speculation = window_id.is_some()
         || window_ids.as_ref().is_some_and(|v| !v.is_empty())
         || monitor_id.is_some()
@@ -6393,6 +6446,27 @@ async fn push_voice_pcm(
                 {
                     continue;
                 }
+                if is_smart_mode {
+                    let engaged = app
+                        .try_state::<SharedEngagement>()
+                        .and_then(|e| {
+                            e.0.lock().ok().map(|g| {
+                                matches!(g.phase(), gliderun_core::EngagementPhase::Engaged { .. })
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !engaged {
+                        continue;
+                    }
+                }
+                let tts_locked = pipeline
+                    .0
+                    .lock()
+                    .await
+                    .is_tts_locked_at(std::time::Instant::now());
+                if tts_locked {
+                    continue;
+                }
                 let Some(gate) = app.try_state::<SharedWhisperGate>() else {
                     continue;
                 };
@@ -6431,6 +6505,7 @@ async fn push_voice_pcm(
                     let Ok(Some(text)) = transcribe_wav_bytes_inner(
                         None,
                         &vad_gate,
+                        None,
                         Arc::clone(&voice_reg),
                         Some("axp-voice"),
                         model_dir.as_deref(),
@@ -6446,6 +6521,11 @@ async fn push_voice_pcm(
                     let decode_ms = start.elapsed().as_millis() as u64;
                     gate_clone.record_partial_latency_ms(decode_ms);
                     if text.trim().is_empty() {
+                        return;
+                    }
+                    if let Some(pipe_state) = app_handle.try_state::<SharedVoicePipeline>()
+                        && pipe_state.0.lock().await.is_tts_echo(&text)
+                    {
                         return;
                     }
                     let Some(spec_ctrl) = app_handle.try_state::<SharedSpeculationController>()
@@ -6643,14 +6723,34 @@ async fn set_smart_turn_enabled(
     Ok(())
 }
 
+static VOICE_OUTPUT_STATE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 #[tauri::command]
 async fn set_voice_output_state(
     app: tauri::AppHandle,
     state: String,
     text: Option<String>,
+    seq: Option<u64>,
     pipeline: State<'_, SharedVoicePipeline>,
     engagement: State<'_, SharedEngagement>,
 ) -> Result<(), String> {
+    if let Some(s) = seq {
+        let mut current = VOICE_OUTPUT_STATE_SEQ.load(Ordering::SeqCst);
+        loop {
+            if s < current {
+                return Ok(());
+            }
+            match VOICE_OUTPUT_STATE_SEQ.compare_exchange_weak(
+                current,
+                s,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
     let normalized = state.trim().to_ascii_lowercase();
     {
         let mut guard = pipeline.0.lock().await;
@@ -7387,6 +7487,13 @@ pub fn run() {
         .ok()
         .flatten()
         .unwrap_or_default();
+    if let Some(model) = &startup_runtime_cfg.voice.whisper_model {
+        let trimmed = model.trim();
+        if !trimmed.is_empty() {
+            let kind = gliderun_core::WhisperModelKind::from_str_loose(trimmed);
+            gliderun_core::set_preferred_whisper_model(Some(kind));
+        }
+    }
     let mut voice_pipeline = gliderun_core::VoiceCapturePipeline::new(
         None,
         shared_smart_turn.clone(),

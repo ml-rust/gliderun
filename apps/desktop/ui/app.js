@@ -560,6 +560,11 @@ function isProbableTtsEcho(transcript) {
   return false;
 }
 
+let voiceOutputSeq = 0;
+let voiceOutputSyncChain = Promise.resolve();
+let liveAudioSpeaking = false;
+let lastDetectedLanguage = "";
+
 function startVoiceCooldown() {
   const now = Date.now();
   lastTtsEndedAtMs = now;
@@ -567,6 +572,7 @@ function startVoiceCooldown() {
     entry.endedAtMs = now;
   }
   clearTimeout(voiceCooldownTimer);
+  liveAudioSpeaking = false;
   voiceOutputState = "cooldown";
   syncVoiceOutputState("cooldown");
   voiceCooldownTimer = setTimeout(() => {
@@ -589,6 +595,7 @@ function stopSpeaking() {
     clearTimeout(liveAudioWatchdog);
     liveAudioWatchdog = null;
   }
+  liveAudioSpeaking = false;
   voiceOutputState = "silent";
   syncVoiceOutputState("silent");
   window.speechSynthesis?.cancel();
@@ -672,7 +679,10 @@ async function playLiveAudio(ev, fallbackText = "") {
     liveNextPlayTime = startAt + audioBuf.duration;
     clearCooldownPreRoll();
     voiceOutputState = "speaking";
-    syncVoiceOutputState("speaking", spokenText);
+    if (!liveAudioSpeaking) {
+      liveAudioSpeaking = true;
+      syncVoiceOutputState("speaking", spokenText);
+    }
     startedSpeaking = true;
     if (liveAudioWatchdog) {
       clearTimeout(liveAudioWatchdog);
@@ -750,66 +760,86 @@ function speakWithBrowser(text, speed) {
   }
   const mySeq = ++browserSpeakSeq;
   recordSpokenReply(text);
-  let started = false;
-  try {
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = speed;
-    const primaryLang = (localStorage.getItem("gliderun.primaryLanguage") || "").trim().toLowerCase();
-    const applyPrimaryVoice = (voices) => {
-      if (!primaryLang || !Array.isArray(voices) || voices.length === 0) return false;
-      const exact = voices.find((v) => (v.lang || "").toLowerCase() === primaryLang);
-      const prefix = voices.find((v) => (v.lang || "").toLowerCase().startsWith(`${primaryLang}-`));
-      const match = exact || prefix;
-      if (match) {
-        utterance.voice = match;
-        return true;
+  const normalizeLang = (raw) => String(raw || "").trim().replace(/_/g, "-").toLowerCase();
+  const policy = localStorage.getItem("gliderun.responseLanguagePolicy") || "match_user";
+  const primaryLang = normalizeLang(localStorage.getItem("gliderun.primaryLanguage") || "");
+  const targetLang = (policy === "match_user" && lastDetectedLanguage)
+    ? lastDetectedLanguage
+    : primaryLang;
+  const pickVoice = (voices, target) => {
+    if (!target || !Array.isArray(voices) || voices.length === 0) return null;
+    const exact = voices.find((v) => normalizeLang(v.lang) === target);
+    if (exact) return exact;
+    const base = target.split("-")[0];
+    return (
+      voices.find((v) => normalizeLang(v.lang).startsWith(`${target}-`)) ||
+      voices.find((v) => normalizeLang(v.lang) === base) ||
+      voices.find((v) => normalizeLang(v.lang).startsWith(`${base}-`)) ||
+      null
+    );
+  };
+  const queueUtterance = (voices) => {
+    if (mySeq !== browserSpeakSeq) return;
+    let started = false;
+    try {
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.rate = speed;
+      if (targetLang) {
+        utterance.lang = targetLang;
+        const match = pickVoice(voices, targetLang);
+        if (match) utterance.voice = match;
       }
-      return false;
-    };
-    if (primaryLang) {
-      utterance.lang = primaryLang;
-      const voices = window.speechSynthesis.getVoices();
-      if (voices.length > 0) {
-        applyPrimaryVoice(voices);
-      } else {
-        const onVoicesChanged = () => {
-          if (mySeq !== browserSpeakSeq) return;
-          applyPrimaryVoice(window.speechSynthesis.getVoices());
-        };
-        window.speechSynthesis.addEventListener("voiceschanged", onVoicesChanged, { once: true });
+      clearCooldownPreRoll();
+      voiceOutputState = "speaking";
+      syncVoiceOutputState("speaking", text);
+      started = true;
+      const watchdog = setTimeout(() => {
+        if (mySeq !== browserSpeakSeq) return;
+        if (voiceOutputState === "speaking") startVoiceCooldown();
+      }, Math.max(4000, text.length * 120));
+      utterance.onend = () => {
+        if (mySeq !== browserSpeakSeq) return;
+        clearTimeout(watchdog);
+        startVoiceCooldown();
+      };
+      utterance.onerror = () => {
+        if (mySeq !== browserSpeakSeq) return;
+        clearTimeout(watchdog);
+        startVoiceCooldown();
+      };
+      window.speechSynthesis.speak(utterance);
+    } finally {
+      if (!started) {
+        voiceOutputState = "silent";
+        syncVoiceOutputState("silent");
       }
     }
-    clearCooldownPreRoll();
-    voiceOutputState = "speaking";
-    syncVoiceOutputState("speaking", text);
-    started = true;
-    const watchdog = setTimeout(() => {
-      if (mySeq !== browserSpeakSeq) return;
-      if (voiceOutputState === "speaking") startVoiceCooldown();
-    }, Math.max(4000, text.length * 120));
-    utterance.onend = () => {
-      if (mySeq !== browserSpeakSeq) return;
-      clearTimeout(watchdog);
-      startVoiceCooldown();
-    };
-    utterance.onerror = () => {
-      if (mySeq !== browserSpeakSeq) return;
-      clearTimeout(watchdog);
-      startVoiceCooldown();
-    };
-    window.speechSynthesis.speak(utterance);
-  } finally {
-    if (!started) {
-      voiceOutputState = "silent";
-      syncVoiceOutputState("silent");
-    }
+  };
+  window.speechSynthesis.cancel();
+  const initialVoices = window.speechSynthesis.getVoices();
+  if (!targetLang || initialVoices.length > 0) {
+    queueUtterance(initialVoices);
+    return;
   }
+  let settled = false;
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    window.speechSynthesis.removeEventListener("voiceschanged", onVoicesChanged);
+    queueUtterance(window.speechSynthesis.getVoices());
+  };
+  const onVoicesChanged = () => finish();
+  const timer = setTimeout(finish, 250);
+  window.speechSynthesis.addEventListener("voiceschanged", onVoicesChanged, { once: true });
 }
 
 function syncVoiceOutputState(state, text = null) {
   if (!invoke) return;
-  invoke("set_voice_output_state", { state, text }).catch(() => {});
+  const seq = ++voiceOutputSeq;
+  voiceOutputSyncChain = voiceOutputSyncChain
+    .then(() => invoke("set_voice_output_state", { state, text, seq }))
+    .catch(() => {});
 }
 
 async function speak(text) {
@@ -1139,6 +1169,13 @@ async function initProvider() {
 }
 
 if (listen) {
+  listen("gliderun://trace-event", (event) => {
+    const p = event?.payload;
+    if (p?.event === "voice_event" && p.outcome === "detected_language" && typeof p.detail === "string") {
+      const norm = p.detail.trim().replace(/_/g, "-").toLowerCase();
+      if (norm) lastDetectedLanguage = norm;
+    }
+  });
   listen("gliderun://engagement-changed", (event) => {
     const next = event?.payload?.state;
     if (typeof next === "string" && next) {
@@ -1553,8 +1590,14 @@ function encodePcm16B64(chunks, totalSamples) {
   return btoa(bin);
 }
 
+const voicePcmQueue = [];
+let voicePcmInFlight = false;
+let listenSessionGen = 0;
+
 async function disableListening() {
+  listenSessionGen += 1;
   listeningEnabled = false;
+  voicePcmQueue.length = 0;
   engagementState = "standby";
   document.body.classList.toggle("listening", listeningEnabled);
   conversationState = "idle";
@@ -1604,7 +1647,7 @@ async function dispatchVoiceTranscript(transcribedText, { wakeWordAddressed = fa
     .replace(/\s+/g, " ")
     .trim();
   const commandNorm = wakeWordAddressed
-    ? norm.replace(/^(?:hey\s+gliderun|gliderun|hey\s+glide|glide|hey\s+computer|computer)\s+/, "").trim()
+    ? norm.replace(/^(?:hey\s+gliderun|hi\s+gliderun|gliderun|hey\s+glide|glide|hey\s+computer|computer)\s+/, "").trim()
     : norm;
 
   if (executionState === "awaiting_ask_user") {
@@ -1651,6 +1694,7 @@ async function dispatchVoiceTranscript(transcribedText, { wakeWordAddressed = fa
 
 async function enableListening() {
   if (!invoke || micPending || listeningEnabled) return;
+  const myGen = ++listenSessionGen;
   micPending = true;
   await ensureBootId();
   document.body.classList.toggle("listening", true);
@@ -1710,14 +1754,14 @@ async function enableListening() {
     }
 
     let pcm16StreamBuf = [];
-    const voicePcmQueue = [];
-    let voicePcmInFlight = false;
     function drainVoicePcmQueue() {
+      if (myGen !== listenSessionGen || !listeningEnabled) return;
       if (voicePcmInFlight || voicePcmQueue.length === 0) return;
       voicePcmInFlight = true;
       const payload = voicePcmQueue.shift();
       invoke("push_voice_pcm", payload)
         .then((actions) => {
+          if (myGen !== listenSessionGen || !listeningEnabled) return;
           if (Array.isArray(actions)) {
             for (const action of actions) handleVoiceTurnAction(action);
           }
@@ -1725,10 +1769,13 @@ async function enableListening() {
         .catch(() => {})
         .finally(() => {
           voicePcmInFlight = false;
-          drainVoicePcmQueue();
+          if (myGen === listenSessionGen && listeningEnabled) {
+            drainVoicePcmQueue();
+          }
         });
     }
     function enqueueVoicePcm(payload) {
+      if (myGen !== listenSessionGen || !listeningEnabled) return;
       if (voicePcmQueue.length >= 3) {
         // Drop oldest stale intermediate frame so latency stays bounded
         voicePcmQueue.shift();
@@ -1742,7 +1789,8 @@ async function enableListening() {
       const norm = String(text || "")
         .trim()
         .toLowerCase()
-        .replace(/[.,!?]+$/g, "")
+        .replace(/[.,!?;:]+/g, " ")
+        .replace(/\s+/g, " ")
         .trim();
       return (
         norm === "stop" ||
@@ -1761,19 +1809,21 @@ async function enableListening() {
     };
 
     const handleVoiceTurnAction = (action) => {
+      if (myGen !== listenSessionGen || !listeningEnabled) return;
       if (!action || action.kind === "none") return;
       const wavBase64 = action.wav_base64 || action.wavBase64;
       if (!wavBase64) return;
       if (action.kind === "check_stop" || (action.kind === "transcribe" && action.mode === "stop_command_only")) {
         invoke("transcribe_audio_bytes", {
           wavBase64,
-          voiceEngine: "axp-voice",
+          voiceEngine: localStorage.getItem("gliderun.engine") || null,
           modelDir: localStorage.getItem("gliderun.voiceModelDir")?.trim() || null,
           language: localStorage.getItem("gliderun.language") || null,
           listenMode: action.mode || "stop_command_only",
           skipVad: true,
         })
           .then((res) => {
+            if (myGen !== listenSessionGen || !listeningEnabled) return;
             const text = typeof res === "string" ? res : res?.text;
             if (isStrictStopCommand(text)) {
               invoke("record_voice_trace", {
@@ -1792,7 +1842,12 @@ async function enableListening() {
               }).catch(() => {});
             }
           })
-          .catch(surfaceVoiceSttError);
+          .catch((err) => {
+            if (myGen !== listenSessionGen || !listeningEnabled) return;
+            const msg = String(err || "");
+            if (/local whisper model is not installed|no available voice engine/i.test(msg)) return;
+            surfaceVoiceSttError(err);
+          });
         return;
       }
       if (action.kind === "transcribe") {
@@ -1810,13 +1865,17 @@ async function enableListening() {
           skipVad: true,
         })
           .then(async (res) => {
+            if (myGen !== listenSessionGen || !listeningEnabled) return;
             const text = typeof res === "string" ? res : res?.text;
             const wakeWordAddressed = Boolean(res?.wake_word_addressed);
             const cleaned = String(text || "").trim();
             if (!cleaned) return;
             await dispatchVoiceTranscript(cleaned, { wakeWordAddressed });
           })
-          .catch(surfaceVoiceSttError)
+          .catch((err) => {
+            if (myGen !== listenSessionGen || !listeningEnabled) return;
+            surfaceVoiceSttError(err);
+          })
           .finally(() => {
             sttInFlight = false;
             conversationState = listeningEnabled ? "listening" : "idle";
@@ -1827,9 +1886,10 @@ async function enableListening() {
 
     if (voiceTimeoutInterval) clearInterval(voiceTimeoutInterval);
     voiceTimeoutInterval = setInterval(() => {
-      if (!listeningEnabled || !invoke || liveSessionActive) return;
+      if (myGen !== listenSessionGen || !listeningEnabled || !invoke || liveSessionActive) return;
       invoke("poll_voice_turn_timeout")
         .then((action) => {
+          if (myGen !== listenSessionGen || !listeningEnabled) return;
           if (action) handleVoiceTurnAction(action);
         })
         .catch(() => {});

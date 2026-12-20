@@ -52,27 +52,36 @@ if (localStorage.getItem("gliderun.mode_migrated_v014") !== "1") {
   localStorage.setItem("gliderun.mode_migrated_v014", "1");
 }
 
+let lastAppliedWhisperModel = null;
+let selectedWhisperInstalled = null;
+
+function updateWhisperCardStatus(installed) {
+  const statusEl = byId("whisper-install-status");
+  const btn = byId("install-whisper-btn");
+  if (statusEl) {
+    statusEl.textContent = installed ? "Ready" : "Missing";
+    statusEl.classList.toggle("warn", !installed);
+  }
+  if (btn && !installingWhisper) {
+    btn.disabled = false;
+    btn.className = installed ? "secondary-btn" : "open-settings-btn";
+    btn.textContent = installed ? "Reinstall" : "Install Local Whisper";
+  }
+}
+
 const whisperModelSelect = byId("whisper-model-select");
 if (whisperModelSelect) {
   whisperModelSelect.value = get("whisperModel") || "base.en-q6";
   if (whisperModelSelect.selectedIndex < 0) whisperModelSelect.value = "base.en-q6";
   whisperModelSelect.onchange = async () => {
     save("whisperModel", whisperModelSelect.value);
+    updateVoiceLanguageHint();
     if (!invoke) return;
     try {
       const res = await invoke("select_whisper_model", { model: whisperModelSelect.value });
-      const statusEl = byId("whisper-install-status");
-      const btn = byId("install-whisper-btn");
-      const installed = Boolean(res?.installed);
-      if (statusEl) {
-        statusEl.textContent = installed ? "Ready" : "Missing";
-        statusEl.classList.toggle("warn", !installed);
-      }
-      if (btn && !installingWhisper) {
-        btn.disabled = false;
-        btn.className = installed ? "secondary-btn" : "open-settings-btn";
-        btn.textContent = installed ? "Reinstall" : "Install Local Whisper";
-      }
+      lastAppliedWhisperModel = whisperModelSelect.value;
+      selectedWhisperInstalled = Boolean(res?.installed);
+      updateWhisperCardStatus(selectedWhisperInstalled);
     } catch (_) {}
   };
 }
@@ -258,6 +267,8 @@ async function runInstallWhisper(btn, statusEl) {
   try {
     const dir = await invoke("install_whisper_models", { model });
     installingWhisper = false;
+    lastAppliedWhisperModel = model;
+    selectedWhisperInstalled = true;
     if (statusEl) statusEl.textContent = "Installed: " + dir;
     await load();
   } catch (err) {
@@ -395,12 +406,27 @@ function applyRuntimeConfigToUi(cfg) {
     engagementTimeoutSecsEl.value = String(secs);
     save("engagementTimeoutSecs", String(secs));
   }
+  if (whisperModelSelect && typeof cfg.voice?.whisper_model === "string" && cfg.voice.whisper_model.trim()) {
+    const serverModel = cfg.voice.whisper_model.trim();
+    const prevVal = whisperModelSelect.value;
+    whisperModelSelect.value = serverModel;
+    if (whisperModelSelect.selectedIndex >= 0) {
+      save("whisperModel", serverModel);
+      if (lastAppliedWhisperModel !== serverModel) {
+        lastAppliedWhisperModel = serverModel;
+        selectedWhisperInstalled = null;
+      }
+    } else {
+      whisperModelSelect.value = prevVal;
+    }
+  }
   const serverLangs = Array.isArray(cfg.voice?.preferred_languages)
     ? cfg.voice.preferred_languages.map(normalizeLanguageCode).filter(Boolean)
     : [];
   const serverPolicy = cfg.voice?.response_language_policy === "primary_only" ? "primary_only" : "match_user";
   preferredLanguages = serverLangs;
   responseLanguagePolicy = serverPolicy;
+  save("responseLanguagePolicy", responseLanguagePolicy);
   if (localStorage.getItem("gliderun.language_migrated_v1") !== "1") {
     const legacy = normalizeLanguageCode(get("language") || "");
     localStorage.setItem("gliderun.language_migrated_v1", "1");
@@ -416,7 +442,7 @@ function applyRuntimeConfigToUi(cfg) {
       };
       mirrorLanguageStorage(preferredLanguages);
       renderPreferredLanguagesUi();
-      if (invoke) saveRuntimeConfig();
+      if (invoke) saveVoiceRuntimeConfig({ preferred_languages: [...preferredLanguages] });
       return;
     }
   }
@@ -492,6 +518,43 @@ function saveRuntimeConfig() {
   return runtimeConfigSaveChain;
 }
 
+function saveVoiceRuntimeConfig(voicePatch) {
+  if (!invoke || !loadedRuntimeConfig) return runtimeConfigSaveChain;
+  const run = async () => {
+    if (!invoke || !loadedRuntimeConfig) return;
+    const prevVoice = { ...(loadedRuntimeConfig.voice || {}) };
+    const config = {
+      ...loadedRuntimeConfig,
+      voice: {
+        ...prevVoice,
+        ...voicePatch,
+      },
+    };
+    if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = "Saving…";
+    try {
+      const saved = await invoke("save_runtime_config", { config });
+      applyRuntimeConfigToUi(saved || config);
+      if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = "Saved";
+    } catch (err) {
+      preferredLanguages = Array.isArray(prevVoice.preferred_languages)
+        ? prevVoice.preferred_languages.map(normalizeLanguageCode).filter(Boolean)
+        : [];
+      responseLanguagePolicy = prevVoice.response_language_policy === "primary_only" ? "primary_only" : "match_user";
+      save("responseLanguagePolicy", responseLanguagePolicy);
+      if (engagementTimeoutSecsEl) {
+        const secs = prevVoice.engagement_timeout_secs ?? 15;
+        engagementTimeoutSecsEl.value = String(secs);
+        save("engagementTimeoutSecs", String(secs));
+      }
+      mirrorLanguageStorage(preferredLanguages);
+      renderPreferredLanguagesUi();
+      if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = window.formatUserError(err, "Could not save voice settings.");
+    }
+  };
+  runtimeConfigSaveChain = runtimeConfigSaveChain.then(run, run);
+  return runtimeConfigSaveChain;
+}
+
 if (routingProfileEl) {
   routingProfileEl.value = get("routingProfile") || "hybrid";
   routingProfileEl.onchange = () => {
@@ -534,7 +597,9 @@ if (engagementTimeoutSecsEl) {
     const parsed = Number.isFinite(n) ? Math.min(60, Math.max(5, Math.round(n))) : 15;
     engagementTimeoutSecsEl.value = String(parsed);
     save("engagementTimeoutSecs", String(parsed));
-    if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
+    if (invoke && loadedRuntimeConfig) {
+      saveVoiceRuntimeConfig({ engagement_timeout_secs: parsed });
+    }
   };
 }
 
@@ -1921,7 +1986,30 @@ function commitPreferredLanguages(nextList) {
   preferredLanguages = nextList.slice(0, 10);
   mirrorLanguageStorage(preferredLanguages);
   renderPreferredLanguagesUi();
-  if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
+  if (invoke && loadedRuntimeConfig) {
+    saveVoiceRuntimeConfig({ preferred_languages: [...preferredLanguages] });
+  }
+}
+
+function updateVoiceLanguageHint() {
+  if (!voiceLanguageHintEl) return;
+  const model = String(whisperModelSelect?.value || get("whisperModel") || "").toLowerCase();
+  const hasNonEnglish = preferredLanguages.some((c) => !c.startsWith("en"));
+  const isEnglishOnly = model.includes(".en");
+  const hasCantonese = preferredLanguages.includes("yue");
+  const supportsCantonese = model.includes("large-v3") || model.includes("turbo");
+
+  if (hasNonEnglish && isEnglishOnly) {
+    voiceLanguageHintEl.textContent = "Warning: English-only Whisper model selected — switch to a multilingual model (e.g. Small multi or Large v3 Turbo) in Local Models for non-English speech.";
+  } else if (hasCantonese && !supportsCantonese) {
+    voiceLanguageHintEl.textContent = "Note: Cantonese (yue) on local Whisper requires Large v3 Turbo (ignored on Tiny/Base/Small).";
+  } else if (preferredLanguages.length === 0) {
+    voiceLanguageHintEl.textContent = "Automatic — detects any language. Add your languages below to avoid cross-language confusion.";
+  } else if (preferredLanguages.length === 1) {
+    voiceLanguageHintEl.textContent = `Pinned to ${formatLanguageLabel(preferredLanguages[0])} for speech recognition and replies.`;
+  } else {
+    voiceLanguageHintEl.textContent = "Local Whisper, cloud STT, and AI replies are restricted to your ranked list (defaulting to #1 Primary on close ties).";
+  }
 }
 
 function renderPreferredLanguagesUi() {
@@ -1980,15 +2068,7 @@ function renderPreferredLanguagesUi() {
       voiceLanguagesListEl.append(rowEl);
     });
   }
-  if (voiceLanguageHintEl) {
-    if (preferredLanguages.length === 0) {
-      voiceLanguageHintEl.textContent = "Automatic — detects any language. Add your languages below to avoid cross-language confusion.";
-    } else if (preferredLanguages.length === 1) {
-      voiceLanguageHintEl.textContent = `Pinned to ${formatLanguageLabel(preferredLanguages[0])} for speech recognition and replies.`;
-    } else {
-      voiceLanguageHintEl.textContent = "Local Whisper, cloud STT, and AI replies are restricted to your ranked list (defaulting to #1 Primary on close ties).";
-    }
-  }
+  updateVoiceLanguageHint();
   if (voiceResponseLanguagePolicyEl) {
     voiceResponseLanguagePolicyEl.value = responseLanguagePolicy;
   }
@@ -2008,7 +2088,10 @@ if (voiceResponseLanguagePolicyEl) {
   voiceResponseLanguagePolicyEl.value = responseLanguagePolicy;
   voiceResponseLanguagePolicyEl.onchange = () => {
     responseLanguagePolicy = voiceResponseLanguagePolicyEl.value === "primary_only" ? "primary_only" : "match_user";
-    if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
+    save("responseLanguagePolicy", responseLanguagePolicy);
+    if (invoke && loadedRuntimeConfig) {
+      saveVoiceRuntimeConfig({ response_language_policy: responseLanguagePolicy });
+    }
   };
 }
 renderPreferredLanguagesUi();
@@ -2491,28 +2574,20 @@ async function load() {
       }
     }
 
+    if (whisperModelSelect && invoke && (lastAppliedWhisperModel !== whisperModelSelect.value || selectedWhisperInstalled === null)) {
+      try {
+        const res = await invoke("select_whisper_model", { model: whisperModelSelect.value });
+        lastAppliedWhisperModel = whisperModelSelect.value;
+        selectedWhisperInstalled = Boolean(res?.installed);
+      } catch (_) {}
+    }
     const voiceWhisperBtn = byId("install-whisper-btn");
-    const voiceWhisperStatus = byId("whisper-install-status");
     if (voiceWhisperBtn) {
       if (installingWhisper) {
         voiceWhisperBtn.disabled = true;
         voiceWhisperBtn.textContent = "Downloading…";
-      } else if (whisperOk) {
-        voiceWhisperBtn.disabled = false;
-        voiceWhisperBtn.className = "secondary-btn";
-        voiceWhisperBtn.textContent = "Reinstall";
-        if (voiceWhisperStatus) {
-          voiceWhisperStatus.textContent = "Ready";
-          voiceWhisperStatus.classList.toggle("warn", false);
-        }
       } else {
-        voiceWhisperBtn.disabled = false;
-        voiceWhisperBtn.className = "open-settings-btn";
-        voiceWhisperBtn.textContent = "Install Local Whisper";
-        if (voiceWhisperStatus) {
-          voiceWhisperStatus.textContent = "Missing";
-          voiceWhisperStatus.classList.toggle("warn", true);
-        }
+        updateWhisperCardStatus(selectedWhisperInstalled === null ? false : selectedWhisperInstalled);
       }
     }
 
