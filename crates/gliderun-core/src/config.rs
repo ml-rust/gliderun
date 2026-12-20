@@ -568,10 +568,35 @@ pub fn save_providers_config(cfg: &ProvidersConfig, path: Option<&Path>) -> Glid
     let toml_str = toml::to_string_pretty(cfg).map_err(|err| {
         GlideError::InvalidInput(format!("failed to serialize providers.toml: {err}"))
     })?;
-    std::fs::write(&resolved, toml_str).map_err(|err| {
-        GlideError::InvalidInput(format!("failed to write `{}`: {err}", resolved.display()))
-    })?;
+    write_file_atomic(&resolved, toml_str.as_bytes())?;
     Ok(resolved)
+}
+
+fn write_file_atomic(dest: &Path, bytes: &[u8]) -> GlideResult<()> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let tmp = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|err| {
+        GlideError::InvalidInput(format!("failed to write `{}`: {err}", tmp.display()))
+    })?;
+    #[cfg(windows)]
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    if let Err(err) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(GlideError::InvalidInput(format!(
+            "failed to replace `{}`: {err}",
+            dest.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Resolves a secret by checking process environment first, then OS keyring, then `credentials.env`.
@@ -862,6 +887,9 @@ pub struct VoiceConfig {
     /// Policy governing assistant reply language when `preferred_languages` is non-empty.
     #[serde(default)]
     pub response_language_policy: ResponseLanguagePolicy,
+    /// Optional preferred local Whisper model identifier (e.g. `large-v3-turbo-q6`, `small-q6`).
+    #[serde(default)]
+    pub whisper_model: Option<String>,
 }
 
 impl Default for VoiceConfig {
@@ -870,13 +898,14 @@ impl Default for VoiceConfig {
             engagement_timeout_secs: 15,
             preferred_languages: Vec::new(),
             response_language_policy: ResponseLanguagePolicy::default(),
+            whisper_model: None,
         }
     }
 }
 
 impl VoiceConfig {
     /// Trims, lowercases, replaces `_` with `-`, and deduplicates `preferred_languages`
-    /// while preserving rank order.
+    /// while preserving rank order. Also trims `whisper_model` and normalizes empty strings to `None`.
     pub fn normalize(&mut self) {
         let mut seen = Vec::with_capacity(self.preferred_languages.len());
         for raw in std::mem::take(&mut self.preferred_languages) {
@@ -886,6 +915,11 @@ impl VoiceConfig {
             }
         }
         self.preferred_languages = seen;
+        self.whisper_model = self
+            .whisper_model
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
     }
 
     /// Returns the #1 primary preferred language code, if any.
@@ -1117,9 +1151,7 @@ pub fn save_runtime_config(cfg: &RuntimeConfig, path: Option<&Path>) -> GlideRes
     let toml_str = toml::to_string_pretty(cfg).map_err(|err| {
         GlideError::InvalidInput(format!("failed to serialize config.toml: {err}"))
     })?;
-    std::fs::write(&resolved, toml_str).map_err(|err| {
-        GlideError::InvalidInput(format!("failed to write `{}`: {err}", resolved.display()))
-    })?;
+    write_file_atomic(&resolved, toml_str.as_bytes())?;
     Ok(resolved)
 }
 

@@ -189,7 +189,8 @@ pub use voice_pipeline::{
     VoiceTurnAction, is_strict_stop_command,
 };
 pub use whisper_install::{
-    WhisperModelKind, default_whisper_models_dir, has_whisper_models, install_whisper_dir,
-    install_whisper_dir_for, install_whisper_model, install_whisper_tiny,
-    is_whisper_model_installed, set_preferred_whisper_model,
+    WhisperModelKind, default_whisper_models_dir, default_whisper_models_dir_for_languages,
+    has_whisper_models, install_whisper_dir, install_whisper_dir_for, install_whisper_model,
+    install_whisper_tiny, is_whisper_model_installed, set_preferred_whisper_model,
+    whisper_model_is_english_only, whisper_model_supports_cantonese,
 };

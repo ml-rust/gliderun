@@ -83,12 +83,89 @@ const SIDE_TALK_PREFIXES: &[&str] = &[
 ];
 
 const GENERIC_SCREEN_TOKENS: &[&str] = &[
-    "the", "and", "for", "new", "tab", "app", "all", "not", "you", "are", "was", "has", "had",
-    "but", "can", "get", "set", "one", "two", "its", "out", "off", "run", "use", "via", "this",
-    "that", "with", "from", "your", "have", "will", "what", "when", "where", "just", "very",
-    "into", "more", "some", "than", "then", "them", "they", "here", "there", "about", "after",
-    "other", "which", "their", "could", "would", "should", "window", "untitled", "document",
-    "page", "home", "file", "edit", "view", "general", "code", "studio", "preview", "pdf",
+    "the",
+    "and",
+    "for",
+    "new",
+    "tab",
+    "app",
+    "all",
+    "not",
+    "you",
+    "are",
+    "was",
+    "has",
+    "had",
+    "but",
+    "can",
+    "get",
+    "set",
+    "one",
+    "two",
+    "its",
+    "out",
+    "off",
+    "run",
+    "use",
+    "via",
+    "this",
+    "that",
+    "with",
+    "from",
+    "your",
+    "have",
+    "will",
+    "what",
+    "when",
+    "where",
+    "just",
+    "very",
+    "into",
+    "more",
+    "some",
+    "than",
+    "then",
+    "them",
+    "they",
+    "here",
+    "there",
+    "about",
+    "after",
+    "other",
+    "which",
+    "their",
+    "could",
+    "would",
+    "should",
+    "window",
+    "untitled",
+    "document",
+    "page",
+    "home",
+    "file",
+    "edit",
+    "view",
+    "general",
+    "code",
+    "studio",
+    "preview",
+    "pdf",
+    "google",
+    "microsoft",
+    "visual",
+    "apple",
+    "windows",
+    "system",
+    "desktop",
+    "screen",
+    "help",
+    "back",
+    "next",
+    "close",
+    "open",
+    "save",
+    "search",
+    "settings",
 ];
 
 pub(crate) fn strip_wake_word<'a>(trimmed: &'a str, wake_words: &[&str]) -> Option<&'a str> {
@@ -106,12 +183,43 @@ pub(crate) fn strip_wake_word<'a>(trimmed: &'a str, wake_words: &[&str]) -> Opti
         let rest = &trimmed[wake_lower.len()..];
         if let Some(first) = rest.chars().next()
             && !first.is_whitespace()
-            && !matches!(first, ',' | ':' | '.' | '!' | '?' | ';')
+            && !matches!(
+                first,
+                ',' | ':'
+                    | '.'
+                    | '!'
+                    | '?'
+                    | ';'
+                    | '，'
+                    | '。'
+                    | '！'
+                    | '？'
+                    | '、'
+                    | '：'
+                    | '؛'
+                    | '؟'
+            )
         {
             continue;
         }
         let cleaned = rest.trim_start_matches(|c: char| {
-            c.is_whitespace() || matches!(c, ',' | ':' | '.' | '!' | '?' | ';')
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | ':'
+                        | '.'
+                        | '!'
+                        | '?'
+                        | ';'
+                        | '，'
+                        | '。'
+                        | '！'
+                        | '？'
+                        | '、'
+                        | '：'
+                        | '؛'
+                        | '؟'
+                )
         });
         return Some(cleaned);
     }
@@ -362,6 +470,16 @@ impl StructuralAddressingScorer {
                     };
                 }
 
+                let lower = trimmed.to_ascii_lowercase();
+                if is_side_talk_narration(&lower) {
+                    return AddressingDecision {
+                        addressed: false,
+                        cleaned_text: trimmed.to_string(),
+                        score: 0.0,
+                        reason: "side_talk_narration",
+                    };
+                }
+
                 if has_question_mark(trimmed) {
                     return AddressingDecision {
                         addressed: true,
@@ -395,16 +513,6 @@ impl StructuralAddressingScorer {
                         cleaned_text: trimmed.to_string(),
                         score: 0.9,
                         reason: "instant_command",
-                    };
-                }
-
-                let lower = trimmed.to_ascii_lowercase();
-                if is_side_talk_narration(&lower) {
-                    return AddressingDecision {
-                        addressed: false,
-                        cleaned_text: trimmed.to_string(),
-                        score: 0.0,
-                        reason: "side_talk_narration",
                     };
                 }
 
@@ -883,5 +991,31 @@ mod tests {
         assert!(!is_screen_grounded("bürokrati", &buro_terms));
         let wechat_terms = vec!["微信".to_string()];
         assert!(is_screen_grounded("打开微信", &wechat_terms));
+    }
+
+    #[test]
+    fn side_talk_precedes_numeric_question_and_generic_tokens_and_cjk_wake() {
+        let scorer = StructuralAddressingScorer;
+        let chrome_terms = vec!["Google Chrome".to_string()];
+        let ctx = AddressingContext {
+            screen_terms: &chrome_terms,
+            engaged: false,
+        };
+
+        for side_talk in ["He said meet at 5", "She said are you coming?"] {
+            let dec = scorer.classify(side_talk, AddressingMode::Smart, &ctx);
+            assert!(!dec.addressed, "expected side_talk reject: {side_talk}");
+            assert_eq!(dec.reason, "side_talk_narration");
+        }
+
+        assert!(!is_screen_grounded(
+            "I saw on google yesterday",
+            &chrome_terms
+        ));
+
+        let wake = scorer.classify("Hey GlideRun，打开计算器", AddressingMode::Smart, &ctx);
+        assert!(wake.addressed);
+        assert_eq!(wake.reason, "wake_word");
+        assert_eq!(wake.cleaned_text, "打开计算器");
     }
 }

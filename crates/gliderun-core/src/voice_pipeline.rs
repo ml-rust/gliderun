@@ -454,6 +454,7 @@ pub struct VoiceCapturePipeline {
     waiting_preroll: VecDeque<f32>,
     state: PipelineCaptureState,
     waiting_started_at: Option<Instant>,
+    pending_asr_pcm: Option<Arc<[f32]>>,
     listen_mode: VoiceListenMode,
     output_state: VoiceOutputState,
     last_tts_text: Option<String>,
@@ -522,6 +523,7 @@ impl VoiceCapturePipeline {
             waiting_preroll: VecDeque::with_capacity(WAITING_PREROLL_MAX_SAMPLES),
             state: PipelineCaptureState::Idle,
             waiting_started_at: None,
+            pending_asr_pcm: None,
             listen_mode: VoiceListenMode::Full,
             output_state: VoiceOutputState::Silent,
             last_tts_text: None,
@@ -655,6 +657,16 @@ impl VoiceCapturePipeline {
     /// Updates the active listening mode (`Full`, `StopCommandOnly`, `ConfirmOnly`, `AskUserReply`).
     pub fn set_listen_mode(&mut self, mode: VoiceListenMode) {
         self.listen_mode = mode;
+        if mode == VoiceListenMode::StopCommandOnly
+            && self.state == PipelineCaptureState::WaitingMore
+        {
+            self.raw_ring.clear();
+            self.waiting_preroll.clear();
+            self.waiting_started_at = None;
+            self.pending_asr_pcm = None;
+            self.state = PipelineCaptureState::Idle;
+            self.reset_turn_metrics();
+        }
     }
 
     /// Returns the active listening mode.
@@ -778,6 +790,7 @@ impl VoiceCapturePipeline {
         self.waiting_preroll.clear();
         self.state = PipelineCaptureState::Idle;
         self.waiting_started_at = None;
+        self.pending_asr_pcm = None;
         self.reset_turn_metrics();
         self.energy_fallback.reset();
         #[cfg(feature = "plugin-voice-vad")]
@@ -976,6 +989,7 @@ impl VoiceCapturePipeline {
             self.raw_ring.clear();
             self.waiting_preroll.clear();
             self.waiting_started_at = None;
+            self.pending_asr_pcm = None;
             self.state = PipelineCaptureState::Idle;
             self.reset_turn_metrics();
             return None;
@@ -984,6 +998,9 @@ impl VoiceCapturePipeline {
         let waited_ms = now.saturating_duration_since(started).as_millis() as u64;
         if waited_ms < SMART_TURN_MAX_WAIT_MS {
             return None;
+        }
+        if self.listen_mode == VoiceListenMode::StopCommandOnly {
+            return self.check_stop_command_from_ring(now);
         }
         if self.should_drop_low_conf_timeout() {
             self.drop_turn_to_idle(
@@ -1044,6 +1061,7 @@ impl VoiceCapturePipeline {
                 let resumed = self.state == PipelineCaptureState::WaitingMore;
                 if resumed {
                     self.raw_ring.unfreeze();
+                    self.pending_asr_pcm = None;
                     self.last_st_prob = None;
                     if !self.waiting_preroll.is_empty() {
                         let preroll: Vec<f32> = self.waiting_preroll.drain(..).collect();
@@ -1142,36 +1160,7 @@ impl VoiceCapturePipeline {
         }
 
         if self.listen_mode == VoiceListenMode::StopCommandOnly {
-            let clip = self.raw_ring.trailing(STOP_COMMAND_MAX_SAMPLES);
-            self.raw_ring.clear();
-            self.waiting_preroll.clear();
-            self.waiting_started_at = None;
-            self.state = PipelineCaptureState::Idle;
-            self.reset_turn_metrics();
-
-            if clip.is_empty() {
-                return None;
-            }
-            if let Some(prev) = self.last_stop_check_at {
-                let elapsed = now.saturating_duration_since(prev);
-                if elapsed < Duration::from_millis(STOP_CHECK_RATE_LIMIT_MS) {
-                    self.emit_voice_event(
-                        "running_guard",
-                        "rate_limited",
-                        Some(format!("elapsed_ms={}", elapsed.as_millis())),
-                        None,
-                    );
-                    return None;
-                }
-            }
-            self.last_stop_check_at = Some(now);
-            self.emit_voice_event(
-                "running_guard",
-                "stop_check_queued",
-                Some(format!("samples={}", clip.len())),
-                None,
-            );
-            return Some(VoiceTurnAction::CheckStopCommand { pcm_16k: clip });
+            return self.check_stop_command_from_ring(now);
         }
 
         let raw_turn = self.raw_ring.to_vec();
@@ -1235,6 +1224,7 @@ impl VoiceCapturePipeline {
                 }
                 self.raw_ring.freeze();
                 self.waiting_preroll.clear();
+                self.pending_asr_pcm = Some(asr_pcm);
                 self.state = PipelineCaptureState::WaitingMore;
                 self.emit_voice_event(
                     "smart_turn",
@@ -1304,8 +1294,43 @@ impl VoiceCapturePipeline {
         })
     }
 
+    fn check_stop_command_from_ring(&mut self, now: Instant) -> Option<VoiceTurnAction> {
+        let clip = self.raw_ring.trailing(STOP_COMMAND_MAX_SAMPLES);
+        self.raw_ring.clear();
+        self.waiting_preroll.clear();
+        self.waiting_started_at = None;
+        self.pending_asr_pcm = None;
+        self.state = PipelineCaptureState::Idle;
+        self.reset_turn_metrics();
+
+        if clip.is_empty() {
+            return None;
+        }
+        if let Some(prev) = self.last_stop_check_at {
+            let elapsed = now.saturating_duration_since(prev);
+            if elapsed < Duration::from_millis(STOP_CHECK_RATE_LIMIT_MS) {
+                self.emit_voice_event(
+                    "running_guard",
+                    "rate_limited",
+                    Some(format!("elapsed_ms={}", elapsed.as_millis())),
+                    None,
+                );
+                return None;
+            }
+        }
+        self.last_stop_check_at = Some(now);
+        self.emit_voice_event(
+            "running_guard",
+            "stop_check_queued",
+            Some(format!("samples={}", clip.len())),
+            None,
+        );
+        Some(VoiceTurnAction::CheckStopCommand { pcm_16k: clip })
+    }
+
     fn finalize_transcribe_from_ring(&mut self) -> Option<VoiceTurnAction> {
         if self.should_drop_short_burst() {
+            self.pending_asr_pcm = None;
             self.drop_turn_to_idle(
                 "vad",
                 "dropped_low_conf_short",
@@ -1317,16 +1342,29 @@ impl VoiceCapturePipeline {
             );
             return None;
         }
-        let raw_turn = self.raw_ring.to_vec();
+        let cached_asr = self.pending_asr_pcm.take();
+        let raw_turn = if cached_asr.is_none() {
+            Some(self.raw_ring.to_vec())
+        } else {
+            None
+        };
         self.raw_ring.clear();
         self.waiting_preroll.clear();
         self.waiting_started_at = None;
         self.state = PipelineCaptureState::Idle;
         self.reset_turn_metrics();
-        if raw_turn.is_empty() {
+        let asr_pcm = if let Some(pcm) = cached_asr {
+            pcm
+        } else {
+            let raw = raw_turn?;
+            if raw.is_empty() {
+                return None;
+            }
+            preprocess_voxr_enhance(&raw).1
+        };
+        if asr_pcm.is_empty() {
             return None;
         }
-        let (_, asr_pcm) = preprocess_voxr_enhance(&raw_turn);
         Some(VoiceTurnAction::Transcribe {
             pcm_16k: trim_utterance_for_asr(asr_pcm, VOICE_SAMPLE_RATE),
             mode: self.listen_mode,
@@ -1847,14 +1885,18 @@ mod tests {
                 .is_none()
         );
         pipe2.set_listen_mode(VoiceListenMode::StopCommandOnly);
+        assert_eq!(pipe2.state, PipelineCaptureState::Idle);
         let action = pipe2.poll_timeout_at(t0 + Duration::from_millis(2_000));
-        assert!(matches!(
-            action,
-            Some(VoiceTurnAction::Transcribe {
-                mode: VoiceListenMode::StopCommandOnly,
-                ..
-            })
-        ));
+        assert!(
+            !matches!(
+                action,
+                Some(VoiceTurnAction::Transcribe {
+                    mode: VoiceListenMode::StopCommandOnly,
+                    ..
+                })
+            ),
+            "StopCommandOnly timeout must never emit uncapped Transcribe"
+        );
     }
 
     #[test]

@@ -84,7 +84,7 @@ pub fn is_dismiss_phrase(raw: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct ConversationEngagement {
     phase: EngagementPhase,
-    awaiting_return_to_engaged: bool,
+    awaiting_prior_phase: Option<EngagementPhase>,
     speaking: bool,
     timeout: Duration,
 }
@@ -95,7 +95,7 @@ impl ConversationEngagement {
     pub fn new(timeout: Duration) -> Self {
         Self {
             phase: EngagementPhase::Standby,
-            awaiting_return_to_engaged: false,
+            awaiting_prior_phase: None,
             speaking: false,
             timeout,
         }
@@ -179,16 +179,16 @@ impl ConversationEngagement {
     /// Marks that an agent run has started.
     pub fn on_run_started(&mut self) {
         self.phase = EngagementPhase::Running;
-        self.awaiting_return_to_engaged = false;
+        self.awaiting_prior_phase = None;
     }
 
     /// Marks that the agent is awaiting an `ask_user` or `confirm` reply.
     pub fn on_awaiting_reply(&mut self) {
         if self.phase != EngagementPhase::AwaitingReply {
-            self.awaiting_return_to_engaged = matches!(
-                self.phase,
-                EngagementPhase::Running | EngagementPhase::Engaged { .. }
-            );
+            self.awaiting_prior_phase = match self.phase {
+                EngagementPhase::Running | EngagementPhase::Engaged { .. } => Some(self.phase),
+                EngagementPhase::Standby | EngagementPhase::AwaitingReply => None,
+            };
         }
         self.phase = EngagementPhase::AwaitingReply;
     }
@@ -196,12 +196,10 @@ impl ConversationEngagement {
     /// Restores the prior phase after the user submits an `ask_user` or `confirm` reply.
     pub fn on_reply_submitted(&mut self) {
         if self.phase == EngagementPhase::AwaitingReply {
-            let return_to_engaged = std::mem::take(&mut self.awaiting_return_to_engaged);
-            self.phase = if return_to_engaged {
-                EngagementPhase::Running
-            } else {
-                EngagementPhase::Standby
-            };
+            self.phase = self
+                .awaiting_prior_phase
+                .take()
+                .unwrap_or(EngagementPhase::Standby);
         }
     }
 
@@ -209,10 +207,10 @@ impl ConversationEngagement {
     pub fn on_run_finished_at(&mut self, now: Instant, engage_followup: bool) {
         let should_engage = match self.phase {
             EngagementPhase::Running => true,
-            EngagementPhase::AwaitingReply => self.awaiting_return_to_engaged,
+            EngagementPhase::AwaitingReply => self.awaiting_prior_phase.is_some(),
             EngagementPhase::Standby | EngagementPhase::Engaged { .. } => false,
         };
-        self.awaiting_return_to_engaged = false;
+        self.awaiting_prior_phase = None;
         self.phase = if engage_followup && should_engage {
             EngagementPhase::Engaged {
                 expires_at: now + self.timeout,
@@ -240,7 +238,7 @@ impl ConversationEngagement {
     /// Resets the state machine to `Standby` and clears `speaking`.
     pub fn reset_to_standby(&mut self) {
         self.phase = EngagementPhase::Standby;
-        self.awaiting_return_to_engaged = false;
+        self.awaiting_prior_phase = None;
         self.speaking = false;
     }
 

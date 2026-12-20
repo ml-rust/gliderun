@@ -273,11 +273,26 @@ pub fn is_whisper_model_installed(kind: WhisperModelKind) -> bool {
         .is_some_and(|d| has_whisper_models(&d))
 }
 
+/// Returns `true` if `path` indicates a Whisper `large-v3` or `turbo` model capable of
+/// Cantonese (`yue`) decoding.
+#[must_use]
+pub fn whisper_model_supports_cantonese(path: &Path) -> bool {
+    let s = path.to_string_lossy().to_ascii_lowercase();
+    s.contains("large-v3") || s.contains("turbo")
+}
+
+/// Returns `true` if `path` indicates an English-only (`.en`) Whisper model.
+#[must_use]
+pub fn whisper_model_is_english_only(path: &Path) -> bool {
+    let s = path.to_string_lossy().to_ascii_lowercase();
+    s.contains(".en")
+}
+
 /// Returns the resolved Whisper model directory if all required files are present.
 /// Checks `AXP_CU_VOICE_WHISPER_DIR` first, then `PREFERRED_WHISPER_MODEL`, then quantized
-/// variants (`LargeV3TurboQ6`, `SmallEnQ6`, `SmallQ6`, `BaseEnQ6`, `BaseQ6`, `TinyEnQ8`,
-/// `TinyQ8`), then legacy F32 variants.
-pub fn default_whisper_models_dir() -> Option<PathBuf> {
+/// variants preferring multilingual models when `preferred_languages` includes any non-English
+/// language code, then legacy F32 variants.
+pub fn default_whisper_models_dir_for_languages(preferred_languages: &[String]) -> Option<PathBuf> {
     if let Ok(env_dir) = std::env::var("AXP_CU_VOICE_WHISPER_DIR") {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
@@ -294,19 +309,40 @@ pub fn default_whisper_models_dir() -> Option<PathBuf> {
     {
         return Some(dir);
     }
-    for kind in [
-        WhisperModelKind::LargeV3TurboQ6,
-        WhisperModelKind::SmallEnQ6,
-        WhisperModelKind::SmallQ6,
-        WhisperModelKind::BaseEnQ6,
-        WhisperModelKind::BaseQ6,
-        WhisperModelKind::TinyEnQ8,
-        WhisperModelKind::TinyQ8,
-        WhisperModelKind::BaseEn,
-        WhisperModelKind::Base,
-        WhisperModelKind::Small,
-        WhisperModelKind::Tiny,
-    ] {
+    let needs_multilingual = preferred_languages.iter().any(|code| {
+        let lower = code.trim().to_ascii_lowercase();
+        !lower.is_empty() && lower != "en" && !lower.starts_with("en-")
+    });
+    let candidates: &[WhisperModelKind] = if needs_multilingual {
+        &[
+            WhisperModelKind::LargeV3TurboQ6,
+            WhisperModelKind::SmallQ6,
+            WhisperModelKind::BaseQ6,
+            WhisperModelKind::TinyQ8,
+            WhisperModelKind::SmallEnQ6,
+            WhisperModelKind::BaseEnQ6,
+            WhisperModelKind::TinyEnQ8,
+            WhisperModelKind::Base,
+            WhisperModelKind::Small,
+            WhisperModelKind::Tiny,
+            WhisperModelKind::BaseEn,
+        ]
+    } else {
+        &[
+            WhisperModelKind::LargeV3TurboQ6,
+            WhisperModelKind::SmallEnQ6,
+            WhisperModelKind::SmallQ6,
+            WhisperModelKind::BaseEnQ6,
+            WhisperModelKind::BaseQ6,
+            WhisperModelKind::TinyEnQ8,
+            WhisperModelKind::TinyQ8,
+            WhisperModelKind::BaseEn,
+            WhisperModelKind::Base,
+            WhisperModelKind::Small,
+            WhisperModelKind::Tiny,
+        ]
+    };
+    for &kind in candidates {
         if let Ok(dir) = install_whisper_dir_for(kind)
             && has_whisper_models(&dir)
         {
@@ -316,8 +352,18 @@ pub fn default_whisper_models_dir() -> Option<PathBuf> {
     None
 }
 
-async fn download_to_file(client: &reqwest::Client, url: &str, dest: &Path) -> GlideResult<()> {
-    let resp = client
+/// Returns the resolved Whisper model directory if all required files are present.
+/// Checks `AXP_CU_VOICE_WHISPER_DIR` first, then `PREFERRED_WHISPER_MODEL`, then quantized
+/// variants (`LargeV3TurboQ6`, `SmallEnQ6`, `SmallQ6`, `BaseEnQ6`, `BaseQ6`, `TinyEnQ8`,
+/// `TinyQ8`), then legacy F32 variants.
+pub fn default_whisper_models_dir() -> Option<PathBuf> {
+    default_whisper_models_dir_for_languages(&[])
+}
+
+async fn download_to_file(client: &reqwest::Client, url: &str, dest: &Path) -> GlideResult<String> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut resp = client
         .get(url)
         .send()
         .await
@@ -328,20 +374,43 @@ async fn download_to_file(client: &reqwest::Client, url: &str, dest: &Path) -> G
             resp.status()
         )));
     }
-    let bytes = resp.bytes().await.map_err(|err| {
-        GlideError::Provider(format!("failed to read response body from {url}: {err}"))
+    let mut file = tokio::fs::File::create(dest).await.map_err(|err| {
+        GlideError::Provider(format!(
+            "failed to create temporary file {}: {err}",
+            dest.display()
+        ))
     })?;
-    if bytes.is_empty() {
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        GlideError::Provider(format!("failed to read response chunk from {url}: {err}"))
+    })? {
+        hasher.update(&chunk);
+        total_bytes += chunk.len() as u64;
+        file.write_all(&chunk).await.map_err(|err| {
+            GlideError::Provider(format!(
+                "failed to write temporary file {}: {err}",
+                dest.display()
+            ))
+        })?;
+    }
+    if total_bytes == 0 {
         return Err(GlideError::Provider(format!(
             "downloaded empty response body from {url}"
         )));
     }
-    std::fs::write(dest, &bytes).map_err(|err| {
+    file.flush().await.map_err(|err| {
         GlideError::Provider(format!(
-            "failed to write temporary file {}: {err}",
+            "failed to flush temporary file {}: {err}",
             dest.display()
         ))
-    })
+    })?;
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(digest)
 }
 
 /// Downloads the specified Whisper model (`config.json`, `generation_config.json`,
@@ -369,7 +438,8 @@ pub async fn install_whisper_model(
 
     let result: GlideResult<()> = async {
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(300))
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .read_timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(|err| GlideError::Provider(format!("failed to build HTTP client: {err}")))?;
 
@@ -379,22 +449,12 @@ pub async fn install_whisper_model(
             for file in WHISPER_METADATA_FILES {
                 let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
                 let stg_path = staging.join(file);
-                download_to_file(&client, &url, &stg_path).await?;
+                let _ = download_to_file(&client, &url, &stg_path).await?;
                 staged.push((stg_path, models_dir.join(file)));
             }
             let gguf_url = format!("{MODELS_V1_BASE_URL}/{gguf_file}");
             let stg_gguf = staging.join(gguf_file);
-            download_to_file(&client, &gguf_url, &stg_gguf).await?;
-            let bytes = std::fs::read(&stg_gguf).map_err(|err| {
-                GlideError::Provider(format!(
-                    "failed to read staged GGUF file {}: {err}",
-                    stg_gguf.display()
-                ))
-            })?;
-            let actual_sha256: String = Sha256::digest(&bytes)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let actual_sha256 = download_to_file(&client, &gguf_url, &stg_gguf).await?;
             if actual_sha256 != expected_sha256 {
                 return Err(GlideError::Provider(format!(
                     "SHA-256 checksum mismatch for {gguf_file}: expected {expected_sha256}, got {actual_sha256}"
@@ -405,7 +465,7 @@ pub async fn install_whisper_model(
             for file in WHISPER_FILES {
                 let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
                 let stg_path = staging.join(file);
-                download_to_file(&client, &url, &stg_path).await?;
+                let _ = download_to_file(&client, &url, &stg_path).await?;
                 staged.push((stg_path, models_dir.join(file)));
             }
         }

@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Core runtime, instant commands, safety gate, and provider adapters for Gliderun (powered by axp-cu 0.17)"
+description = "Core runtime, instant commands, safety gate, and provider adapters for Gliderun (powered by axp-cu 0.18)"
 
 [features]
 default = []

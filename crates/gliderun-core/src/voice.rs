@@ -1238,7 +1238,11 @@ pub fn transcribe_local_wav_bytes_detailed(
         let resolved_dir = model_dir
             .filter(|p| !p.as_os_str().is_empty())
             .map(std::path::Path::to_path_buf)
-            .or_else(crate::whisper_install::default_whisper_models_dir)?;
+            .or_else(|| {
+                crate::whisper_install::default_whisper_models_dir_for_languages(
+                    preferred_languages,
+                )
+            })?;
 
         let mut samples = Vec::with_capacity(pcm_bytes.len() / 2);
         for pair in pcm_bytes.as_chunks::<2>().0 {
@@ -1246,7 +1250,10 @@ pub fn transcribe_local_wav_bytes_detailed(
             samples.push(f32::from(sample) / 32768.0);
         }
 
-        let explicit = language.and_then(to_whisper_language_code);
+        let supports_yue = crate::whisper_install::whisper_model_supports_cantonese(&resolved_dir);
+        let explicit = language
+            .and_then(to_whisper_language_code)
+            .filter(|code| supports_yue || code != "yue");
         let result = if let Some(code) = &explicit {
             let opts = axp_cu_plugin_voice::TranscribePcmOptions {
                 language: Some(code.as_str()),
@@ -1260,7 +1267,10 @@ pub fn transcribe_local_wav_bytes_detailed(
                 &opts,
             )
         } else {
-            let allowed = resolve_whisper_allowed_languages(preferred_languages);
+            let mut allowed = resolve_whisper_allowed_languages(preferred_languages);
+            if !supports_yue {
+                allowed.retain(|c| c != "yue");
+            }
             let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
             let opts = if !allowed_refs.is_empty() {
                 axp_cu_plugin_voice::TranscribePcmOptions {
@@ -1723,7 +1733,7 @@ impl VoiceProvider for OpenAiCompatibleVoiceProvider {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("audio.wav")
-                .to_string();
+                .replace(['"', '\r', '\n'], "_");
 
             static BOUNDARY_SEQ: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(0);
@@ -2180,5 +2190,36 @@ mod tests {
             multi["primary_language_bias"],
             serde_json::json!(DEFAULT_PRIMARY_LANGUAGE_BIAS)
         );
+    }
+
+    #[test]
+    fn cantonese_support_detects_v3_turbo_and_filters_v2_models() {
+        let v2_path = std::path::Path::new("/models/whisper-small-q6");
+        let v3_path = std::path::Path::new("/models/whisper-large-v3-turbo-q6");
+        assert!(!crate::whisper_install::whisper_model_supports_cantonese(
+            v2_path
+        ));
+        assert!(crate::whisper_install::whisper_model_supports_cantonese(
+            v3_path
+        ));
+        assert!(crate::whisper_install::whisper_model_is_english_only(
+            std::path::Path::new("/models/whisper-small.en-q6")
+        ));
+        assert!(!crate::whisper_install::whisper_model_is_english_only(
+            v3_path
+        ));
+
+        let prefs = vec!["yue".to_string(), "en".to_string()];
+        let mut allowed_v2 = resolve_whisper_allowed_languages(&prefs);
+        if !crate::whisper_install::whisper_model_supports_cantonese(v2_path) {
+            allowed_v2.retain(|c| c != "yue");
+        }
+        assert_eq!(allowed_v2, vec!["en"]);
+
+        let mut allowed_v3 = resolve_whisper_allowed_languages(&prefs);
+        if !crate::whisper_install::whisper_model_supports_cantonese(v3_path) {
+            allowed_v3.retain(|c| c != "yue");
+        }
+        assert_eq!(allowed_v3, vec!["yue", "en"]);
     }
 }
