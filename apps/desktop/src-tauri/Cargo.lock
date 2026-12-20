@@ -375,9 +375,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu"
-version = "0.17.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc970d90c08e16a58fbd19a765bba787dbe8a2c1a239e5b624384fb7d62d7659"
+checksum = "1865b2dc4c6a490806ae1fea887016efffdc5f0703c1a9916c999466d8bdf572"
 dependencies = [
  "axp-cu-core",
  "axp-cu-linux",
@@ -389,9 +389,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-core"
-version = "0.17.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a510433c9a5cd441f48789b04731b25cd03cc132c04a9291c63c0178b8168455"
+checksum = "54528a346ffa97eb7d2c7e9275f8fa12d36dfa543017c557363ba8a6125c304a"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -404,9 +404,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-linux"
-version = "0.17.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe522d342c8b1076597a335dc5a59c9d964c69e4c5706f8b6646855b9b06edba"
+checksum = "b679720b93578667f28c0c4153a506ee7b9aedc1c798218ad0e0be49c6fab95e"
 dependencies = [
  "ashpd",
  "axp-cu-core",
@@ -421,9 +421,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-macos"
-version = "0.17.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "991e793f44aa64aed32a160d8689bca7a029a10d767924840da53f80e0d6bd3d"
+checksum = "3fec3d3e8430b885a6ae5cbd18f322a75f0123970b81b2982610bcfa2a212575"
 dependencies = [
  "accessibility-ng",
  "axp-cu-core",
@@ -442,9 +442,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-plugin-voice"
-version = "0.17.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "610023ff771a3ceb325a0083c031b7042dd3c6ae268b3e7c6fb3b2eaf7994d24"
+checksum = "6fe56cf99842393099f75309d5e952c4453951ca7061bcf1c776e20826f701bc"
 dependencies = [
  "async-trait",
  "axp-cu-core",
@@ -458,9 +458,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-reactive"
-version = "0.17.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66e63d921ffaf1a1145c0a7def3cdce61c6f9ddcff750e0288b1b5de0382fea3"
+checksum = "3e18dbb82b9825cfc97a7614eb006479636d20fa42a2e2ea1f4e2b0c47f0ea57"
 dependencies = [
  "axp-cu-core",
  "image",
@@ -473,9 +473,9 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-windows"
-version = "0.17.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a985a0278c93055af5b6ba47774417ad7591497f6a4142673fc36b17b1942167"
+checksum = "4b36b8e87547aac1765fbf98d01bc5ade10f4a8820662addf158303d2d0a351b"
 dependencies = [
  "axp-cu-core",
  "base64 0.22.1",
@@ -642,9 +642,9 @@ dependencies = [
 
 [[package]]
 name = "boostr"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ea6b4e83288841b980ebd131521d791c98f967714e582984aac2220cc75431e"
+checksum = "7f2d1961f026ba8180dcd3d00b1a2578a448b59d249b6b26e5f93faff98c617e"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -1397,7 +1397,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.60.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1724,7 +1724,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2161,7 +2161,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3318,7 +3318,7 @@ dependencies = [
  "png",
  "serde",
  "thiserror 2.0.21",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4564,7 +4564,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4994,7 +4994,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5007,7 +5007,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5065,7 +5065,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5226,7 +5226,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
 dependencies = [
  "annotate-snippets 0.12.18",
- "base64 0.21.7",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -5496,7 +5496,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6351,7 +6351,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6708,7 +6708,7 @@ dependencies = [
  "png",
  "serde",
  "thiserror 2.0.21",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6762,7 +6762,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6953,9 +6953,9 @@ dependencies = [
 
 [[package]]
 name = "voxr"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62af7dbfad173a990a302fd0b06380340176abb07a013c93dddc958160df7472"
+checksum = "60000273bb7013996e33e51eb59d9ad80e192455e342658dc143f4e286e27dc3"
 dependencies = [
  "biquad",
  "boostr",
@@ -7526,7 +7526,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7547,7 +7547,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-quartz-core",
  "raw-window-handle",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
  "windows-version",
 ]
 
@@ -8251,7 +8251,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8626,7 +8626,7 @@ dependencies = [
  "memchr",
  "nix 0.31.4",
  "typed-path",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
  "zeroize",
  "zopfli",
 ]

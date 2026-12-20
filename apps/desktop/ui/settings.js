@@ -1986,7 +1986,7 @@ function renderPreferredLanguagesUi() {
     } else if (preferredLanguages.length === 1) {
       voiceLanguageHintEl.textContent = `Pinned to ${formatLanguageLabel(preferredLanguages[0])} for speech recognition and replies.`;
     } else {
-      voiceLanguageHintEl.textContent = "Cloud STT & AI replies are restricted to your ranked list (defaulting to #1 Primary). Local Whisper candidate restriction activates with axp-cu-plugin-voice 0.18+.";
+      voiceLanguageHintEl.textContent = "Local Whisper, cloud STT, and AI replies are restricted to your ranked list (defaulting to #1 Primary on close ties).";
     }
   }
   if (voiceResponseLanguagePolicyEl) {

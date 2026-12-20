@@ -174,10 +174,12 @@ pub use voice::{AxpTtsProvider, prewarm_local_tts, synthesize_local_tts_stream};
 #[cfg(feature = "plugin-voice")]
 pub use voice::{AxpVoicePluginProvider, register_axp_voice_plugin};
 pub use voice::{
-    GeminiVoiceProvider, OpenAiCompatibleVoiceProvider, SpeakAudioOutput, SpeakOptions,
-    TranscribeRequest, TranscribeResult, VoiceInfo, VoiceProvider, VoiceRegistry, VoiceStatus,
+    DEFAULT_PRIMARY_LANGUAGE_BIAS, GeminiVoiceProvider, LocalTranscribeOutput,
+    OpenAiCompatibleVoiceProvider, SpeakAudioOutput, SpeakOptions, TranscribeRequest,
+    TranscribeResult, VoiceInfo, VoiceProvider, VoiceRegistry, VoiceStatus,
     WhisperHttpVoiceProvider, clear_voice_caches, clear_voice_caches_async, detect_voice_engines,
-    f32_samples_to_pcm16_wav, is_bare_domain_hallucination, transcribe_local_wav_bytes,
+    f32_samples_to_pcm16_wav, is_bare_domain_hallucination, resolve_whisper_allowed_languages,
+    to_whisper_language_code, transcribe_local_wav_bytes, transcribe_local_wav_bytes_detailed,
     transcribe_local_wav_bytes_with_prefs,
 };
 pub use voice_pipeline::{

@@ -5706,7 +5706,7 @@ async fn transcribe_wav_bytes_inner(
             .is_some_and(|engine| engine.id() == "axp-voice"),
     };
 
-    let raw = if use_local_axp_voice {
+    let (raw, detected_language) = if use_local_axp_voice {
         let bytes_for_stt = speech_wav.clone();
         let model_dir_path = model_dir
             .map(str::trim)
@@ -5718,7 +5718,7 @@ async fn transcribe_wav_bytes_inner(
             .map(str::to_string);
         let prefs_for_stt = preferred_languages.to_vec();
         let in_memory = tokio::task::spawn_blocking(move || {
-            gliderun_core::transcribe_local_wav_bytes_with_prefs(
+            gliderun_core::transcribe_local_wav_bytes_detailed(
                 &bytes_for_stt,
                 model_dir_path.as_deref(),
                 lang_opt.as_deref(),
@@ -5729,7 +5729,8 @@ async fn transcribe_wav_bytes_inner(
         .map_err(|err| format!("local transcription task failed: {err}"))?;
 
         if let Some(res) = in_memory {
-            res.map_err(|err| err.to_string())?
+            let out = res.map_err(|err| err.to_string())?;
+            (out.text, out.detected_language)
         } else {
             return Err("local Whisper model is not installed or failed to transcribe".to_string());
         }
@@ -5776,7 +5777,7 @@ async fn transcribe_wav_bytes_inner(
             .await
             .map_err(|e| e.to_string());
         let _ = std::fs::remove_file(&tmp_path);
-        res?.text
+        (res?.text, None)
     };
 
     let clean = gliderun_core::voice::sanitize_transcript(&raw);
@@ -5790,18 +5791,42 @@ async fn transcribe_wav_bytes_inner(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64;
+            let detail = match detected_language.as_deref() {
+                Some(dlang) => format!("[{dlang}] {}", raw.trim()),
+                None => raw.trim().to_string(),
+            };
             record_live_trace_event(
                 app_handle,
                 gliderun_core::TraceEvent::VoiceEvent {
                     stage: "stt".to_string(),
                     outcome: "dropped_hallucination".to_string(),
-                    detail: Some(raw.trim().to_string()),
+                    detail: Some(detail),
                     latency_ms: None,
                     timestamp_ms,
                 },
             );
         }
         return Ok(None);
+    }
+
+    if clean.is_some()
+        && let Some(app_handle) = app
+        && let Some(dlang) = &detected_language
+    {
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        record_live_trace_event(
+            app_handle,
+            gliderun_core::TraceEvent::VoiceEvent {
+                stage: "stt".to_string(),
+                outcome: "detected_language".to_string(),
+                detail: Some(dlang.clone()),
+                latency_ms: None,
+                timestamp_ms,
+            },
+        );
     }
 
     Ok(clean)

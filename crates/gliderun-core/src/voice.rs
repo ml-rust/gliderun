@@ -42,6 +42,69 @@ pub fn effective_stt_language(language: Option<&str>, preferred: &[String]) -> O
     None
 }
 
+/// Default logit bias applied to the #1 primary language when Whisper runs
+/// constrained detection over 2+ ranked candidate languages.
+pub const DEFAULT_PRIMARY_LANGUAGE_BIAS: f32 = 1.0;
+
+/// Detailed output returned by local in-process Whisper transcription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalTranscribeOutput {
+    pub text: String,
+    pub detected_language: Option<String>,
+}
+
+/// Normalizes a language tag to a lowercase Whisper primary ISO subtag
+/// (e.g. `"en-US"` -> `"en"`, `"zh_CN"` -> `"zh"`, `"ms"` -> `"ms"`, `"auto"` -> `None`).
+#[must_use]
+pub fn to_whisper_language_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let normalized = crate::config::normalize_language_code(trimmed)?;
+    let primary = normalized.split('-').next().unwrap_or(&normalized);
+    if primary.is_empty() {
+        None
+    } else {
+        Some(primary.to_string())
+    }
+}
+
+/// Maps ranked `preferred_languages` to lowercase Whisper primary ISO codes,
+/// deduplicating while preserving rank order.
+#[must_use]
+pub fn resolve_whisper_allowed_languages(preferred_languages: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(preferred_languages.len());
+    for raw in preferred_languages {
+        if let Some(code) = to_whisper_language_code(raw)
+            && !out.contains(&code)
+        {
+            out.push(code);
+        }
+    }
+    out
+}
+
+#[cfg(any(feature = "plugin-voice", test))]
+fn apply_axp_voice_language_params(
+    args: &mut serde_json::Value,
+    language: Option<&str>,
+    preferred_languages: &[String],
+) {
+    let explicit = language.and_then(to_whisper_language_code);
+    if let Some(code) = explicit {
+        args["language"] = serde_json::Value::String(code);
+        return;
+    }
+    let allowed = resolve_whisper_allowed_languages(preferred_languages);
+    if allowed.len() == 1 {
+        args["language"] = serde_json::Value::String(allowed[0].clone());
+    } else if allowed.len() >= 2 {
+        args["allowed_languages"] = serde_json::json!(allowed);
+        args["primary_language_bias"] = serde_json::json!(DEFAULT_PRIMARY_LANGUAGE_BIAS);
+    }
+}
+
 fn build_gemini_transcribe_prompt(
     language: Option<&str>,
     preferred_languages: &[String],
@@ -1095,16 +1158,15 @@ impl VoiceProvider for AxpVoicePluginProvider {
                 crate::whisper_install::default_whisper_models_dir()
                     .map(|p| p.display().to_string())
             });
-        let language = effective_stt_language(req.language.as_deref(), &req.preferred_languages);
+        let language = req.language.clone();
+        let preferred_languages = req.preferred_languages.clone();
 
         Box::pin(async move {
             let mut args = serde_json::json!({ "path": path });
             if let Some(dir) = model_dir {
                 args["model_dir"] = serde_json::Value::String(dir);
             }
-            if let Some(lang) = language {
-                args["language"] = serde_json::Value::String(lang);
-            }
+            apply_axp_voice_language_params(&mut args, language.as_deref(), &preferred_languages);
 
             let backend = crate::backend::DesktopBackend::Demo;
             let raw =
@@ -1160,16 +1222,16 @@ pub fn transcribe_local_wav_bytes(
 }
 
 /// Transcribes a standard 16 kHz mono 16-bit PCM WAV buffer in memory using the user's
-/// ranked `preferred_languages`.
+/// ranked `preferred_languages`, returning both the transcript and Whisper's detected language.
 ///
 /// Returns `None` if `plugin-voice-whisper` is disabled, no Whisper model is resolved,
 /// or `wav_bytes` is not a standard 16 kHz mono PCM16 WAV.
-pub fn transcribe_local_wav_bytes_with_prefs(
+pub fn transcribe_local_wav_bytes_detailed(
     wav_bytes: &[u8],
     model_dir: Option<&std::path::Path>,
     language: Option<&str>,
     preferred_languages: &[String],
-) -> Option<GlideResult<String>> {
+) -> Option<GlideResult<LocalTranscribeOutput>> {
     #[cfg(feature = "plugin-voice-whisper")]
     {
         let pcm_bytes = crate::vad_gate::parse_wav_pcm16_16k_mono(wav_bytes)?;
@@ -1184,15 +1246,50 @@ pub fn transcribe_local_wav_bytes_with_prefs(
             samples.push(f32::from(sample) / 32768.0);
         }
 
-        let lang = effective_stt_language(language, preferred_languages);
-        Some(
-            axp_cu_plugin_voice::transcribe_pcm_f32(
+        let explicit = language.and_then(to_whisper_language_code);
+        let result = if let Some(code) = &explicit {
+            let opts = axp_cu_plugin_voice::TranscribePcmOptions {
+                language: Some(code.as_str()),
+                allowed_languages: &[],
+                primary_language_bias: 0.0,
+            };
+            axp_cu_plugin_voice::transcribe_pcm_f32_with_options(
                 &resolved_dir,
                 &samples,
                 16_000,
-                lang.as_deref(),
+                &opts,
             )
-            .map_err(GlideError::from),
+        } else {
+            let allowed = resolve_whisper_allowed_languages(preferred_languages);
+            let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
+            let opts = if !allowed_refs.is_empty() {
+                axp_cu_plugin_voice::TranscribePcmOptions {
+                    language: None,
+                    allowed_languages: &allowed_refs,
+                    primary_language_bias: if allowed_refs.len() >= 2 {
+                        DEFAULT_PRIMARY_LANGUAGE_BIAS
+                    } else {
+                        0.0
+                    },
+                }
+            } else {
+                axp_cu_plugin_voice::TranscribePcmOptions::default()
+            };
+            axp_cu_plugin_voice::transcribe_pcm_f32_with_options(
+                &resolved_dir,
+                &samples,
+                16_000,
+                &opts,
+            )
+        };
+
+        Some(
+            result
+                .map(|out| LocalTranscribeOutput {
+                    text: out.text,
+                    detected_language: out.detected_language,
+                })
+                .map_err(GlideError::from),
         )
     }
     #[cfg(not(feature = "plugin-voice-whisper"))]
@@ -1200,6 +1297,18 @@ pub fn transcribe_local_wav_bytes_with_prefs(
         let _ = (wav_bytes, model_dir, language, preferred_languages);
         None
     }
+}
+
+/// Transcribes a standard 16 kHz mono 16-bit PCM WAV buffer in memory using the user's
+/// ranked `preferred_languages`, returning only the transcript text.
+pub fn transcribe_local_wav_bytes_with_prefs(
+    wav_bytes: &[u8],
+    model_dir: Option<&std::path::Path>,
+    language: Option<&str>,
+    preferred_languages: &[String],
+) -> Option<GlideResult<String>> {
+    transcribe_local_wav_bytes_detailed(wav_bytes, model_dir, language, preferred_languages)
+        .map(|r| r.map(|o| o.text))
 }
 
 /// Clears any cached in-process voice models (no-op when `plugin-voice` is disabled).
@@ -2022,5 +2131,54 @@ mod tests {
         assert!(p.contains("1. English (en) [primary], 2. Malay (ms)"));
         let pinned = build_gemini_transcribe_prompt(Some("ms"), &["en".into(), "ms".into()]);
         assert!(pinned.contains("in language `ms`"));
+    }
+
+    #[test]
+    fn to_whisper_language_code_extracts_primary_subtag() {
+        assert_eq!(to_whisper_language_code("en-US").as_deref(), Some("en"));
+        assert_eq!(to_whisper_language_code("zh_CN").as_deref(), Some("zh"));
+        assert_eq!(to_whisper_language_code("ms").as_deref(), Some("ms"));
+        assert_eq!(to_whisper_language_code("yue").as_deref(), Some("yue"));
+        assert_eq!(to_whisper_language_code("auto"), None);
+        assert_eq!(to_whisper_language_code("  AUTO "), None);
+        assert_eq!(to_whisper_language_code(""), None);
+    }
+
+    #[test]
+    fn resolve_whisper_allowed_languages_dedups_preserving_rank() {
+        let prefs = vec![
+            "en-US".to_string(),
+            "ms".to_string(),
+            "en-GB".to_string(),
+            "auto".to_string(),
+            "zh_CN".to_string(),
+            "ms".to_string(),
+        ];
+        assert_eq!(
+            resolve_whisper_allowed_languages(&prefs),
+            vec!["en", "ms", "zh"]
+        );
+    }
+
+    #[test]
+    fn axp_voice_language_params_handles_explicit_single_and_multi() {
+        let mut explicit = serde_json::json!({});
+        apply_axp_voice_language_params(&mut explicit, Some("ms-MY"), &["en".into(), "zh".into()]);
+        assert_eq!(explicit["language"], "ms");
+        assert!(explicit.get("allowed_languages").is_none());
+
+        let mut single = serde_json::json!({});
+        apply_axp_voice_language_params(&mut single, None, &["en-US".into()]);
+        assert_eq!(single["language"], "en");
+        assert!(single.get("allowed_languages").is_none());
+
+        let mut multi = serde_json::json!({});
+        apply_axp_voice_language_params(&mut multi, None, &["en-US".into(), "ms".into()]);
+        assert!(multi.get("language").is_none());
+        assert_eq!(multi["allowed_languages"], serde_json::json!(["en", "ms"]));
+        assert_eq!(
+            multi["primary_language_bias"],
+            serde_json::json!(DEFAULT_PRIMARY_LANGUAGE_BIAS)
+        );
     }
 }
