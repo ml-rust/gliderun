@@ -4423,22 +4423,25 @@ async fn install_whisper_models(
 #[tauri::command]
 async fn select_whisper_model(
     model: String,
+    persist: Option<bool>,
     warm: State<'_, WarmRegistries>,
     runtime_cfg: State<'_, SharedRuntimeConfig>,
 ) -> Result<serde_json::Value, String> {
     let kind = WhisperModelKind::from_id(&model);
     let next_id = kind.map(|k| k.id().to_string());
-    let prev_id = runtime_cfg
-        .0
-        .read()
-        .ok()
-        .and_then(|g| g.voice.whisper_model.clone());
-    let changed = prev_id != next_id;
-    gliderun_core::set_preferred_whisper_model(kind);
-    if changed {
-        persist_whisper_model_pref(&runtime_cfg, next_id.clone()).await?;
-        gliderun_core::clear_voice_caches_async().await;
-        warm.reload_voice();
+    if persist != Some(false) {
+        let prev_id = runtime_cfg
+            .0
+            .read()
+            .ok()
+            .and_then(|g| g.voice.whisper_model.clone());
+        let changed = prev_id != next_id;
+        gliderun_core::set_preferred_whisper_model(kind);
+        if changed {
+            persist_whisper_model_pref(&runtime_cfg, next_id.clone()).await?;
+            gliderun_core::clear_voice_caches_async().await;
+            warm.reload_voice();
+        }
     }
     let installed = kind.is_some_and(gliderun_core::is_whisper_model_installed);
     Ok(serde_json::json!({
@@ -6118,8 +6121,13 @@ async fn save_runtime_config(
     runtime_cfg: State<'_, SharedRuntimeConfig>,
 ) -> Result<gliderun_core::RuntimeConfig, String> {
     config.normalize();
-    {
+    let prev_whisper_model = {
         let _save_guard = RUNTIME_CONFIG_SAVE_LOCK.lock().await;
+        let prev = runtime_cfg
+            .0
+            .read()
+            .ok()
+            .and_then(|g| g.voice.whisper_model.clone());
         let cfg_to_save = config.clone();
         tokio::task::spawn_blocking(move || gliderun_core::save_runtime_config(&cfg_to_save, None))
             .await
@@ -6127,6 +6135,18 @@ async fn save_runtime_config(
             .map_err(|e| e.to_string())?;
         if let Ok(mut guard) = runtime_cfg.0.write() {
             *guard = config.clone();
+        }
+        prev
+    };
+    let next_whisper_model = config.voice.whisper_model.clone();
+    let next_kind = next_whisper_model
+        .as_deref()
+        .map(WhisperModelKind::from_str_loose);
+    gliderun_core::set_preferred_whisper_model(next_kind);
+    if prev_whisper_model != next_whisper_model {
+        gliderun_core::clear_voice_caches_async().await;
+        if let Some(warm) = app.try_state::<WarmRegistries>() {
+            warm.reload_voice();
         }
     }
     if let Some(pipeline) = app.try_state::<SharedVoicePipeline>() {
@@ -6737,7 +6757,7 @@ async fn set_voice_output_state(
     if let Some(s) = seq {
         let mut current = VOICE_OUTPUT_STATE_SEQ.load(Ordering::SeqCst);
         loop {
-            if s < current {
+            if s <= current {
                 return Ok(());
             }
             match VOICE_OUTPUT_STATE_SEQ.compare_exchange_weak(

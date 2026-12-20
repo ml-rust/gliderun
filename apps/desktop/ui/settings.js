@@ -79,7 +79,17 @@ if (whisperModelSelect) {
     if (!invoke) return;
     try {
       const res = await invoke("select_whisper_model", { model: whisperModelSelect.value });
-      lastAppliedWhisperModel = whisperModelSelect.value;
+      const selectedId = typeof res?.model === "string" ? res.model : whisperModelSelect.value;
+      if (loadedRuntimeConfig) {
+        loadedRuntimeConfig = {
+          ...loadedRuntimeConfig,
+          voice: {
+            ...(loadedRuntimeConfig.voice || {}),
+            whisper_model: selectedId,
+          },
+        };
+      }
+      lastAppliedWhisperModel = selectedId;
       selectedWhisperInstalled = Boolean(res?.installed);
       updateWhisperCardStatus(selectedWhisperInstalled);
     } catch (_) {}
@@ -267,8 +277,18 @@ async function runInstallWhisper(btn, statusEl) {
   try {
     const dir = await invoke("install_whisper_models", { model });
     installingWhisper = false;
+    if (loadedRuntimeConfig) {
+      loadedRuntimeConfig = {
+        ...loadedRuntimeConfig,
+        voice: {
+          ...(loadedRuntimeConfig.voice || {}),
+          whisper_model: model,
+        },
+      };
+    }
     lastAppliedWhisperModel = model;
     selectedWhisperInstalled = true;
+    updateWhisperCardStatus(true);
     if (statusEl) statusEl.textContent = "Installed: " + dir;
     await load();
   } catch (err) {
@@ -603,11 +623,11 @@ if (engagementTimeoutSecsEl) {
   };
 }
 
-if (invoke) {
-  invoke("get_runtime_config").then(applyRuntimeConfigToUi).catch((err) => {
-    if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = window.formatUserError(err, "Could not load runtime config.");
-  });
-}
+const runtimeConfigLoadedPromise = invoke
+  ? invoke("get_runtime_config").then(applyRuntimeConfigToUi).catch((err) => {
+      if (runtimeConfigStatusEl) runtimeConfigStatusEl.textContent = window.formatUserError(err, "Could not load runtime config.");
+    })
+  : Promise.resolve();
 if (privacyMaskSecureEl) {
   privacyMaskSecureEl.onchange = () => {
     if (invoke && loadedRuntimeConfig) saveRuntimeConfig();
@@ -2184,9 +2204,7 @@ async function load() {
   if (quickStart) quickStart.textContent = "Checking…";
   try {
     if (!invoke) throw Error("Open Settings in the desktop app.");
-    if (whisperModelSelect) {
-      await invoke("select_whisper_model", { model: whisperModelSelect.value }).catch(() => {});
-    }
+    await runtimeConfigLoadedPromise;
     const [report, voiceList, liveList, providersCfg, smartTurnStatus] = await Promise.all([
       invoke("doctor"),
       invoke("voice_engines"),
@@ -2576,8 +2594,7 @@ async function load() {
 
     if (whisperModelSelect && invoke && (lastAppliedWhisperModel !== whisperModelSelect.value || selectedWhisperInstalled === null)) {
       try {
-        const res = await invoke("select_whisper_model", { model: whisperModelSelect.value });
-        lastAppliedWhisperModel = whisperModelSelect.value;
+        const res = await invoke("select_whisper_model", { model: whisperModelSelect.value, persist: false });
         selectedWhisperInstalled = Boolean(res?.installed);
       } catch (_) {}
     }

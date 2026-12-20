@@ -560,7 +560,7 @@ function isProbableTtsEcho(transcript) {
   return false;
 }
 
-let voiceOutputSeq = 0;
+let voiceOutputSeq = Date.now() * 1000;
 let voiceOutputSyncChain = Promise.resolve();
 let liveAudioSpeaking = false;
 let lastDetectedLanguage = "";
@@ -619,11 +619,11 @@ function stopSpeaking() {
   }
 }
 
-async function playLiveAudio(ev, fallbackText = "") {
+async function playLiveAudio(ev, fallbackText = "", { fromStream = false } = {}) {
   const enabled =
     localStorage.getItem("gliderun.speak") === "1" ||
     localStorage.getItem("gliderun.speak_replies") === "1";
-  if (!enabled || !ev?.bytes) return;
+  if (!enabled || !ev?.bytes) return false;
 
   const spokenText =
     typeof ev.text === "string" && ev.text.trim() ? ev.text : fallbackText;
@@ -705,7 +705,7 @@ async function playLiveAudio(ev, fallbackText = "") {
       }
     };
     src.start(startAt);
-    return;
+    return true;
   }
 
   stopSpeaking();
@@ -742,8 +742,9 @@ async function playLiveAudio(ev, fallbackText = "") {
     cleanup();
     startVoiceCooldown();
   }
+  return startedSpeaking;
   } finally {
-    if (!startedSpeaking && voiceOutputState === "priming") {
+    if (!fromStream && !startedSpeaking && voiceOutputState === "priming") {
       voiceOutputState = "silent";
       syncVoiceOutputState("silent");
     }
@@ -836,7 +837,8 @@ function speakWithBrowser(text, speed) {
 
 function syncVoiceOutputState(state, text = null) {
   if (!invoke) return;
-  const seq = ++voiceOutputSeq;
+  voiceOutputSeq = Math.max(voiceOutputSeq + 1, Date.now() * 1000);
+  const seq = voiceOutputSeq;
   voiceOutputSyncChain = voiceOutputSyncChain
     .then(() => invoke("set_voice_output_state", { state, text, seq }))
     .catch(() => {});
@@ -883,16 +885,16 @@ async function speak(text) {
           if (seq !== speakSeq) return;
           const payload = event && event.payload;
           if (!payload || !payload.pcm_base64) return;
-          streamedAny = true;
           const rate = Number.isFinite(payload.sample_rate) ? payload.sample_rate : 24000;
           ttsAudioChain = ttsAudioChain
-            .then(() => {
+            .then(async () => {
               if (seq !== speakSeq) return;
-              return playLiveAudio({
+              const played = await playLiveAudio({
                 bytes: payload.pcm_base64,
                 mime_type: `audio/pcm;rate=${rate}`,
                 text,
-              }, text);
+              }, text, { fromStream: true });
+              if (played) streamedAny = true;
             })
             .catch(() => {});
         });
@@ -903,6 +905,7 @@ async function speak(text) {
           ttsEngine: localNeuralEngine(),
         });
         if (unlisten) unlisten();
+        await ttsAudioChain;
         if (seq !== speakSeq) return;
         if (streamedAny) {
           handedOff = true;
@@ -910,6 +913,7 @@ async function speak(text) {
         }
       } catch {
         if (unlisten) unlisten();
+        await ttsAudioChain;
         if (seq !== speakSeq) return;
       }
     }
@@ -947,6 +951,7 @@ async function speak(text) {
       };
       clearCooldownPreRoll();
       voiceOutputState = "speaking";
+      syncVoiceOutputState("speaking", text);
       audio.onended = () => {
         cleanup();
         startVoiceCooldown();
