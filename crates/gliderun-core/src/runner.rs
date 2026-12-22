@@ -2068,6 +2068,7 @@ impl GlideRunner {
         let mut last_structural_hash: Option<u64> = None;
         let mut prev_turn_a11y_clean = false;
         let mut prev_window_info: Option<WindowInfo> = None;
+        let mut prev_scene_frame: Option<(String, std::sync::Arc<RawFrame>)> = None;
         let mut step_counter: usize = 0;
         let mut actions_since_ask: Option<usize> = None;
         let mut anti_ping_pong_used = false;
@@ -2281,11 +2282,30 @@ impl GlideRunner {
 
                 let mut foreground_modal_bounds = None;
                 let mut modal_text_context = String::new();
+                let dirty_rects = match raw_frame.as_ref() {
+                    Some(frame) => {
+                        let surface_key = if composite_layout.is_some() {
+                            "composite".to_string()
+                        } else if multi_surface_layout.is_some() {
+                            "multi".to_string()
+                        } else {
+                            format!(
+                                "monitor:{}",
+                                resolved_monitor_id.as_deref().unwrap_or("primary")
+                            )
+                        };
+                        let prev = prev_scene_frame
+                            .as_ref()
+                            .map(|(k, f)| (k.as_str(), f.as_ref()));
+                        crate::perception::compute_surface_frame_delta(prev, &surface_key, frame)
+                    }
+                    None => Vec::new(),
+                };
                 let scene_input = SceneInput {
                     frame: None,
                     active_window: active_win.as_ref(),
                     cursor: cursor_st.as_ref(),
-                    dirty_rects: &[],
+                    dirty_rects: &dirty_rects,
                 };
                 let scene =
                     analyze_scene(&scene_input, candidates.clone(), &SceneConfig::default());
@@ -2749,7 +2769,7 @@ impl GlideRunner {
                     timestamp_ms: now_timestamp_ms(),
                 });
 
-                // Build ActionCandidates from a11y + optional pure-Rust local OCR (axp-cu 0.16) on masked frame.
+                // Build ActionCandidates from a11y + optional pure-Rust local OCR (axp-cu) on masked frame.
                 if !held_frame
                     && !skip_followup_jpeg
                     && let (Some(ocr), Some(raw)) = (&ocr_engine, raw_frame.as_ref())
@@ -2811,11 +2831,37 @@ impl GlideRunner {
                             }),
                         (_, c) => c.cloned(),
                     };
+                    let dirty_rects = match raw_frame.as_ref() {
+                        Some(frame) => {
+                            let surface_key = if composite_layout.is_some() {
+                                "composite".to_string()
+                            } else if multi_surface_layout.is_some() {
+                                "multi".to_string()
+                            } else {
+                                format!(
+                                    "monitor:{}",
+                                    resolved_monitor_id.as_deref().unwrap_or("primary")
+                                )
+                            };
+                            let prev = prev_scene_frame
+                                .as_ref()
+                                .map(|(k, f)| (k.as_str(), f.as_ref()));
+                            let rects = crate::perception::compute_surface_frame_delta(
+                                prev,
+                                &surface_key,
+                                frame,
+                            );
+                            prev_scene_frame =
+                                Some((surface_key, std::sync::Arc::new(frame.clone())));
+                            rects
+                        }
+                        None => Vec::new(),
+                    };
                     let scene_input = SceneInput {
                         frame: raw_frame.as_ref(),
                         active_window: scene_active_win.as_ref(),
                         cursor: scene_cursor.as_ref(),
-                        dirty_rects: &[],
+                        dirty_rects: &dirty_rects,
                     };
                     let scene = analyze_scene(&scene_input, candidates, &SceneConfig::default());
                     let compact_scene = scene.to_compact_lines(8);

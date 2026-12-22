@@ -30,6 +30,37 @@ pub fn detect_foreground_modal_bounds(
         .map(|r| r.bounds)
 }
 
+/// Computes [`axp_cu::DirtyRect`] regions between two consecutive frames when they share
+/// dimensions, pixel format, and logical surface key (e.g. monitor/window ID).
+/// Returns an empty vector on the first frame or after any surface/resolution change.
+#[must_use]
+pub fn compute_surface_frame_delta(
+    prev: Option<(&str, &RawFrame)>,
+    curr_surface_key: &str,
+    curr: &RawFrame,
+) -> Vec<axp_cu::DirtyRect> {
+    let Some((prev_key, prev_frame)) = prev else {
+        return Vec::new();
+    };
+    if prev_key != curr_surface_key
+        || prev_frame.width != curr.width
+        || prev_frame.height != curr.height
+        || prev_frame.format != curr.format
+    {
+        return Vec::new();
+    }
+    axp_cu::compute_frame_delta(
+        &prev_frame.bytes,
+        &curr.bytes,
+        curr.width,
+        curr.height,
+        curr.format,
+        axp_cu::FrameDeltaConfig::default(),
+    )
+    .map(|d| d.dirty_rects)
+    .unwrap_or_default()
+}
+
 use crate::action::Action;
 use crate::safety::{TargetInfo, TargetSource, sanitize_untrusted_text};
 
@@ -1149,6 +1180,50 @@ pub fn compute_structural_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_surface_frame_delta_detects_changes_and_guards_mismatch() {
+        let base = RawFrame {
+            width: 64,
+            height: 64,
+            format: PixelFormat::Rgba8,
+            bytes: vec![0u8; 64 * 64 * 4],
+            display: None,
+        };
+        assert!(compute_surface_frame_delta(None, "mon-1", &base).is_empty());
+
+        let mut changed = base.clone();
+        // Modify a pixel in the top-left 32x32 tile.
+        changed.bytes[0] = 255;
+        changed.bytes[1] = 255;
+        changed.bytes[2] = 255;
+        changed.bytes[3] = 255;
+        let rects = compute_surface_frame_delta(Some(("mon-1", &base)), "mon-1", &changed);
+        assert!(!rects.is_empty());
+
+        // Different surface key yields empty.
+        assert!(compute_surface_frame_delta(Some(("mon-2", &base)), "mon-1", &changed).is_empty());
+
+        // Different dimensions yield empty.
+        let resized = RawFrame {
+            width: 32,
+            height: 32,
+            format: PixelFormat::Rgba8,
+            bytes: vec![0u8; 32 * 32 * 4],
+            display: None,
+        };
+        assert!(compute_surface_frame_delta(Some(("mon-1", &base)), "mon-1", &resized).is_empty());
+
+        // Different pixel format yields empty.
+        let bgra = RawFrame {
+            width: 64,
+            height: 64,
+            format: PixelFormat::Bgra8,
+            bytes: vec![0u8; 64 * 64 * 4],
+            display: None,
+        };
+        assert!(compute_surface_frame_delta(Some(("mon-1", &base)), "mon-1", &bgra).is_empty());
+    }
     #[test]
     fn resolve_target_info_with_ocr_handles_negative_origin_secondary_monitor() {
         use axp_cu::reactive::{ActionCandidate, BoundingBox, CandidateAction, CandidateSource};

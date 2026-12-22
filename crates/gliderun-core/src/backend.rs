@@ -1,4 +1,4 @@
-//! Platform desktop backend wrapper built on `axp-cu` 0.17.1.
+//! Platform desktop backend wrapper built on `axp-cu`.
 
 use axp_cu::linux::LinuxBackend;
 use axp_cu::macos::MacOsBackend;
@@ -48,7 +48,7 @@ impl<T> MockBackend for T where
 {
 }
 
-/// Unified desktop backend delegating to `axp-cu` 0.17.1 or an offline demo stub.
+/// Unified desktop backend delegating to `axp-cu` or an offline demo stub.
 pub enum DesktopBackend {
     Linux(LinuxBackend),
     Macos(MacOsBackend),

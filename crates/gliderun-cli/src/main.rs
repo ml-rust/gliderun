@@ -14,7 +14,7 @@ use gliderun_core::{
 #[command(
     name = "gliderun",
     version,
-    about = "Native desktop agent harness powered by axp-cu 0.16"
+    about = "Native desktop agent harness powered by axp-cu"
 )]
 struct Cli {
     #[command(subcommand)]

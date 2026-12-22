@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Command-line runner for Gliderun desktop agent (powered by axp-cu 0.16)"
+description = "Command-line runner for Gliderun desktop agent (powered by axp-cu)"
 
 [[bin]]
 name = "gliderun"

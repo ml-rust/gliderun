@@ -1,4 +1,4 @@
-//! Tauri v2 desktop shell embedding `gliderun-core` (`axp-cu` 0.17) in-process.
+//! Tauri v2 desktop shell embedding `gliderun-core` (`axp-cu`) in-process.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

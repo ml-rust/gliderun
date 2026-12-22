@@ -3,6 +3,7 @@
 use crate::backend::{BackendKind, DesktopBackend};
 use crate::provider::{PlannerRegistry, ProviderStatus, detect_providers};
 use crate::voice::{VoiceRegistry, VoiceStatus, detect_voice_engines};
+use axp_cu::ScreenCapture;
 use serde::{Deserialize, Serialize};
 
 /// Status of an individual doctor check.
@@ -47,7 +48,74 @@ pub async fn run_doctor_async_with_registry(
 ) -> DoctorReport {
     let providers = registry.probe_statuses().await;
     let voice_engines = voice.statuses();
-    build_doctor_report(providers, voice_engines)
+    let mut report = build_doctor_report(providers, voice_engines);
+    if let Ok(backend) = DesktopBackend::resolve(BackendKind::Auto) {
+        let perm_check = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            backend.check_permissions(),
+        )
+        .await
+        {
+            Ok(Ok(perm_report)) => os_permissions_check(&perm_report),
+            Ok(Err(err)) => DoctorCheck {
+                name: "os_permissions".into(),
+                status: CheckStatus::Warn,
+                detail: format!("permission probe failed: {err}"),
+                settings_uri: None,
+            },
+            Err(_) => DoctorCheck {
+                name: "os_permissions".into(),
+                status: CheckStatus::Warn,
+                detail: "permission probe timed out after 5s".into(),
+                settings_uri: None,
+            },
+        };
+        report.checks.push(perm_check);
+    }
+    report
+}
+
+fn os_permissions_check(report: &axp_cu::PermissionReport) -> DoctorCheck {
+    let entries = [
+        ("screen_capture", &report.screen_capture),
+        ("accessibility", &report.accessibility),
+        ("input_injection", &report.input_injection),
+    ];
+    let missing: Vec<String> = entries
+        .iter()
+        .filter(|(_, c)| c.state != axp_cu::PermissionState::Granted)
+        .map(|(name, c)| {
+            let mut part = format!("{name}: {:?} ({})", c.state, c.detail);
+            if let Some(rem) = &c.remediation {
+                part.push_str(&format!(" — {rem}"));
+            }
+            part
+        })
+        .collect();
+
+    if report.ready && missing.is_empty() {
+        DoctorCheck {
+            name: "os_permissions".into(),
+            status: CheckStatus::Ok,
+            detail: format!(
+                "{}: screen_capture, accessibility, and input_injection granted",
+                report.backend
+            ),
+            settings_uri: None,
+        }
+    } else {
+        let detail = if missing.is_empty() {
+            format!("{}: backend reported not ready", report.backend)
+        } else {
+            missing.join("; ")
+        };
+        DoctorCheck {
+            name: "os_permissions".into(),
+            status: CheckStatus::Warn,
+            detail,
+            settings_uri: None,
+        }
+    }
 }
 
 fn build_doctor_report(
@@ -477,5 +545,39 @@ mod tests {
             && matches!(c.status, CheckStatus::Ok | CheckStatus::Warn)));
         assert!(report.checks.iter().any(|c| c.name == "System-1 policy"
             && matches!(c.status, CheckStatus::Ok | CheckStatus::Warn)));
+    }
+
+    #[test]
+    fn os_permissions_check_reports_granted_and_missing() {
+        let ok = axp_cu::PermissionCheck::granted("ok");
+        let granted = axp_cu::PermissionReport {
+            host_os: "linux".into(),
+            backend: "demo".into(),
+            screen_capture: ok.clone(),
+            accessibility: ok.clone(),
+            input_injection: ok.clone(),
+            ready: true,
+        };
+        let check = os_permissions_check(&granted);
+        assert_eq!(check.name, "os_permissions");
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert!(check.detail.contains("granted"));
+
+        let missing = axp_cu::PermissionReport {
+            host_os: "macos".into(),
+            backend: "macos".into(),
+            screen_capture: axp_cu::PermissionCheck::denied(
+                "not granted",
+                "enable Screen Recording",
+            ),
+            accessibility: ok.clone(),
+            input_injection: ok,
+            ready: false,
+        };
+        let check = os_permissions_check(&missing);
+        assert_eq!(check.name, "os_permissions");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("screen_capture"));
+        assert!(check.detail.contains("enable Screen Recording"));
     }
 }
