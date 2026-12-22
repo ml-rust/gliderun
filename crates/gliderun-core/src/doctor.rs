@@ -37,7 +37,7 @@ pub struct DoctorReport {
 
 /// Runs non-mutating host checks for display session, backend resolution, providers, and voice.
 pub fn run_doctor() -> DoctorReport {
-    build_doctor_report(detect_providers(), detect_voice_engines())
+    build_doctor_report(detect_providers(), detect_voice_engines()).0
 }
 
 /// Runs non-mutating host checks asynchronously, probing local OpenAI-compatible
@@ -48,25 +48,26 @@ pub async fn run_doctor_async_with_registry(
 ) -> DoctorReport {
     let providers = registry.probe_statuses().await;
     let voice_engines = voice.statuses();
-    let mut report = build_doctor_report(providers, voice_engines);
-    if let Ok(backend) = DesktopBackend::resolve(BackendKind::Auto) {
+    let (mut report, resolved_backend) = build_doctor_report(providers, voice_engines);
+    if let Some(backend) = resolved_backend {
+        let timeout_secs: u64 = if cfg!(target_os = "windows") { 10 } else { 5 };
         let perm_check = match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(timeout_secs),
             backend.check_permissions(),
         )
         .await
         {
             Ok(Ok(perm_report)) => os_permissions_check(&perm_report),
             Ok(Err(err)) => DoctorCheck {
-                name: "os_permissions".into(),
+                name: "OS permissions".into(),
                 status: CheckStatus::Warn,
                 detail: format!("permission probe failed: {err}"),
                 settings_uri: None,
             },
             Err(_) => DoctorCheck {
-                name: "os_permissions".into(),
+                name: "OS permissions".into(),
                 status: CheckStatus::Warn,
-                detail: "permission probe timed out after 5s".into(),
+                detail: format!("permission probe timed out after {timeout_secs}s"),
                 settings_uri: None,
             },
         };
@@ -95,7 +96,7 @@ fn os_permissions_check(report: &axp_cu::PermissionReport) -> DoctorCheck {
 
     if report.ready && missing.is_empty() {
         DoctorCheck {
-            name: "os_permissions".into(),
+            name: "OS permissions".into(),
             status: CheckStatus::Ok,
             detail: format!(
                 "{}: screen_capture, accessibility, and input_injection granted",
@@ -110,7 +111,7 @@ fn os_permissions_check(report: &axp_cu::PermissionReport) -> DoctorCheck {
             missing.join("; ")
         };
         DoctorCheck {
-            name: "os_permissions".into(),
+            name: "OS permissions".into(),
             status: CheckStatus::Warn,
             detail,
             settings_uri: None,
@@ -121,19 +122,20 @@ fn os_permissions_check(report: &axp_cu::PermissionReport) -> DoctorCheck {
 fn build_doctor_report(
     providers: Vec<ProviderStatus>,
     voice_engines: Vec<VoiceStatus>,
-) -> DoctorReport {
+) -> (DoctorReport, Option<DesktopBackend>) {
     let host_os = std::env::consts::OS.to_string();
     let mut checks = Vec::new();
 
-    let backend_label = match DesktopBackend::resolve(BackendKind::Auto) {
+    let (backend_label, resolved_backend) = match DesktopBackend::resolve(BackendKind::Auto) {
         Ok(b) => {
+            let label = b.label().to_string();
             checks.push(DoctorCheck {
                 name: "desktop backend".into(),
                 status: CheckStatus::Ok,
-                detail: format!("resolved {}", b.label()),
+                detail: format!("resolved {label}"),
                 settings_uri: None,
             });
-            b.label().to_string()
+            (label, Some(b))
         }
         Err(err) => {
             checks.push(DoctorCheck {
@@ -142,7 +144,7 @@ fn build_doctor_report(
                 detail: err.to_string(),
                 settings_uri: None,
             });
-            "unavailable".to_string()
+            ("unavailable".to_string(), None)
         }
     };
     match crate::runner::default_ocr_models_dir() {
@@ -506,13 +508,16 @@ fn build_doctor_report(
         }
     }
 
-    DoctorReport {
-        host_os,
-        backend: backend_label,
-        checks,
-        providers,
-        voice_engines,
-    }
+    (
+        DoctorReport {
+            host_os,
+            backend: backend_label,
+            checks,
+            providers,
+            voice_engines,
+        },
+        resolved_backend,
+    )
 }
 
 fn command_succeeds(program: &str, args: &[&str]) -> bool {
@@ -559,7 +564,7 @@ mod tests {
             ready: true,
         };
         let check = os_permissions_check(&granted);
-        assert_eq!(check.name, "os_permissions");
+        assert_eq!(check.name, "OS permissions");
         assert_eq!(check.status, CheckStatus::Ok);
         assert!(check.detail.contains("granted"));
 
@@ -575,7 +580,7 @@ mod tests {
             ready: false,
         };
         let check = os_permissions_check(&missing);
-        assert_eq!(check.name, "os_permissions");
+        assert_eq!(check.name, "OS permissions");
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.detail.contains("screen_capture"));
         assert!(check.detail.contains("enable Screen Recording"));

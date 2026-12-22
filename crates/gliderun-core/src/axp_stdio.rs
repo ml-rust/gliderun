@@ -298,84 +298,47 @@ async fn handle_message(
                 },
             );
 
-            let final_resp = if is_instant_tool(&tool_name) {
-                let req = req.with_wait_ms(INSTANT_WAIT_MS);
-                let resp = match runtime.start_job_response(&req).await {
-                    Ok(r) => r,
-                    Err(err) => {
-                        let payload = mcp_error_result(&err.to_string());
-                        send_json(&out_tx, &jsonrpc_result(id, payload));
-                        return;
-                    }
-                };
-                match &resp.status {
-                    None
-                    | Some(JobStatusProto::Pending)
-                    | Some(JobStatusProto::Running)
-                    | Some(JobStatusProto::AwaitingApproval { .. }) => {
-                        let job_id = resp.job_id.clone();
-                        active_jobs
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(key.clone(), (job_id.clone(), false));
-                        let res = loop {
-                            match runtime
-                                .wait_job_response(&session_id, &job_id, WAIT_CHUNK_MS)
-                                .await
-                            {
-                                Ok(resp) => match &resp.status {
-                                    None
-                                    | Some(JobStatusProto::Pending)
-                                    | Some(JobStatusProto::Running)
-                                    | Some(JobStatusProto::AwaitingApproval { .. }) => continue,
-                                    Some(_) => break Ok(resp),
-                                },
-                                Err(err) => break Err(err.to_string()),
-                            }
-                        };
-                        active_jobs
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&key);
-                        res
-                    }
-                    Some(_) => Ok(resp),
+            let is_instant = is_instant_tool(&tool_name);
+            let job_id = match runtime.start_job(&req).await {
+                Ok(jid) => jid,
+                Err(err) => {
+                    let payload = mcp_error_result(&err.to_string());
+                    send_json(&out_tx, &jsonrpc_result(id, payload));
+                    return;
                 }
-            } else {
-                let job_id = match runtime.start_job(&req).await {
-                    Ok(jid) => jid,
-                    Err(err) => {
-                        let payload = mcp_error_result(&err.to_string());
-                        send_json(&out_tx, &jsonrpc_result(id, payload));
-                        return;
-                    }
-                };
-                active_jobs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(key.clone(), (job_id.clone(), is_desktop_run));
-
-                let res = loop {
-                    match runtime
-                        .wait_job_response(&session_id, &job_id, WAIT_CHUNK_MS)
-                        .await
-                    {
-                        Ok(resp) => match &resp.status {
-                            None
-                            | Some(JobStatusProto::Pending)
-                            | Some(JobStatusProto::Running)
-                            | Some(JobStatusProto::AwaitingApproval { .. }) => continue,
-                            Some(_) => break Ok(resp),
-                        },
-                        Err(err) => break Err(err.to_string()),
-                    }
-                };
-                active_jobs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&key);
-                res
             };
+            active_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone(), (job_id.clone(), is_desktop_run));
+
+            let mut wait_ms = if is_instant {
+                INSTANT_WAIT_MS
+            } else {
+                WAIT_CHUNK_MS
+            };
+            let final_resp = loop {
+                match runtime
+                    .wait_job_response(&session_id, &job_id, wait_ms)
+                    .await
+                {
+                    Ok(resp) => match &resp.status {
+                        None
+                        | Some(JobStatusProto::Pending)
+                        | Some(JobStatusProto::Running)
+                        | Some(JobStatusProto::AwaitingApproval { .. }) => {
+                            wait_ms = WAIT_CHUNK_MS;
+                            continue;
+                        }
+                        Some(_) => break Ok(resp),
+                    },
+                    Err(err) => break Err(err.to_string()),
+                }
+            };
+            active_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
 
             match final_resp {
                 Ok(resp) => {
@@ -428,15 +391,23 @@ fn list_tools(runtime: &AxpRuntime, session_id: &SessionId) -> Result<Vec<Value>
         .entries
         .into_iter()
         .map(|entry| {
-            let input_schema = details
-                .get(&entry.name)
+            let detail = details.get(&entry.name);
+            let input_schema = detail
                 .map(|d| d.schema.clone())
                 .unwrap_or_else(|| json!({ "type": "object" }));
-            json!({
+            let mut obj = json!({
                 "name": entry.name,
                 "description": entry.desc,
                 "inputSchema": input_schema,
-            })
+            });
+            if let Some(ann) = detail.and_then(|d| d.annotations.as_ref()) {
+                obj["annotations"] = json!({
+                    "readOnlyHint": ann.read_only,
+                    "destructiveHint": ann.destructive,
+                    "idempotentHint": ann.idempotent,
+                });
+            }
+            obj
         })
         .collect();
     Ok(tools)
@@ -575,6 +546,11 @@ mod tests {
         let list = read_json_line(&mut out_rx, &mut buf).await;
         let tools = list["result"]["tools"].as_array().expect("tools array");
         assert_eq!(tools.len(), 40 - CONFIG_WRITE_TOOLS.len());
+        let doctor = tools
+            .iter()
+            .find(|t| t["name"] == "gliderun.doctor")
+            .expect("gliderun.doctor in tools/list");
+        assert_eq!(doctor["annotations"]["readOnlyHint"], true);
 
         send_line(
             &in_tx,
@@ -620,7 +596,13 @@ mod tests {
             &json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" }),
         );
         let list = read_json_line(&mut out_rx, &mut buf).await;
-        assert_eq!(list["result"]["tools"].as_array().expect("tools").len(), 40);
+        let tools = list["result"]["tools"].as_array().expect("tools");
+        assert_eq!(tools.len(), 40);
+        let provider_delete = tools
+            .iter()
+            .find(|t| t["name"] == "gliderun.provider_delete")
+            .expect("gliderun.provider_delete in tools/list");
+        assert_eq!(provider_delete["annotations"]["destructiveHint"], true);
 
         // Start a blocked run awaiting confirmation.
         send_line(

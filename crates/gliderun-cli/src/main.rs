@@ -5,9 +5,10 @@ mod update;
 use clap::{Parser, Subcommand, ValueEnum};
 use gliderun_core::{
     BackendKind, CheckStatus, ConfirmDecision, ConfirmHandler, ConfirmRequest, DesktopBackend,
-    ExecutionMode, GlideError, GlideResult, GlideRunner, ProviderSpec, RunConfig,
+    ExecutionMode, GlideError, GlideResult, GlideRunner, PlannerRegistry, ProviderSpec, RunConfig,
     TranscribeRequest, VoiceRegistry, default_config_path, detect_providers, detect_voice_engines,
-    install_ocr_dir, install_tiny_ocr_models, run_doctor, sample_providers_toml,
+    install_ocr_dir, install_tiny_ocr_models, run_doctor_async_with_registry,
+    sample_providers_toml,
 };
 
 #[derive(Parser, Debug)]
@@ -405,7 +406,9 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.command {
         Commands::Doctor { json } => {
-            let report = run_doctor();
+            let registry = PlannerRegistry::with_defaults();
+            let voice = VoiceRegistry::with_defaults();
+            let report = run_doctor_async_with_registry(&registry, &voice).await;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {

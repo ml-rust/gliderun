@@ -568,6 +568,60 @@ pub(crate) fn summarize_a11y_delta_for_turn(
     summary
 }
 
+fn scene_surface_key(
+    composite_layout: Option<&crate::perception::CompositeMonitorLayout>,
+    multi_surface_layout: Option<&crate::perception::MultiSurfaceLayout>,
+    resolved_monitor_id: Option<&str>,
+) -> String {
+    if let Some(layout) = composite_layout {
+        let mut ids: Vec<&str> = layout
+            .placements
+            .iter()
+            .map(|p| p.monitor.id.as_str())
+            .collect();
+        ids.sort_unstable();
+        format!("composite:{}", ids.join(","))
+    } else if let Some(layout) = multi_surface_layout {
+        let keys: Vec<&str> = layout.entries.iter().map(|e| e.os_id.as_str()).collect();
+        format!("multi:{}", keys.join(","))
+    } else {
+        format!("monitor:{}", resolved_monitor_id.unwrap_or("primary"))
+    }
+}
+
+fn a11y_surface_key(
+    turn_scope: &ExecutionScope,
+    active_win: Option<&WindowInfo>,
+    cached_a11y_window_id: Option<&str>,
+) -> Option<String> {
+    if matches!(turn_scope, ExecutionScope::Windows { .. }) {
+        if let Some(id) = cached_a11y_window_id.filter(|s| !s.is_empty()) {
+            return Some(format!("win:{id}"));
+        }
+        if let Some(id) = active_win
+            .and_then(|w| w.window_id.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(format!("win:{id}"));
+        }
+    } else if let Some(id) = active_win
+        .and_then(|w| w.window_id.as_deref())
+        .filter(|s| !s.is_empty())
+        .or_else(|| cached_a11y_window_id.filter(|s| !s.is_empty()))
+    {
+        return Some(format!("win:{id}"));
+    }
+
+    let win = active_win?;
+    let app = win.app_name.as_deref().map(str::trim).unwrap_or("");
+    let title = win.title.trim();
+    if app.is_empty() && title.is_empty() {
+        None
+    } else {
+        Some(format!("win-meta:{app}|{title}"))
+    }
+}
+
 fn is_editable_a11y_role(role: &str) -> bool {
     let r = role.to_ascii_lowercase();
     matches!(
@@ -2103,7 +2157,7 @@ impl GlideRunner {
         let mut last_structural_hash: Option<u64> = None;
         let mut prev_turn_a11y_clean = false;
         let mut prev_window_info: Option<WindowInfo> = None;
-        let mut prev_scene_frame: Option<(String, std::sync::Arc<RawFrame>)> = None;
+        let mut prev_scene_frame: Option<(String, RawFrame)> = None;
         let mut step_counter: usize = 0;
         let mut actions_since_ask: Option<usize> = None;
         let mut anti_ping_pong_used = false;
@@ -2125,6 +2179,7 @@ impl GlideRunner {
                 last_acted_surface_id = None;
                 cached_a11y_window_id = None;
                 prev_a11y_snapshot = None;
+                prev_scene_frame = None;
                 last_targeted_editable_node_id = None;
                 last_structural_hash = None;
                 prev_turn_a11y_clean = false;
@@ -2307,6 +2362,7 @@ impl GlideRunner {
                         .is_some_and(|prev| window_identity_changed(prev, win))
                     {
                         run_state.on_window_changed();
+                        prev_a11y_snapshot = None;
                     }
                     prev_window_info = Some(win.clone());
                 }
@@ -2318,30 +2374,11 @@ impl GlideRunner {
 
                 let mut foreground_modal_bounds = None;
                 let mut modal_text_context = String::new();
-                let dirty_rects = match raw_frame.as_ref() {
-                    Some(frame) => {
-                        let surface_key = if composite_layout.is_some() {
-                            "composite".to_string()
-                        } else if multi_surface_layout.is_some() {
-                            "multi".to_string()
-                        } else {
-                            format!(
-                                "monitor:{}",
-                                resolved_monitor_id.as_deref().unwrap_or("primary")
-                            )
-                        };
-                        let prev = prev_scene_frame
-                            .as_ref()
-                            .map(|(k, f)| (k.as_str(), f.as_ref()));
-                        crate::perception::compute_surface_frame_delta(prev, &surface_key, frame)
-                    }
-                    None => Vec::new(),
-                };
                 let scene_input = SceneInput {
                     frame: None,
                     active_window: active_win.as_ref(),
                     cursor: cursor_st.as_ref(),
-                    dirty_rects: &dirty_rects,
+                    dirty_rects: &[],
                 };
                 let scene =
                     analyze_scene(&scene_input, candidates.clone(), &SceneConfig::default());
@@ -2575,6 +2612,7 @@ impl GlideRunner {
             }
 
             let (frame_hash, frame_dims) = if prepass_hit {
+                prev_scene_frame = None;
                 let wm = run_state.render_prompt_window(last_structural_hash);
                 if !wm.is_empty() {
                     observation.working_memory = Some(wm);
@@ -2837,21 +2875,25 @@ impl GlideRunner {
                         }
                     }
                 }
-                let surface_key = active_win
-                    .as_ref()
-                    .and_then(|w| w.window_id.as_deref())
-                    .or(cached_a11y_window_id.as_deref())
-                    .unwrap_or("desktop");
+                let a11y_key = a11y_surface_key(
+                    &turn_scope,
+                    active_win.as_ref(),
+                    cached_a11y_window_id.as_deref(),
+                );
                 if observation.a11y_json.is_some() {
-                    if let Some(delta_line) = summarize_a11y_delta_for_turn(
-                        &mut prev_a11y_snapshot,
-                        surface_key,
-                        turn as u64,
-                        compact_a11y.as_ref(),
-                    ) && let Some(existing) = observation.a11y_json.as_mut()
-                    {
-                        existing.push('\n');
-                        existing.push_str(&delta_line);
+                    if let Some(surface_key) = a11y_key.as_deref() {
+                        if let Some(delta_line) = summarize_a11y_delta_for_turn(
+                            &mut prev_a11y_snapshot,
+                            surface_key,
+                            turn as u64,
+                            compact_a11y.as_ref(),
+                        ) && let Some(existing) = observation.a11y_json.as_mut()
+                        {
+                            existing.push('\n');
+                            existing.push_str(&delta_line);
+                        }
+                    } else {
+                        prev_a11y_snapshot = None;
                     }
                 } else {
                     prev_a11y_snapshot = None;
@@ -2888,29 +2930,43 @@ impl GlideRunner {
                     };
                     let dirty_rects = match raw_frame.as_ref() {
                         Some(frame) => {
-                            let surface_key = if composite_layout.is_some() {
-                                "composite".to_string()
-                            } else if multi_surface_layout.is_some() {
-                                "multi".to_string()
-                            } else {
-                                format!(
-                                    "monitor:{}",
-                                    resolved_monitor_id.as_deref().unwrap_or("primary")
-                                )
-                            };
-                            let prev = prev_scene_frame
-                                .as_ref()
-                                .map(|(k, f)| (k.as_str(), f.as_ref()));
-                            let rects = crate::perception::compute_surface_frame_delta(
-                                prev,
-                                &surface_key,
-                                frame,
+                            let surface_key = scene_surface_key(
+                                composite_layout.as_ref(),
+                                multi_surface_layout.as_ref(),
+                                resolved_monitor_id.as_deref(),
                             );
-                            prev_scene_frame =
-                                Some((surface_key, std::sync::Arc::new(frame.clone())));
+                            let prev = prev_scene_frame.take();
+                            let pixel_count = u64::from(frame.width) * u64::from(frame.height);
+                            let (rects, curr_frame) = if pixel_count > 1_000_000 {
+                                let curr = frame.clone();
+                                let key_for_task = surface_key.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let prev_ref = prev.as_ref().map(|(k, f)| (k.as_str(), f));
+                                    let rects = crate::perception::compute_surface_frame_delta(
+                                        prev_ref,
+                                        &key_for_task,
+                                        &curr,
+                                    );
+                                    (rects, curr)
+                                })
+                                .await
+                                .unwrap_or_else(|_| (Vec::new(), frame.clone()))
+                            } else {
+                                let prev_ref = prev.as_ref().map(|(k, f)| (k.as_str(), f));
+                                let rects = crate::perception::compute_surface_frame_delta(
+                                    prev_ref,
+                                    &surface_key,
+                                    frame,
+                                );
+                                (rects, frame.clone())
+                            };
+                            prev_scene_frame = Some((surface_key, curr_frame));
                             rects
                         }
-                        None => Vec::new(),
+                        None => {
+                            prev_scene_frame = None;
+                            Vec::new()
+                        }
                     };
                     let scene_input = SceneInput {
                         frame: raw_frame.as_ref(),
@@ -2956,6 +3012,7 @@ impl GlideRunner {
                         .is_some_and(|prev| window_identity_changed(prev, win))
                     {
                         run_state.on_window_changed();
+                        prev_a11y_snapshot = None;
                     }
                     prev_window_info = Some(win.clone());
                 }
@@ -6567,7 +6624,7 @@ impl GlideRunner {
                 }
                 let mut guard = axp_cu::OwnedInputGuard::new(Arc::clone(&self.backend));
                 guard.track_button(Action::click_button(button));
-                let res = self
+                match self
                     .backend
                     .mouse_drag(
                         *from_x,
@@ -6578,9 +6635,17 @@ impl GlideRunner {
                         effective_drag_duration_ms(self.config.action_speed, *duration_ms),
                         12,
                     )
-                    .await?;
-                guard.disarm();
-                Ok(res.output)
+                    .await
+                {
+                    Ok(res) => {
+                        guard.disarm();
+                        Ok(res.output)
+                    }
+                    Err(e) => {
+                        guard.release_now().await;
+                        Err(e.into())
+                    }
+                }
             }
             Action::TypeText { text, press_enter } => {
                 if !Self::is_background_window_for(turn_scope)
@@ -6597,7 +6662,6 @@ impl GlideRunner {
                 {
                     self.ensure_non_gliderun_focus(prompt_lower).await?;
                 }
-                let _guard = axp_cu::OwnedInputGuard::new(Arc::clone(&self.backend));
                 let res = self.backend.hotkey(keys).await?;
                 Ok(res.output)
             }

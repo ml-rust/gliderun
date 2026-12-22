@@ -123,10 +123,14 @@ pub(crate) fn tool_annotations(name: &str) -> CapabilityAnnotations {
             .with_read_only(true)
             .with_destructive(false)
             .with_idempotent(true),
-        "gliderun.session_reset" => CapabilityAnnotations::new()
+        "gliderun.session_reset" | "gliderun.export_session_log" => CapabilityAnnotations::new()
             .with_read_only(false)
             .with_destructive(true)
             .with_idempotent(false),
+        "gliderun.stop" => CapabilityAnnotations::new()
+            .with_read_only(false)
+            .with_destructive(false)
+            .with_idempotent(true),
         _ => CapabilityAnnotations::new()
             .with_read_only(false)
             .with_destructive(false)
@@ -463,13 +467,12 @@ fn json_out<T: Serialize>(value: &T) -> axp_core::Result<InProcessOutput> {
     InProcessOutput::json(value)
 }
 
-fn json_out_with_ctx<T: Serialize>(
-    value: &T,
+fn json_value_with_ctx(
+    mut v: Value,
     axp_session_id: &str,
     axp_job_id: &str,
 ) -> axp_core::Result<InProcessOutput> {
-    let mut v = serde_json::to_value(value).map_err(|e| axp_exec_err(e.to_string()))?;
-    if let Value::Object(map) = &mut v {
+    if let Some(map) = v.as_object_mut() {
         map.insert(
             "axp_session_id".to_string(),
             Value::String(axp_session_id.to_string()),
@@ -480,6 +483,15 @@ fn json_out_with_ctx<T: Serialize>(
         );
     }
     InProcessOutput::json(&v)
+}
+
+fn json_out_with_ctx<T: Serialize>(
+    value: &T,
+    axp_session_id: &str,
+    axp_job_id: &str,
+) -> axp_core::Result<InProcessOutput> {
+    let v = serde_json::to_value(value).map_err(|e| axp_exec_err(e.to_string()))?;
+    json_value_with_ctx(v, axp_session_id, axp_job_id)
 }
 
 const STATE_URI_STATUS: &str = "gliderun://status";
@@ -1579,8 +1591,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     } else {
                         None
                     };
-                    json_out_with_ctx(
-                        &json!({
+                    json_value_with_ctx(
+                        json!({
                             "frame_seq": frame_seq,
                             "active_window": active_window,
                             "compact_a11y": compact_a11y,
@@ -1900,7 +1912,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                             &axp_job_id,
                         );
                     }
-                    json_out_with_ctx(&json!({ "rendered": true }), &axp_session_id, &axp_job_id)
+                    json_value_with_ctx(json!({ "rendered": true }), &axp_session_id, &axp_job_id)
                 })
             },
         )
@@ -4638,6 +4650,12 @@ mod tests {
 
         let export = tool_annotations("gliderun.export_session_log");
         assert!(!export.read_only);
+        assert!(export.destructive);
+
+        let stop = tool_annotations("gliderun.stop");
+        assert!(!stop.read_only);
+        assert!(!stop.destructive);
+        assert!(stop.idempotent);
 
         let reset = tool_annotations("gliderun.session_reset");
         assert!(!reset.read_only);

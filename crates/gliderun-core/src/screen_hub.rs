@@ -7,8 +7,8 @@
 //! (e.g. Wayland without raw capture), `raw_capture_supported` is cleared and
 //! the active cadence is clamped to at least [`ACTIVE_FALLBACK_INTERVAL_MS`].
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axp_cu::reactive::ActionCandidate;
@@ -103,12 +103,33 @@ impl Default for HubIntervals {
 struct HubInner {
     state: RwLock<WarmFrameState>,
     a11y: RwLock<Option<WarmA11ySnapshot>>,
+    a11y_sub: Mutex<Option<axp_cu::A11yEventSubscription>>,
+    a11y_event_epoch: AtomicU64,
     a11y_prefetch_in_flight: AtomicBool,
     a11y_last_prefetch_at: RwLock<Option<Instant>>,
     cadence: AtomicU8,
     stopped: AtomicBool,
     notify: Notify,
     change_tx: tokio::sync::watch::Sender<u64>,
+}
+
+fn drop_a11y_sub_blocking(sub: axp_cu::A11yEventSubscription) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || drop(sub));
+    } else {
+        let _ = std::thread::spawn(move || drop(sub));
+    }
+}
+
+fn take_and_drop_a11y_sub(inner: &HubInner) {
+    let sub = inner
+        .a11y_sub
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(sub) = sub {
+        drop_a11y_sub_blocking(sub);
+    }
 }
 
 /// Shared adaptive frame-polling hub backed by `Arc<DesktopBackend>`.
@@ -147,6 +168,8 @@ impl WarmScreenHub {
         let inner = Arc::new(HubInner {
             state: RwLock::new(WarmFrameState::default()),
             a11y: RwLock::new(None),
+            a11y_sub: Mutex::new(None),
+            a11y_event_epoch: AtomicU64::new(0),
             a11y_prefetch_in_flight: AtomicBool::new(false),
             a11y_last_prefetch_at: RwLock::new(None),
             cadence: AtomicU8::new(HubCadence::Idle as u8),
@@ -276,6 +299,7 @@ impl WarmScreenHub {
         let backend = Arc::clone(&self.backend);
         let inner = Arc::clone(&self.inner);
         let bound_frame_seq = snap.frame_seq;
+        let bound_event_epoch = inner.a11y_event_epoch.load(Ordering::Acquire);
         let display_for_a11y = snap.frame.as_ref().and_then(|f| f.frame.display);
 
         tokio::spawn(async move {
@@ -318,14 +342,20 @@ impl WarmScreenHub {
             let candidates =
                 axp_cu::reactive::candidates_from_a11y(&compact, display_for_a11y.as_ref());
 
-            // Re-verify frame_seq and active_window_id did not drift mid-read.
+            // Re-verify frame_seq, active_window_id, and event epoch did not drift mid-read.
             let current = inner.state.read().unwrap_or_else(|e| e.into_inner());
-            if current.frame_seq != bound_frame_seq || current.active_window_id != bound_window_id {
+            if current.frame_seq != bound_frame_seq
+                || current.active_window_id != bound_window_id
+                || inner.a11y_event_epoch.load(Ordering::Acquire) != bound_event_epoch
+            {
                 return;
             }
             drop(current);
 
             let mut a11y_guard = inner.a11y.write().unwrap_or_else(|e| e.into_inner());
+            if inner.a11y_event_epoch.load(Ordering::Acquire) != bound_event_epoch {
+                return;
+            }
             *a11y_guard = Some(WarmA11ySnapshot {
                 raw_a11y,
                 candidates,
@@ -335,6 +365,13 @@ impl WarmScreenHub {
                 active_window_title,
             });
         });
+    }
+
+    /// Clears the cached [`WarmA11ySnapshot`] and advances the event epoch so
+    /// any in-flight prefetch cannot overwrite the invalidation.
+    pub fn invalidate_a11y(&self) {
+        self.inner.a11y_event_epoch.fetch_add(1, Ordering::Release);
+        *self.inner.a11y.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Returns the cached [`WarmA11ySnapshot`] only if `expected_frame_seq > 0`,
@@ -365,6 +402,7 @@ impl WarmScreenHub {
     pub fn stop(&self) {
         self.inner.stopped.store(true, Ordering::Release);
         self.inner.notify.notify_waiters();
+        take_and_drop_a11y_sub(&self.inner);
         if let Some(handle) = self.task.write().unwrap_or_else(|e| e.into_inner()).take() {
             handle.abort();
         }
@@ -380,13 +418,20 @@ impl Drop for WarmScreenHub {
 async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals: HubIntervals) {
     let (a11y_tx, mut a11y_rx) = tokio::sync::mpsc::channel(64);
     let sub_backend = Arc::clone(&backend);
-    let mut a11y_sub = tokio::task::spawn_blocking(move || {
+    let a11y_sub = tokio::task::spawn_blocking(move || {
         sub_backend.subscribe_a11y_events(a11y_tx).ok().flatten()
     })
     .await
     .ok()
     .flatten();
     let mut has_a11y_sub = a11y_sub.is_some();
+    if let Some(sub) = a11y_sub {
+        if inner.stopped.load(Ordering::Acquire) {
+            drop_a11y_sub_blocking(sub);
+            return;
+        }
+        *inner.a11y_sub.lock().unwrap_or_else(|e| e.into_inner()) = Some(sub);
+    }
 
     let mut last_hash: Option<u64> = None;
     let mut last_luma: Option<LumaGrid> = None;
@@ -451,6 +496,8 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
                         changed
                     };
                     if notify_change {
+                        while a11y_rx.try_recv().is_ok() {}
+                        inner.a11y_event_epoch.fetch_add(1, Ordering::Release);
                         *inner.a11y.write().unwrap_or_else(|e| e.into_inner()) = None;
                         inner.change_tx.send_modify(|v| *v = v.wrapping_add(1));
                     }
@@ -470,6 +517,8 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
                     changed
                 };
                 if notify_change {
+                    while a11y_rx.try_recv().is_ok() {}
+                    inner.a11y_event_epoch.fetch_add(1, Ordering::Release);
                     *inner.a11y.write().unwrap_or_else(|e| e.into_inner()) = None;
                     inner.change_tx.send_modify(|v| *v = v.wrapping_add(1));
                 }
@@ -508,13 +557,12 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
                         match ev {
                             Some(_ev) => {
                                 while a11y_rx.try_recv().is_ok() {}
+                                inner.a11y_event_epoch.fetch_add(1, Ordering::Release);
                                 *inner.a11y.write().unwrap_or_else(|e| e.into_inner()) = None;
                             }
                             None => {
                                 has_a11y_sub = false;
-                                if let Some(sub) = a11y_sub.take() {
-                                    tokio::task::spawn_blocking(move || drop(sub));
-                                }
+                                take_and_drop_a11y_sub(&inner);
                                 let _ = tokio::time::timeout_at(deadline, &mut notified).await;
                                 break;
                             }
@@ -527,7 +575,12 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
         }
     }
 
-    if let Some(sub) = a11y_sub.take() {
+    let sub = inner
+        .a11y_sub
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(sub) = sub {
         let _ = tokio::task::spawn_blocking(move || drop(sub)).await;
     }
 }

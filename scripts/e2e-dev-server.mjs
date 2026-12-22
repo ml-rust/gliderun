@@ -128,7 +128,7 @@ try {
   const info = await startServer();
   authToken = info.token;
   assert(typeof authToken === "string" && authToken.length > 0, "expected server token");
-  const opened = await rpc("session.open", { client: "e2e-harness" });
+  const opened = await rpc("session.open", { protocol_version: "1.0.0", client: "e2e-harness" });
   sessionId = opened.session_id;
   capToken = opened.cap_token;
   assert(typeof sessionId === "string" && sessionId.length > 0, "expected session_id");
