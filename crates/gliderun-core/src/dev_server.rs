@@ -6,13 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use axp_core::{
-    AxpRuntime, CapToken, CapabilitySet, Error as AxpError, InProcessFuture, InProcessOutput,
-    InProcessProvider, InvocationContext, RuntimeCapability, StateProvider,
+    AxpRuntime, CapToken, Error as AxpError, InProcessFuture, InProcessOutput, InProcessProvider,
+    InvocationContext, StateProvider,
 };
 use axp_cu::{
     A11yFilter, A11yReader, BoxFuture, ScreenCapture, WindowManager, compact_a11y_snapshot,
 };
-use axp_proto::{EnforcementTier, StateEntry, StateSummary};
+use axp_proto::{CapabilityAnnotations, EnforcementTier, StateEntry, StateSummary};
 use axp_transport::{AppState, BasePath, LocalEndpointGuard, ServerPolicy, serve_with_shutdown};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -92,6 +92,47 @@ pub(crate) const CONFIG_WRITE_TOOLS: [&str; 7] = [
     "gliderun.credential_set",
     "gliderun.install_models",
 ];
+
+/// Return behavioral [`CapabilityAnnotations`] for a `gliderun.*` tool.
+pub(crate) fn tool_annotations(name: &str) -> CapabilityAnnotations {
+    if CONFIG_WRITE_TOOLS.contains(&name) {
+        return CapabilityAnnotations::new()
+            .with_read_only(false)
+            .with_destructive(true)
+            .with_idempotent(false);
+    }
+    match name {
+        "gliderun.doctor"
+        | "gliderun.observe"
+        | "gliderun.status"
+        | "gliderun.trace"
+        | "gliderun.safety_eval"
+        | "gliderun.config"
+        | "gliderun.providers"
+        | "gliderun.voice_engines"
+        | "gliderun.voice_status"
+        | "gliderun.tts_voices"
+        | "gliderun.live_providers"
+        | "gliderun.monitors"
+        | "gliderun.version"
+        | "gliderun.provider_get"
+        | "gliderun.provider_test"
+        | "gliderun.provider_models"
+        | "gliderun.session_info"
+        | "gliderun.trust_policy_get" => CapabilityAnnotations::new()
+            .with_read_only(true)
+            .with_destructive(false)
+            .with_idempotent(true),
+        "gliderun.session_reset" => CapabilityAnnotations::new()
+            .with_read_only(false)
+            .with_destructive(true)
+            .with_idempotent(false),
+        _ => CapabilityAnnotations::new()
+            .with_read_only(false)
+            .with_destructive(false)
+            .with_idempotent(false),
+    }
+}
 
 /// Resolve the effective maximum [`ExecutionMode`] given the configured cap
 /// and the `allow_live` override.
@@ -454,11 +495,7 @@ impl StateProvider for DevServerStateProvider {
         ];
         uris.into_iter()
             .filter(|(uri, _)| prefix.is_none_or(|p| uri.starts_with(p)))
-            .map(|(uri, revision)| StateSummary {
-                uri: uri.to_string(),
-                content_type: "application/json".to_string(),
-                revision,
-            })
+            .map(|(uri, revision)| StateSummary::new(uri, "application/json", revision))
             .collect()
     }
 
@@ -518,12 +555,7 @@ impl StateProvider for DevServerStateProvider {
             }
             _ => return None,
         };
-        Some(StateEntry {
-            uri: uri.to_string(),
-            content_type: "application/json".to_string(),
-            revision,
-            value,
-        })
+        Some(StateEntry::new(uri, "application/json", revision, value))
     }
 }
 
@@ -1035,7 +1067,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
     let export_log_state = Arc::clone(&state);
 
     let provider = InProcessProvider::builder("gliderun")
-        .capability(
+        .capability_with_meta(
             "gliderun.doctor",
             "Run environment, backend, and provider health diagnostics",
             "doctor(async_probe?: bool) -> DoctorReport",
@@ -1046,6 +1078,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 },
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.doctor")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 let _state = Arc::clone(&doctor_state);
                 Box::pin(async move {
@@ -1064,7 +1098,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.run",
             "Execute a desktop automation prompt with optional mode and backend",
             "run(prompt: string, mode?: string, provider?: string, backend?: string, monitor_id?: string, max_turns?: integer, l2_thinking_override?: string, fallback_provider?: string, yes?: bool, wait?: bool, use_session?: bool)",
@@ -1100,6 +1134,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["prompt"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.run")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&run_state);
                 Box::pin(async move {
@@ -1193,7 +1229,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.observe",
             "Observe the current desktop state without mutating input or invoking a planner",
             "observe(backend?: string, include_ocr?: bool, include_screenshot?: bool) -> ObservationSnapshot",
@@ -1208,6 +1244,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 },
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.observe")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&observe_state);
                 Box::pin(async move {
@@ -1522,7 +1560,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.act",
             "Execute a bounded batch (1..=8) of direct desktop actions through the safety gate",
             "act(actions: Action[], mode?: string, backend?: string, expected_frame_seq?: u64, wait_for_confirm?: bool, wait?: bool) -> RunOutcome | ConfirmationRequired",
@@ -1545,6 +1583,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["actions"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.act")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&act_state);
                 Box::pin(async move {
@@ -1664,7 +1704,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.annotate",
             "Forward a screen annotation overlay payload to the running desktop UI bridge",
             "annotate(payload: object) -> { rendered: bool, reason?: string }",
@@ -1682,6 +1722,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 },
                 "additionalProperties": true
             }),
+            None,
+            Some(tool_annotations("gliderun.annotate")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 let args = args.clone();
                 Box::pin(async move {
@@ -1799,7 +1841,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.stop",
             "Cancel the active automation run and clear pending prompts",
             "stop() -> { stopped: bool, run_id?: string }",
@@ -1808,6 +1850,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "properties": {},
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.stop")),
             move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&stop_state);
                 Box::pin(async move {
@@ -1844,7 +1888,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.status",
             "Return current run state, pending prompts, and last outcome",
             "status() -> StatusSnapshot",
@@ -1853,12 +1897,14 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "properties": {},
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.status")),
             move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&status_state);
                 Box::pin(async move { json_out(&state.snapshot_status()) })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.confirm",
             "Resolve a pending safety confirmation prompt",
             "confirm(id: string, decision: string) -> { resolved: bool }",
@@ -1871,6 +1917,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["id", "decision"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.confirm")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&confirm_state);
                 Box::pin(async move {
@@ -1908,7 +1956,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.ask_user",
             "Resolve a pending interactive user question",
             "ask_user(id: string, kind: string, text?: string) -> { resolved: bool }",
@@ -1922,6 +1970,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["id", "kind"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.ask_user")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&ask_state);
                 Box::pin(async move {
@@ -1961,7 +2011,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.trace",
             "Read buffered execution trace events from the ring buffer",
             "trace(since_index?: integer, limit?: integer) -> { events: TraceEvent[], next_index: integer }",
@@ -1973,6 +2023,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 },
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.trace")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&trace_state);
                 Box::pin(async move {
@@ -1982,7 +2034,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.safety_eval",
             "Evaluate an action against the default-safe policy gate",
             "safety_eval(action: Action, prompt_context?: string, target?: TargetInfo, active_window_title?: string, active_window_app?: string, modal_detected?: bool) -> SafetyDecision",
@@ -2000,6 +2052,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["action"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.safety_eval")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     let parsed: SafetyEvalArgs = serde_json::from_value(args.clone())
@@ -2023,7 +2077,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.trust_policy_get",
             "Return the active Rust-owned TrustPolicy from safety.toml",
             "trust_policy_get() -> TrustPolicy",
@@ -2032,6 +2086,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "properties": {},
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.trust_policy_get")),
             |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     let policy = crate::safety::TrustPolicy::load_default();
@@ -2039,7 +2095,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.trust_policy_save",
             "Save TrustPolicy to safety.toml (requires --allow-config-write)",
             "trust_policy_save(preset?: string, trusted_hosts?: string[]) -> TrustPolicy",
@@ -2051,6 +2107,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 },
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.trust_policy_save")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     if !allow_config_write {
@@ -2081,7 +2139,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.config",
             "Inspect loaded configuration, providers, and voice engines",
             "config(include_voice?: bool) -> ConfigSnapshot",
@@ -2092,6 +2150,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 },
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.config")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     let parsed: ConfigArgs = serde_json::from_value(args.clone())
@@ -2117,11 +2177,13 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.providers",
             "List all configured and builtin planner backends with availability",
             "providers() -> [ProviderStatus]",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            None,
+            Some(tool_annotations("gliderun.providers")),
             move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     let reg = PlannerRegistry::load_default()
@@ -2131,11 +2193,13 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.voice_engines",
             "List all speech-to-text and text-to-speech engines",
             "voice_engines() -> [VoiceStatus]",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            None,
+            Some(tool_annotations("gliderun.voice_engines")),
             move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     let cfg = load_providers_config(None).ok().flatten();
@@ -2144,20 +2208,24 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.voice_status",
             "Report installed voice model status (VAD, Whisper, Smart Turn v3) and engines",
             "voice_status() -> VoiceSetupStatus",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            None,
+            Some(tool_annotations("gliderun.voice_status")),
             move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move { json_out(&config_ops::get_voice_setup_status()) })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.live_providers",
             "List all realtime audio and vision backends",
             "live_providers() -> [ProviderStatus]",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            None,
+            Some(tool_annotations("gliderun.live_providers")),
             move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     let reg = LiveRegistry::with_defaults();
@@ -2165,7 +2233,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.monitors",
             "Enumerate available display monitors for the selected backend",
             "monitors(backend?: string) -> [MonitorInfo]",
@@ -2176,6 +2244,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 },
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.monitors")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     #[derive(Deserialize)]
@@ -2194,18 +2264,20 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.version",
             "Return the current crate package version string",
             "version() -> { version: string }",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            None,
+            Some(tool_annotations("gliderun.version")),
             move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     json_out(&json!({ "version": env!("CARGO_PKG_VERSION") }))
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.provider_get",
             "Fetch detailed configuration for a single planner backend",
             "provider_get(id: string) -> ProviderConfigDetail",
@@ -2215,6 +2287,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["id"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.provider_get")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     #[derive(Deserialize)]
@@ -2229,11 +2303,13 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.provider_save",
             "Create or update a planner backend configuration entry",
             "provider_save(req: SaveProviderRequest) -> { id: string }",
             json!({ "type": "object", "additionalProperties": true }),
+            None,
+            Some(tool_annotations("gliderun.provider_save")),
             {
                 let state = Arc::clone(&state);
                 move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
@@ -2254,7 +2330,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 }
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.provider_delete",
             "Remove a custom planner backend from configuration",
             "provider_delete(id: string) -> { deleted: string }",
@@ -2264,6 +2340,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["id"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.provider_delete")),
             {
                 let state = Arc::clone(&state);
                 move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
@@ -2288,7 +2366,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 }
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.provider_set_disabled",
             "Enable or disable a configured planner backend",
             "provider_set_disabled(id: string, disabled: bool) -> { ok: bool }",
@@ -2301,6 +2379,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["id", "disabled"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.provider_set_disabled")),
             {
                 let state = Arc::clone(&state);
                 move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
@@ -2326,7 +2406,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 }
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.provider_test",
             "Run a quick readiness and latency probe against a planner",
             "provider_test(provider: string) -> { ok: bool, latency_ms: u64 }",
@@ -2336,6 +2416,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["provider"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.provider_test")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     #[derive(Deserialize)]
@@ -2357,7 +2439,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.provider_models",
             "Query available model identifiers from a planner endpoint",
             "provider_models(provider_id: string, endpoint?: string, api_key_env?: string) -> [string]",
@@ -2371,6 +2453,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["provider_id"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.provider_models")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     #[derive(Deserialize)]
@@ -2392,7 +2476,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.voice_provider_save",
             "Create or update a speech backend configuration entry",
             "voice_provider_save(id, endpoint, tts_model, stt_model, default_voice, api_key_env?, api_key?) -> { id: string }",
@@ -2410,6 +2494,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["id", "endpoint", "tts_model", "stt_model", "default_voice"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.voice_provider_save")),
             {
                 let state = Arc::clone(&state);
                 move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
@@ -2448,7 +2534,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 }
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.credential_set",
             "Store or clear a secret environment credential",
             "credential_set(env_name: string, secret: string) -> { ok: bool }",
@@ -2461,6 +2547,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["env_name", "secret"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.credential_set")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     if !allow_config_write {
@@ -2481,7 +2569,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.run_audio",
             "Transcribe an audio file or WAV payload and execute the prompt",
             "run_audio(audio_path?, wav_base64?, voice_engine?, model_dir?, language?, mode?, provider?, backend?, monitor_id?) -> RunOutcome",
@@ -2500,6 +2588,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 },
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.run_audio")),
             {
                 let state = Arc::clone(&state);
                 move |args, _ctx| {
@@ -2688,7 +2778,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 }
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.tts_voices",
             "List available voices for a TTS engine",
             "tts_voices(engine_id?: string) -> { engine: string, voices: VoiceInfo[] }",
@@ -2699,6 +2789,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 },
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.tts_voices")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     #[derive(Deserialize)]
@@ -2726,7 +2818,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.speak",
             "Synthesize text into base64-encoded WAV audio",
             "speak(text: string, engine_id?: string, engine?: string, voice?: string, style?: string, speed?: f32) -> { wav_base64: string, engine: string, speed_applied: bool }",
@@ -2743,6 +2835,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["text"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.speak")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     #[derive(Deserialize)]
@@ -2782,7 +2876,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.live_start",
             "Connect and store a bidirectional realtime audio session",
             "live_start(provider?: string, model?: string, system_prompt?: string, sample_rate_hz?: u32) -> { started: bool }",
@@ -2796,6 +2890,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 },
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.live_start")),
             {
                 let state = Arc::clone(&state);
                 move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
@@ -2854,7 +2950,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 }
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.live_audio",
             "Stream a base64-encoded PCM16 audio chunk into the active session",
             "live_audio(pcm16_b64: string) -> { sent_bytes: usize }",
@@ -2864,6 +2960,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["pcm16_b64"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.live_audio")),
             {
                 let state = Arc::clone(&state);
                 move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
@@ -2894,11 +2992,13 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 }
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.live_stop",
             "Close the active realtime audio and vision session",
             "live_stop() -> { closed: bool }",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            None,
+            Some(tool_annotations("gliderun.live_stop")),
             {
                 let state = Arc::clone(&state);
                 move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
@@ -2925,11 +3025,13 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 }
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.session_info",
             "Return the current conversation turn history snapshot",
             "session_info() -> Value",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            None,
+            Some(tool_annotations("gliderun.session_info")),
             {
                 let state = Arc::clone(&state);
                 move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
@@ -2938,11 +3040,13 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 }
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.session_reset",
             "Clear all conversation turns and start a fresh ID",
             "session_reset() -> { session_id: string }",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            None,
+            Some(tool_annotations("gliderun.session_reset")),
             {
                 let state = Arc::clone(&state);
                 move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
@@ -2961,7 +3065,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 }
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.session_seed",
             "Populate prior conversation turns for multi-turn testing",
             "session_seed(turns: [{ user: string, assistant: string }]) -> Value",
@@ -2984,6 +3088,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["turns"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.session_seed")),
             {
                 let state = Arc::clone(&state);
                 move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
@@ -3025,7 +3131,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 }
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.run_state_seed",
             "Inject an initial execution checkpoint for mid-run testing",
             "run_state_seed(goal: string, user_clarifications?: [string], dead_ends?: [{ action_key, structural_hash, reason }], phase?: string) -> { seeded: bool, run_state: RunState }",
@@ -3052,6 +3158,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["goal"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.run_state_seed")),
             {
                 let state = Arc::clone(&state);
                 move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
@@ -3110,7 +3218,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 }
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.install_models",
             "Download and install local OCR, VAD, Whisper, Smart Turn v3, or TTS weights",
             "install_models(kind: \"ocr\" | \"vad\" | \"whisper\" | \"smart_turn\" | \"tts\", model?: string, dir?: string) -> { path: string }",
@@ -3124,6 +3232,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 "required": ["kind"],
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.install_models")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
                     if !allow_config_write {
@@ -3159,7 +3269,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 })
             },
         )
-        .capability(
+        .capability_with_meta(
             "gliderun.export_session_log",
             "Write buffered trace events to a JSONL or plain-text file",
             "export_session_log(format?: \"jsonl\" | \"txt\", path?: string) -> { path: string, format: string, event_count: integer }",
@@ -3171,6 +3281,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                 },
                 "additionalProperties": false
             }),
+            None,
+            Some(tool_annotations("gliderun.export_session_log")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&export_log_state);
                 Box::pin(async move {
@@ -3310,9 +3422,9 @@ pub async fn build_dev_app_state(
             .to_owned(),
     };
 
-    let grants: Vec<RuntimeCapability> = TOOL_NAMES
+    let grants: Vec<axp_proto::Capability> = TOOL_NAMES
         .iter()
-        .map(|name| RuntimeCapability::Tool((*name).to_string()))
+        .map(|name| axp_proto::Capability(format!("tool:{name}")))
         .collect();
 
     let policy = ServerPolicy::default()
@@ -3320,15 +3432,25 @@ pub async fn build_dev_app_state(
         .with_allow_dev_none(true)
         .with_default_sandbox_tier(EnforcementTier::DevNone)
         .with_allow_in_process_providers(true)
-        .with_default_workspace_shared(std::env::temp_dir())
-        .map_err(|e| GlideError::InvalidInput(format!("invalid default workspace: {e}")))?
-        .with_default_capabilities(CapabilitySet::new(grants))
+        .with_allow_workspace_resources(false)
+        .with_default_workspace_empty()
+        .with_max_sessions(64)
+        .with_default_capabilities_wire(&grants)
+        .map_err(|e| GlideError::InvalidInput(format!("invalid default capabilities: {e}")))?
         .with_bootstrap_token(&token)
         .map_err(|e| GlideError::InvalidInput(format!("invalid bootstrap token: {e}")))?
         .with_title("Gliderun Dev Server")
         .map_err(|e| GlideError::InvalidInput(format!("invalid server title: {e}")))?
         .with_summary("Headless AXP and MCP control-plane server for Gliderun")
-        .map_err(|e| GlideError::InvalidInput(format!("invalid server summary: {e}")))?;
+        .map_err(|e| GlideError::InvalidInput(format!("invalid server summary: {e}")))?
+        .with_mcp_server_name("gliderun")
+        .map_err(|e| GlideError::InvalidInput(format!("invalid mcp server name: {e}")))?
+        .with_quickstart([
+            "Call gliderun.doctor to inspect environment, backend, and provider readiness.",
+            "Call gliderun.observe to read the current desktop state before acting.",
+            "Call gliderun.act or gliderun.run to execute desktop automation through the safety gate.",
+        ])
+        .map_err(|e| GlideError::InvalidInput(format!("invalid quickstart: {e}")))?;
 
     let app_state = AppState::with_runtime(runtime)
         .try_with_policy(policy)
@@ -3363,6 +3485,7 @@ pub async fn serve_dev_server(
                 &BasePath::default(),
                 Some(token.clone()),
                 Some("Gliderun Dev Server".to_string()),
+                axp_proto::PROTOCOL_VERSION_0_2,
             )
             .map_err(|e| GlideError::InvalidInput(format!("failed to publish discovery: {e}")))?,
         )
@@ -3434,7 +3557,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "session.open",
-                "params": {}
+                "params": { "protocol_version": axp_proto::PROTOCOL_VERSION }
             }))
             .send()
             .await
@@ -3537,7 +3660,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 0,
                 "method": "session.open",
-                "params": {}
+                "params": { "protocol_version": axp_proto::PROTOCOL_VERSION }
             }))
             .send()
             .await
@@ -3554,7 +3677,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "session.open",
-                "params": {}
+                "params": { "protocol_version": axp_proto::PROTOCOL_VERSION }
             }))
             .send()
             .await
@@ -3961,7 +4084,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "session.open",
-                "params": {}
+                "params": { "protocol_version": axp_proto::PROTOCOL_VERSION }
             }))
             .send()
             .await
@@ -4399,5 +4522,65 @@ mod tests {
             annotate_failed(&val),
             "expected >64 KiB annotation payload to be rejected, got {val}"
         );
+    }
+
+    #[test]
+    fn tool_annotations_classify_read_only_destructive_and_mutating() {
+        let observe = tool_annotations("gliderun.observe");
+        assert!(observe.read_only);
+        assert!(!observe.destructive);
+        assert!(observe.idempotent);
+
+        let delete = tool_annotations("gliderun.provider_delete");
+        assert!(!delete.read_only);
+        assert!(delete.destructive);
+
+        let act = tool_annotations("gliderun.act");
+        assert!(!act.read_only);
+        assert!(!act.destructive);
+
+        let export = tool_annotations("gliderun.export_session_log");
+        assert!(!export.read_only);
+
+        let reset = tool_annotations("gliderun.session_reset");
+        assert!(!reset.read_only);
+        assert!(reset.destructive);
+    }
+
+    #[test]
+    fn built_provider_surfaces_capability_annotations() {
+        use axp_core::Provider;
+
+        let state = Arc::new(DevServerState::new());
+        let provider = build_gliderun_provider(state, false).expect("build provider");
+
+        let doctor = provider
+            .describe("gliderun.doctor")
+            .expect("describe gliderun.doctor");
+        let doctor_ann = doctor.annotations.expect("doctor annotations");
+        assert!(doctor_ann.read_only);
+        assert!(!doctor_ann.destructive);
+        assert!(doctor_ann.idempotent);
+
+        let status = provider
+            .describe("gliderun.status")
+            .expect("describe gliderun.status");
+        let status_ann = status.annotations.expect("status annotations");
+        assert!(status_ann.read_only);
+        assert!(!status_ann.destructive);
+        assert!(status_ann.idempotent);
+
+        let delete = provider
+            .describe("gliderun.provider_delete")
+            .expect("describe gliderun.provider_delete");
+        let delete_ann = delete.annotations.expect("provider_delete annotations");
+        assert!(!delete_ann.read_only);
+        assert!(delete_ann.destructive);
+        assert!(!delete_ann.idempotent);
+    }
+
+    #[test]
+    fn axp_protocol_version_is_1_0() {
+        assert_eq!(axp_proto::PROTOCOL_VERSION, "1.0.0");
     }
 }

@@ -260,20 +260,14 @@ async fn handle_message(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            let req = JobStartRequest {
-                session_id: session_id.clone(),
+            let req = JobStartRequest::new(
+                session_id.clone(),
                 cap_token,
-                payload: JobPayload::Capability {
+                JobPayload::Capability {
                     name: tool_name.clone(),
                     params: arguments,
                 },
-                cwd: None,
-                capabilities: Vec::new(),
-                idempotency_key: None,
-                dry_run: false,
-                expected_revision: None,
-                wait_ms: None,
-            };
+            );
 
             let job_id = match runtime.start_job(&req).await {
                 Ok(jid) => jid,
