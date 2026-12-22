@@ -22,7 +22,30 @@ use crate::error::{GlideError, GlideResult};
 
 const DESCRIBE_BATCH_SIZE: usize = 32;
 const WAIT_CHUNK_MS: u64 = 5_000;
+const INSTANT_WAIT_MS: u64 = 250;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+fn is_instant_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "gliderun.status"
+            | "gliderun.version"
+            | "gliderun.config"
+            | "gliderun.providers"
+            | "gliderun.voice_engines"
+            | "gliderun.voice_status"
+            | "gliderun.tts_voices"
+            | "gliderun.live_providers"
+            | "gliderun.monitors"
+            | "gliderun.trust_policy_get"
+            | "gliderun.session_info"
+            | "gliderun.safety_eval"
+            | "gliderun.stop"
+            | "gliderun.confirm"
+            | "gliderun.ask_user"
+            | "gliderun.annotate"
+    )
+}
 
 /// Serve AXP/MCP JSON-RPC 2.0 over process `stdin` / `stdout` until EOF.
 pub async fn serve_stdio(config: DevServerConfig) -> GlideResult<()> {
@@ -260,6 +283,12 @@ async fn handle_message(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
+            let is_desktop_run = matches!(
+                tool_name.as_str(),
+                "gliderun.run" | "gliderun.run_audio" | "gliderun.act"
+            );
+            let key = request_id_key(&id);
+
             let req = JobStartRequest::new(
                 session_id.clone(),
                 cap_token,
@@ -269,45 +298,84 @@ async fn handle_message(
                 },
             );
 
-            let job_id = match runtime.start_job(&req).await {
-                Ok(jid) => jid,
-                Err(err) => {
-                    let payload = mcp_error_result(&err.to_string());
-                    send_json(&out_tx, &jsonrpc_result(id, payload));
-                    return;
+            let final_resp = if is_instant_tool(&tool_name) {
+                let req = req.with_wait_ms(INSTANT_WAIT_MS);
+                let resp = match runtime.start_job_response(&req).await {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let payload = mcp_error_result(&err.to_string());
+                        send_json(&out_tx, &jsonrpc_result(id, payload));
+                        return;
+                    }
+                };
+                match &resp.status {
+                    None
+                    | Some(JobStatusProto::Pending)
+                    | Some(JobStatusProto::Running)
+                    | Some(JobStatusProto::AwaitingApproval { .. }) => {
+                        let job_id = resp.job_id.clone();
+                        active_jobs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(key.clone(), (job_id.clone(), false));
+                        let res = loop {
+                            match runtime
+                                .wait_job_response(&session_id, &job_id, WAIT_CHUNK_MS)
+                                .await
+                            {
+                                Ok(resp) => match &resp.status {
+                                    None
+                                    | Some(JobStatusProto::Pending)
+                                    | Some(JobStatusProto::Running)
+                                    | Some(JobStatusProto::AwaitingApproval { .. }) => continue,
+                                    Some(_) => break Ok(resp),
+                                },
+                                Err(err) => break Err(err.to_string()),
+                            }
+                        };
+                        active_jobs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&key);
+                        res
+                    }
+                    Some(_) => Ok(resp),
                 }
+            } else {
+                let job_id = match runtime.start_job(&req).await {
+                    Ok(jid) => jid,
+                    Err(err) => {
+                        let payload = mcp_error_result(&err.to_string());
+                        send_json(&out_tx, &jsonrpc_result(id, payload));
+                        return;
+                    }
+                };
+                active_jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.clone(), (job_id.clone(), is_desktop_run));
+
+                let res = loop {
+                    match runtime
+                        .wait_job_response(&session_id, &job_id, WAIT_CHUNK_MS)
+                        .await
+                    {
+                        Ok(resp) => match &resp.status {
+                            None
+                            | Some(JobStatusProto::Pending)
+                            | Some(JobStatusProto::Running)
+                            | Some(JobStatusProto::AwaitingApproval { .. }) => continue,
+                            Some(_) => break Ok(resp),
+                        },
+                        Err(err) => break Err(err.to_string()),
+                    }
+                };
+                active_jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                res
             };
-
-            let is_desktop_run = matches!(
-                tool_name.as_str(),
-                "gliderun.run" | "gliderun.run_audio" | "gliderun.act"
-            );
-            let key = request_id_key(&id);
-            active_jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key.clone(), (job_id.clone(), is_desktop_run));
-
-            let final_resp = loop {
-                match runtime
-                    .wait_job_response(&session_id, &job_id, WAIT_CHUNK_MS)
-                    .await
-                {
-                    Ok(resp) => match &resp.status {
-                        None
-                        | Some(JobStatusProto::Pending)
-                        | Some(JobStatusProto::Running)
-                        | Some(JobStatusProto::AwaitingApproval { .. }) => continue,
-                        Some(_) => break Ok(resp),
-                    },
-                    Err(err) => break Err(err.to_string()),
-                }
-            };
-
-            active_jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
 
             match final_resp {
                 Ok(resp) => {
@@ -635,6 +703,51 @@ mod tests {
         let stop = read_json_line(&mut out_rx, &mut buf).await;
         assert_eq!(stop["id"], 30);
         assert_eq!(stop["result"]["isError"], false);
+
+        drop(in_tx);
+        server.await.expect("join").expect("clean eof");
+    }
+
+    #[tokio::test]
+    async fn stdio_fast_tool_completes_via_start_job_response() {
+        let (in_tx, in_rx) = std::sync::mpsc::channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let config = DevServerConfig::default();
+        let server = tokio::spawn(serve_stdio_io(
+            config,
+            PipeReader(in_rx, Vec::new(), 0),
+            PipeWriter(out_tx),
+        ));
+        let mut buf = String::new();
+
+        send_line(
+            &in_tx,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 40,
+                "method": "tools/call",
+                "params": {
+                    "name": "gliderun.annotate",
+                    "arguments": {
+                        "action": { "kind": "clear_annotations" }
+                    }
+                }
+            }),
+        );
+        let resp = read_json_line(&mut out_rx, &mut buf).await;
+        assert_eq!(resp["id"], 40);
+        assert_eq!(resp["result"]["isError"], false);
+        let content = &resp["result"]["structuredContent"];
+        assert!(
+            content["axp_session_id"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(
+            content["axp_job_id"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
 
         drop(in_tx);
         server.await.expect("join").expect("clean eof");

@@ -534,6 +534,40 @@ enum BackgroundActionTranslation {
     Blocked { action: String, reason: String },
 }
 
+pub(crate) fn summarize_a11y_delta_for_turn(
+    prev: &mut Option<(String, u64, axp_cu::CompactA11ySnapshot)>,
+    surface_key: &str,
+    turn_seq: u64,
+    curr: Option<&axp_cu::CompactA11ySnapshot>,
+) -> Option<String> {
+    let Some(curr_snap) = curr else {
+        *prev = None;
+        return None;
+    };
+    let summary = match prev.as_ref() {
+        Some((prev_key, prev_seq, prev_snap)) if prev_key == surface_key => {
+            let prev_seq = *prev_seq;
+            let delta =
+                axp_cu::compute_a11y_delta(Some(prev_snap), curr_snap, turn_seq, Some(prev_seq));
+            if delta.unchanged {
+                Some(format!("A11y delta since turn {prev_seq}: unchanged"))
+            } else if !delta.full_reset {
+                Some(format!(
+                    "A11y delta since turn {prev_seq}: +{} added, ~{} changed, -{} removed",
+                    delta.added.len(),
+                    delta.changed.len(),
+                    delta.removed.len()
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    *prev = Some((surface_key.to_string(), turn_seq, curr_snap.clone()));
+    summary
+}
+
 fn is_editable_a11y_role(role: &str) -> bool {
     let r = role.to_ascii_lowercase();
     matches!(
@@ -2041,6 +2075,7 @@ impl GlideRunner {
         let mut last_frame_hash: Option<u64> = None;
         let mut last_acted_surface_id: Option<String> = None;
         let mut cached_a11y_window_id: Option<String> = None;
+        let mut prev_a11y_snapshot: Option<(String, u64, CompactA11ySnapshot)> = None;
         let mut last_mutation_at: Option<Instant> = None;
         let approve_all = AtomicBool::new(false);
         let allow_focus_fallback = Self::background_scope_for(&initial_scope)
@@ -2089,6 +2124,7 @@ impl GlideRunner {
                 last_frame_hash = None;
                 last_acted_surface_id = None;
                 cached_a11y_window_id = None;
+                prev_a11y_snapshot = None;
                 last_targeted_editable_node_id = None;
                 last_structural_hash = None;
                 prev_turn_a11y_clean = false;
@@ -2800,6 +2836,25 @@ impl GlideRunner {
                             observation.a11y_json = Some(summary);
                         }
                     }
+                }
+                let surface_key = active_win
+                    .as_ref()
+                    .and_then(|w| w.window_id.as_deref())
+                    .or(cached_a11y_window_id.as_deref())
+                    .unwrap_or("desktop");
+                if observation.a11y_json.is_some() {
+                    if let Some(delta_line) = summarize_a11y_delta_for_turn(
+                        &mut prev_a11y_snapshot,
+                        surface_key,
+                        turn as u64,
+                        compact_a11y.as_ref(),
+                    ) && let Some(existing) = observation.a11y_json.as_mut()
+                    {
+                        existing.push('\n');
+                        existing.push_str(&delta_line);
+                    }
+                } else {
+                    prev_a11y_snapshot = None;
                 }
                 if raw_frame.is_some() || !candidates.is_empty() {
                     let scene_active_win = match (composite_layout.as_ref(), active_win.as_ref()) {
@@ -6510,7 +6565,8 @@ impl GlideRunner {
                         "blocked drag targeting Gliderun's own window".into(),
                     ));
                 }
-                let _guard = axp_cu::OwnedInputGuard::new(Arc::clone(&self.backend));
+                let mut guard = axp_cu::OwnedInputGuard::new(Arc::clone(&self.backend));
+                guard.track_button(Action::click_button(button));
                 let res = self
                     .backend
                     .mouse_drag(
@@ -6523,6 +6579,7 @@ impl GlideRunner {
                         12,
                     )
                     .await?;
+                guard.disarm();
                 Ok(res.output)
             }
             Action::TypeText { text, press_enter } => {
@@ -12378,5 +12435,55 @@ mod tests {
             Some(10),
             Some(10),
         ));
+    }
+
+    #[test]
+    fn summarize_a11y_delta_for_turn_handles_first_unchanged_delta_surface_switch_and_none() {
+        let mk_node = |id: &str, name: &str| axp_cu::CompactA11yNode {
+            id: id.to_string(),
+            role: "button".to_string(),
+            name: name.to_string(),
+            text: String::new(),
+            bounds: [10, 20, 80, 30],
+            editable: false,
+            focused: false,
+        };
+        let snap1 = CompactA11ySnapshot {
+            truncated: false,
+            total_nodes: 3,
+            generation: 1,
+            nodes: vec![
+                mk_node("n1", "Save Document"),
+                mk_node("n2", "Cancel Operation"),
+                mk_node("n3", "Open Settings"),
+            ],
+        };
+        let mut prev = None;
+
+        // Turn 1: no previous snapshot -> None.
+        let out1 = summarize_a11y_delta_for_turn(&mut prev, "win-1", 1, Some(&snap1));
+        assert_eq!(out1, None);
+
+        // Turn 2 unchanged -> unchanged summary.
+        let out2 = summarize_a11y_delta_for_turn(&mut prev, "win-1", 2, Some(&snap1));
+        assert_eq!(out2.as_deref(), Some("A11y delta since turn 1: unchanged"));
+
+        // Turn 3 changed -> counts summary.
+        let mut snap3 = snap1.clone();
+        snap3.nodes[0].name = "Saved".to_string();
+        let out3 = summarize_a11y_delta_for_turn(&mut prev, "win-1", 3, Some(&snap3));
+        assert_eq!(
+            out3.as_deref(),
+            Some("A11y delta since turn 2: +0 added, ~1 changed, -0 removed")
+        );
+
+        // Surface switch -> None.
+        let out4 = summarize_a11y_delta_for_turn(&mut prev, "win-2", 4, Some(&snap3));
+        assert_eq!(out4, None);
+
+        // None clears prev and returns None.
+        let out5 = summarize_a11y_delta_for_turn(&mut prev, "win-2", 5, None);
+        assert_eq!(out5, None);
+        assert!(prev.is_none());
     }
 }

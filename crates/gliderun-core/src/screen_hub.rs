@@ -378,6 +378,16 @@ impl Drop for WarmScreenHub {
 }
 
 async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals: HubIntervals) {
+    let (a11y_tx, mut a11y_rx) = tokio::sync::mpsc::channel(64);
+    let sub_backend = Arc::clone(&backend);
+    let mut a11y_sub = tokio::task::spawn_blocking(move || {
+        sub_backend.subscribe_a11y_events(a11y_tx).ok().flatten()
+    })
+    .await
+    .ok()
+    .flatten();
+    let mut has_a11y_sub = a11y_sub.is_some();
+
     let mut last_hash: Option<u64> = None;
     let mut last_luma: Option<LumaGrid> = None;
 
@@ -488,7 +498,37 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
         if inner.stopped.load(Ordering::Acquire) {
             break;
         }
-        let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
+        if has_a11y_sub {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = &mut notified => break,
+                    ev = a11y_rx.recv() => {
+                        match ev {
+                            Some(_ev) => {
+                                while a11y_rx.try_recv().is_ok() {}
+                                *inner.a11y.write().unwrap_or_else(|e| e.into_inner()) = None;
+                            }
+                            None => {
+                                has_a11y_sub = false;
+                                if let Some(sub) = a11y_sub.take() {
+                                    tokio::task::spawn_blocking(move || drop(sub));
+                                }
+                                let _ = tokio::time::timeout_at(deadline, &mut notified).await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
+        }
+    }
+
+    if let Some(sub) = a11y_sub.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(sub)).await;
     }
 }
 
@@ -508,6 +548,7 @@ mod tests {
         raw_value: AtomicU8,
         raw_none: AtomicBool,
         raw_calls: AtomicUsize,
+        a11y_tx: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<A11yEvent>>>,
     }
 
     impl ScriptedBackend {
@@ -517,6 +558,20 @@ mod tests {
                 raw_value: AtomicU8::new(initial),
                 raw_none: AtomicBool::new(raw_none),
                 raw_calls: AtomicUsize::new(0),
+                a11y_tx: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn emit_a11y_event(&self, ev: A11yEvent) -> bool {
+            let tx = self
+                .a11y_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(tx) = tx {
+                tx.try_send(ev).is_ok()
+            } else {
+                false
             }
         }
     }
@@ -679,7 +734,8 @@ mod tests {
             &self,
             tx: tokio::sync::mpsc::Sender<A11yEvent>,
         ) -> CuResult<Option<A11yEventSubscription>> {
-            self.inner.subscribe_a11y_events(tx)
+            *self.a11y_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+            Ok(Some(A11yEventSubscription::new(Box::new(|| {}))))
         }
         fn focused_node(&self) -> BoxFuture<'_, CuResult<Option<A11yNode>>> {
             self.inner.focused_node()
@@ -844,6 +900,55 @@ mod tests {
                     .is_none()
             );
         }
+        hub.stop();
+    }
+
+    #[tokio::test]
+    async fn a11y_event_push_invalidates_cached_a11y_immediately() {
+        let mock = Arc::new(ScriptedBackend::new(10, false));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&mock) as Arc<dyn crate::backend::MockBackend>
+        ));
+        // Long idle interval ensures invalidation comes from the pushed event, not a poll tick.
+        let hub = WarmScreenHub::start_with_intervals(backend, 5_000, 5_000, 5_000);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let snap = hub.latest();
+        assert!(snap.frame_seq > 0);
+        let win_id = snap.active_window_id.clone();
+        {
+            let mut guard = hub.inner.a11y.write().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(WarmA11ySnapshot {
+                raw_a11y: A11ySnapshot {
+                    truncated: false,
+                    nodes: Vec::new(),
+                },
+                candidates: Vec::new(),
+                captured_at: Instant::now(),
+                bound_frame_seq: snap.frame_seq,
+                bound_window_id: win_id.clone(),
+                active_window_title: "Test".into(),
+            });
+        }
+        assert!(
+            hub.latest_a11y_fresh(10_000, snap.frame_seq, win_id.as_deref())
+                .is_some()
+        );
+
+        let sent = mock.emit_a11y_event(A11yEvent {
+            kind: axp_cu::A11yEventKind::FocusChanged,
+            timestamp_ms: 1,
+            app_name: Some("Test".into()),
+            detail: Some("button OK".into()),
+        });
+        assert!(sent, "poll_loop must subscribe to a11y events");
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            hub.latest_a11y_fresh(10_000, snap.frame_seq, win_id.as_deref())
+                .is_none(),
+            "pushing an A11yEvent must invalidate cached a11y immediately"
+        );
         hub.stop();
     }
 }

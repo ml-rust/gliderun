@@ -463,6 +463,25 @@ fn json_out<T: Serialize>(value: &T) -> axp_core::Result<InProcessOutput> {
     InProcessOutput::json(value)
 }
 
+fn json_out_with_ctx<T: Serialize>(
+    value: &T,
+    axp_session_id: &str,
+    axp_job_id: &str,
+) -> axp_core::Result<InProcessOutput> {
+    let mut v = serde_json::to_value(value).map_err(|e| axp_exec_err(e.to_string()))?;
+    if let Value::Object(map) = &mut v {
+        map.insert(
+            "axp_session_id".to_string(),
+            Value::String(axp_session_id.to_string()),
+        );
+        map.insert(
+            "axp_job_id".to_string(),
+            Value::String(axp_job_id.to_string()),
+        );
+    }
+    InProcessOutput::json(&v)
+}
+
 const STATE_URI_STATUS: &str = "gliderun://status";
 const STATE_URI_TRACE: &str = "gliderun://trace";
 const STATE_URI_SESSION: &str = "gliderun://session";
@@ -1136,8 +1155,10 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
             }),
             None,
             Some(tool_annotations("gliderun.run")),
-            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+            move |args: &Value, ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&run_state);
+                let axp_session_id = ctx.session_id.0.clone();
+                let axp_job_id = ctx.job_id.0.clone();
                 Box::pin(async move {
                     let parsed: RunArgs = serde_json::from_value(args.clone())
                         .map_err(|e| axp_invalid_params(format!("invalid run args: {e}")))?;
@@ -1193,7 +1214,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         )
                         .await
                         .map_err(axp_exec_err)?;
-                        json_out(&outcome)
+                        json_out_with_ctx(&outcome, &axp_session_id, &axp_job_id)
                     } else {
                         let bg_state = Arc::clone(&state);
                         let bg_run_id = run_id.clone();
@@ -1221,10 +1242,14 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                             )
                             .await;
                         });
-                        json_out(&json!({
-                            "started": true,
-                            "run_id": run_id,
-                        }))
+                        json_out_with_ctx(
+                            &json!({
+                                "started": true,
+                                "run_id": run_id,
+                            }),
+                            &axp_session_id,
+                            &axp_job_id,
+                        )
                     }
                 })
             },
@@ -1246,8 +1271,10 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
             }),
             None,
             Some(tool_annotations("gliderun.observe")),
-            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+            move |args: &Value, ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&observe_state);
+                let axp_session_id = ctx.session_id.0.clone();
+                let axp_job_id = ctx.job_id.0.clone();
                 Box::pin(async move {
                     #[derive(Deserialize, Default)]
                     struct ObserveArgs {
@@ -1278,15 +1305,19 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         } else {
                             None
                         };
-                        return json_out(&json!({
-                            "frame_seq": Value::Null,
-                            "active_window": Value::Null,
-                            "compact_a11y": Value::Null,
-                            "scene_lines": Value::Null,
-                            "modal_detected": false,
-                            "ocr_candidates": ocr_candidates,
-                            "screenshot_base64": screenshot_base64,
-                        }));
+                        return json_out_with_ctx(
+                            &json!({
+                                "frame_seq": Value::Null,
+                                "active_window": Value::Null,
+                                "compact_a11y": Value::Null,
+                                "scene_lines": Value::Null,
+                                "modal_detected": false,
+                                "ocr_candidates": ocr_candidates,
+                                "screenshot_base64": screenshot_base64,
+                            }),
+                            &axp_session_id,
+                            &axp_job_id,
+                        );
                     }
 
                     let backend = DesktopBackend::resolve(backend_kind)
@@ -1548,15 +1579,19 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     } else {
                         None
                     };
-                    json_out(&json!({
-                        "frame_seq": frame_seq,
-                        "active_window": active_window,
-                        "compact_a11y": compact_a11y,
-                        "scene_lines": scene_lines,
-                        "modal_detected": modal_detected,
-                        "ocr_candidates": ocr_candidates,
-                        "screenshot_base64": screenshot_base64,
-                    }))
+                    json_out_with_ctx(
+                        &json!({
+                            "frame_seq": frame_seq,
+                            "active_window": active_window,
+                            "compact_a11y": compact_a11y,
+                            "scene_lines": scene_lines,
+                            "modal_detected": modal_detected,
+                            "ocr_candidates": ocr_candidates,
+                            "screenshot_base64": screenshot_base64,
+                        }),
+                        &axp_session_id,
+                        &axp_job_id,
+                    )
                 })
             },
         )
@@ -1585,8 +1620,10 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
             }),
             None,
             Some(tool_annotations("gliderun.act")),
-            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+            move |args: &Value, ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&act_state);
+                let axp_session_id = ctx.session_id.0.clone();
+                let axp_job_id = ctx.job_id.0.clone();
                 Box::pin(async move {
                     #[derive(Deserialize)]
                     struct ActArgs {
@@ -1681,24 +1718,32 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         .map_err(|e| axp_exec_err(e.to_string()))?;
                     let run_id = handle.run_id;
                     if !parsed.wait {
-                        return json_out(&json!({
-                            "started": true,
-                            "run_id": run_id,
-                        }));
+                        return json_out_with_ctx(
+                            &json!({
+                                "started": true,
+                                "run_id": run_id,
+                            }),
+                            &axp_session_id,
+                            &axp_job_id,
+                        );
                     }
                     let res = handle.wait().await;
                     match res {
-                        Ok(outcome) => json_out(&outcome),
+                        Ok(outcome) => json_out_with_ctx(&outcome, &axp_session_id, &axp_job_id),
                         Err(GlideError::ConfirmationRequired {
                             action_summary,
                             risk,
                             reason,
-                        }) if !parsed.wait_for_confirm => json_out(&json!({
-                            "confirmation_required": true,
-                            "action_summary": action_summary,
-                            "risk": risk,
-                            "reason": reason,
-                        })),
+                        }) if !parsed.wait_for_confirm => json_out_with_ctx(
+                            &json!({
+                                "confirmation_required": true,
+                                "action_summary": action_summary,
+                                "risk": risk,
+                                "reason": reason,
+                            }),
+                            &axp_session_id,
+                            &axp_job_id,
+                        ),
                         Err(err) => Err(axp_exec_err(err.to_string())),
                     }
                 })
@@ -1724,8 +1769,10 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
             }),
             None,
             Some(tool_annotations("gliderun.annotate")),
-            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+            move |args: &Value, ctx: InvocationContext| -> InProcessFuture<'_> {
                 let args = args.clone();
+                let axp_session_id = ctx.session_id.0.clone();
+                let axp_job_id = ctx.job_id.0.clone();
                 Box::pin(async move {
                     const MAX_ANNOTATE_LINE_BYTES: usize = 64 * 1024;
                     fn ui_bridge_token_path() -> std::path::PathBuf {
@@ -1792,17 +1839,25 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     }
                     let token_path = ui_bridge_token_path();
                     let Ok(token) = std::fs::read_to_string(&token_path) else {
-                        return json_out(&json!({
-                            "rendered": false,
-                            "reason": "desktop_overlay_not_running",
-                        }));
+                        return json_out_with_ctx(
+                            &json!({
+                                "rendered": false,
+                                "reason": "desktop_overlay_not_running",
+                            }),
+                            &axp_session_id,
+                            &axp_job_id,
+                        );
                     };
                     let token = token.trim().to_string();
                     if token.is_empty() {
-                        return json_out(&json!({
-                            "rendered": false,
-                            "reason": "desktop_overlay_not_running",
-                        }));
+                        return json_out_with_ctx(
+                            &json!({
+                                "rendered": false,
+                                "reason": "desktop_overlay_not_running",
+                            }),
+                            &axp_session_id,
+                            &axp_job_id,
+                        );
                     }
                     obj.insert("token".to_string(), Value::String(token));
                     let line = serde_json::to_string(&Value::Object(obj))
@@ -1820,10 +1875,14 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     )
                     .await;
                     let Ok(Ok(mut stream)) = connect else {
-                        return json_out(&json!({
-                            "rendered": false,
-                            "reason": "desktop_overlay_not_running",
-                        }));
+                        return json_out_with_ctx(
+                            &json!({
+                                "rendered": false,
+                                "reason": "desktop_overlay_not_running",
+                            }),
+                            &axp_session_id,
+                            &axp_job_id,
+                        );
                     };
                     use tokio::io::AsyncWriteExt as _;
                     let write_res = tokio::time::timeout(
@@ -1832,12 +1891,16 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     )
                     .await;
                     if !matches!(write_res, Ok(Ok(()))) {
-                        return json_out(&json!({
-                            "rendered": false,
-                            "reason": "desktop_overlay_not_running",
-                        }));
+                        return json_out_with_ctx(
+                            &json!({
+                                "rendered": false,
+                                "reason": "desktop_overlay_not_running",
+                            }),
+                            &axp_session_id,
+                            &axp_job_id,
+                        );
                     }
-                    json_out(&json!({ "rendered": true }))
+                    json_out_with_ctx(&json!({ "rendered": true }), &axp_session_id, &axp_job_id)
                 })
             },
         )
@@ -1852,8 +1915,10 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
             }),
             None,
             Some(tool_annotations("gliderun.stop")),
-            move |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+            move |_args: &Value, ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&stop_state);
+                let axp_session_id = ctx.session_id.0.clone();
+                let axp_job_id = ctx.job_id.0.clone();
                 Box::pin(async move {
                     let sup_stopped = state.supervisor.cancel(None);
                     let (stopped, run_id) = {
@@ -1880,11 +1945,15 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         let _ = sess.close().await;
                         live_closed = true;
                     }
-                    json_out(&json!({
-                        "stopped": stopped || live_closed,
-                        "run_id": run_id,
-                        "live_closed": live_closed,
-                    }))
+                    json_out_with_ctx(
+                        &json!({
+                            "stopped": stopped || live_closed,
+                            "run_id": run_id,
+                            "live_closed": live_closed,
+                        }),
+                        &axp_session_id,
+                        &axp_job_id,
+                    )
                 })
             },
         )
@@ -1919,8 +1988,10 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
             }),
             None,
             Some(tool_annotations("gliderun.confirm")),
-            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+            move |args: &Value, ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&confirm_state);
+                let axp_session_id = ctx.session_id.0.clone();
+                let axp_job_id = ctx.job_id.0.clone();
                 Box::pin(async move {
                     let parsed: ConfirmArgs = serde_json::from_value(args.clone())
                         .map_err(|e| axp_invalid_params(format!("invalid confirm args: {e}")))?;
@@ -1933,7 +2004,11 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         }
                     };
                     if state.supervisor.respond_confirm(&parsed.id, decision) {
-                        return json_out(&json!({ "resolved": true }));
+                        return json_out_with_ctx(
+                            &json!({ "resolved": true }),
+                            &axp_session_id,
+                            &axp_job_id,
+                        );
                     }
                     let tx = {
                         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1952,7 +2027,11 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         }
                     };
                     let resolved = tx.send(decision).is_ok();
-                    json_out(&json!({ "resolved": resolved }))
+                    json_out_with_ctx(
+                        &json!({ "resolved": resolved }),
+                        &axp_session_id,
+                        &axp_job_id,
+                    )
                 })
             },
         )
@@ -1972,8 +2051,10 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
             }),
             None,
             Some(tool_annotations("gliderun.ask_user")),
-            move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+            move |args: &Value, ctx: InvocationContext| -> InProcessFuture<'_> {
                 let state = Arc::clone(&ask_state);
+                let axp_session_id = ctx.session_id.0.clone();
+                let axp_job_id = ctx.job_id.0.clone();
                 Box::pin(async move {
                     let parsed: AskUserArgs = serde_json::from_value(args.clone())
                         .map_err(|e| axp_invalid_params(format!("invalid ask_user args: {e}")))?;
@@ -1988,7 +2069,11 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         }
                     };
                     if state.supervisor.respond_ask_user(&parsed.id, reply.clone()) {
-                        return json_out(&json!({ "resolved": true }));
+                        return json_out_with_ctx(
+                            &json!({ "resolved": true }),
+                            &axp_session_id,
+                            &axp_job_id,
+                        );
                     }
                     let tx = {
                         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2007,7 +2092,11 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         }
                     };
                     let resolved = tx.send(reply).is_ok();
-                    json_out(&json!({ "resolved": resolved }))
+                    json_out_with_ctx(
+                        &json!({ "resolved": resolved }),
+                        &axp_session_id,
+                        &axp_job_id,
+                    )
                 })
             },
         )
@@ -2592,8 +2681,10 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
             Some(tool_annotations("gliderun.run_audio")),
             {
                 let state = Arc::clone(&state);
-                move |args, _ctx| {
+                move |args, ctx| {
                     let state = Arc::clone(&state);
+                    let axp_session_id = ctx.session_id.0.clone();
+                    let axp_job_id = ctx.job_id.0.clone();
                     Box::pin(async move {
                     #[derive(Deserialize)]
                     struct Args {
@@ -2773,7 +2864,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                             return Err(axp_exec_err(msg));
                         }
                     };
-                    json_out(&outcome)
+                    json_out_with_ctx(&outcome, &axp_session_id, &axp_job_id)
                     })
                 }
             },
@@ -2894,8 +2985,10 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
             Some(tool_annotations("gliderun.live_start")),
             {
                 let state = Arc::clone(&state);
-                move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                move |args: &Value, ctx: InvocationContext| -> InProcessFuture<'_> {
                     let state = Arc::clone(&state);
+                    let axp_session_id = ctx.session_id.0.clone();
+                    let axp_job_id = ctx.job_id.0.clone();
                     Box::pin(async move {
                         if !mode_allowed(effective_max, ExecutionMode::Live) {
                             return Err(axp_invalid_params(
@@ -2945,7 +3038,11 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                             inner.live_active = true;
                             inner.status_rev += 1;
                         }
-                        json_out(&json!({ "started": true, "provider": provider_id }))
+                        json_out_with_ctx(
+                            &json!({ "started": true, "provider": provider_id }),
+                            &axp_session_id,
+                            &axp_job_id,
+                        )
                     })
                 }
             },
@@ -4582,5 +4679,58 @@ mod tests {
     #[test]
     fn axp_protocol_version_is_1_0() {
         assert_eq!(axp_proto::PROTOCOL_VERSION, "1.0.0");
+    }
+
+    #[tokio::test]
+    async fn observe_and_annotate_include_axp_session_and_job_correlation() {
+        let config = DevServerConfig::default();
+        let (app_state, _state, token) = build_dev_app_state(&config)
+            .await
+            .expect("build_dev_app_state");
+        let (session_id, cap_token) = open_test_session(&app_state, &token).await;
+
+        for (id, (name, params)) in [
+            ("gliderun.observe", json!({ "backend": "demo" })),
+            (
+                "gliderun.annotate",
+                json!({ "action": { "kind": "clear_annotations" } }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = dispatch(
+                &app_state,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".to_string(),
+                    id: Some(json!(300 + id)),
+                    method: "job.start".to_string(),
+                    params: json!({
+                        "session_id": session_id,
+                        "cap_token": cap_token,
+                        "kind": "capability",
+                        "name": name,
+                        "params": params,
+                        "wait_ms": 5000
+                    }),
+                },
+            )
+            .await;
+            let val = serde_json::to_value(&resp).expect("serialize");
+            assert_eq!(
+                val["result"]["status"]["status"], "exited",
+                "{name} should exit cleanly, got {val}"
+            );
+            let job_id = val["result"]["job_id"].as_str().expect("job_id string");
+            let result = &val["result"]["result"];
+            let axp_session_id = result["axp_session_id"]
+                .as_str()
+                .expect("axp_session_id string");
+            let axp_job_id = result["axp_job_id"].as_str().expect("axp_job_id string");
+            assert!(!axp_session_id.is_empty(), "{name} axp_session_id empty");
+            assert!(!axp_job_id.is_empty(), "{name} axp_job_id empty");
+            assert_eq!(axp_session_id, session_id);
+            assert_eq!(axp_job_id, job_id);
+        }
     }
 }
