@@ -3537,7 +3537,7 @@ pub async fn build_dev_app_state(
         .collect();
 
     let policy = ServerPolicy::default()
-        .with_enabled_profiles(["axp.core", "axp.execution", "axp.state"])
+        .with_enabled_profiles(["axp.core", "axp.execution", "axp.state", "axp.artifact"])
         .with_allow_dev_none(true)
         .with_default_sandbox_tier(EnforcementTier::DevNone)
         .with_allow_in_process_providers(true)

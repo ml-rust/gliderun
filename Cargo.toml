@@ -18,9 +18,9 @@ authors = ["The Gliderun Authors"]
 
 [workspace.dependencies]
 axp-cu = { version = "0.20.0", default-features = false, features = ["reactive", "reactive-ocr", "linux", "macos", "windows"] }
-axp-core = { version = "0.11.0-beta.6", default-features = false }
-axp-proto = { version = "1.0.0-beta.6" }
-axp-transport = { version = "0.11.0-beta.6", default-features = false }
+axp-core = { git = "https://github.com/ml-rust/axp.git", rev = "8aa5b935f462aa035a087c2d3190e34afcd11f29", default-features = false }
+axp-proto = { git = "https://github.com/ml-rust/axp.git", rev = "8aa5b935f462aa035a087c2d3190e34afcd11f29" }
+axp-transport = { git = "https://github.com/ml-rust/axp.git", rev = "8aa5b935f462aa035a087c2d3190e34afcd11f29", default-features = false }
 axp-cu-plugin-voice = { version = "0.20.0", default-features = false }
 
 base64 = "0.22"
