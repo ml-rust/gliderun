@@ -466,66 +466,269 @@ pub fn collect_secure_rects_composite(
     out
 }
 
+/// Normalized pixel rectangle clamped to frame bounds for non-mutating masking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClampedMaskRect {
+    pub x0: usize,
+    pub y0: usize,
+    pub x1: usize,
+    pub y1: usize,
+}
+
+/// Pre-clamped set of sensitive pixel rectangles applied without mutating a shared [`RawFrame`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MaskedFrameOverlay {
+    rects: Vec<ClampedMaskRect>,
+}
+
+impl MaskedFrameOverlay {
+    /// Expands `rects_px` by `padding_px` and clamps each rectangle to `(frame_width, frame_height)`.
+    #[must_use]
+    pub fn from_rects(
+        frame_width: u32,
+        frame_height: u32,
+        rects_px: &[Rect],
+        padding_px: u32,
+    ) -> Self {
+        if rects_px.is_empty() || frame_width == 0 || frame_height == 0 {
+            return Self { rects: Vec::new() };
+        }
+        let pad = padding_px as i64;
+        let fw = frame_width as i64;
+        let fh = frame_height as i64;
+        let mut rects = Vec::with_capacity(rects_px.len());
+        for r in rects_px {
+            if r.width == 0 || r.height == 0 {
+                continue;
+            }
+            let x0 = ((r.x as i64).saturating_sub(pad)).clamp(0, fw) as usize;
+            let y0 = ((r.y as i64).saturating_sub(pad)).clamp(0, fh) as usize;
+            let x1 = ((r.x as i64)
+                .saturating_add(r.width as i64)
+                .saturating_add(pad))
+            .clamp(0, fw) as usize;
+            let y1 = ((r.y as i64)
+                .saturating_add(r.height as i64)
+                .saturating_add(pad))
+            .clamp(0, fh) as usize;
+            if x1 > x0 && y1 > y0 {
+                rects.push(ClampedMaskRect { x0, y0, x1, y1 });
+            }
+        }
+        Self { rects }
+    }
+
+    /// Returns `true` when no effective mask rectangles overlap the frame.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+
+    /// Returns the number of effective clamped mask rectangles.
+    #[must_use]
+    pub fn rect_count(&self) -> usize {
+        self.rects.len()
+    }
+
+    /// Returns `true` when pixel `(x, y)` lies inside any clamped mask rectangle.
+    #[must_use]
+    pub fn is_pixel_masked(&self, x: u32, y: u32) -> bool {
+        let px = x as usize;
+        let py = y as usize;
+        self.rects
+            .iter()
+            .any(|r| px >= r.x0 && px < r.x1 && py >= r.y0 && py < r.y1)
+    }
+
+    /// Applies this overlay in-place on `frame`, returning the number of rects applied.
+    pub fn apply_in_place(&self, frame: &mut RawFrame) -> usize {
+        if self.rects.is_empty() || frame.width == 0 || frame.height == 0 {
+            return 0;
+        }
+        let bpp: usize = match frame.format {
+            PixelFormat::Rgba8 | PixelFormat::Bgra8 => 4,
+            PixelFormat::Rgb8 => 3,
+        };
+        let row_stride = (frame.width as usize).saturating_mul(bpp);
+        let buf_len = frame.bytes.len();
+        let fw = frame.width as usize;
+        let fh = frame.height as usize;
+        let mut masked = 0usize;
+
+        for r in &self.rects {
+            let x0 = r.x0.min(fw);
+            let x1 = r.x1.min(fw);
+            let y0 = r.y0.min(fh);
+            let y1 = r.y1.min(fh);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            for y in y0..y1 {
+                let row_start = y.saturating_mul(row_stride);
+                let px_start = row_start.saturating_add(x0.saturating_mul(bpp));
+                let px_end = row_start.saturating_add(x1.saturating_mul(bpp));
+                if px_start >= buf_len {
+                    break;
+                }
+                let clamped_end = px_end.min(buf_len);
+                if bpp == 4 {
+                    let mut i = px_start;
+                    while i + 4 <= clamped_end {
+                        frame.bytes[i] = 0;
+                        frame.bytes[i + 1] = 0;
+                        frame.bytes[i + 2] = 0;
+                        frame.bytes[i + 3] = 255;
+                        i += 4;
+                    }
+                } else {
+                    frame.bytes[px_start..clamped_end].fill(0);
+                }
+            }
+            masked += 1;
+        }
+        masked
+    }
+
+    /// Returns a borrowed view of `frame` when empty, or clones once and masks when non-empty.
+    #[must_use]
+    pub fn mask_cow<'a>(&self, frame: &'a RawFrame) -> std::borrow::Cow<'a, RawFrame> {
+        if self.rects.is_empty() {
+            return std::borrow::Cow::Borrowed(frame);
+        }
+        let mut owned = frame.clone();
+        let _ = self.apply_in_place(&mut owned);
+        std::borrow::Cow::Owned(owned)
+    }
+
+    /// Returns `Arc::clone(frame)` when empty, or clones once and masks into a new `Arc`.
+    #[must_use]
+    pub fn mask_arc(&self, frame: &std::sync::Arc<RawFrame>) -> std::sync::Arc<RawFrame> {
+        if self.rects.is_empty() {
+            return std::sync::Arc::clone(frame);
+        }
+        let mut owned = frame.as_ref().clone();
+        let _ = self.apply_in_place(&mut owned);
+        std::sync::Arc::new(owned)
+    }
+
+    /// Encodes `frame` to a resized JPEG with this overlay applied.
+    ///
+    /// Performs zero clones of `frame` when the overlay is empty. When non-empty and the buffer
+    /// matches `width * height * bpp`, converts straight to RGB8 (25% smaller than RGBA8), masks
+    /// the RGB8 buffer in place, and encodes via [`axp_cu::encode_resized_jpeg`].
+    pub fn encode_resized_jpeg(
+        &self,
+        frame: &RawFrame,
+        max_width: u32,
+        quality: u8,
+    ) -> axp_cu::CuResult<axp_cu::EncodedImage> {
+        if self.rects.is_empty() {
+            return axp_cu::encode_resized_jpeg(frame, max_width, quality);
+        }
+        let bpp: usize = match frame.format {
+            PixelFormat::Rgba8 | PixelFormat::Bgra8 => 4,
+            PixelFormat::Rgb8 => 3,
+        };
+        let expected_len = (frame.width as usize)
+            .saturating_mul(frame.height as usize)
+            .saturating_mul(bpp);
+        if frame.bytes.len() == expected_len {
+            let mut rgb =
+                axp_cu::convert_to_rgb8(&frame.bytes, frame.width, frame.height, frame.format)?;
+            let row_stride = (frame.width as usize).saturating_mul(3);
+            let fw = frame.width as usize;
+            let fh = frame.height as usize;
+            for r in &self.rects {
+                let x0 = r.x0.min(fw);
+                let x1 = r.x1.min(fw);
+                let y0 = r.y0.min(fh);
+                let y1 = r.y1.min(fh);
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                for y in y0..y1 {
+                    let row_start = y.saturating_mul(row_stride);
+                    let px_start = row_start.saturating_add(x0.saturating_mul(3));
+                    let px_end = row_start
+                        .saturating_add(x1.saturating_mul(3))
+                        .min(rgb.len());
+                    if px_start < px_end {
+                        rgb[px_start..px_end].fill(0);
+                    }
+                }
+            }
+            let masked_rgb = RawFrame {
+                bytes: rgb,
+                width: frame.width,
+                height: frame.height,
+                format: PixelFormat::Rgb8,
+                display: frame.display,
+            };
+            return axp_cu::encode_resized_jpeg(&masked_rgb, max_width, quality);
+        }
+        let cow = self.mask_cow(frame);
+        axp_cu::encode_resized_jpeg(cow.as_ref(), max_width, quality)
+    }
+}
+
+/// Non-mutating copy-on-write masking helper: borrows `frame` with zero allocation when no
+/// mask rectangle overlaps the frame.
+#[must_use]
+pub fn mask_raw_frame_cow<'a>(
+    frame: &'a RawFrame,
+    rects_px: &[Rect],
+    padding_px: u32,
+) -> std::borrow::Cow<'a, RawFrame> {
+    MaskedFrameOverlay::from_rects(frame.width, frame.height, rects_px, padding_px).mask_cow(frame)
+}
+
+/// Zero-copy `Arc` masking helper: returns `Arc::clone(frame)` when no mask rectangle overlaps
+/// the frame.
+#[must_use]
+pub fn mask_raw_frame_arc(
+    frame: &std::sync::Arc<RawFrame>,
+    rects_px: &[Rect],
+    padding_px: u32,
+) -> std::sync::Arc<RawFrame> {
+    MaskedFrameOverlay::from_rects(frame.width, frame.height, rects_px, padding_px).mask_arc(frame)
+}
+
+/// Encodes `frame` to a resized JPEG with `rects_px` masked without mutating `frame`.
+pub fn encode_masked_resized_jpeg(
+    frame: &RawFrame,
+    rects_px: &[Rect],
+    padding_px: u32,
+    max_width: u32,
+    quality: u8,
+) -> axp_cu::CuResult<axp_cu::EncodedImage> {
+    MaskedFrameOverlay::from_rects(frame.width, frame.height, rects_px, padding_px)
+        .encode_resized_jpeg(frame, max_width, quality)
+}
+
+/// Fail-closed variant of [`encode_masked_resized_jpeg`] that checks
+/// [`evaluate_truncation_fail_closed`] before encoding.
+pub fn encode_masked_resized_jpeg_fail_closed(
+    frame: &RawFrame,
+    rects_px: &[Rect],
+    padding_px: u32,
+    max_width: u32,
+    quality: u8,
+    truncation: &TruncationContext<'_>,
+) -> Result<axp_cu::EncodedImage, &'static str> {
+    if let TruncationDecision::FailClosed(reason) = evaluate_truncation_fail_closed(truncation) {
+        return Err(reason);
+    }
+    encode_masked_resized_jpeg(frame, rects_px, padding_px, max_width, quality)
+        .map_err(|_| "jpeg_encode_failed")
+}
+
 /// Masks `rects_px` (expanded by `padding_px`) in-place on `frame` with solid dark pixels.
 ///
 /// Supports `Rgba8`, `Bgra8`, and `Rgb8` with saturating bounds checks and zero panics on
 /// truncated buffers. Returns the number of rects applied.
 pub fn mask_raw_frame_rects(frame: &mut RawFrame, rects_px: &[Rect], padding_px: u32) -> usize {
-    if rects_px.is_empty() || frame.width == 0 || frame.height == 0 {
-        return 0;
-    }
-    let bpp: usize = match frame.format {
-        PixelFormat::Rgba8 | PixelFormat::Bgra8 => 4,
-        PixelFormat::Rgb8 => 3,
-    };
-    let row_stride = (frame.width as usize).saturating_mul(bpp);
-    let buf_len = frame.bytes.len();
-    let pad = padding_px as i64;
-    let fw = frame.width as i64;
-    let fh = frame.height as i64;
-    let mut masked = 0usize;
-
-    for r in rects_px {
-        if r.width == 0 || r.height == 0 {
-            continue;
-        }
-        let x0 = ((r.x as i64).saturating_sub(pad)).clamp(0, fw) as usize;
-        let y0 = ((r.y as i64).saturating_sub(pad)).clamp(0, fh) as usize;
-        let x1 = ((r.x as i64)
-            .saturating_add(r.width as i64)
-            .saturating_add(pad))
-        .clamp(0, fw) as usize;
-        let y1 = ((r.y as i64)
-            .saturating_add(r.height as i64)
-            .saturating_add(pad))
-        .clamp(0, fh) as usize;
-        if x1 <= x0 || y1 <= y0 {
-            continue;
-        }
-        for y in y0..y1 {
-            let row_start = y.saturating_mul(row_stride);
-            let px_start = row_start.saturating_add(x0.saturating_mul(bpp));
-            let px_end = row_start.saturating_add(x1.saturating_mul(bpp));
-            if px_start >= buf_len {
-                break;
-            }
-            let clamped_end = px_end.min(buf_len);
-            if bpp == 4 {
-                let mut i = px_start;
-                while i + 4 <= clamped_end {
-                    frame.bytes[i] = 0;
-                    frame.bytes[i + 1] = 0;
-                    frame.bytes[i + 2] = 0;
-                    frame.bytes[i + 3] = 255;
-                    i += 4;
-                }
-            } else {
-                frame.bytes[px_start..clamped_end].fill(0);
-            }
-        }
-        masked += 1;
-    }
-    masked
+    MaskedFrameOverlay::from_rects(frame.width, frame.height, rects_px, padding_px)
+        .apply_in_place(frame)
 }
 
 /// Replaces `node.text` with `"[REDACTED]"` on all secure nodes in `snap`.
@@ -659,6 +862,92 @@ mod tests {
         assert!(!is_secure_role_or_name("textbox", "Spinner", true));
         assert!(!is_secure_role_or_name("textbox", "Hotspot", true));
         assert!(!is_secure_role_or_name("label", "password", false));
+    }
+
+    #[test]
+    fn mask_raw_frame_cow_and_arc_are_zero_copy_when_empty() {
+        let raw = RawFrame {
+            width: 8,
+            height: 8,
+            format: PixelFormat::Rgba8,
+            bytes: vec![120u8; 8 * 8 * 4],
+            display: None,
+        };
+        let cow = mask_raw_frame_cow(&raw, &[], 4);
+        assert!(matches!(cow, std::borrow::Cow::Borrowed(_)));
+
+        let offscreen = [Rect {
+            x: 100,
+            y: 100,
+            width: 20,
+            height: 20,
+        }];
+        let cow_off = mask_raw_frame_cow(&raw, &offscreen, 2);
+        assert!(matches!(cow_off, std::borrow::Cow::Borrowed(_)));
+
+        let arc = std::sync::Arc::new(raw);
+        let arc_empty = mask_raw_frame_arc(&arc, &[], 4);
+        assert!(std::sync::Arc::ptr_eq(&arc, &arc_empty));
+
+        let rect = [Rect {
+            x: 2,
+            y: 2,
+            width: 2,
+            height: 2,
+        }];
+        let arc_masked = mask_raw_frame_arc(&arc, &rect, 0);
+        assert!(!std::sync::Arc::ptr_eq(&arc, &arc_masked));
+        assert_eq!(arc.bytes[2 * 8 * 4 + 2 * 4], 120);
+        assert_eq!(arc_masked.bytes[2 * 8 * 4 + 2 * 4], 0);
+        assert_eq!(arc_masked.bytes[2 * 8 * 4 + 2 * 4 + 3], 255);
+    }
+
+    #[test]
+    fn encode_masked_resized_jpeg_matches_in_place_and_fails_closed_on_truncated_a11y() {
+        let raw = RawFrame {
+            width: 16,
+            height: 16,
+            format: PixelFormat::Rgba8,
+            bytes: vec![200u8; 16 * 16 * 4],
+            display: None,
+        };
+        let rects = [Rect {
+            x: 4,
+            y: 4,
+            width: 6,
+            height: 6,
+        }];
+        let mut inplace = raw.clone();
+        assert_eq!(mask_raw_frame_rects(&mut inplace, &rects, 1), 1);
+
+        let expected = axp_cu::encode_resized_jpeg(&inplace, 16, 80).expect("encode inplace");
+        let actual = encode_masked_resized_jpeg(&raw, &rects, 1, 16, 80).expect("encode masked");
+        assert_eq!(actual.bytes, expected.bytes);
+        // Original frame remains untouched.
+        assert_eq!(raw.bytes[4 * 16 * 4 + 4 * 4], 200);
+
+        let empty_masked = encode_masked_resized_jpeg(&raw, &[], 1, 16, 80).expect("encode empty");
+        let direct = axp_cu::encode_resized_jpeg(&raw, 16, 80).expect("encode direct");
+        assert_eq!(empty_masked.bytes, direct.bytes);
+
+        let err = encode_masked_resized_jpeg_fail_closed(
+            &raw,
+            &rects,
+            1,
+            16,
+            80,
+            &TruncationContext {
+                raw_a11y_present: true,
+                raw_a11y_truncated: true,
+                cdp_inspected: false,
+                focused_probe_ok: false,
+                focused_node: None,
+                active_window_title: None,
+                active_window_app: None,
+                active_window_safe_for_degraded_a11y: false,
+            },
+        );
+        assert!(err.is_err(), "truncated a11y must fail closed");
     }
 
     #[test]

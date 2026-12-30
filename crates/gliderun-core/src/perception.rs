@@ -1177,9 +1177,344 @@ pub fn compute_structural_hash(
     Some(hash)
 }
 
+/// Default number of `(frame_hash, window_id)` snapshots retained by [`OcrResultCache`].
+pub const DEFAULT_OCR_CACHE_CAPACITY: usize = 8;
+
+/// Cache key identifying a frame surface and active window for [`OcrResultCache`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OcrCacheKey {
+    pub frame_hash: u64,
+    pub window_id: Option<String>,
+}
+
+/// Outcome returned by [`OcrResultCache::lookup`].
+#[derive(Debug, Clone)]
+pub enum OcrCacheLookup {
+    /// Exact `(frame_hash, window_id)` hit; reuse all cached candidates with zero OCR work.
+    ExactHit(Vec<ActionCandidate>),
+    /// Previous snapshot matches window and dimensions; callers only need to OCR `dirty_rects`,
+    /// then merge results via [`OcrResultCache::merge_and_store`].
+    PartialReuse {
+        retained_candidates: Vec<ActionCandidate>,
+        dirty_rects: Vec<axp_cu::DirtyRect>,
+    },
+    /// No reusable entry (first frame, window change, dimension change, or full-frame change).
+    Miss,
+}
+
+#[derive(Debug, Clone)]
+struct OcrCacheEntry {
+    key: OcrCacheKey,
+    frame_dims: (u32, u32),
+    candidates: Vec<ActionCandidate>,
+}
+
+fn candidate_intersects_dirty_rect(cand: &ActionCandidate, rect: &axp_cu::DirtyRect) -> bool {
+    let Some(bb) = cand.bbox else {
+        return true;
+    };
+    if rect.width == 0 || rect.height == 0 || bb.width <= 0.0 || bb.height <= 0.0 {
+        return false;
+    }
+    let rx0 = rect.x as f32;
+    let ry0 = rect.y as f32;
+    let rx1 = rect.x.saturating_add(rect.width) as f32;
+    let ry1 = rect.y.saturating_add(rect.height) as f32;
+    bb.x < rx1 && bb.x + bb.width > rx0 && bb.y < ry1 && bb.y + bb.height > ry0
+}
+
+fn dirty_area_exceeds_partial_threshold(
+    frame_dims: (u32, u32),
+    dirty_rects: &[axp_cu::DirtyRect],
+) -> bool {
+    let frame_area = u64::from(frame_dims.0).saturating_mul(u64::from(frame_dims.1));
+    if frame_area == 0 || dirty_rects.is_empty() {
+        return true;
+    }
+    let mut dirty_area = 0u64;
+    for r in dirty_rects {
+        dirty_area =
+            dirty_area.saturating_add(u64::from(r.width).saturating_mul(u64::from(r.height)));
+    }
+    dirty_area.saturating_mul(4) >= frame_area.saturating_mul(3)
+}
+
+/// Bounded LRU-style OCR output cache keyed by `(frame_hash, window_id)` with
+/// [`axp_cu::DirtyRect`]-aware partial reuse.
+#[derive(Debug, Clone)]
+pub struct OcrResultCache {
+    capacity: usize,
+    entries: std::collections::VecDeque<OcrCacheEntry>,
+    hits: u64,
+    partial_hits: u64,
+    misses: u64,
+}
+
+impl Default for OcrResultCache {
+    fn default() -> Self {
+        Self::with_default_capacity()
+    }
+}
+
+impl OcrResultCache {
+    /// Creates an [`OcrResultCache`] with at least capacity `1`.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            entries: std::collections::VecDeque::with_capacity(cap),
+            hits: 0,
+            partial_hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// Creates an [`OcrResultCache`] with [`DEFAULT_OCR_CACHE_CAPACITY`].
+    #[must_use]
+    pub fn with_default_capacity() -> Self {
+        Self::new(DEFAULT_OCR_CACHE_CAPACITY)
+    }
+
+    /// Returns `(exact_hits, partial_hits, misses)`.
+    #[must_use]
+    pub fn stats(&self) -> (u64, u64, u64) {
+        (self.hits, self.partial_hits, self.misses)
+    }
+
+    /// Returns the number of cached entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when the cache has no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Clears all cached entries.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Removes all cached entries associated with `window_id`.
+    pub fn invalidate_window(&mut self, window_id: Option<&str>) {
+        self.entries
+            .retain(|entry| entry.key.window_id.as_deref() != window_id);
+    }
+
+    /// Looks up cached OCR candidates by `(frame_hash, window_id)`.
+    ///
+    /// Returns [`OcrCacheLookup::ExactHit`] on exact match, [`OcrCacheLookup::PartialReuse`]
+    /// when a same-window, same-dimensions entry exists and `dirty_rects` covers `<75%` of the
+    /// frame, or [`OcrCacheLookup::Miss`] otherwise.
+    pub fn lookup(
+        &mut self,
+        frame_hash: u64,
+        window_id: Option<&str>,
+        frame_dims: (u32, u32),
+        dirty_rects: &[axp_cu::DirtyRect],
+    ) -> OcrCacheLookup {
+        if let Some(pos) = self.entries.iter().position(|e| {
+            e.key.frame_hash == frame_hash
+                && e.key.window_id.as_deref() == window_id
+                && e.frame_dims == frame_dims
+        }) && let Some(entry) = self.entries.remove(pos)
+        {
+            let candidates = entry.candidates.clone();
+            self.entries.push_back(entry);
+            self.hits = self.hits.saturating_add(1);
+            return OcrCacheLookup::ExactHit(candidates);
+        }
+
+        if !dirty_rects.is_empty()
+            && !dirty_area_exceeds_partial_threshold(frame_dims, dirty_rects)
+            && let Some(prev) = self
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.key.window_id.as_deref() == window_id && e.frame_dims == frame_dims)
+        {
+            let retained_candidates = prev
+                .candidates
+                .iter()
+                .filter(|cand| {
+                    !dirty_rects
+                        .iter()
+                        .any(|r| candidate_intersects_dirty_rect(cand, r))
+                })
+                .cloned()
+                .collect();
+            self.partial_hits = self.partial_hits.saturating_add(1);
+            return OcrCacheLookup::PartialReuse {
+                retained_candidates,
+                dirty_rects: dirty_rects.to_vec(),
+            };
+        }
+
+        self.misses = self.misses.saturating_add(1);
+        OcrCacheLookup::Miss
+    }
+
+    /// Stores OCR `candidates` for `(frame_hash, window_id)`, evicting the oldest entry if full.
+    pub fn store(
+        &mut self,
+        frame_hash: u64,
+        window_id: Option<String>,
+        frame_dims: (u32, u32),
+        candidates: Vec<ActionCandidate>,
+    ) {
+        let key = OcrCacheKey {
+            frame_hash,
+            window_id,
+        };
+        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
+            self.entries.remove(pos);
+        }
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(OcrCacheEntry {
+            key,
+            frame_dims,
+            candidates,
+        });
+    }
+
+    /// Merges `retained_candidates` (outside `dirty_rects`) with `fresh_candidates` (from OCR on
+    /// `dirty_rects`), stores the merged set under `(frame_hash, window_id)`, and returns it.
+    pub fn merge_and_store(
+        &mut self,
+        frame_hash: u64,
+        window_id: Option<String>,
+        frame_dims: (u32, u32),
+        retained_candidates: Vec<ActionCandidate>,
+        fresh_candidates: Vec<ActionCandidate>,
+        dirty_rects: &[axp_cu::DirtyRect],
+    ) -> Vec<ActionCandidate> {
+        let mut merged: Vec<ActionCandidate> = retained_candidates
+            .into_iter()
+            .filter(|cand| {
+                !dirty_rects
+                    .iter()
+                    .any(|r| candidate_intersects_dirty_rect(cand, r))
+            })
+            .filter(|cand| !fresh_candidates.iter().any(|f| f.id == cand.id))
+            .collect();
+        merged.extend(fresh_candidates);
+        self.store(frame_hash, window_id, frame_dims, merged.clone());
+        merged
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ocr_result_cache_exact_partial_invalidation_and_capacity() {
+        use axp_cu::reactive::{BoundingBox, CandidateAction, CandidateSource};
+
+        let make_cand = |id: &str, x: f32, y: f32, w: f32, h: f32| ActionCandidate {
+            id: id.to_string(),
+            action: CandidateAction::Click {
+                x: x + w * 0.5,
+                y: y + h * 0.5,
+            },
+            source: CandidateSource::Visual,
+            role: Some("ocr".to_string()),
+            label: Some(id.to_string()),
+            bbox: Some(BoundingBox {
+                x,
+                y,
+                width: w,
+                height: h,
+            }),
+            prior_confidence: 0.9,
+        };
+
+        let mut cache = OcrResultCache::new(2);
+        let dims = (1000, 1000);
+        let stay = make_cand("ocr:stay", 50.0, 50.0, 100.0, 40.0);
+        let stale = make_cand("ocr:stale", 500.0, 500.0, 120.0, 40.0);
+
+        assert!(matches!(
+            cache.lookup(1, Some("win-1"), dims, &[]),
+            OcrCacheLookup::Miss
+        ));
+        cache.store(
+            1,
+            Some("win-1".to_string()),
+            dims,
+            vec![stay.clone(), stale],
+        );
+
+        // Exact hit on identical (frame_hash, window_id).
+        match cache.lookup(1, Some("win-1"), dims, &[]) {
+            OcrCacheLookup::ExactHit(cands) => assert_eq!(cands.len(), 2),
+            other => panic!("expected ExactHit, got {other:?}"),
+        }
+
+        // Window change must miss.
+        assert!(matches!(
+            cache.lookup(1, Some("win-2"), dims, &[]),
+            OcrCacheLookup::Miss
+        ));
+
+        // Partial reuse drops candidates intersecting dirty rect and keeps untouched ones.
+        let dirty = [axp_cu::DirtyRect {
+            x: 480,
+            y: 480,
+            width: 200,
+            height: 100,
+        }];
+        let retained = match cache.lookup(2, Some("win-1"), dims, &dirty) {
+            OcrCacheLookup::PartialReuse {
+                retained_candidates,
+                dirty_rects,
+            } => {
+                assert_eq!(dirty_rects.len(), 1);
+                assert_eq!(retained_candidates.len(), 1);
+                assert_eq!(retained_candidates[0].id, "ocr:stay");
+                retained_candidates
+            }
+            other => panic!("expected PartialReuse, got {other:?}"),
+        };
+
+        let fresh = vec![make_cand("ocr:fresh", 510.0, 510.0, 80.0, 30.0)];
+        let merged =
+            cache.merge_and_store(2, Some("win-1".to_string()), dims, retained, fresh, &dirty);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|c| c.id == "ocr:stay"));
+        assert!(merged.iter().any(|c| c.id == "ocr:fresh"));
+
+        // Full-frame dirty rect (>=75%) must miss instead of partial reuse.
+        let full_dirty = [axp_cu::DirtyRect {
+            x: 0,
+            y: 0,
+            width: 900,
+            height: 900,
+        }];
+        assert!(matches!(
+            cache.lookup(3, Some("win-1"), dims, &full_dirty),
+            OcrCacheLookup::Miss
+        ));
+
+        // Bounded capacity evicts LRU entry.
+        cache.store(3, Some("win-1".to_string()), dims, vec![stay]);
+        assert_eq!(cache.len(), 2);
+        assert!(matches!(
+            cache.lookup(1, Some("win-1"), dims, &[]),
+            OcrCacheLookup::Miss
+        ));
+
+        // Window invalidation removes matching entries.
+        cache.invalidate_window(Some("win-1"));
+        assert!(cache.is_empty());
+        assert_eq!(cache.stats(), (1, 1, 4));
+    }
 
     #[test]
     fn compute_surface_frame_delta_detects_changes_and_guards_mismatch() {
