@@ -5,7 +5,7 @@ mod update;
 use clap::{Parser, Subcommand, ValueEnum};
 use gliderun_core::{
     BackendKind, CheckStatus, ConfirmDecision, ConfirmHandler, ConfirmRequest, DesktopBackend,
-    ExecutionMode, GlideError, GlideResult, GlideRunner, PlannerRegistry, ProviderSpec, RunConfig,
+    ExecutionMode, GlideError, GlideResult, GlideRunner, PlannerRegistry, ProviderSpec,
     TranscribeRequest, VoiceRegistry, default_config_path, detect_providers, detect_voice_engines,
     install_ocr_dir, install_tiny_ocr_models, run_doctor_async_with_registry,
     sample_providers_toml,
@@ -778,11 +778,6 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             all_displays_mode,
         } => {
             let runtime_cfg = gliderun_core::load_runtime_config(None)?.unwrap_or_default();
-            let mut system1 = runtime_cfg.system1;
-            if no_system1 {
-                system1.enabled = false;
-            }
-            let action_speed = speed.map(Into::into).unwrap_or(runtime_cfg.execution.speed);
             let resolved_max_turns = max_turns
                 .unwrap_or(runtime_cfg.execution.max_turns)
                 .clamp(1, gliderun_core::config::MAX_ALLOWED_TURNS);
@@ -815,19 +810,29 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 _ => runtime_cfg.execution.all_displays_mode,
             };
             let voice_preferred_languages = runtime_cfg.voice.preferred_languages.clone();
+            let mut run_runtime = runtime_cfg;
+            if no_system1 {
+                run_runtime.system1.enabled = false;
+            }
+            if let Some(s) = speed {
+                run_runtime.execution.speed = s.into();
+            }
+            run_runtime.execution.max_turns = resolved_max_turns;
+            run_runtime.execution.all_displays_mode = resolved_all_displays_mode;
+            let input_source = if voice_file.is_some() {
+                gliderun_core::InputSource::Voice
+            } else {
+                gliderun_core::InputSource::Typed
+            };
+            let run_config = gliderun_core::RunConfig::from_runtime(
+                &run_runtime,
+                scope,
+                monitor_id,
+                gliderun_core::TrustPolicy::load_default(),
+                input_source,
+            );
             let mut runner = GlideRunner::new(resolved_backend, spec, mode.into())
-                .with_config(RunConfig {
-                    max_turns: resolved_max_turns,
-                    monitor_id,
-                    scope,
-                    system1,
-                    action_speed,
-                    cdp: runtime_cfg.cdp,
-                    all_displays_mode: resolved_all_displays_mode,
-                    preferred_languages: runtime_cfg.voice.preferred_languages,
-                    response_language_policy: runtime_cfg.voice.response_language_policy,
-                    ..RunConfig::default()
-                })
+                .with_config(run_config)
                 .with_confirm_handler(std::sync::Arc::new(CliConfirmHandler { auto_yes: yes }))
                 .with_ask_user_handler(std::sync::Arc::new(CliAskUserHandler))
                 .with_semantic_judge(std::sync::Arc::new(
