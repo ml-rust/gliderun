@@ -32,7 +32,11 @@ pub struct WarmA11ySnapshot {
     pub active_window_title: String,
 }
 
-/// Default poll interval when no run is actively observing the screen.
+/// Default idle cadence constant retained for API compatibility.
+///
+/// In [`HubCadence::Idle`], [`WarmScreenHub`] parks event-driven (zero periodic `capture_raw()`
+/// polling) and only captures on A11y events, explicit [`WarmScreenHub::request_refresh`], or
+/// transition to [`HubCadence::Active`].
 pub const IDLE_INTERVAL_MS: u64 = 1000;
 /// Default poll interval during an active run on raw-capture backends.
 pub const ACTIVE_RAW_INTERVAL_MS: u64 = 200;
@@ -85,7 +89,6 @@ impl Default for WarmFrameState {
 
 #[derive(Debug, Clone, Copy)]
 struct HubIntervals {
-    idle_ms: u64,
     active_raw_ms: u64,
     active_fallback_ms: u64,
 }
@@ -93,7 +96,6 @@ struct HubIntervals {
 impl Default for HubIntervals {
     fn default() -> Self {
         Self {
-            idle_ms: IDLE_INTERVAL_MS,
             active_raw_ms: ACTIVE_RAW_INTERVAL_MS,
             active_fallback_ms: ACTIVE_FALLBACK_INTERVAL_MS,
         }
@@ -107,10 +109,39 @@ struct HubInner {
     a11y_event_epoch: AtomicU64,
     a11y_prefetch_in_flight: AtomicBool,
     a11y_last_prefetch_at: RwLock<Option<Instant>>,
+    cadence_lock: Mutex<()>,
     cadence: AtomicU8,
+    active_guards: std::sync::atomic::AtomicUsize,
+    manual_active: AtomicBool,
+    refresh_requested: AtomicBool,
     stopped: AtomicBool,
     notify: Notify,
     change_tx: tokio::sync::watch::Sender<u64>,
+}
+
+/// RAII guard keeping a [`WarmScreenHub`] in [`HubCadence::Active`] while live.
+///
+/// Uses an internal active-consumer refcount so nested callers (e.g. `TaskSupervisor`
+/// and `GlideRunner`) never prematurely drop the hub back to [`HubCadence::Idle`].
+pub struct ActiveCadenceGuard {
+    inner: Arc<HubInner>,
+}
+
+impl Drop for ActiveCadenceGuard {
+    fn drop(&mut self) {
+        let _lock = self
+            .inner
+            .cadence_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = self.inner.active_guards.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 && !self.inner.manual_active.load(Ordering::Acquire) {
+            self.inner
+                .cadence
+                .store(HubCadence::Idle as u8, Ordering::Release);
+            self.inner.notify.notify_waiters();
+        }
+    }
 }
 
 fn drop_a11y_sub_blocking(sub: axp_cu::A11yEventSubscription) {
@@ -155,12 +186,11 @@ impl WarmScreenHub {
     #[must_use]
     pub(crate) fn start_with_intervals(
         backend: Arc<DesktopBackend>,
-        idle_ms: u64,
+        _idle_ms: u64,
         active_raw_ms: u64,
         active_fallback_ms: u64,
     ) -> Self {
         let intervals = HubIntervals {
-            idle_ms,
             active_raw_ms,
             active_fallback_ms: active_fallback_ms.max(ACTIVE_FALLBACK_INTERVAL_MS),
         };
@@ -172,7 +202,11 @@ impl WarmScreenHub {
             a11y_event_epoch: AtomicU64::new(0),
             a11y_prefetch_in_flight: AtomicBool::new(false),
             a11y_last_prefetch_at: RwLock::new(None),
+            cadence_lock: Mutex::new(()),
             cadence: AtomicU8::new(HubCadence::Idle as u8),
+            active_guards: std::sync::atomic::AtomicUsize::new(0),
+            manual_active: AtomicBool::new(false),
+            refresh_requested: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             notify: Notify::new(),
             change_tx,
@@ -190,9 +224,55 @@ impl WarmScreenHub {
     }
 
     /// Updates the adaptive polling cadence and wakes the poll loop immediately.
+    ///
+    /// While one or more [`ActiveCadenceGuard`]s are live, calling
+    /// `set_cadence(HubCadence::Idle)` clears the manual active override and defers
+    /// returning to [`HubCadence::Idle`] until the last guard drops.
     pub fn set_cadence(&self, cadence: HubCadence) {
-        self.inner.cadence.store(cadence as u8, Ordering::Release);
+        let _lock = self
+            .inner
+            .cadence_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match cadence {
+            HubCadence::Active => {
+                self.inner.manual_active.store(true, Ordering::Release);
+                self.inner
+                    .cadence
+                    .store(HubCadence::Active as u8, Ordering::Release);
+            }
+            HubCadence::Idle => {
+                self.inner.manual_active.store(false, Ordering::Release);
+                if self.inner.active_guards.load(Ordering::Acquire) == 0 {
+                    self.inner
+                        .cadence
+                        .store(HubCadence::Idle as u8, Ordering::Release);
+                }
+            }
+        }
         self.inner.notify.notify_waiters();
+    }
+
+    /// Acquires a refcounted RAII guard that switches this hub to [`HubCadence::Active`]
+    /// and returns it to [`HubCadence::Idle`] when the last guard drops (unless a manual
+    /// [`HubCadence::Active`] override is set via [`Self::set_cadence`]).
+    #[must_use]
+    pub fn acquire_active_guard(&self) -> ActiveCadenceGuard {
+        let _lock = self
+            .inner
+            .cadence_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = self.inner.active_guards.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            self.inner
+                .cadence
+                .store(HubCadence::Active as u8, Ordering::Release);
+            self.inner.notify.notify_waiters();
+        }
+        ActiveCadenceGuard {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     /// Returns the currently configured polling cadence.
@@ -237,17 +317,32 @@ impl WarmScreenHub {
             .clone()
     }
 
+    /// Requests a single on-demand capture refresh without switching out of [`HubCadence::Idle`].
+    pub fn request_refresh(&self) {
+        self.inner.refresh_requested.store(true, Ordering::Release);
+        self.inner.notify.notify_waiters();
+    }
+
     /// Returns the latest frame state if `last_verified_at` is within `max_age_ms`.
+    ///
+    /// When in [`HubCadence::Idle`] and the cached frame is missing or stale, triggers a
+    /// non-blocking on-demand refresh via [`Self::request_refresh`].
     #[must_use]
     pub fn latest_fresh(&self, max_age_ms: u64) -> Option<WarmFrameState> {
-        let guard = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
-        if guard.frame.is_some()
-            && guard.last_verified_at.elapsed() <= Duration::from_millis(max_age_ms)
-        {
-            Some(guard.clone())
-        } else {
-            None
+        let fresh = {
+            let guard = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+            if guard.frame.is_some()
+                && guard.last_verified_at.elapsed() <= Duration::from_millis(max_age_ms)
+            {
+                Some(guard.clone())
+            } else {
+                None
+            }
+        };
+        if fresh.is_none() && self.cadence() == HubCadence::Idle {
+            self.request_refresh();
         }
+        fresh
     }
 
     /// Returns the latest frame state if a frame was captured at or after `since`.
@@ -441,58 +536,84 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
             break;
         }
 
-        let active_window = backend.active_window().await.ok().flatten();
-        let active_window_id = active_window.as_ref().and_then(|w| w.window_id.clone());
-        let active_window_title = active_window
-            .as_ref()
-            .map(|w| w.title.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let active_window_app = active_window
-            .as_ref()
-            .and_then(|w| w.app_name.as_deref())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let is_active =
+            HubCadence::from_u8(inner.cadence.load(Ordering::Acquire)) == HubCadence::Active;
+        let demanded = inner.refresh_requested.swap(false, Ordering::AcqRel);
 
-        match backend.capture_raw().await {
-            Ok(Some(raw)) => {
-                let now = Instant::now();
-                let processed = tokio::task::spawn_blocking(move || {
-                    let frame_hash = hash_frame(&raw.bytes);
-                    let luma_res =
-                        LumaGrid::from_raw(&raw.bytes, raw.width, raw.height, raw.format);
-                    (raw, frame_hash, luma_res)
-                })
-                .await;
-                if let Ok((raw, frame_hash, Ok(luma))) = processed {
-                    let unchanged = last_hash == Some(frame_hash);
+        if is_active || demanded {
+            let active_window = backend.active_window().await.ok().flatten();
+            let active_window_id = active_window.as_ref().and_then(|w| w.window_id.clone());
+            let active_window_title = active_window
+                .as_ref()
+                .map(|w| w.title.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let active_window_app = active_window
+                .as_ref()
+                .and_then(|w| w.app_name.as_deref())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
 
+            match backend.capture_raw().await {
+                Ok(Some(raw)) => {
+                    let now = Instant::now();
+                    let processed = tokio::task::spawn_blocking(move || {
+                        let frame_hash = hash_frame(&raw.bytes);
+                        let luma_res =
+                            LumaGrid::from_raw(&raw.bytes, raw.width, raw.height, raw.format);
+                        (raw, frame_hash, luma_res)
+                    })
+                    .await;
+                    if let Ok((raw, frame_hash, Ok(luma))) = processed {
+                        let unchanged = last_hash == Some(frame_hash);
+
+                        let notify_change = {
+                            let mut guard = inner.state.write().unwrap_or_else(|e| e.into_inner());
+                            let mut changed = guard.active_window_id != active_window_id;
+                            guard.raw_capture_supported = true;
+                            guard.active_window_id = active_window_id;
+                            guard.active_window_title = active_window_title;
+                            guard.active_window_app = active_window_app;
+                            guard.last_verified_at = now;
+
+                            if !unchanged || guard.frame.is_none() {
+                                let changed_from_prev = last_luma.as_ref().is_none_or(|prev| {
+                                    prev.max_abs_diff(&luma) > axp_cu::DEFAULT_LUMA_THRESHOLD
+                                });
+                                let seq = guard.frame_seq.saturating_add(1);
+                                guard.frame_seq = seq;
+                                guard.frame = Some(StreamFrame {
+                                    seq,
+                                    frame: Arc::new(raw),
+                                    frame_hash,
+                                    luma: luma.clone(),
+                                    captured_at: now,
+                                    changed_from_prev,
+                                });
+                                last_hash = Some(frame_hash);
+                                last_luma = Some(luma);
+                                changed = true;
+                            }
+                            changed
+                        };
+                        if notify_change {
+                            while a11y_rx.try_recv().is_ok() {}
+                            inner.a11y_event_epoch.fetch_add(1, Ordering::Release);
+                            *inner.a11y.write().unwrap_or_else(|e| e.into_inner()) = None;
+                            inner.change_tx.send_modify(|v| *v = v.wrapping_add(1));
+                        }
+                    }
+                }
+                Ok(None) => {
+                    let now = Instant::now();
                     let notify_change = {
                         let mut guard = inner.state.write().unwrap_or_else(|e| e.into_inner());
-                        let mut changed = guard.active_window_id != active_window_id;
-                        guard.raw_capture_supported = true;
+                        let changed = guard.active_window_id != active_window_id;
+                        guard.raw_capture_supported = false;
+                        guard.frame = None;
                         guard.active_window_id = active_window_id;
                         guard.active_window_title = active_window_title;
                         guard.active_window_app = active_window_app;
                         guard.last_verified_at = now;
-
-                        if !unchanged || guard.frame.is_none() {
-                            let changed_from_prev = last_luma.as_ref().is_none_or(|prev| {
-                                prev.max_abs_diff(&luma) > axp_cu::DEFAULT_LUMA_THRESHOLD
-                            });
-                            let seq = guard.frame_seq.saturating_add(1);
-                            guard.frame_seq = seq;
-                            guard.frame = Some(StreamFrame {
-                                seq,
-                                frame: Arc::new(raw),
-                                frame_hash,
-                                luma: luma.clone(),
-                                captured_at: now,
-                                changed_from_prev,
-                            });
-                            last_hash = Some(frame_hash);
-                            last_luma = Some(luma);
-                            changed = true;
-                        }
                         changed
                     };
                     if notify_change {
@@ -502,44 +623,11 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
                         inner.change_tx.send_modify(|v| *v = v.wrapping_add(1));
                     }
                 }
-            }
-            Ok(None) => {
-                let now = Instant::now();
-                let notify_change = {
-                    let mut guard = inner.state.write().unwrap_or_else(|e| e.into_inner());
-                    let changed = guard.active_window_id != active_window_id;
-                    guard.raw_capture_supported = false;
-                    guard.frame = None;
-                    guard.active_window_id = active_window_id;
-                    guard.active_window_title = active_window_title;
-                    guard.active_window_app = active_window_app;
-                    guard.last_verified_at = now;
-                    changed
-                };
-                if notify_change {
-                    while a11y_rx.try_recv().is_ok() {}
-                    inner.a11y_event_epoch.fetch_add(1, Ordering::Release);
-                    *inner.a11y.write().unwrap_or_else(|e| e.into_inner()) = None;
-                    inner.change_tx.send_modify(|v| *v = v.wrapping_add(1));
+                Err(_) => {
+                    // Intentionally do NOT update `last_verified_at` on backend errors.
                 }
             }
-            Err(_) => {
-                // Intentionally do NOT update `last_verified_at` on backend errors.
-            }
         }
-
-        let raw_supported = inner
-            .state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .raw_capture_supported;
-        let wait_ms = match HubCadence::from_u8(inner.cadence.load(Ordering::Acquire)) {
-            HubCadence::Idle => intervals.idle_ms,
-            HubCadence::Active if raw_supported => intervals.active_raw_ms,
-            HubCadence::Active => intervals
-                .active_fallback_ms
-                .max(ACTIVE_FALLBACK_INTERVAL_MS),
-        };
 
         let notified = inner.notify.notified();
         tokio::pin!(notified);
@@ -547,31 +635,76 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
         if inner.stopped.load(Ordering::Acquire) {
             break;
         }
-        if has_a11y_sub {
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(deadline) => break,
-                    _ = &mut notified => break,
-                    ev = a11y_rx.recv() => {
-                        match ev {
-                            Some(_ev) => {
-                                while a11y_rx.try_recv().is_ok() {}
-                                inner.a11y_event_epoch.fetch_add(1, Ordering::Release);
-                                *inner.a11y.write().unwrap_or_else(|e| e.into_inner()) = None;
-                            }
-                            None => {
-                                has_a11y_sub = false;
-                                take_and_drop_a11y_sub(&inner);
-                                let _ = tokio::time::timeout_at(deadline, &mut notified).await;
-                                break;
+        if inner.refresh_requested.load(Ordering::Acquire) {
+            continue;
+        }
+
+        match HubCadence::from_u8(inner.cadence.load(Ordering::Acquire)) {
+            HubCadence::Idle => {
+                // Event-driven / demand-gated park: zero periodic captures while idle.
+                if has_a11y_sub {
+                    tokio::select! {
+                        _ = &mut notified => {}
+                        ev = a11y_rx.recv() => {
+                            match ev {
+                                Some(_ev) => {
+                                    while a11y_rx.try_recv().is_ok() {}
+                                    inner.a11y_event_epoch.fetch_add(1, Ordering::Release);
+                                    *inner.a11y.write().unwrap_or_else(|e| e.into_inner()) = None;
+                                    inner.refresh_requested.store(true, Ordering::Release);
+                                }
+                                None => {
+                                    has_a11y_sub = false;
+                                    take_and_drop_a11y_sub(&inner);
+                                    notified.await;
+                                }
                             }
                         }
                     }
+                } else {
+                    notified.await;
                 }
             }
-        } else {
-            let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
+            HubCadence::Active => {
+                let raw_supported = inner
+                    .state
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .raw_capture_supported;
+                let wait_ms = if raw_supported {
+                    intervals.active_raw_ms
+                } else {
+                    intervals
+                        .active_fallback_ms
+                        .max(ACTIVE_FALLBACK_INTERVAL_MS)
+                };
+                if has_a11y_sub {
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(deadline) => break,
+                            _ = &mut notified => break,
+                            ev = a11y_rx.recv() => {
+                                match ev {
+                                    Some(_ev) => {
+                                        while a11y_rx.try_recv().is_ok() {}
+                                        inner.a11y_event_epoch.fetch_add(1, Ordering::Release);
+                                        *inner.a11y.write().unwrap_or_else(|e| e.into_inner()) = None;
+                                    }
+                                    None => {
+                                        has_a11y_sub = false;
+                                        take_and_drop_a11y_sub(&inner);
+                                        let _ = tokio::time::timeout_at(deadline, &mut notified).await;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
+                }
+            }
         }
     }
 
@@ -824,6 +957,7 @@ mod tests {
         let mock = Arc::new(ScriptedBackend::new(10, false));
         let backend = Arc::new(DesktopBackend::Mock(mock));
         let hub = WarmScreenHub::start_with_intervals(backend, 20, 20, ACTIVE_FALLBACK_INTERVAL_MS);
+        hub.set_cadence(HubCadence::Active);
 
         tokio::time::sleep(Duration::from_millis(35)).await;
         let first = hub.latest();
@@ -846,6 +980,7 @@ mod tests {
         let mock = Arc::new(ScriptedBackend::new(10, false));
         let backend = Arc::new(DesktopBackend::Mock(mock.clone()));
         let hub = WarmScreenHub::start_with_intervals(backend, 20, 20, ACTIVE_FALLBACK_INTERVAL_MS);
+        hub.set_cadence(HubCadence::Active);
 
         tokio::time::sleep(Duration::from_millis(35)).await;
         let initial = hub.latest();
@@ -894,6 +1029,7 @@ mod tests {
             Arc::clone(&mock) as Arc<dyn crate::backend::MockBackend>
         ));
         let hub = WarmScreenHub::start_with_intervals(backend, 15, 15, ACTIVE_FALLBACK_INTERVAL_MS);
+        hub.set_cadence(HubCadence::Active);
         tokio::time::sleep(Duration::from_millis(40)).await;
         hub.stop();
         assert!(hub.task.read().unwrap_or_else(|e| e.into_inner()).is_none());
@@ -914,6 +1050,7 @@ mod tests {
             Arc::clone(&mock) as Arc<dyn crate::backend::MockBackend>
         ));
         let hub = WarmScreenHub::start_with_intervals(backend, 50, 50, ACTIVE_FALLBACK_INTERVAL_MS);
+        hub.set_cadence(HubCadence::Active);
         tokio::time::sleep(Duration::from_millis(80)).await;
 
         let snap = hub.latest();
@@ -964,6 +1101,7 @@ mod tests {
         ));
         // Long idle interval ensures invalidation comes from the pushed event, not a poll tick.
         let hub = WarmScreenHub::start_with_intervals(backend, 5_000, 5_000, 5_000);
+        hub.request_refresh();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let snap = hub.latest();
@@ -1002,6 +1140,106 @@ mod tests {
                 .is_none(),
             "pushing an A11yEvent must invalidate cached a11y immediately"
         );
+        hub.stop();
+    }
+
+    #[tokio::test]
+    async fn idle_mode_performs_zero_periodic_captures_until_demand_or_active() {
+        let mock = Arc::new(ScriptedBackend::new(10, false));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&mock) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let hub = WarmScreenHub::start_with_intervals(backend, 15, 15, ACTIVE_FALLBACK_INTERVAL_MS);
+        assert_eq!(hub.cadence(), HubCadence::Idle);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            mock.raw_calls.load(Ordering::Relaxed),
+            0,
+            "Idle mode must not poll capture_raw periodically"
+        );
+
+        hub.request_refresh();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(mock.raw_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(hub.latest().frame_seq, 1);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            mock.raw_calls.load(Ordering::Relaxed),
+            1,
+            "Idle mode must return to parked state after single demand refresh"
+        );
+
+        // Stale latest_fresh in Idle triggers a single non-blocking demand refresh.
+        assert!(hub.latest_fresh(0).is_none());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(mock.raw_calls.load(Ordering::Relaxed), 2);
+
+        // Transitioning to Active resumes periodic polling.
+        hub.set_cadence(HubCadence::Active);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(mock.raw_calls.load(Ordering::Relaxed) > 2);
+        hub.stop();
+    }
+
+    #[tokio::test]
+    async fn idle_a11y_event_triggers_event_driven_refresh() {
+        let mock = Arc::new(ScriptedBackend::new(10, false));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&mock) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let hub = WarmScreenHub::start_with_intervals(backend, 15, 5_000, 5_000);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(mock.raw_calls.load(Ordering::Relaxed), 0);
+
+        assert!(mock.emit_a11y_event(A11yEvent {
+            kind: axp_cu::A11yEventKind::FocusChanged,
+            timestamp_ms: 2,
+            app_name: Some("Test".into()),
+            detail: Some("window changed".into()),
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(mock.raw_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(hub.latest().frame_seq, 1);
+        hub.stop();
+    }
+
+    #[tokio::test]
+    async fn active_cadence_guard_refcounts_nested_consumers_and_respects_manual_override() {
+        let mock = Arc::new(ScriptedBackend::new(10, false));
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&mock) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let hub = WarmScreenHub::start_with_intervals(backend, 15, 15, ACTIVE_FALLBACK_INTERVAL_MS);
+        assert_eq!(hub.cadence(), HubCadence::Idle);
+
+        // 0 -> 1 -> Active
+        let g1 = hub.acquire_active_guard();
+        assert_eq!(hub.cadence(), HubCadence::Active);
+        // 1 -> 2 -> Active
+        let g2 = hub.acquire_active_guard();
+        assert_eq!(hub.cadence(), HubCadence::Active);
+        // 2 -> 1 -> stays Active
+        drop(g2);
+        assert_eq!(hub.cadence(), HubCadence::Active);
+        // 1 -> 0 -> returns to Idle (no manual Active override)
+        drop(g1);
+        assert_eq!(hub.cadence(), HubCadence::Idle);
+
+        // Manual Active override keeps hub Active after guard drops.
+        let g3 = hub.acquire_active_guard();
+        hub.set_cadence(HubCadence::Active);
+        drop(g3);
+        assert_eq!(hub.cadence(), HubCadence::Active);
+
+        // Clearing manual override while guard is held defers Idle until drop.
+        let g4 = hub.acquire_active_guard();
+        hub.set_cadence(HubCadence::Idle);
+        assert_eq!(hub.cadence(), HubCadence::Active);
+        drop(g4);
+        assert_eq!(hub.cadence(), HubCadence::Idle);
+
         hub.stop();
     }
 }
