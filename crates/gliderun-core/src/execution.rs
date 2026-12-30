@@ -14,6 +14,7 @@ use axp_cu::{
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::action::Action;
+use crate::axp_native::AxpNativeRegistry;
 use crate::backend::DesktopBackend;
 use crate::config::ActionSpeed;
 use crate::error::GlideResult;
@@ -116,12 +117,24 @@ enum PrepareOutcome {
 pub struct ActionExecutor {
     backend: Arc<DesktopBackend>,
     lease: DesktopControlLease,
+    axp_native: Option<Arc<AxpNativeRegistry>>,
 }
 
 impl ActionExecutor {
     #[must_use]
     pub fn new(backend: Arc<DesktopBackend>, lease: DesktopControlLease) -> Self {
-        Self { backend, lease }
+        Self {
+            backend,
+            lease,
+            axp_native: None,
+        }
+    }
+
+    /// Attaches an outbound [`AxpNativeRegistry`] for dispatching [`Action::AxpInvoke`].
+    #[must_use]
+    pub fn with_axp_native(mut self, registry: Arc<AxpNativeRegistry>) -> Self {
+        self.axp_native = Some(registry);
+        self
     }
 
     #[must_use]
@@ -743,46 +756,87 @@ impl ActionExecutor {
         }
 
         let prompt_lower = input.prompt_context.to_ascii_lowercase();
-        let dispatch_fut = self.dispatch_backend_action(
-            &action,
-            &prompt_lower,
-            turn_scope,
-            target.as_ref(),
-            input.active_window,
-            input.preferred_target_window,
-            input.mode,
-            input.action_speed,
-        );
-        let exec_res = match input.dispatch_timeout {
-            Some(timeout) => {
-                tokio::select! {
-                    biased;
-                    () = input.cancel_signal.cancelled() => {
-                        let _ = self.backend.release_all_inputs().await;
-                        Err(DispatchError::UnknownEffect("cancelled during action dispatch".into()))
+        let mut axp_changed: Option<bool> = None;
+        let exec_res = if let Action::AxpInvoke {
+            app_id,
+            capability,
+            operation,
+            params,
+        } = &action
+        {
+            let inv_fut = self.dispatch_axp_invoke(app_id, capability, operation, params);
+            let res = match input.dispatch_timeout {
+                Some(timeout) => {
+                    tokio::select! {
+                        biased;
+                        () = input.cancel_signal.cancelled() => {
+                            Err(DispatchError::UnknownEffect("cancelled during axp_invoke".into()))
+                        }
+                        timed = tokio::time::timeout(timeout, inv_fut) => match timed {
+                            Ok(r) => r,
+                            Err(_) => Err(DispatchError::UnknownEffect(format!(
+                                "axp_invoke timed out after {}ms",
+                                timeout.as_millis()
+                            ))),
+                        },
                     }
-                    timed = tokio::time::timeout(timeout, dispatch_fut) => {
-                        match timed {
-                            Ok(res) => res,
-                            Err(_) => {
-                                let _ = self.backend.release_all_inputs().await;
-                                Err(DispatchError::UnknownEffect(format!(
-                                    "action dispatch timed out after {}ms",
-                                    timeout.as_millis()
-                                )))
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        () = input.cancel_signal.cancelled() => {
+                            Err(DispatchError::UnknownEffect("cancelled during axp_invoke".into()))
+                        }
+                        r = inv_fut => r,
+                    }
+                }
+            };
+            res.map(|(out, sc)| {
+                axp_changed = Some(sc);
+                out
+            })
+        } else {
+            let dispatch_fut = self.dispatch_backend_action(
+                &action,
+                &prompt_lower,
+                turn_scope,
+                target.as_ref(),
+                input.active_window,
+                input.preferred_target_window,
+                input.mode,
+                input.action_speed,
+            );
+            match input.dispatch_timeout {
+                Some(timeout) => {
+                    tokio::select! {
+                        biased;
+                        () = input.cancel_signal.cancelled() => {
+                            let _ = self.backend.release_all_inputs().await;
+                            Err(DispatchError::UnknownEffect("cancelled during action dispatch".into()))
+                        }
+                        timed = tokio::time::timeout(timeout, dispatch_fut) => {
+                            match timed {
+                                Ok(res) => res,
+                                Err(_) => {
+                                    let _ = self.backend.release_all_inputs().await;
+                                    Err(DispatchError::UnknownEffect(format!(
+                                        "action dispatch timed out after {}ms",
+                                        timeout.as_millis()
+                                    )))
+                                }
                             }
                         }
                     }
                 }
-            }
-            None => {
-                tokio::select! {
-                    biased;
-                    () = input.cancel_signal.cancelled() => {
-                        let _ = self.backend.release_all_inputs().await;
-                        Err(DispatchError::UnknownEffect("cancelled during action dispatch".into()))
+                None => {
+                    tokio::select! {
+                        biased;
+                        () = input.cancel_signal.cancelled() => {
+                            let _ = self.backend.release_all_inputs().await;
+                            Err(DispatchError::UnknownEffect("cancelled during action dispatch".into()))
+                        }
+                        res = dispatch_fut => res,
                     }
-                    res = dispatch_fut => res,
                 }
             }
         };
@@ -905,10 +959,10 @@ impl ActionExecutor {
             *input.expected_cursor = Some(pos);
         }
 
-        let mut changed = None;
+        let mut changed = axp_changed;
         let mut changed_ratio = None;
         let mut post_frame = None;
-        if is_live_os && !input.skip_settle {
+        if is_live_os && !input.skip_settle && axp_changed.is_none() {
             if let Some(pre) = pre_frame {
                 let max_wait_ms = match &action {
                     Action::OpenTarget { .. } => 2200,
@@ -1350,6 +1404,58 @@ impl ActionExecutor {
             }
             Action::AskUser { question } => Ok(question.clone()),
             Action::Done { summary } => Ok(summary.clone()),
+            Action::AxpInvoke {
+                app_id,
+                capability,
+                operation,
+                ..
+            } => Err(DispatchError::InvalidOrUnsupported(format!(
+                "axp_invoke {app_id}.{capability}.{operation} must be dispatched via AxpNativeRegistry"
+            ))),
+        }
+    }
+
+    async fn dispatch_axp_invoke(
+        &self,
+        app_id: &str,
+        capability: &str,
+        operation: &str,
+        params: &serde_json::Value,
+    ) -> Result<(String, bool), DispatchError> {
+        let Some(registry) = self.axp_native.as_ref() else {
+            return Err(DispatchError::InvalidOrUnsupported(format!(
+                "no AXP Native registry configured for `{app_id}`; fall back to computer use"
+            )));
+        };
+        if !registry.has_app(app_id) {
+            return Err(DispatchError::InvalidOrUnsupported(format!(
+                "AXP Native app `{app_id}` is not registered; fall back to computer use"
+            )));
+        }
+        match registry
+            .invoke(app_id, capability, operation, params.clone())
+            .await
+        {
+            Ok(res) if res.ok => Ok((
+                format!(
+                    "axp_invoke {app_id}.{capability}.{operation}: {}",
+                    res.output
+                ),
+                res.state_changed,
+            )),
+            Ok(res) if !res.state_changed => Err(DispatchError::InvalidOrUnsupported(
+                res.error.unwrap_or_else(|| {
+                    format!("axp_invoke {app_id}.{capability}.{operation} failed")
+                }),
+            )),
+            Ok(res) => Err(DispatchError::UnknownEffect(res.error.unwrap_or_else(
+                || {
+                    format!(
+                        "axp_invoke {app_id}.{capability}.{operation} failed after state change"
+                    )
+                },
+            ))),
+            Err(err) => Err(DispatchError::UnknownEffect(err.to_string())),
         }
     }
 }
@@ -1718,5 +1824,158 @@ mod tests {
         };
         assert!(outcome.requires_reconcile());
         assert!(!outcome.is_succeeded());
+    }
+
+    struct StubAxpClient {
+        app_id: &'static str,
+        outcome: Result<gliderun_types::AxpInvokeResult, String>,
+    }
+
+    impl crate::axp_native::AxpNativeClient for StubAxpClient {
+        fn app_id(&self) -> &str {
+            self.app_id
+        }
+
+        fn discover_capabilities(
+            &self,
+        ) -> axp_cu::BoxFuture<'_, GlideResult<Vec<gliderun_types::AxpCapabilityDescriptor>>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn invoke(
+            &self,
+            _capability: &str,
+            _operation: &str,
+            _params: serde_json::Value,
+        ) -> axp_cu::BoxFuture<'_, GlideResult<gliderun_types::AxpInvokeResult>> {
+            let res = self
+                .outcome
+                .clone()
+                .map_err(gliderun_types::GlideError::Provider);
+            Box::pin(async move { res })
+        }
+    }
+
+    #[tokio::test]
+    async fn axp_invoke_maps_ok_failed_and_unknown_effect() {
+        let reg = Arc::new(AxpNativeRegistry::new());
+        reg.register(Arc::new(StubAxpClient {
+            app_id: "okapp",
+            outcome: Ok(gliderun_types::AxpInvokeResult {
+                ok: true,
+                output: serde_json::json!({ "status": "ok" }),
+                state_changed: true,
+                error: None,
+            }),
+        }));
+        reg.register(Arc::new(StubAxpClient {
+            app_id: "cleanfail",
+            outcome: Ok(gliderun_types::AxpInvokeResult {
+                ok: false,
+                output: serde_json::Value::Null,
+                state_changed: false,
+                error: Some("bad params".into()),
+            }),
+        }));
+        reg.register(Arc::new(StubAxpClient {
+            app_id: "dirtyfail",
+            outcome: Ok(gliderun_types::AxpInvokeResult {
+                ok: false,
+                output: serde_json::Value::Null,
+                state_changed: true,
+                error: Some("partial write".into()),
+            }),
+        }));
+
+        let exec = ActionExecutor::new(Arc::new(DesktopBackend::Demo), DesktopControlLease::new())
+            .with_axp_native(reg);
+        let mut ctx = TestCtx::new();
+
+        let ok_res = exec
+            .execute(
+                base_proposal(
+                    Action::AxpInvoke {
+                        app_id: "okapp".into(),
+                        capability: "docs".into(),
+                        operation: "get_title".into(),
+                        params: serde_json::Value::Null,
+                    },
+                    ProposalOrigin::Planner,
+                ),
+                Duration::from_secs(1),
+                ctx.input("read doc title", None, false),
+            )
+            .await
+            .expect("ok invoke");
+        assert!(matches!(
+            ok_res.outcome,
+            ActionOutcome::Succeeded {
+                changed: Some(true),
+                ..
+            }
+        ));
+
+        let clean_res = exec
+            .execute(
+                base_proposal(
+                    Action::AxpInvoke {
+                        app_id: "cleanfail".into(),
+                        capability: "docs".into(),
+                        operation: "get_title".into(),
+                        params: serde_json::Value::Null,
+                    },
+                    ProposalOrigin::Planner,
+                ),
+                Duration::from_secs(1),
+                ctx.input("read doc title", None, false),
+            )
+            .await
+            .expect("clean fail");
+        assert!(matches!(clean_res.outcome, ActionOutcome::Failed { .. }));
+
+        let dirty_res = exec
+            .execute(
+                base_proposal(
+                    Action::AxpInvoke {
+                        app_id: "dirtyfail".into(),
+                        capability: "docs".into(),
+                        operation: "get_title".into(),
+                        params: serde_json::Value::Null,
+                    },
+                    ProposalOrigin::Planner,
+                ),
+                Duration::from_secs(1),
+                ctx.input("read doc title", None, false),
+            )
+            .await
+            .expect("dirty fail");
+        assert!(matches!(
+            dirty_res.outcome,
+            ActionOutcome::UnknownEffect {
+                requires_reconcile: true,
+                ..
+            }
+        ));
+
+        let missing_res = exec
+            .execute(
+                base_proposal(
+                    Action::AxpInvoke {
+                        app_id: "unregistered".into(),
+                        capability: "docs".into(),
+                        operation: "get_title".into(),
+                        params: serde_json::Value::Null,
+                    },
+                    ProposalOrigin::Planner,
+                ),
+                Duration::from_secs(1),
+                ctx.input("read doc title", None, false),
+            )
+            .await
+            .expect("missing app falls back cleanly");
+        assert!(
+            matches!(missing_res.outcome, ActionOutcome::Failed { reason } if reason.contains("fall back"))
+        );
     }
 }

@@ -15,6 +15,7 @@ use std::sync::atomic::AtomicBool;
 use axp_cu::InputInjector;
 use axp_cu::reactive::{ActionPolicy, OcrEngine, TieredConfig, TieredController};
 
+use crate::axp_native::AxpNativeRegistry;
 use crate::backend::DesktopBackend;
 use crate::error::{GlideError, GlideResult};
 use crate::execution::ActionExecutor;
@@ -76,6 +77,7 @@ pub struct GlideRunner {
     run_id_override: Option<u64>,
     scope_override: Option<Arc<std::sync::RwLock<ExecutionScope>>>,
     desktop_lease: DesktopControlLease,
+    axp_native: Option<Arc<AxpNativeRegistry>>,
 }
 
 impl GlideRunner {
@@ -150,7 +152,15 @@ impl GlideRunner {
             run_id_override: None,
             scope_override: None,
             desktop_lease: DesktopControlLease::new(),
+            axp_native: None,
         }
+    }
+
+    /// Attaches an outbound [`AxpNativeRegistry`] for dispatching [`Action::AxpInvoke`].
+    #[must_use]
+    pub fn with_axp_native(mut self, registry: Arc<AxpNativeRegistry>) -> Self {
+        self.axp_native = Some(registry);
+        self
     }
 
     /// Attaches a shared [`DesktopControlLease`] so step execution acquires and
@@ -173,7 +183,11 @@ impl GlideRunner {
     /// Returns an [`ActionExecutor`] backed by this runner's backend and lease.
     #[must_use]
     pub fn action_executor(&self) -> ActionExecutor {
-        ActionExecutor::new(Arc::clone(&self.backend), self.desktop_lease.clone())
+        let exec = ActionExecutor::new(Arc::clone(&self.backend), self.desktop_lease.clone());
+        match &self.axp_native {
+            Some(reg) => exec.with_axp_native(Arc::clone(reg)),
+            None => exec,
+        }
     }
 
     fn ensure_provider_allowed(

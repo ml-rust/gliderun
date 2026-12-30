@@ -306,6 +306,66 @@ impl ActionOutcome {
     }
 }
 
+/// Metadata describing an operation exposed by an AXP Native application provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AxpCapabilityDescriptor {
+    pub app_id: String,
+    pub capability: String,
+    pub operation: String,
+    pub description: String,
+    pub read_only: bool,
+    pub destructive: bool,
+    pub idempotent: bool,
+    pub input_schema: Option<serde_json::Value>,
+}
+
+/// Result returned from invoking an AXP Native application operation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AxpInvokeResult {
+    pub ok: bool,
+    pub output: serde_json::Value,
+    pub state_changed: bool,
+    pub error: Option<String>,
+}
+
+/// Execution mechanisms ordered from most structured and reliable to least structured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMechanism {
+    Deterministic,
+    AxpNative,
+    StructuredApi,
+    BrowserCdp,
+    Accessibility,
+    Ocr,
+    VisualCoordinate,
+}
+
+impl ExecutionMechanism {
+    /// Returns the capability hierarchy rank (lower is preferred).
+    #[must_use]
+    pub fn priority_rank(&self) -> u8 {
+        match self {
+            Self::Deterministic => 0,
+            Self::AxpNative => 1,
+            Self::StructuredApi => 2,
+            Self::BrowserCdp => 3,
+            Self::Accessibility => 4,
+            Self::Ocr => 5,
+            Self::VisualCoordinate => 6,
+        }
+    }
+}
+
+/// Selects the highest-priority [`ExecutionMechanism`] from `available`.
+#[must_use]
+pub fn select_best_mechanism(available: &[ExecutionMechanism]) -> Option<ExecutionMechanism> {
+    available
+        .iter()
+        .copied()
+        .min_by_key(ExecutionMechanism::priority_rank)
+}
+
 /// Placement of a single monitor inside a stitched composite RGBA frame.
 #[derive(Debug, Clone)]
 pub struct CompositeMonitorPlacement {
@@ -766,6 +826,74 @@ mod tests {
         assert_eq!(
             layout.desktop_point_to_composite_px(640, 360),
             Some((640.0, 360.0))
+        );
+    }
+
+    #[test]
+    fn axp_descriptor_and_result_serde_round_trip() {
+        let desc = AxpCapabilityDescriptor {
+            app_id: "notes".into(),
+            capability: "docs".into(),
+            operation: "get_note".into(),
+            description: "Fetch a note by id".into(),
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            input_schema: Some(serde_json::json!({"type": "object"})),
+        };
+        let desc_rt: AxpCapabilityDescriptor =
+            serde_json::from_value(serde_json::to_value(&desc).expect("serialize descriptor"))
+                .expect("deserialize descriptor");
+        assert_eq!(desc_rt, desc);
+
+        let res = AxpInvokeResult {
+            ok: true,
+            output: serde_json::json!({"id": "42"}),
+            state_changed: false,
+            error: None,
+        };
+        let res_rt: AxpInvokeResult =
+            serde_json::from_value(serde_json::to_value(&res).expect("serialize result"))
+                .expect("deserialize result");
+        assert_eq!(res_rt, res);
+    }
+
+    #[test]
+    fn execution_mechanism_hierarchy_selects_highest_priority() {
+        let ordered = [
+            ExecutionMechanism::Deterministic,
+            ExecutionMechanism::AxpNative,
+            ExecutionMechanism::StructuredApi,
+            ExecutionMechanism::BrowserCdp,
+            ExecutionMechanism::Accessibility,
+            ExecutionMechanism::Ocr,
+            ExecutionMechanism::VisualCoordinate,
+        ];
+        for (idx, mech) in ordered.iter().enumerate() {
+            assert_eq!(mech.priority_rank(), idx as u8);
+        }
+        assert_eq!(select_best_mechanism(&[]), None);
+        assert_eq!(
+            select_best_mechanism(&[
+                ExecutionMechanism::VisualCoordinate,
+                ExecutionMechanism::BrowserCdp,
+                ExecutionMechanism::Ocr,
+            ]),
+            Some(ExecutionMechanism::BrowserCdp)
+        );
+        assert_eq!(
+            select_best_mechanism(&[
+                ExecutionMechanism::Accessibility,
+                ExecutionMechanism::AxpNative,
+            ]),
+            Some(ExecutionMechanism::AxpNative)
+        );
+        assert_eq!(
+            select_best_mechanism(&[
+                ExecutionMechanism::AxpNative,
+                ExecutionMechanism::Deterministic,
+            ]),
+            Some(ExecutionMechanism::Deterministic)
         );
     }
 }

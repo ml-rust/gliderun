@@ -479,6 +479,18 @@ pub fn evaluate_action_with_context(action: &Action, ctx: &SafetyContext<'_>) ->
         }
         Action::Click { .. } => evaluate_pointer_or_invoke("click", &context_lower, ctx),
         Action::A11yInvoke { .. } => evaluate_pointer_or_invoke("a11y_invoke", &context_lower, ctx),
+        Action::AxpInvoke {
+            app_id,
+            capability,
+            operation,
+            ..
+        } => {
+            let axp_decision = evaluate_axp_invoke(app_id, capability, operation);
+            if axp_decision.risk == RiskLevel::Safe {
+                return axp_decision;
+            }
+            axp_decision
+        }
         Action::Drag { .. } => evaluate_drag(&context_lower, ctx),
     };
 
@@ -494,6 +506,94 @@ pub fn evaluate_action_with_context(action: &Action, ctx: &SafetyContext<'_>) ->
     }
 
     decision
+}
+
+const AXP_STRICT_TOKENS: &[&str] = &[
+    "delete",
+    "remove",
+    "drop",
+    "wipe",
+    "format",
+    "pay",
+    "purchase",
+    "transfer",
+    "send_money",
+    "exec",
+    "shell",
+    "eval",
+    "sudo",
+];
+
+const AXP_READ_ONLY_PREFIXES: &[&str] = &[
+    "get_",
+    "list_",
+    "read_",
+    "query_",
+    "search_",
+    "inspect_",
+    "describe_",
+    "status_",
+];
+
+fn split_camel_lower(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    let mut prev_lower_or_digit = false;
+    for ch in input.chars() {
+        if ch.is_ascii_uppercase() && prev_lower_or_digit {
+            out.push(' ');
+        }
+        out.push(ch.to_ascii_lowercase());
+        prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    out
+}
+
+fn find_axp_strict_token(app_id: &str, capability: &str, operation: &str) -> Option<&'static str> {
+    for field in [app_id, capability, operation] {
+        let lower = field.to_ascii_lowercase();
+        let split = split_camel_lower(field);
+        for &tok in AXP_STRICT_TOKENS {
+            if contains_ascii_word_token(&lower, tok)
+                || contains_ascii_word_token(&split, tok)
+                || (tok == "send_money" && contains_ascii_word_token(&split, "send money"))
+            {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
+fn evaluate_axp_invoke(app_id: &str, capability: &str, operation: &str) -> SafetyDecision {
+    let app_trim = app_id.trim();
+    let cap_trim = capability.trim();
+    let op_trim = operation.trim();
+    if app_trim.is_empty() || cap_trim.is_empty() || op_trim.is_empty() {
+        return SafetyDecision::blocked(
+            "axp_invoke requires non-empty app_id, capability, and operation",
+        );
+    }
+
+    if let Some(tok) = find_axp_strict_token(app_trim, cap_trim, op_trim) {
+        return SafetyDecision::confirm_strict(format!(
+            "axp_invoke targets sensitive/destructive operation '{tok}' in {app_trim}.{cap_trim}.{op_trim}"
+        ));
+    }
+
+    let op_lower = op_trim.to_ascii_lowercase();
+    let is_read_only = op_lower == "status"
+        || AXP_READ_ONLY_PREFIXES
+            .iter()
+            .any(|&prefix| op_lower.starts_with(prefix));
+    if is_read_only {
+        return SafetyDecision::safe(format!(
+            "read-only AXP Native call {app_trim}.{cap_trim}.{op_trim}"
+        ));
+    }
+
+    SafetyDecision::confirm(format!(
+        "mutating AXP Native call {app_trim}.{cap_trim}.{op_trim}"
+    ))
 }
 
 fn evaluate_open_target(target: &str, goal_lower: &str, policy: &TrustPolicy) -> SafetyDecision {
@@ -2789,5 +2889,94 @@ mod tests {
         };
         let verdict_safe = HeuristicSemanticSafetyJudge::evaluate_sync(&click_ok, &ctx_safe);
         assert_eq!(verdict_safe, SemanticJudgeVerdict::Safe);
+    }
+
+    #[test]
+    fn axp_invoke_policy_classifies_read_only_mutating_destructive_and_invalid() {
+        let make = |app: &str, cap: &str, op: &str| Action::AxpInvoke {
+            app_id: app.into(),
+            capability: cap.into(),
+            operation: op.into(),
+            params: Default::default(),
+        };
+        let guide = SafetyContext {
+            prompt_context: "check notes",
+            execution_mode: ExecutionMode::Guide,
+            ..Default::default()
+        };
+        let confirm = SafetyContext {
+            prompt_context: "update notes",
+            execution_mode: ExecutionMode::Confirm,
+            ..Default::default()
+        };
+
+        // Read-only operations remain Safe even in Guide mode.
+        for op in [
+            "get_note",
+            "list_notes",
+            "read_file",
+            "query_db",
+            "search_docs",
+            "inspect_node",
+            "status",
+            "status_summary",
+            "describe_schema",
+            "get_information",
+            "get_payload",
+        ] {
+            let d = evaluate_action_with_context(&make("notes", "docs", op), &guide);
+            assert_eq!(d.risk, RiskLevel::Safe, "expected Safe for {op} in Guide");
+            assert_eq!(d.block_kind, None);
+        }
+
+        // Mutating non-destructive op: blocked in Guide, Confirm in Confirm mode.
+        let mutating = make("notes", "docs", "create_note");
+        let d_guide = evaluate_action_with_context(&mutating, &guide);
+        assert_eq!(d_guide.risk, RiskLevel::Blocked);
+        assert_eq!(
+            d_guide.block_kind,
+            Some(SafetyBlockKind::GuideMutationForbidden)
+        );
+        let d_confirm = evaluate_action_with_context(&mutating, &confirm);
+        assert_eq!(d_confirm.risk, RiskLevel::Confirm);
+
+        // Destructive / shell / exec tokens across any field -> ConfirmStrict.
+        for (app, cap, op) in [
+            ("notes", "docs", "delete_note"),
+            ("notes", "docs", "get_and_delete_note"),
+            ("notes", "docs", "removeItem"),
+            ("db", "sql", "drop_table"),
+            ("disk", "ops", "format_volume"),
+            ("bank", "pay", "get_balance"),
+            ("sys", "cli", "exec_command"),
+            ("sys", "runner", "shell"),
+            ("app", "script", "eval_expr"),
+            ("app", "admin", "sudo_restart"),
+            ("wallet", "funds", "sendMoney"),
+        ] {
+            let d = evaluate_action_with_context(&make(app, cap, op), &confirm);
+            assert_eq!(
+                d.risk,
+                RiskLevel::ConfirmStrict,
+                "expected ConfirmStrict for {app}.{cap}.{op}"
+            );
+            let d_in_guide = evaluate_action_with_context(&make(app, cap, op), &guide);
+            assert_eq!(d_in_guide.risk, RiskLevel::Blocked);
+            assert_eq!(
+                d_in_guide.block_kind,
+                Some(SafetyBlockKind::GuideMutationForbidden)
+            );
+        }
+
+        // Empty or whitespace-only fields -> Blocked (Security).
+        for (app, cap, op) in [
+            ("", "docs", "get_note"),
+            ("notes", "  ", "get_note"),
+            ("notes", "docs", ""),
+        ] {
+            let d = evaluate_action_with_context(&make(app, cap, op), &confirm);
+            assert_eq!(d.risk, RiskLevel::Blocked);
+            assert_eq!(d.block_kind, Some(SafetyBlockKind::Security));
+        }
     }
 }

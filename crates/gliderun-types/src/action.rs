@@ -26,6 +26,7 @@ pub enum ActionKind {
     Scroll,
     A11yInvoke,
     A11ySetValue,
+    AxpInvoke,
     OpenTarget,
     Label,
     Annotate,
@@ -92,6 +93,14 @@ pub enum Action {
     A11yInvoke { node_id: String },
     /// Set the text/value of an editable accessibility node by its a11y `node_id` (focus-free).
     A11ySetValue { node_id: String, text: String },
+    /// Invoke a capability operation directly on an AXP Native application provider.
+    AxpInvoke {
+        app_id: String,
+        capability: String,
+        operation: String,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
     /// Open an application, folder, or URL via the OS launcher.
     OpenTarget { target: String },
     /// Display a non-destructive on-screen callout/label (zero-key safe demo).
@@ -172,6 +181,7 @@ impl Action {
             Self::Scroll { .. } => ActionKind::Scroll,
             Self::A11yInvoke { .. } => ActionKind::A11yInvoke,
             Self::A11ySetValue { .. } => ActionKind::A11ySetValue,
+            Self::AxpInvoke { .. } => ActionKind::AxpInvoke,
             Self::OpenTarget { .. } => ActionKind::OpenTarget,
             Self::Label { .. } => ActionKind::Label,
             Self::Annotate { .. } => ActionKind::Annotate,
@@ -259,6 +269,12 @@ impl Action {
             Self::A11ySetValue { node_id, text } => {
                 format!("a11y_set_value \"{node_id}\" = \"{text}\"")
             }
+            Self::AxpInvoke {
+                app_id,
+                capability,
+                operation,
+                ..
+            } => format!("axp_invoke {app_id}.{capability}.{operation}"),
             Self::OpenTarget { target } => format!("open \"{target}\""),
             Self::Label { text } => format!("label \"{text}\""),
             Self::Annotate {
@@ -328,5 +344,34 @@ mod tests {
             serde_json::from_str(r#"{"kind":"clear_annotations"}"#).expect("parse clear");
         assert_eq!(clear.kind(), ActionKind::ClearAnnotations);
         assert_eq!(clear.describe(), "clear annotations");
+    }
+
+    #[test]
+    fn axp_invoke_serde_and_kind_round_trip() {
+        let with_params: Action = serde_json::from_str(
+            r#"{"kind":"axp_invoke","app_id":"notes","capability":"docs","operation":"get_note","params":{"id":"42"}}"#,
+        )
+        .expect("parse axp_invoke with params");
+        assert_eq!(with_params.kind(), ActionKind::AxpInvoke);
+        assert_eq!(with_params.describe(), "axp_invoke notes.docs.get_note");
+
+        let serialized = serde_json::to_value(&with_params).expect("serialize axp_invoke");
+        let round_trip: Action =
+            serde_json::from_value(serialized).expect("deserialize axp_invoke");
+        assert_eq!(round_trip, with_params);
+
+        let default_params: Action = serde_json::from_str(
+            r#"{"kind":"axp_invoke","app_id":"mail","capability":"inbox","operation":"list_threads"}"#,
+        )
+        .expect("parse axp_invoke without params");
+        assert_eq!(
+            default_params,
+            Action::AxpInvoke {
+                app_id: "mail".into(),
+                capability: "inbox".into(),
+                operation: "list_threads".into(),
+                params: serde_json::Value::Null,
+            }
+        );
     }
 }

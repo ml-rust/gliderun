@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
 
 use crate::action::Action;
+use crate::axp_native::AxpNativeRegistry;
 use crate::backend::{BackendKind, DesktopBackend};
 use crate::config::ActionSpeed;
 use crate::error::{GlideError, GlideResult};
@@ -415,6 +416,7 @@ impl EventReducer {
                     Action::TypeText { .. } => ("Type", None),
                     Action::Hotkey { .. } => ("Hotkey", None),
                     Action::A11yInvoke { .. } => ("Invoke", None),
+                    Action::AxpInvoke { .. } => ("AXP", None),
                     Action::A11ySetValue { .. } => ("Set value", None),
                     Action::OpenTarget { .. } => ("Open", None),
                     Action::Label { .. } => ("Label", None),
@@ -640,6 +642,7 @@ pub struct TaskSupervisor {
     snapshot: Arc<Mutex<TaskSnapshot>>,
     session: SharedSession,
     shared_backend: Option<Arc<DesktopBackend>>,
+    axp_native: Option<Arc<AxpNativeRegistry>>,
 }
 
 impl TaskSupervisor {
@@ -658,7 +661,15 @@ impl TaskSupervisor {
             snapshot: Arc::new(Mutex::new(TaskSnapshot::default())),
             session,
             shared_backend,
+            axp_native: None,
         }
+    }
+
+    /// Attaches an outbound [`AxpNativeRegistry`] forwarded to all spawned runners/executors.
+    #[must_use]
+    pub fn with_axp_native(mut self, registry: Arc<AxpNativeRegistry>) -> Self {
+        self.axp_native = Some(registry);
+        self
     }
 
     /// Registers `child` under `parent` so cancelling `parent` cancels its subtree.
@@ -677,9 +688,13 @@ impl TaskSupervisor {
     /// Returns a [`TaskSupervisor`] action executor sharing this supervisor's backend and lease.
     #[must_use]
     pub fn action_executor(&self) -> Option<ActionExecutor> {
-        self.shared_backend
-            .as_ref()
-            .map(|b| ActionExecutor::new(Arc::clone(b), self.desktop_lease.clone()))
+        self.shared_backend.as_ref().map(|b| {
+            let exec = ActionExecutor::new(Arc::clone(b), self.desktop_lease.clone());
+            match &self.axp_native {
+                Some(reg) => exec.with_axp_native(Arc::clone(reg)),
+                None => exec,
+            }
+        })
     }
 
     pub fn submit_computer_use(&self, spec: RunSpec) -> GlideResult<TaskHandle> {
@@ -727,6 +742,7 @@ impl TaskSupervisor {
         let snapshot = Arc::clone(&self.snapshot);
         let session = Arc::clone(&self.session);
         let shared_backend = self.shared_backend.clone();
+        let axp_native = self.axp_native.clone();
 
         tokio::spawn(async move {
             if let Some((_, old_done, old_notify)) = prior_done {
@@ -884,6 +900,9 @@ impl TaskSupervisor {
                             }
                             if let Some(judge) = spec.semantic_judge {
                                 runner = runner.with_semantic_judge(judge);
+                            }
+                            if let Some(reg) = axp_native {
+                                runner = runner.with_axp_native(reg);
                             }
                             if let Some(ocr) = spec.cached_ocr {
                                 runner = runner.with_cached_ocr(ocr);
@@ -1053,6 +1072,7 @@ impl TaskSupervisor {
         let snapshot = Arc::clone(&self.snapshot);
         let session = Arc::clone(&self.session);
         let shared_backend = self.shared_backend.clone();
+        let axp_native = self.axp_native.clone();
 
         tokio::spawn(async move {
             if let Some((_, old_done, old_notify)) = prior_done {
@@ -1154,6 +1174,9 @@ impl TaskSupervisor {
                             }
                             if let Some(state) = spec.initial_run_state {
                                 runner = runner.with_initial_run_state(state);
+                            }
+                            if let Some(reg) = axp_native {
+                                runner = runner.with_axp_native(reg);
                             }
                             if let Some(judge) = spec.semantic_judge {
                                 runner = runner.with_semantic_judge(judge);
@@ -1637,7 +1660,10 @@ impl TaskSupervisor {
         } else {
             Arc::new(DesktopBackend::resolve(spec.backend_kind)?)
         };
-        let executor = ActionExecutor::new(backend, self.desktop_lease.clone());
+        let mut executor = ActionExecutor::new(backend, self.desktop_lease.clone());
+        if let Some(reg) = self.axp_native.as_ref() {
+            executor = executor.with_axp_native(Arc::clone(reg));
+        }
         let confirm_bridge = spec.wait_for_confirm.then(|| SupervisorConfirmBridge {
             run_id,
             cancel: cancel.clone(),
@@ -1753,7 +1779,10 @@ impl TaskSupervisor {
             });
         };
 
-        let executor = ActionExecutor::new(Arc::clone(backend), self.desktop_lease.clone());
+        let mut executor = ActionExecutor::new(Arc::clone(backend), self.desktop_lease.clone());
+        if let Some(reg) = self.axp_native.as_ref() {
+            executor = executor.with_axp_native(Arc::clone(reg));
+        }
         let trust_policy = TrustPolicy::load_default();
         let cancel = CancelSignal::new();
         let approve_all = AtomicBool::new(false);

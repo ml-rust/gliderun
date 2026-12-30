@@ -282,6 +282,17 @@ pub fn format_action_dsl(action: &Action) -> String {
             let safe_id = sanitize_untrusted_text(node_id, 48);
             format!("a11y_invoke({safe_id})")
         }
+        Action::AxpInvoke {
+            app_id,
+            capability,
+            operation,
+            ..
+        } => {
+            let app = sanitize_untrusted_text(app_id, 32);
+            let cap = sanitize_untrusted_text(capability, 32);
+            let op = sanitize_untrusted_text(operation, 32);
+            format!("axp_invoke({app}.{cap}.{op})")
+        }
         Action::A11ySetValue { node_id, text } => {
             let safe_id = sanitize_untrusted_text(node_id, 48);
             let safe = sanitize_untrusted_text(text, 40);
@@ -402,6 +413,17 @@ pub fn normalized_action_key(action: &Action) -> String {
         Action::A11yInvoke { node_id } => {
             let safe_id = sanitize_untrusted_text(node_id, 48);
             format!("a11y_invoke:{safe_id}")
+        }
+        Action::AxpInvoke {
+            app_id,
+            capability,
+            operation,
+            ..
+        } => {
+            let app = sanitize_untrusted_text(app_id, 32);
+            let cap = sanitize_untrusted_text(capability, 32);
+            let op = sanitize_untrusted_text(operation, 32);
+            format!("axp_invoke:{app}:{cap}:{op}")
         }
         Action::A11ySetValue { node_id, .. } => {
             let safe_id = sanitize_untrusted_text(node_id, 48);

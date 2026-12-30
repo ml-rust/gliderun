@@ -6,6 +6,7 @@
 //! perception/masking, voice capture pipeline, and runtime orchestration.
 
 // Public runtime modules
+pub mod axp_native;
 pub mod backend;
 pub mod doctor;
 pub mod execution;
@@ -42,18 +43,20 @@ pub use gliderun_providers::{
 };
 
 // Flat re-exports from gliderun-types
+pub use axp_native::{AxpNativeClient, AxpNativeRegistry};
 pub use gliderun_types::{
     ALL_MONITORS_SENTINEL, Action, ActionKind, ActionOutcome, ActionProposal, ActionSpeed,
-    AllDisplaysMode, AnnotationShape, CdpConfig, CompositeMonitorLayout, CompositeMonitorPlacement,
-    ConversationTurn, CustomProviderEntry, CustomVoiceConfig, DEFAULT_MAX_TURNS, ExecutionConfig,
-    ExecutionMode, ExecutionScope, GlideError, GlideResult, InputSource, MAX_ALLOWED_TURNS,
+    AllDisplaysMode, AnnotationShape, AxpCapabilityDescriptor, AxpInvokeResult, CdpConfig,
+    CompositeMonitorLayout, CompositeMonitorPlacement, ConversationTurn, CustomProviderEntry,
+    CustomVoiceConfig, DEFAULT_MAX_TURNS, ExecutionConfig, ExecutionMechanism, ExecutionMode,
+    ExecutionScope, GlideError, GlideResult, InputSource, MAX_ALLOWED_TURNS,
     MAX_PREFERRED_LANGUAGES, Observation, ObservationFrame, PinnedWindowTarget, Preconditions,
     PrivacyConfig, ProposalOrigin, ProviderApi, ProviderSpec, ProviderStatus, ProvidersConfig,
     RecoveryLevel, ResponseLanguagePolicy, RiskLevel, RoutingProfile, RunPhase, RuntimeConfig,
     SafetyBlockKind, SafetyDecision, SafetyPreset, SemanticJudgeVerdict, SpeculationConfig,
     StepOutcomeKind, System1Config, TargetInfo, TargetSource, ThinkingLevel, TurnOutcome,
     VoiceConfig, fence_untrusted_text, format_llm_language_directive_for, language_display_name,
-    normalize_language_code, sanitize_untrusted_text, validate_env_var_name,
+    normalize_language_code, sanitize_untrusted_text, select_best_mechanism, validate_env_var_name,
 };
 
 // Flat re-exports from gliderun-policy

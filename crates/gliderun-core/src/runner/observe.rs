@@ -638,6 +638,17 @@ pub(crate) fn translate_action_for_background_window(
         Action::A11yInvoke { node_id } => {
             BackgroundActionTranslation::Execute(Action::A11yInvoke { node_id })
         }
+        Action::AxpInvoke {
+            app_id,
+            capability,
+            operation,
+            params,
+        } => BackgroundActionTranslation::Execute(Action::AxpInvoke {
+            app_id,
+            capability,
+            operation,
+            params,
+        }),
         Action::A11ySetValue { node_id, text } => {
             BackgroundActionTranslation::Execute(Action::A11ySetValue { node_id, text })
         }
@@ -2369,7 +2380,8 @@ pub(super) fn convert_tier1_for_guide(
             | Action::Label { .. }
             | Action::Capture
             | Action::AskUser { .. }
-            | Action::Done { .. } => converted.push(action),
+            | Action::Done { .. }
+            | Action::AxpInvoke { .. } => converted.push(action),
             Action::A11yInvoke { .. } => {
                 let b = candidate.bbox?;
                 let x = (b.x + b.width / 2.0).round() as i32;
