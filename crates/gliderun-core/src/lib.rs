@@ -23,6 +23,7 @@ pub mod dev_server;
 pub mod doctor;
 pub mod engagement;
 pub mod error;
+pub mod execution;
 pub mod instant;
 pub mod live;
 pub mod memory;
@@ -78,6 +79,11 @@ pub use engagement::{
     is_dismiss_phrase,
 };
 pub use error::{GlideError, GlideResult};
+pub use execution::{
+    ActionExecutor, ActionOutcome, ActionProposal, DEFAULT_LEASE_TIMEOUT,
+    DEFAULT_LIVE_ACTION_TIMEOUT, DEFAULT_SPECULATIVE_TIMEOUT, ExecutionPolicyInput,
+    ExecutionResult, Preconditions, ProposalOrigin,
+};
 pub use instant::parse_instant;
 pub use live::{
     GeminiLiveProvider, LiveEvent, LiveProvider, LiveRegistry, LiveSession, LiveSessionConfig,
@@ -89,8 +95,9 @@ pub use memory::{
 };
 pub use ocr_install::{install_ocr_dir, install_tiny_ocr_models};
 pub use perception::{
-    CompositeMonitorLayout, CompositeMonitorPlacement, CoordTransform, MultiSurfaceEntry,
-    MultiSurfaceLayout, SurfaceKind, compute_structural_hash, decode_screenshot_to_raw_frame,
+    CompositeMonitorLayout, CompositeMonitorPlacement, CoordTransform, DEFAULT_OCR_CACHE_CAPACITY,
+    MultiSurfaceEntry, MultiSurfaceLayout, OcrCacheKey, OcrCacheLookup, OcrResultCache,
+    SurfaceKind, compute_structural_hash, decode_screenshot_to_raw_frame,
     detect_foreground_modal_bounds, display_geometry_from_window, format_window_display_title,
     is_shell_noise_window, normalize_app_name, resolve_target_info, stitch_monitors,
     translate_action_from_multi_surface,
@@ -124,9 +131,11 @@ pub use safety::{
 };
 pub use screen_hub::{HubCadence, WarmA11ySnapshot, WarmFrameState, WarmScreenHub};
 pub use secure_mask::{
-    TruncationContext, TruncationDecision, collect_secure_rects_composite, collect_secure_rects_px,
-    evaluate_truncation_fail_closed, has_any_secure_field, is_active_window_safe_for_degraded_a11y,
-    is_remote_provider, is_secure_a11y_node, is_secure_role_or_name, mask_raw_frame_rects,
+    ClampedMaskRect, MaskedFrameOverlay, TruncationContext, TruncationDecision,
+    collect_secure_rects_composite, collect_secure_rects_px, encode_masked_resized_jpeg,
+    encode_masked_resized_jpeg_fail_closed, evaluate_truncation_fail_closed, has_any_secure_field,
+    is_active_window_safe_for_degraded_a11y, is_remote_provider, is_secure_a11y_node,
+    is_secure_role_or_name, mask_raw_frame_arc, mask_raw_frame_cow, mask_raw_frame_rects,
     redact_secure_a11y_snapshot,
 };
 pub use session::{ConversationSession, ConversationTurn, InputSource, SharedSession, TurnOutcome};
@@ -150,8 +159,8 @@ pub use system1::{
     CompositeSystem1Policy, System1NeuralScorer, System1TurnContext, extract_prompt_type_payload,
 };
 pub use task_runtime::{
-    DesktopControlLease, EventReducer, RunId, RunSpec, TaskHandle, TaskKind, TaskPhase,
-    TaskSnapshot, TaskSupervisor, WorkerEvent,
+    ActionBatchSpec, DesktopControlLease, EventReducer, LiveActionSpec, PriorityLeaseGuard, RunId,
+    RunSpec, TaskHandle, TaskKind, TaskPhase, TaskSnapshot, TaskSupervisor, WorkerEvent,
 };
 pub use trace::{
     TraceBus, TraceEvent, default_sessions_dir, default_traces_dir, export_session_log_to_file,
@@ -184,9 +193,10 @@ pub use voice::{
 };
 pub use voice_pipeline::{
     PipelineCaptureState, PipelineVadEvent, RAW_TURN_RING_MAX_SAMPLES, RawTurnRing,
-    SMART_TURN_MAX_WAIT_MS, STOP_CHECK_RATE_LIMIT_MS, STOP_COMMAND_MAX_SAMPLES, TTS_COOLDOWN_MS,
-    TurnEndPredictor, VOICE_SAMPLE_RATE, VoiceCapturePipeline, VoiceListenMode, VoiceOutputState,
-    VoiceTurnAction, is_strict_stop_command,
+    SMART_TURN_MAX_WAIT_MS, STOP_CHECK_DEDUP_WINDOW_MS, STOP_CHECK_RATE_LIMIT_MS,
+    STOP_COMMAND_MAX_SAMPLES, STOP_STREAMING_MIN_SAMPLES, TTS_COOLDOWN_MS, TurnEndPredictor,
+    VOICE_SAMPLE_RATE, VoiceCapturePipeline, VoiceListenMode, VoiceOutputState, VoiceTurnAction,
+    is_strict_stop_command,
 };
 pub use whisper_install::{
     WhisperModelKind, default_whisper_models_dir, default_whisper_models_dir_for_languages,

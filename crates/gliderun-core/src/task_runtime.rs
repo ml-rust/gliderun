@@ -6,28 +6,34 @@
 //! - Pending `Confirm` / `AskUser` oneshot gates drained atomically on cancel or replacement.
 //! - [`EventReducer`] translating internal [`RunEvent`]s into clean [`WorkerEvent`]s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use axp_cu::ScreenCapture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
 
-use axp_cu::{A11yReader, InputInjector};
-
 use crate::action::Action;
 use crate::backend::{BackendKind, DesktopBackend};
+use crate::config::ActionSpeed;
 use crate::error::{GlideError, GlideResult};
+use crate::execution::{
+    ActionExecutor, ActionOutcome, ActionProposal, DEFAULT_LEASE_TIMEOUT,
+    DEFAULT_LIVE_ACTION_TIMEOUT, DEFAULT_SPECULATIVE_TIMEOUT, ExecutionPolicyInput,
+    ExecutionResult, Preconditions, ProposalOrigin,
+};
 use crate::provider::{PlannerRegistry, ProviderSpec};
 use crate::runner::{
     AskUserHandler, AskUserReply, AskUserRequest, CancelSignal, ConfirmDecision, ConfirmHandler,
-    ConfirmRequest, ExecutionMode, GlideRunner, RunConfig, RunEvent, RunOutcome,
+    ConfirmRequest, ExecutionMode, ExecutionScope, GlideRunner, RunConfig, RunEvent, RunOutcome,
 };
 use crate::safety::{SemanticSafetyJudge, TrustPolicy};
 use crate::session::{InputSource, SharedSession, TurnOutcome};
 use crate::state::RunState;
-use crate::trace::TraceBus;
+use crate::trace::{TraceBus, TraceEvent, now_timestamp_ms};
 use crate::voice::VoiceRegistry;
 
 pub type RunId = u64;
@@ -57,9 +63,25 @@ pub enum TaskPhase {
 
 /// Exclusive lease guarding physical OS mouse/keyboard/focus control.
 /// Only [`TaskKind::ComputerUse`] workers acquire this lease (`Semaphore::new(1)`).
+/// Supports priority reservation so active tasks release the lease during LLM
+/// planning without low-priority speculative actions cutting in and thrashing.
 #[derive(Clone)]
 pub struct DesktopControlLease {
     sem: Arc<Semaphore>,
+    priority_run_id: Arc<AtomicU64>,
+    priority_notify: Arc<Notify>,
+}
+
+/// RAII guard clearing a [`DesktopControlLease`] priority reservation on drop.
+pub struct PriorityLeaseGuard {
+    lease: DesktopControlLease,
+    run_id: RunId,
+}
+
+impl Drop for PriorityLeaseGuard {
+    fn drop(&mut self) {
+        self.lease.clear_priority_run(self.run_id);
+    }
 }
 
 impl Default for DesktopControlLease {
@@ -73,6 +95,8 @@ impl DesktopControlLease {
     pub fn new() -> Self {
         Self {
             sem: Arc::new(Semaphore::new(1)),
+            priority_run_id: Arc::new(AtomicU64::new(0)),
+            priority_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -80,11 +104,114 @@ impl DesktopControlLease {
         Arc::clone(&self.sem).try_acquire_owned().ok()
     }
 
+    /// Tries to acquire the lease only when no *other* task holds a priority reservation.
+    pub fn try_acquire_owned_for(&self, task_id: RunId) -> Option<OwnedSemaphorePermit> {
+        if self.has_conflicting_priority(task_id) {
+            return None;
+        }
+        let permit = self.try_acquire_owned()?;
+        if self.has_conflicting_priority(task_id) {
+            drop(permit);
+            return None;
+        }
+        Some(permit)
+    }
+
     pub async fn acquire_owned(&self) -> OwnedSemaphorePermit {
         Arc::clone(&self.sem)
             .acquire_owned()
             .await
             .expect("desktop lease closed")
+    }
+
+    /// Reserves priority for `run_id` while it alternates between planning and execution.
+    pub fn set_priority_run(&self, run_id: RunId) {
+        self.priority_run_id.store(run_id, Ordering::Release);
+    }
+
+    /// Clears the priority reservation if it is currently held by `run_id`.
+    pub fn clear_priority_run(&self, run_id: RunId) {
+        if self
+            .priority_run_id
+            .compare_exchange(run_id, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.priority_notify.notify_waiters();
+        }
+    }
+
+    /// Reserves priority for `run_id` and returns an RAII guard clearing it on drop.
+    #[must_use]
+    pub fn reserve_priority(&self, run_id: RunId) -> PriorityLeaseGuard {
+        self.set_priority_run(run_id);
+        PriorityLeaseGuard {
+            lease: self.clone(),
+            run_id,
+        }
+    }
+
+    #[must_use]
+    pub fn has_conflicting_priority(&self, task_id: RunId) -> bool {
+        let holder = self.priority_run_id.load(Ordering::Acquire);
+        holder != 0 && holder != task_id
+    }
+
+    /// Acquires the lease fail-closed with a timeout and cancellation signal,
+    /// respecting any conflicting priority reservation until it clears or expires.
+    pub async fn acquire_owned_for_task(
+        &self,
+        task_id: RunId,
+        timeout: Duration,
+        cancel: &CancelSignal,
+    ) -> GlideResult<OwnedSemaphorePermit> {
+        let timeout_msg = || {
+            if timeout == Duration::from_secs(10) {
+                "timed out waiting for desktop lease after 10s".to_string()
+            } else {
+                format!(
+                    "timed out waiting for desktop lease after {}ms",
+                    timeout.as_millis()
+                )
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(GlideError::Cancelled);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            while self.has_conflicting_priority(task_id) {
+                let notified = self.priority_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.has_conflicting_priority(task_id) {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(GlideError::Cancelled),
+                    () = tokio::time::sleep_until(deadline) => {
+                        return Err(GlideError::Provider(timeout_msg()));
+                    }
+                    () = notified => {}
+                }
+            }
+
+            let permit = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(GlideError::Cancelled),
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err(GlideError::Provider(timeout_msg()));
+                }
+                p = self.acquire_owned() => p,
+            };
+
+            // Recheck after acquiring to prevent racing with a priority reservation.
+            if self.has_conflicting_priority(task_id) {
+                drop(permit);
+                continue;
+            }
+            return Ok(permit);
+        }
     }
 
     #[must_use]
@@ -128,6 +255,43 @@ pub struct ActionBatchSpec {
     pub capture_guard: Option<Arc<dyn crate::runner::CaptureVisibilityGuard>>,
     pub trace_bus: Option<TraceBus>,
     pub config: RunConfig,
+    pub semantic_judge: Option<Arc<dyn SemanticSafetyJudge>>,
+    pub use_session: bool,
+    pub initial_run_state: Option<RunState>,
+    pub target_window: Option<String>,
+}
+
+/// Specification for executing a single live-session action through [`ActionExecutor`].
+pub struct LiveActionSpec {
+    pub action: Action,
+    pub mode: ExecutionMode,
+    pub trust_policy: TrustPolicy,
+    pub prompt_context: String,
+    pub scope: ExecutionScope,
+    pub expected_frame_seq: Option<u64>,
+    pub expected_window_id: Option<String>,
+    pub require_no_modal: bool,
+    pub modal_detected: bool,
+    pub active_window: Option<axp_cu::WindowInfo>,
+    pub raw_a11y: Option<axp_cu::A11ySnapshot>,
+    pub compact_a11y: Option<axp_cu::CompactA11ySnapshot>,
+    pub ocr_candidates: Vec<axp_cu::reactive::ActionCandidate>,
+    pub display: Option<axp_cu::DisplayGeometry>,
+    pub target: Option<crate::safety::TargetInfo>,
+    pub semantic_judge: Option<Arc<dyn SemanticSafetyJudge>>,
+    pub screen_hub: Option<Arc<crate::screen_hub::WarmScreenHub>>,
+    pub trace_bus: Option<TraceBus>,
+    pub action_speed: ActionSpeed,
+    pub recent_typed_in_shell: Option<String>,
+    pub user_clarifications: Vec<(String, String)>,
+    pub monitor_id: Option<String>,
+    pub preferred_target_window: Option<String>,
+    pub wait_for_confirm: bool,
+    pub skip_settle: bool,
+    pub cancel_signal: Option<CancelSignal>,
+    pub dispatch_timeout: Option<Duration>,
+    pub lease_timeout: Option<Duration>,
+    pub backend_kind: BackendKind,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -469,6 +633,7 @@ pub struct TaskSupervisor {
     desktop_lease: DesktopControlLease,
     active_desktop: Arc<Mutex<Option<ActiveDesktopSlot>>>,
     background_tasks: Arc<Mutex<HashMap<RunId, BackgroundSlot>>>,
+    children: Arc<Mutex<HashMap<RunId, Vec<RunId>>>>,
     pending_confirm: Arc<Mutex<HashMap<String, PendingConfirmEntry>>>,
     pending_ask_user: Arc<Mutex<HashMap<String, PendingAskUserEntry>>>,
     events_tx: broadcast::Sender<WorkerEvent>,
@@ -486,6 +651,7 @@ impl TaskSupervisor {
             desktop_lease: DesktopControlLease::new(),
             active_desktop: Arc::new(Mutex::new(None)),
             background_tasks: Arc::new(Mutex::new(HashMap::new())),
+            children: Arc::new(Mutex::new(HashMap::new())),
             pending_confirm: Arc::new(Mutex::new(HashMap::new())),
             pending_ask_user: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
@@ -493,6 +659,27 @@ impl TaskSupervisor {
             session,
             shared_backend,
         }
+    }
+
+    /// Registers `child` under `parent` so cancelling `parent` cancels its subtree.
+    pub fn register_child(&self, parent: RunId, child: RunId) {
+        if parent == child {
+            return;
+        }
+        if let Ok(mut map) = self.children.lock() {
+            let entry = map.entry(parent).or_default();
+            if !entry.contains(&child) {
+                entry.push(child);
+            }
+        }
+    }
+
+    /// Returns a [`TaskSupervisor`] action executor sharing this supervisor's backend and lease.
+    #[must_use]
+    pub fn action_executor(&self) -> Option<ActionExecutor> {
+        self.shared_backend
+            .as_ref()
+            .map(|b| ActionExecutor::new(Arc::clone(b), self.desktop_lease.clone()))
     }
 
     pub fn submit_computer_use(&self, spec: RunSpec) -> GlideResult<TaskHandle> {
@@ -509,7 +696,7 @@ impl TaskSupervisor {
             let prior = active.take().map(|old| {
                 old.cancel.cancel();
                 self.drain_pending_for_run(old.run_id);
-                (old.done, old.done_notify)
+                (old.run_id, old.done, old.done_notify)
             });
             *active = Some(ActiveDesktopSlot {
                 run_id,
@@ -519,13 +706,8 @@ impl TaskSupervisor {
             });
             prior
         };
-
-        if let Ok(mut snap) = self.snapshot.lock() {
-            snap.active_run_id = Some(run_id);
-            snap.phase = TaskPhase::Thinking;
-            snap.label = "Thinking…".to_string();
-            snap.pending_confirm = None;
-            snap.pending_ask_user = None;
+        if let Some((old_id, _, _)) = &prior_done {
+            self.cancel_children_of(*old_id);
         }
 
         let _ = self.events_tx.send(WorkerEvent::RunStarted {
@@ -538,6 +720,7 @@ impl TaskSupervisor {
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let desktop_lease = self.desktop_lease.clone();
         let active_desktop = Arc::clone(&self.active_desktop);
+        let children = Arc::clone(&self.children);
         let pending_confirm = Arc::clone(&self.pending_confirm);
         let pending_ask_user = Arc::clone(&self.pending_ask_user);
         let events_tx = self.events_tx.clone();
@@ -546,7 +729,7 @@ impl TaskSupervisor {
         let shared_backend = self.shared_backend.clone();
 
         tokio::spawn(async move {
-            if let Some((old_done, old_notify)) = prior_done {
+            if let Some((_, old_done, old_notify)) = prior_done {
                 let wait_fut = async {
                     while !old_done.load(Ordering::Acquire) {
                         let notified = old_notify.notified();
@@ -559,10 +742,10 @@ impl TaskSupervisor {
                     }
                 };
                 tokio::select! {
-                    res = tokio::time::timeout(std::time::Duration::from_secs(5), wait_fut) => {
+                    res = tokio::time::timeout(Duration::from_secs(5), wait_fut) => {
                         if res.is_err() {
                             eprintln!(
-                                "warn: run_id={run_id} timed out after 5s waiting for prior task to finish; proceeding with desktop_lease"
+                                "warn: run_id={run_id} timed out after 5s waiting for prior task to finish; acquiring desktop_lease fail-closed"
                             );
                         }
                     }
@@ -570,193 +753,221 @@ impl TaskSupervisor {
                 }
             }
 
-            let _permit = if cancel.is_cancelled() {
-                None
-            } else {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => None,
-                    res = tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        desktop_lease.acquire_owned(),
-                    ) => res.ok(),
-                }
-            };
+            let lease_res = desktop_lease
+                .acquire_owned_for_task(run_id, DEFAULT_LEASE_TIMEOUT, &cancel)
+                .await;
 
             let mut reducer = EventReducer::new(run_id);
-            let result = if cancel.is_cancelled() {
-                if let Some(bus) = spec.trace_bus.as_ref() {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    bus.emit(crate::trace::TraceEvent::RunStarted {
+            let result = match lease_res {
+                Err(GlideError::Cancelled) => {
+                    emit_terminal_trace(
+                        spec.trace_bus.as_ref(),
                         run_id,
-                        prompt: spec.prompt.clone(),
-                        input_source: spec.source,
-                        mode: spec.mode,
-                        provider: format!("{:?}", spec.provider),
-                        timestamp_ms: now_ms,
-                    });
-                    bus.emit(crate::trace::TraceEvent::RunFinished {
-                        run_id,
-                        outcome: TurnOutcome::Cancelled,
-                        turns: 0,
-                        reason: Some("cancelled_before_lease".to_string()),
-                        timestamp_ms: now_ms,
-                    });
-                }
-                if spec.use_session
-                    && let Ok(mut guard) = session.lock()
-                {
-                    guard.record_turn_with_meta(
-                        spec.prompt.clone(),
-                        None,
-                        Vec::new(),
-                        None,
+                        &spec.prompt,
                         spec.source,
+                        spec.mode,
+                        &format!("{:?}", spec.provider),
                         TurnOutcome::Cancelled,
+                        "cancelled_before_lease",
                     );
-                }
-                Err(GlideError::Cancelled)
-            } else {
-                let backend = if spec.backend_kind == BackendKind::Auto {
-                    if let Some(b) = shared_backend {
-                        Ok(b)
-                    } else {
-                        DesktopBackend::resolve(BackendKind::Auto).map(Arc::new)
-                    }
-                } else {
-                    DesktopBackend::resolve(spec.backend_kind).map(Arc::new)
-                };
-
-                match backend {
-                    Ok(backend) => {
-                        let mut config = spec.config;
-                        config.input_source = spec.source;
-                        if let Some(policy) = spec.trust_policy {
-                            config.trust_policy = policy;
-                        }
-                        let hub_eligible = crate::runner::is_single_monitor_hub_eligible(
-                            &spec.scope,
-                            config.monitor_id.as_deref(),
+                    if spec.use_session
+                        && let Ok(mut guard) = session.lock()
+                    {
+                        guard.record_turn_with_meta(
+                            spec.prompt.clone(),
+                            None,
+                            Vec::new(),
+                            None,
+                            spec.source,
+                            TurnOutcome::Cancelled,
                         );
-                        let planners = spec
-                            .custom_planners
-                            .unwrap_or_else(|| Arc::new(PlannerRegistry::with_defaults()));
-                        let voice = spec
-                            .voice
-                            .unwrap_or_else(|| Arc::new(VoiceRegistry::with_defaults()));
-                        let mut runner = GlideRunner::from_shared_backend(
-                            backend,
-                            planners,
-                            voice,
-                            spec.provider,
-                            spec.mode,
-                        )
-                        .with_config(config)
-                        .with_cancel_signal(cancel.clone())
-                        .with_confirm_handler(Arc::new(SupervisorConfirmBridge {
-                            run_id,
-                            cancel: cancel.clone(),
-                            pending: Arc::clone(&pending_confirm),
-                            events_tx: events_tx.clone(),
-                            snapshot: Arc::clone(&snapshot),
-                        }))
-                        .with_ask_user_handler(Arc::new(SupervisorAskUserBridge {
-                            run_id,
-                            cancel: cancel.clone(),
-                            pending: Arc::clone(&pending_ask_user),
-                            events_tx: events_tx.clone(),
-                            snapshot: Arc::clone(&snapshot),
-                        }))
-                        .with_target_window(spec.target_window);
+                    }
+                    Err(GlideError::Cancelled)
+                }
+                Err(err) => {
+                    emit_terminal_trace(
+                        spec.trace_bus.as_ref(),
+                        run_id,
+                        &spec.prompt,
+                        spec.source,
+                        spec.mode,
+                        &format!("{:?}", spec.provider),
+                        TurnOutcome::Failed,
+                        "desktop_lease_timeout",
+                    );
+                    if spec.use_session
+                        && let Ok(mut guard) = session.lock()
+                    {
+                        guard.record_turn_with_meta(
+                            spec.prompt.clone(),
+                            None,
+                            Vec::new(),
+                            None,
+                            spec.source,
+                            TurnOutcome::Failed,
+                        );
+                    }
+                    Err(err)
+                }
+                Ok(initial_permit) => {
+                    // Reserve priority so speculative work cannot cut in while this task plans,
+                    // then release the OS input permit during LLM planning. ActionExecutor
+                    // re-acquires the lease fail-closed per step and revalidates preconditions.
+                    let _priority_guard = desktop_lease.reserve_priority(run_id);
+                    if let Ok(mut snap) = snapshot.lock() {
+                        snap.active_run_id = Some(run_id);
+                        snap.phase = TaskPhase::Thinking;
+                        snap.label = "Thinking…".to_string();
+                        snap.pending_confirm = None;
+                        snap.pending_ask_user = None;
+                    }
+                    drop(initial_permit);
 
-                        if spec.use_session {
-                            runner = runner.with_session(Arc::clone(&session));
+                    let backend = if spec.backend_kind == BackendKind::Auto {
+                        if let Some(b) = shared_backend {
+                            Ok(b)
+                        } else {
+                            DesktopBackend::resolve(BackendKind::Auto).map(Arc::new)
                         }
-                        if let Some(state) = spec.initial_run_state {
-                            runner = runner.with_initial_run_state(state);
-                        }
-                        if let Some(judge) = spec.semantic_judge {
-                            runner = runner.with_semantic_judge(judge);
-                        }
-                        if let Some(ocr) = spec.cached_ocr {
-                            runner = runner.with_cached_ocr(ocr);
-                        }
-                        runner = runner.with_scope(spec.scope);
-                        if let Some(scope_override) = spec.scope_override {
-                            runner = runner.with_scope_override(scope_override);
-                        }
-                        struct CadenceGuard(Arc<crate::screen_hub::WarmScreenHub>);
-                        impl Drop for CadenceGuard {
-                            fn drop(&mut self) {
-                                self.0.set_cadence(crate::screen_hub::HubCadence::Idle);
+                    } else {
+                        DesktopBackend::resolve(spec.backend_kind).map(Arc::new)
+                    };
+
+                    match backend {
+                        Ok(backend) => {
+                            let mut config = spec.config;
+                            config.input_source = spec.source;
+                            if let Some(policy) = spec.trust_policy {
+                                config.trust_policy = policy;
                             }
-                        }
-                        let effective_hub = if hub_eligible { spec.screen_hub } else { None };
-                        let _cadence_guard = effective_hub.as_ref().map(|hub| {
-                            hub.set_cadence(crate::screen_hub::HubCadence::Active);
-                            CadenceGuard(Arc::clone(hub))
-                        });
-                        if let Some(hub) = effective_hub {
-                            runner = runner.with_screen_hub(hub);
-                        }
-                        if let Some(guard) = spec.capture_guard {
-                            runner = runner.with_capture_guard(guard);
-                        }
-                        runner = runner.with_run_id(run_id);
-                        if let Some(bus) = spec.trace_bus {
-                            runner = runner.with_trace_bus(bus);
-                        }
+                            let hub_eligible = crate::runner::is_single_monitor_hub_eligible(
+                                &spec.scope,
+                                config.monitor_id.as_deref(),
+                            );
+                            let planners = spec
+                                .custom_planners
+                                .unwrap_or_else(|| Arc::new(PlannerRegistry::with_defaults()));
+                            let voice = spec
+                                .voice
+                                .unwrap_or_else(|| Arc::new(VoiceRegistry::with_defaults()));
+                            let mut runner = GlideRunner::from_shared_backend(
+                                backend,
+                                planners,
+                                voice,
+                                spec.provider,
+                                spec.mode,
+                            )
+                            .with_desktop_lease(desktop_lease.clone())
+                            .with_config(config)
+                            .with_cancel_signal(cancel.clone())
+                            .with_confirm_handler(Arc::new(SupervisorConfirmBridge {
+                                run_id,
+                                cancel: cancel.clone(),
+                                pending: Arc::clone(&pending_confirm),
+                                events_tx: events_tx.clone(),
+                                snapshot: Arc::clone(&snapshot),
+                            }))
+                            .with_ask_user_handler(Arc::new(SupervisorAskUserBridge {
+                                run_id,
+                                cancel: cancel.clone(),
+                                pending: Arc::clone(&pending_ask_user),
+                                events_tx: events_tx.clone(),
+                                snapshot: Arc::clone(&snapshot),
+                            }))
+                            .with_target_window(spec.target_window);
 
-                        runner
-                            .run_with_events_and_source(&spec.prompt, spec.source, |ev| {
-                                if let RunEvent::StepCompleted(report) = ev
-                                    && report.executed
-                                {
-                                    match &report.action {
-                                        Action::Annotate { .. } => {
-                                            let _ =
-                                                events_tx.send(WorkerEvent::AnnotationEmitted {
-                                                    run_id,
-                                                    action: report.action.clone(),
-                                                });
-                                        }
-                                        Action::ClearAnnotations => {
-                                            let _ = events_tx
-                                                .send(WorkerEvent::AnnotationsCleared { run_id });
-                                        }
-                                        _ => {}
-                                    }
+                            if spec.use_session {
+                                runner = runner.with_session(Arc::clone(&session));
+                            }
+                            if let Some(state) = spec.initial_run_state {
+                                runner = runner.with_initial_run_state(state);
+                            }
+                            if let Some(judge) = spec.semantic_judge {
+                                runner = runner.with_semantic_judge(judge);
+                            }
+                            if let Some(ocr) = spec.cached_ocr {
+                                runner = runner.with_cached_ocr(ocr);
+                            }
+                            runner = runner.with_scope(spec.scope);
+                            if let Some(scope_override) = spec.scope_override {
+                                runner = runner.with_scope_override(scope_override);
+                            }
+                            struct CadenceGuard(Arc<crate::screen_hub::WarmScreenHub>);
+                            impl Drop for CadenceGuard {
+                                fn drop(&mut self) {
+                                    self.0.set_cadence(crate::screen_hub::HubCadence::Idle);
                                 }
-                                if let Some(worker_ev) = reducer.reduce_run_event(ev) {
-                                    if let Ok(mut snap) = snapshot.lock() {
-                                        match &worker_ev {
-                                            WorkerEvent::StatusChanged { phase, label, .. } => {
-                                                snap.phase = *phase;
-                                                snap.label = label.clone();
+                            }
+                            let effective_hub = if hub_eligible { spec.screen_hub } else { None };
+                            let _cadence_guard = effective_hub.as_ref().map(|hub| {
+                                hub.set_cadence(crate::screen_hub::HubCadence::Active);
+                                CadenceGuard(Arc::clone(hub))
+                            });
+                            if let Some(hub) = effective_hub {
+                                runner = runner.with_screen_hub(hub);
+                            }
+                            if let Some(guard) = spec.capture_guard {
+                                runner = runner.with_capture_guard(guard);
+                            }
+                            runner = runner.with_run_id(run_id);
+                            if let Some(bus) = spec.trace_bus {
+                                runner = runner.with_trace_bus(bus);
+                            }
+
+                            runner
+                                .run_with_events_and_source(&spec.prompt, spec.source, |ev| {
+                                    if let RunEvent::StepCompleted(report) = ev
+                                        && report.executed
+                                    {
+                                        match &report.action {
+                                            Action::Annotate { .. } => {
+                                                let _ = events_tx.send(
+                                                    WorkerEvent::AnnotationEmitted {
+                                                        run_id,
+                                                        action: report.action.clone(),
+                                                    },
+                                                );
                                             }
-                                            WorkerEvent::StepSummary { verb, .. } => {
-                                                snap.phase = TaskPhase::Working;
-                                                snap.label = format!("{verb}…");
+                                            Action::ClearAnnotations => {
+                                                let _ = events_tx.send(
+                                                    WorkerEvent::AnnotationsCleared { run_id },
+                                                );
                                             }
                                             _ => {}
                                         }
                                     }
-                                    let _ = events_tx.send(worker_ev);
-                                }
-                            })
-                            .await
+                                    if let Some(worker_ev) = reducer.reduce_run_event(ev) {
+                                        if let Ok(mut snap) = snapshot.lock() {
+                                            match &worker_ev {
+                                                WorkerEvent::StatusChanged {
+                                                    phase, label, ..
+                                                } => {
+                                                    snap.phase = *phase;
+                                                    snap.label = label.clone();
+                                                }
+                                                WorkerEvent::StepSummary { verb, .. } => {
+                                                    snap.phase = TaskPhase::Working;
+                                                    snap.label = format!("{verb}…");
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        let _ = events_tx.send(worker_ev);
+                                    }
+                                })
+                                .await
+                        }
+                        Err(err) => Err(err.into()),
                     }
-                    Err(err) => Err(err.into()),
                 }
             };
 
             let terminal = reducer.reduce_terminal(&result);
 
-            drop(_permit);
             drain_pending_maps(&pending_confirm, &pending_ask_user, run_id);
+            if let Ok(mut map) = children.lock() {
+                map.remove(&run_id);
+            }
 
             if let Ok(mut snap) = snapshot.lock()
                 && snap.active_run_id == Some(run_id)
@@ -811,7 +1022,7 @@ impl TaskSupervisor {
             let prior = active.take().map(|old| {
                 old.cancel.cancel();
                 self.drain_pending_for_run(old.run_id);
-                (old.done, old.done_notify)
+                (old.run_id, old.done, old.done_notify)
             });
             *active = Some(ActiveDesktopSlot {
                 run_id,
@@ -821,13 +1032,8 @@ impl TaskSupervisor {
             });
             prior
         };
-
-        if let Ok(mut snap) = self.snapshot.lock() {
-            snap.active_run_id = Some(run_id);
-            snap.phase = TaskPhase::Working;
-            snap.label = "Acting…".to_string();
-            snap.pending_confirm = None;
-            snap.pending_ask_user = None;
+        if let Some((old_id, _, _)) = &prior_done {
+            self.cancel_children_of(*old_id);
         }
 
         let _ = self.events_tx.send(WorkerEvent::RunStarted {
@@ -840,14 +1046,16 @@ impl TaskSupervisor {
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let desktop_lease = self.desktop_lease.clone();
         let active_desktop = Arc::clone(&self.active_desktop);
+        let children = Arc::clone(&self.children);
         let pending_confirm = Arc::clone(&self.pending_confirm);
         let pending_ask_user = Arc::clone(&self.pending_ask_user);
         let events_tx = self.events_tx.clone();
         let snapshot = Arc::clone(&self.snapshot);
+        let session = Arc::clone(&self.session);
         let shared_backend = self.shared_backend.clone();
 
         tokio::spawn(async move {
-            if let Some((old_done, old_notify)) = prior_done {
+            if let Some((_, old_done, old_notify)) = prior_done {
                 let wait_fut = async {
                     while !old_done.load(Ordering::Acquire) {
                         let notified = old_notify.notified();
@@ -860,10 +1068,10 @@ impl TaskSupervisor {
                     }
                 };
                 tokio::select! {
-                    res = tokio::time::timeout(std::time::Duration::from_secs(5), wait_fut) => {
+                    res = tokio::time::timeout(Duration::from_secs(5), wait_fut) => {
                         if res.is_err() {
                             eprintln!(
-                                "warn: run_id={run_id} timed out after 5s waiting for prior task to finish; proceeding with desktop_lease"
+                                "warn: run_id={run_id} timed out after 5s waiting for prior task to finish; acquiring desktop_lease fail-closed"
                             );
                         }
                     }
@@ -871,133 +1079,198 @@ impl TaskSupervisor {
                 }
             }
 
-            let (_permit, lease_timed_out) = if cancel.is_cancelled() {
-                (None, false)
-            } else {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => (None, false),
-                    res = tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        desktop_lease.acquire_owned(),
-                    ) => match res {
-                        Ok(p) => (Some(p), false),
-                        Err(_) => (None, true),
-                    },
-                }
-            };
+            let lease_res = desktop_lease
+                .acquire_owned_for_task(run_id, DEFAULT_LEASE_TIMEOUT, &cancel)
+                .await;
 
             let mut reducer = EventReducer::new(run_id);
-            let result = if cancel.is_cancelled() {
-                Err(GlideError::Cancelled)
-            } else if lease_timed_out {
-                Err(GlideError::Provider(
-                    "timed out waiting for desktop lease after 10s".to_string(),
-                ))
-            } else {
-                let backend = if spec.backend == BackendKind::Auto {
-                    if let Some(b) = shared_backend {
-                        Ok(b)
-                    } else {
-                        DesktopBackend::resolve(BackendKind::Auto).map(Arc::new)
+            let result = match lease_res {
+                Err(GlideError::Cancelled) => {
+                    emit_terminal_trace(
+                        spec.trace_bus.as_ref(),
+                        run_id,
+                        "",
+                        InputSource::Typed,
+                        spec.mode,
+                        "axp_act",
+                        TurnOutcome::Cancelled,
+                        "cancelled_before_lease",
+                    );
+                    Err(GlideError::Cancelled)
+                }
+                Err(err) => {
+                    emit_terminal_trace(
+                        spec.trace_bus.as_ref(),
+                        run_id,
+                        "",
+                        InputSource::Typed,
+                        spec.mode,
+                        "axp_act",
+                        TurnOutcome::Failed,
+                        "desktop_lease_timeout",
+                    );
+                    Err(err)
+                }
+                Ok(initial_permit) => {
+                    let _priority_guard = desktop_lease.reserve_priority(run_id);
+                    if let Ok(mut snap) = snapshot.lock() {
+                        snap.active_run_id = Some(run_id);
+                        snap.phase = TaskPhase::Working;
+                        snap.label = "Acting…".to_string();
+                        snap.pending_confirm = None;
+                        snap.pending_ask_user = None;
                     }
-                } else {
-                    DesktopBackend::resolve(spec.backend).map(Arc::new)
-                };
+                    drop(initial_permit);
 
-                match backend {
-                    Ok(backend) => {
-                        let planners = Arc::new(PlannerRegistry::with_defaults());
-                        let voice = Arc::new(VoiceRegistry::with_defaults());
-                        let mut runner = GlideRunner::from_shared_backend(
-                            backend,
-                            planners,
-                            voice,
-                            ProviderSpec::demo(),
-                            spec.mode,
-                        )
-                        .with_config(spec.config)
-                        .with_cancel_signal(cancel.clone())
-                        .with_run_id(run_id);
-
-                        if spec.wait_for_confirm {
-                            runner =
-                                runner.with_confirm_handler(Arc::new(SupervisorConfirmBridge {
-                                    run_id,
-                                    cancel: cancel.clone(),
-                                    pending: Arc::clone(&pending_confirm),
-                                    events_tx: events_tx.clone(),
-                                    snapshot: Arc::clone(&snapshot),
-                                }));
+                    let backend = if spec.backend == BackendKind::Auto {
+                        if let Some(b) = shared_backend {
+                            Ok(b)
+                        } else {
+                            DesktopBackend::resolve(BackendKind::Auto).map(Arc::new)
                         }
+                    } else {
+                        DesktopBackend::resolve(spec.backend).map(Arc::new)
+                    };
 
-                        struct CadenceGuard(Arc<crate::screen_hub::WarmScreenHub>);
-                        impl Drop for CadenceGuard {
-                            fn drop(&mut self) {
-                                self.0.set_cadence(crate::screen_hub::HubCadence::Idle);
+                    match backend {
+                        Ok(backend) => {
+                            let planners = Arc::new(PlannerRegistry::with_defaults());
+                            let voice = Arc::new(VoiceRegistry::with_defaults());
+                            let mut runner = GlideRunner::from_shared_backend(
+                                backend,
+                                planners,
+                                voice,
+                                ProviderSpec::demo(),
+                                spec.mode,
+                            )
+                            .with_desktop_lease(desktop_lease.clone())
+                            .with_config(spec.config)
+                            .with_cancel_signal(cancel.clone())
+                            .with_run_id(run_id)
+                            .with_target_window(spec.target_window);
+
+                            if spec.use_session {
+                                runner = runner.with_session(Arc::clone(&session));
                             }
-                        }
-                        let _cadence_guard = spec.screen_hub.as_ref().map(|hub| {
-                            hub.set_cadence(crate::screen_hub::HubCadence::Active);
-                            CadenceGuard(Arc::clone(hub))
-                        });
-                        if let Some(hub) = spec.screen_hub {
-                            runner = runner.with_screen_hub(hub);
-                        }
-                        if let Some(guard) = spec.capture_guard {
-                            runner = runner.with_capture_guard(guard);
-                        }
-                        if let Some(bus) = spec.trace_bus {
-                            runner = runner.with_trace_bus(bus);
-                        }
+                            if let Some(state) = spec.initial_run_state {
+                                runner = runner.with_initial_run_state(state);
+                            }
+                            if let Some(judge) = spec.semantic_judge {
+                                runner = runner.with_semantic_judge(judge);
+                            }
+                            if spec.wait_for_confirm {
+                                runner = runner.with_confirm_handler(Arc::new(
+                                    SupervisorConfirmBridge {
+                                        run_id,
+                                        cancel: cancel.clone(),
+                                        pending: Arc::clone(&pending_confirm),
+                                        events_tx: events_tx.clone(),
+                                        snapshot: Arc::clone(&snapshot),
+                                    },
+                                ));
+                            }
 
-                        runner
-                            .run_actions(spec.actions, spec.expected_frame_seq, |ev| {
-                                if let RunEvent::StepCompleted(report) = ev
-                                    && report.executed
-                                {
-                                    match &report.action {
-                                        Action::Annotate { .. } => {
-                                            let _ =
-                                                events_tx.send(WorkerEvent::AnnotationEmitted {
-                                                    run_id,
-                                                    action: report.action.clone(),
-                                                });
-                                        }
-                                        Action::ClearAnnotations => {
-                                            let _ = events_tx
-                                                .send(WorkerEvent::AnnotationsCleared { run_id });
-                                        }
-                                        _ => {}
-                                    }
+                            struct CadenceGuard(Arc<crate::screen_hub::WarmScreenHub>);
+                            impl Drop for CadenceGuard {
+                                fn drop(&mut self) {
+                                    self.0.set_cadence(crate::screen_hub::HubCadence::Idle);
                                 }
-                                if let Some(worker_ev) = reducer.reduce_run_event(ev) {
-                                    if let Ok(mut snap) = snapshot.lock() {
-                                        match &worker_ev {
-                                            WorkerEvent::StatusChanged { phase, label, .. } => {
-                                                snap.phase = *phase;
-                                                snap.label = label.clone();
+                            }
+                            let _cadence_guard = spec.screen_hub.as_ref().map(|hub| {
+                                hub.set_cadence(crate::screen_hub::HubCadence::Active);
+                                CadenceGuard(Arc::clone(hub))
+                            });
+                            if let Some(hub) = spec.screen_hub {
+                                runner = runner.with_screen_hub(hub);
+                            }
+                            if let Some(guard) = spec.capture_guard {
+                                runner = runner.with_capture_guard(guard);
+                            }
+                            let trace_bus_for_finish = spec.trace_bus.clone();
+                            if let Some(bus) = spec.trace_bus {
+                                bus.emit(TraceEvent::RunStarted {
+                                    run_id,
+                                    prompt: String::new(),
+                                    input_source: InputSource::Typed,
+                                    mode: spec.mode,
+                                    provider: "axp_act".to_string(),
+                                    timestamp_ms: now_timestamp_ms(),
+                                });
+                                runner = runner.with_trace_bus(bus);
+                            }
+
+                            let run_res = runner
+                                .run_actions(spec.actions, spec.expected_frame_seq, |ev| {
+                                    if let RunEvent::StepCompleted(report) = ev
+                                        && report.executed
+                                    {
+                                        match &report.action {
+                                            Action::Annotate { .. } => {
+                                                let _ = events_tx.send(
+                                                    WorkerEvent::AnnotationEmitted {
+                                                        run_id,
+                                                        action: report.action.clone(),
+                                                    },
+                                                );
                                             }
-                                            WorkerEvent::StepSummary { verb, .. } => {
-                                                snap.phase = TaskPhase::Working;
-                                                snap.label = format!("{verb}…");
+                                            Action::ClearAnnotations => {
+                                                let _ = events_tx.send(
+                                                    WorkerEvent::AnnotationsCleared { run_id },
+                                                );
                                             }
                                             _ => {}
                                         }
                                     }
-                                    let _ = events_tx.send(worker_ev);
-                                }
-                            })
-                            .await
+                                    if let Some(worker_ev) = reducer.reduce_run_event(ev) {
+                                        if let Ok(mut snap) = snapshot.lock() {
+                                            match &worker_ev {
+                                                WorkerEvent::StatusChanged {
+                                                    phase, label, ..
+                                                } => {
+                                                    snap.phase = *phase;
+                                                    snap.label = label.clone();
+                                                }
+                                                WorkerEvent::StepSummary { verb, .. } => {
+                                                    snap.phase = TaskPhase::Working;
+                                                    snap.label = format!("{verb}…");
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        let _ = events_tx.send(worker_ev);
+                                    }
+                                })
+                                .await;
+
+                            if let Some(bus) = trace_bus_for_finish {
+                                let (outcome, turns, reason) = match &run_res {
+                                    Ok(out) => (TurnOutcome::Completed, out.turns, None),
+                                    Err(GlideError::Cancelled) => {
+                                        (TurnOutcome::Cancelled, 0, Some("cancelled".to_string()))
+                                    }
+                                    Err(err) => (TurnOutcome::Failed, 0, Some(err.to_string())),
+                                };
+                                bus.emit(TraceEvent::RunFinished {
+                                    run_id,
+                                    outcome,
+                                    turns,
+                                    reason,
+                                    timestamp_ms: now_timestamp_ms(),
+                                });
+                            }
+                            run_res
+                        }
+                        Err(err) => Err(err.into()),
                     }
-                    Err(err) => Err(err.into()),
                 }
             };
 
             let terminal = reducer.reduce_terminal(&result);
 
-            drop(_permit);
             drain_pending_maps(&pending_confirm, &pending_ask_user, run_id);
+            if let Ok(mut map) = children.lock() {
+                map.remove(&run_id);
+            }
 
             if let Ok(mut snap) = snapshot.lock()
                 && snap.active_run_id == Some(run_id)
@@ -1068,6 +1341,7 @@ impl TaskSupervisor {
 
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let background_tasks = Arc::clone(&self.background_tasks);
+        let children = Arc::clone(&self.children);
         let events_tx = self.events_tx.clone();
         let snapshot = Arc::clone(&self.snapshot);
 
@@ -1075,6 +1349,12 @@ impl TaskSupervisor {
             let result = work(run_id, cancel).await;
             if let Ok(mut bg) = background_tasks.lock() {
                 bg.remove(&run_id);
+            }
+            if let Ok(mut map) = children.lock() {
+                map.remove(&run_id);
+                for list in map.values_mut() {
+                    list.retain(|id| *id != run_id);
+                }
             }
             if let Ok(mut snap) = snapshot.lock() {
                 snap.active_background_runs.retain(|id| *id != run_id);
@@ -1091,19 +1371,37 @@ impl TaskSupervisor {
         }
     }
 
-    pub fn cancel(&self, run_id: Option<RunId>) -> bool {
-        let target_id = match run_id {
-            Some(id) => Some(id),
-            None => self
-                .active_desktop
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|s| s.run_id)),
-        };
-        let Some(id) = target_id else {
-            return false;
-        };
+    fn collect_descendants(&self, root: RunId) -> Vec<RunId> {
+        let mut visited = HashSet::new();
+        let mut stack = vec![root];
+        let mut out = Vec::new();
+        let map = self.children.lock().ok();
+        while let Some(curr) = stack.pop() {
+            if !visited.insert(curr) {
+                continue;
+            }
+            out.push(curr);
+            if let Some(ref map) = map
+                && let Some(kids) = map.get(&curr)
+            {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        out
+    }
 
+    fn cancel_children_of(&self, parent: RunId) {
+        let ids: Vec<RunId> = self
+            .collect_descendants(parent)
+            .into_iter()
+            .filter(|id| *id != parent)
+            .collect();
+        for id in ids {
+            self.cancel_single_id(id);
+        }
+    }
+
+    fn cancel_single_id(&self, id: RunId) -> bool {
         let mut cancelled = false;
         if let Ok(active) = self.active_desktop.lock()
             && let Some(slot) = active.as_ref()
@@ -1124,9 +1422,78 @@ impl TaskSupervisor {
         cancelled
     }
 
+    /// Cancels `active_desktop` and all background tasks.
+    pub fn cancel_all(&self) -> usize {
+        let mut ids: Vec<RunId> = Vec::new();
+        if let Ok(active) = self.active_desktop.lock()
+            && let Some(slot) = active.as_ref()
+        {
+            ids.push(slot.run_id);
+        }
+        if let Ok(bg) = self.background_tasks.lock() {
+            for id in bg.keys() {
+                if !ids.contains(id) {
+                    ids.push(*id);
+                }
+            }
+        }
+        let mut count = 0usize;
+        for id in ids {
+            if self.cancel_single_id(id) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn cancel(&self, run_id: Option<RunId>) -> bool {
+        let Some(root_id) = run_id else {
+            return self.cancel_all() > 0;
+        };
+        let mut any = false;
+        for id in self.collect_descendants(root_id) {
+            if self.cancel_single_id(id) {
+                any = true;
+            }
+        }
+        any
+    }
+
     fn drain_pending_for_run(&self, run_id: RunId) {
         drain_pending_maps(&self.pending_confirm, &self.pending_ask_user, run_id);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_terminal_trace(
+    bus: Option<&TraceBus>,
+    run_id: RunId,
+    prompt: &str,
+    input_source: InputSource,
+    mode: ExecutionMode,
+    provider: &str,
+    outcome: TurnOutcome,
+    reason: &str,
+) {
+    let Some(bus) = bus else {
+        return;
+    };
+    let now_ms = now_timestamp_ms();
+    bus.emit(TraceEvent::RunStarted {
+        run_id,
+        prompt: prompt.to_string(),
+        input_source,
+        mode,
+        provider: provider.to_string(),
+        timestamp_ms: now_ms,
+    });
+    bus.emit(TraceEvent::RunFinished {
+        run_id,
+        outcome,
+        turns: 0,
+        reason: Some(reason.to_string()),
+        timestamp_ms: now_ms,
+    });
 }
 
 fn drain_pending_maps(
@@ -1254,19 +1621,110 @@ impl TaskSupervisor {
         &self.desktop_lease
     }
 
-    /// Attempts to execute a single safe, reversible speculative action without
-    /// blocking, emitting `WorkerEvent::RunStarted`/`RunFinished`, or mutating
-    /// `TaskSnapshot` into `Working`/`Completed`.
-    ///
-    /// Returns `Ok(false)` immediately if an active desktop task exists or the
-    /// `desktop_lease` is already held.
-    pub async fn try_execute_speculative_action(&self, action: Action) -> GlideResult<bool> {
+    /// Executes a single live-session action through [`ActionExecutor`], enforcing
+    /// lease acquisition, precondition revalidation, policy/semantic-judge evaluation,
+    /// `Confirm` prompting (never auto-allowing `Confirm`), self-window bounds, and
+    /// `OwnedInputGuard` drag button tracking.
+    pub async fn execute_live_action(&self, spec: LiveActionSpec) -> GlideResult<ExecutionResult> {
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = spec.cancel_signal.unwrap_or_default();
+        let backend = if spec.backend_kind == BackendKind::Auto {
+            if let Some(b) = self.shared_backend.as_ref() {
+                Arc::clone(b)
+            } else {
+                Arc::new(DesktopBackend::resolve(BackendKind::Auto)?)
+            }
+        } else {
+            Arc::new(DesktopBackend::resolve(spec.backend_kind)?)
+        };
+        let executor = ActionExecutor::new(backend, self.desktop_lease.clone());
+        let confirm_bridge = spec.wait_for_confirm.then(|| SupervisorConfirmBridge {
+            run_id,
+            cancel: cancel.clone(),
+            pending: Arc::clone(&self.pending_confirm),
+            events_tx: self.events_tx.clone(),
+            snapshot: Arc::clone(&self.snapshot),
+        });
+        let proposal = ActionProposal {
+            id: format!("live-{run_id}"),
+            task_id: run_id,
+            action: spec.action,
+            target: spec.target,
+            preconditions: Preconditions {
+                expected_frame_seq: spec.expected_frame_seq,
+                expected_window_id: spec.expected_window_id,
+                pinned_window_id: None,
+                execution_scope: spec.scope,
+                require_no_modal: spec.require_no_modal,
+            },
+            expected_effect: None,
+            origin: ProposalOrigin::Live,
+        };
+        let approve_all = AtomicBool::new(false);
+        let mut expected_cursor: Option<(i32, i32)> = None;
+        let takeover = AtomicBool::new(false);
+        let mut recent_copy_window: Option<String> = None;
+        let mut last_editable: Option<String> = None;
+        let input = ExecutionPolicyInput {
+            turn: 1,
+            step: 1,
+            mode: spec.mode,
+            trust_policy: &spec.trust_policy,
+            action_speed: spec.action_speed,
+            prompt_context: &spec.prompt_context,
+            raw_a11y: spec.raw_a11y.as_ref(),
+            compact_a11y: spec.compact_a11y.as_ref(),
+            active_window: spec.active_window.as_ref(),
+            modal_detected: spec.modal_detected,
+            recent_copy_window: &mut recent_copy_window,
+            recent_typed_in_shell: spec.recent_typed_in_shell.as_deref(),
+            user_clarifications: &spec.user_clarifications,
+            ocr_candidates: &spec.ocr_candidates,
+            display: spec.display.as_ref(),
+            monitor_id: spec.monitor_id.as_deref(),
+            preferred_target_window: spec.preferred_target_window.as_deref(),
+            skip_settle: spec.skip_settle,
+            approve_all: &approve_all,
+            expected_cursor: &mut expected_cursor,
+            takeover: &takeover,
+            last_targeted_editable_node_id: &mut last_editable,
+            monitor: None,
+            reused_pre_frame: None,
+            screen_hub: spec.screen_hub.as_ref(),
+            confirm_handler: confirm_bridge.as_ref().map(|b| b as &dyn ConfirmHandler),
+            semantic_judge: spec.semantic_judge.as_deref(),
+            trace_bus: spec.trace_bus.as_ref(),
+            cancel_signal: &cancel,
+            dispatch_timeout: spec.dispatch_timeout.or(Some(DEFAULT_LIVE_ACTION_TIMEOUT)),
+        };
+        let result = executor
+            .execute(
+                proposal,
+                spec.lease_timeout.unwrap_or(DEFAULT_LEASE_TIMEOUT),
+                input,
+            )
+            .await;
+        drain_pending_maps(&self.pending_confirm, &self.pending_ask_user, run_id);
+        result
+    }
+
+    /// Executes a speculative [`ActionProposal`] through [`ActionExecutor`], enforcing
+    /// lease availability, policy checks, self-window bounds, `CancelSignal`, and a
+    /// bounded dispatch timeout so speculation never hangs holding the lease.
+    pub async fn try_execute_speculative_proposal(
+        &self,
+        proposal: ActionProposal,
+    ) -> GlideResult<ActionOutcome> {
         let is_safe_variant = matches!(
-            action,
+            proposal.action,
             Action::OpenTarget { .. } | Action::A11yInvoke { .. } | Action::Scroll { .. }
         );
         if !is_safe_variant {
-            return Ok(false);
+            return Ok(ActionOutcome::Rejected {
+                risk: crate::safety::RiskLevel::Blocked,
+                reason: "action variant not eligible for speculative execution".to_string(),
+                block_kind: None,
+            });
         }
         {
             let active = self
@@ -1274,37 +1732,109 @@ impl TaskSupervisor {
                 .lock()
                 .map_err(|_| GlideError::Provider("active_desktop mutex poisoned".into()))?;
             if active.is_some() {
-                return Ok(false);
+                return Ok(ActionOutcome::PreconditionChanged {
+                    reason: "active desktop task running".to_string(),
+                });
             }
         }
-        let Some(_permit) = self.desktop_lease.try_acquire_owned() else {
-            return Ok(false);
+        if self.desktop_lease.has_conflicting_priority(0) {
+            return Ok(ActionOutcome::PreconditionChanged {
+                reason: "desktop lease reserved by active task".to_string(),
+            });
+        }
+        let Some(permit) = self.desktop_lease.try_acquire_owned_for(0) else {
+            return Ok(ActionOutcome::PreconditionChanged {
+                reason: "desktop lease busy".to_string(),
+            });
         };
         let Some(backend) = self.shared_backend.as_ref() else {
-            return Ok(false);
+            return Ok(ActionOutcome::PreconditionChanged {
+                reason: "no shared backend configured".to_string(),
+            });
         };
-        match action {
-            Action::OpenTarget { target } => {
-                backend
-                    .open_target(&target)
-                    .await
-                    .map_err(|e| GlideError::Provider(format!("speculative open_target: {e}")))?;
-            }
-            Action::A11yInvoke { node_id } => {
-                backend
-                    .a11y_invoke(&node_id)
-                    .await
-                    .map_err(|e| GlideError::Provider(format!("speculative a11y_invoke: {e}")))?;
-            }
-            Action::Scroll { x, y, clicks, .. } => {
-                backend
-                    .scroll(x, y, clicks)
-                    .await
-                    .map_err(|e| GlideError::Provider(format!("speculative scroll: {e}")))?;
-            }
-            _ => return Ok(false),
+
+        let executor = ActionExecutor::new(Arc::clone(backend), self.desktop_lease.clone());
+        let trust_policy = TrustPolicy::load_default();
+        let cancel = CancelSignal::new();
+        let approve_all = AtomicBool::new(false);
+        let mut expected_cursor: Option<(i32, i32)> = None;
+        let takeover = AtomicBool::new(false);
+        let mut recent_copy_window: Option<String> = None;
+        let mut last_editable: Option<String> = None;
+        let active_window = if matches!(**backend, DesktopBackend::Demo) {
+            None
+        } else {
+            backend.active_window().await.ok().flatten()
+        };
+        let input = ExecutionPolicyInput {
+            turn: 1,
+            step: 1,
+            mode: ExecutionMode::Confirm,
+            trust_policy: &trust_policy,
+            action_speed: ActionSpeed::default(),
+            prompt_context: "",
+            raw_a11y: None,
+            compact_a11y: None,
+            active_window: active_window.as_ref(),
+            modal_detected: false,
+            recent_copy_window: &mut recent_copy_window,
+            recent_typed_in_shell: None,
+            user_clarifications: &[],
+            ocr_candidates: &[],
+            display: None,
+            monitor_id: None,
+            preferred_target_window: None,
+            skip_settle: true,
+            approve_all: &approve_all,
+            expected_cursor: &mut expected_cursor,
+            takeover: &takeover,
+            last_targeted_editable_node_id: &mut last_editable,
+            monitor: None,
+            reused_pre_frame: None,
+            screen_hub: None,
+            confirm_handler: None,
+            semantic_judge: None,
+            trace_bus: None,
+            cancel_signal: &cancel,
+            dispatch_timeout: Some(DEFAULT_SPECULATIVE_TIMEOUT),
+        };
+        let mut spec_proposal = proposal;
+        spec_proposal.origin = ProposalOrigin::Speculative;
+        spec_proposal.preconditions.require_no_modal = true;
+        let res = executor
+            .execute_with_lease(spec_proposal, &permit, input)
+            .await?;
+        Ok(res.outcome)
+    }
+
+    /// Attempts to execute a single safe, reversible speculative action through
+    /// [`ActionExecutor`] without blocking, emitting `WorkerEvent::RunStarted`/`RunFinished`,
+    /// or mutating `TaskSnapshot` into `Working`/`Completed`.
+    ///
+    /// Returns `Ok(false)` immediately if an active desktop task exists, the lease is busy,
+    /// or policy/preconditions reject the action.
+    pub async fn try_execute_speculative_action(&self, action: Action) -> GlideResult<bool> {
+        let proposal = ActionProposal {
+            id: format!("spec-{}", self.next_run_id.fetch_add(1, Ordering::Relaxed)),
+            task_id: 0,
+            action,
+            target: None,
+            preconditions: Preconditions {
+                require_no_modal: true,
+                ..Preconditions::default()
+            },
+            expected_effect: None,
+            origin: ProposalOrigin::Speculative,
+        };
+        match self.try_execute_speculative_proposal(proposal).await? {
+            ActionOutcome::Succeeded { .. } => Ok(true),
+            ActionOutcome::Rejected { .. }
+            | ActionOutcome::PreconditionChanged { .. }
+            | ActionOutcome::Cancelled { .. } => Ok(false),
+            ActionOutcome::UnknownEffect { reason, .. } | ActionOutcome::Failed { reason } => Err(
+                GlideError::Provider(format!("speculative action: {reason}")),
+            ),
         }
-        Ok(true)
     }
 }
 
@@ -1525,5 +2055,248 @@ mod tests {
             }
             other => panic!("unexpected terminal event: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn desktop_lease_priority_blocks_conflicting_try_acquire() {
+        let lease = DesktopControlLease::new();
+        let guard = lease.reserve_priority(7);
+        assert!(lease.has_conflicting_priority(0));
+        assert!(lease.has_conflicting_priority(8));
+        assert!(!lease.has_conflicting_priority(7));
+        assert!(lease.try_acquire_owned_for(0).is_none());
+        let p = lease.try_acquire_owned_for(7);
+        assert!(p.is_some());
+        drop(p);
+        drop(guard);
+        assert!(!lease.has_conflicting_priority(0));
+        assert!(lease.try_acquire_owned_for(0).is_some());
+    }
+
+    #[tokio::test]
+    async fn acquire_owned_for_task_respects_conflicting_priority() {
+        let lease = DesktopControlLease::new();
+        let guard = lease.reserve_priority(10);
+        let cancel = CancelSignal::new();
+
+        // Competing task times out even though semaphore is unlocked.
+        let err = lease
+            .acquire_owned_for_task(11, Duration::from_millis(40), &cancel)
+            .await
+            .expect_err("conflicting priority must block competing task");
+        assert!(
+            err.to_string()
+                .contains("timed out waiting for desktop lease")
+        );
+
+        // Priority owner acquires immediately.
+        let owner_permit = lease
+            .acquire_owned_for_task(10, Duration::from_millis(100), &cancel)
+            .await
+            .expect("priority owner must acquire immediately");
+        drop(owner_permit);
+
+        // Once priority guard drops, competing task wakes and acquires.
+        let lease_clone = lease.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(guard);
+        });
+        let waiter_permit = lease_clone
+            .acquire_owned_for_task(11, Duration::from_secs(1), &cancel)
+            .await
+            .expect("competing task acquires after priority clears");
+        drop(waiter_permit);
+    }
+
+    #[tokio::test]
+    async fn cancel_all_and_child_tree_cancel_background_tasks() {
+        let session = Arc::new(Mutex::new(ConversationSession::new_in_memory()));
+        let supervisor = TaskSupervisor::new(session, None);
+
+        let parent = supervisor.submit_background(
+            "parent".into(),
+            InputSource::Api,
+            |_id, cancel| async move {
+                cancel.cancelled().await;
+                Err(GlideError::Cancelled)
+            },
+        );
+        let child = supervisor.submit_background(
+            "child".into(),
+            InputSource::Api,
+            |_id, cancel| async move {
+                cancel.cancelled().await;
+                Err(GlideError::Cancelled)
+            },
+        );
+        supervisor.register_child(parent.run_id, child.run_id);
+        assert!(supervisor.cancel(Some(parent.run_id)));
+        assert!(matches!(parent.wait().await, Err(GlideError::Cancelled)));
+        assert!(matches!(child.wait().await, Err(GlideError::Cancelled)));
+
+        let bg = supervisor.submit_background(
+            "bg-cancel-all".into(),
+            InputSource::Api,
+            |_id, cancel| async move {
+                cancel.cancelled().await;
+                Err(GlideError::Cancelled)
+            },
+        );
+        assert!(supervisor.cancel(None));
+        assert!(matches!(bg.wait().await, Err(GlideError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn speculative_action_rejects_blocked_open_target() {
+        let session = Arc::new(Mutex::new(ConversationSession::new_in_memory()));
+        let supervisor = TaskSupervisor::new(session, Some(Arc::new(DesktopBackend::Demo)));
+        let ran = supervisor
+            .try_execute_speculative_action(Action::OpenTarget {
+                target: "javascript:alert(1)".into(),
+            })
+            .await
+            .expect("returns false instead of bypassing safety");
+        assert!(!ran);
+    }
+
+    #[tokio::test]
+    async fn execute_live_action_rejects_confirm_without_handler_in_live_mode() {
+        let session = Arc::new(Mutex::new(ConversationSession::new_in_memory()));
+        let supervisor = TaskSupervisor::new(session, Some(Arc::new(DesktopBackend::Demo)));
+        let res = supervisor
+            .execute_live_action(LiveActionSpec {
+                action: Action::Hotkey {
+                    keys: vec!["ctrl".into(), "q".into()],
+                },
+                mode: ExecutionMode::Live,
+                trust_policy: TrustPolicy::default(),
+                prompt_context: "quit".into(),
+                scope: ExecutionScope::FullDesktop,
+                expected_frame_seq: None,
+                expected_window_id: None,
+                require_no_modal: false,
+                modal_detected: false,
+                active_window: None,
+                raw_a11y: None,
+                compact_a11y: None,
+                ocr_candidates: Vec::new(),
+                display: None,
+                target: None,
+                semantic_judge: None,
+                screen_hub: None,
+                trace_bus: None,
+                action_speed: ActionSpeed::default(),
+                recent_typed_in_shell: None,
+                user_clarifications: Vec::new(),
+                monitor_id: None,
+                preferred_target_window: None,
+                wait_for_confirm: false,
+                skip_settle: true,
+                cancel_signal: None,
+                dispatch_timeout: None,
+                lease_timeout: Some(Duration::from_secs(1)),
+                backend_kind: BackendKind::Demo,
+            })
+            .await
+            .expect("returns rejected result");
+        assert!(!res.step_report.executed);
+        assert!(matches!(
+            res.outcome,
+            ActionOutcome::Rejected {
+                risk: crate::safety::RiskLevel::Confirm,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn submit_computer_use_lease_timeout_fails_closed_and_keeps_snapshot() {
+        let session = Arc::new(Mutex::new(ConversationSession::new_in_memory()));
+        let supervisor = TaskSupervisor::new(session, Some(Arc::new(DesktopBackend::Demo)));
+        let bus = TraceBus::default();
+        let mut rx = bus.subscribe();
+        let _held = supervisor.desktop_lease().acquire_owned().await;
+
+        let handle = supervisor
+            .submit_computer_use(RunSpec {
+                prompt: "should wait for lease".into(),
+                source: InputSource::Typed,
+                kind: TaskKind::ComputerUse,
+                mode: ExecutionMode::Live,
+                provider: ProviderSpec::demo(),
+                backend_kind: BackendKind::Demo,
+                config: RunConfig::default(),
+                trust_policy: None,
+                target_window: None,
+                scope: ExecutionScope::FullDesktop,
+                scope_override: None,
+                use_session: false,
+                initial_run_state: None,
+                semantic_judge: None,
+                custom_planners: None,
+                voice: None,
+                cached_ocr: None,
+                trace_bus: Some(bus),
+                screen_hub: None,
+                capture_guard: None,
+            })
+            .unwrap();
+        // Snapshot must NOT claim active_run_id before the lease is acquired.
+        assert_eq!(supervisor.snapshot().active_run_id, None);
+        // Cancel promptly so test stays fast while verifying cancelled trace emission.
+        assert!(supervisor.cancel(Some(handle.run_id)));
+        assert!(matches!(handle.wait().await, Err(GlideError::Cancelled)));
+
+        let mut saw_finished = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, TraceEvent::RunFinished { .. }) {
+                saw_finished = true;
+            }
+        }
+        assert!(saw_finished);
+    }
+
+    #[tokio::test]
+    async fn submit_computer_use_actions_emits_run_finished_on_cancel() {
+        let session = Arc::new(Mutex::new(ConversationSession::new_in_memory()));
+        let supervisor = TaskSupervisor::new(session, Some(Arc::new(DesktopBackend::Demo)));
+        let bus = TraceBus::default();
+        let mut rx = bus.subscribe();
+        let _held = supervisor.desktop_lease().acquire_owned().await;
+
+        let handle = supervisor
+            .submit_computer_use_actions(ActionBatchSpec {
+                actions: vec![Action::Scroll {
+                    x: 10,
+                    y: 10,
+                    clicks: -1,
+                    surface: None,
+                }],
+                mode: ExecutionMode::Live,
+                backend: BackendKind::Demo,
+                expected_frame_seq: None,
+                wait_for_confirm: false,
+                screen_hub: None,
+                capture_guard: None,
+                trace_bus: Some(bus),
+                config: RunConfig::default(),
+                semantic_judge: None,
+                use_session: false,
+                initial_run_state: None,
+                target_window: None,
+            })
+            .unwrap();
+        assert_eq!(supervisor.snapshot().active_run_id, None);
+        assert!(supervisor.cancel(Some(handle.run_id)));
+        assert!(matches!(handle.wait().await, Err(GlideError::Cancelled)));
+
+        let mut saw_finished = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, TraceEvent::RunFinished { .. }) {
+                saw_finished = true;
+            }
+        }
+        assert!(saw_finished);
     }
 }

@@ -1709,6 +1709,10 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         screen_hub,
                         capture_guard: None,
                         trace_bus: None,
+                        semantic_judge: Some(Arc::new(crate::safety::HeuristicSemanticSafetyJudge)),
+                        use_session: false,
+                        initial_run_state: None,
+                        target_window: parsed.window_id,
                         config: {
                             let rv = crate::config::load_runtime_config(None)
                                 .ok()
