@@ -122,7 +122,7 @@ where
         }
     });
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
     let writer_handle = std::thread::spawn(move || {
         while let Some(msg) = out_rx.blocking_recv() {
             if writer.write_all(msg.as_bytes()).is_err() {
@@ -146,7 +146,7 @@ where
             Ok(v) => v,
             Err(err) => {
                 let resp = jsonrpc_error(Value::Null, -32700, format!("parse error: {err}"));
-                send_json(&out_tx, &resp);
+                send_json(&out_tx, &resp).await;
                 continue;
             }
         };
@@ -204,14 +204,14 @@ async fn handle_message(
     state: Arc<DevServerState>,
     session_id: SessionId,
     cap_token: String,
-    out_tx: mpsc::UnboundedSender<String>,
+    out_tx: mpsc::Sender<String>,
     active_jobs: Arc<Mutex<HashMap<String, (JobId, bool)>>>,
 ) {
     let method = match msg.get("method").and_then(Value::as_str) {
         Some(m) => m,
         None => {
             if let Some(id) = msg.get("id").cloned() {
-                send_json(&out_tx, &jsonrpc_error(id, -32600, "missing method"));
+                send_json(&out_tx, &jsonrpc_error(id, -32600, "missing method")).await;
             }
             return;
         }
@@ -250,12 +250,12 @@ async fn handle_message(
                         "version": env!("CARGO_PKG_VERSION"),
                     }
                 });
-                send_json(&out_tx, &jsonrpc_result(id, result));
+                send_json(&out_tx, &jsonrpc_result(id, result)).await;
             }
         }
         "ping" => {
             if let Some(id) = id {
-                send_json(&out_tx, &jsonrpc_result(id, json!({})));
+                send_json(&out_tx, &jsonrpc_result(id, json!({}))).await;
             }
         }
         "tools/list" => {
@@ -263,8 +263,10 @@ async fn handle_message(
                 return;
             };
             match list_tools(&runtime, &session_id) {
-                Ok(tools) => send_json(&out_tx, &jsonrpc_result(id, json!({ "tools": tools }))),
-                Err(err) => send_json(&out_tx, &jsonrpc_error(id, -32603, err)),
+                Ok(tools) => {
+                    send_json(&out_tx, &jsonrpc_result(id, json!({ "tools": tools }))).await
+                }
+                Err(err) => send_json(&out_tx, &jsonrpc_error(id, -32603, err)).await,
             }
         }
         "tools/call" => {
@@ -274,7 +276,7 @@ async fn handle_message(
             let tool_name = match params.get("name").and_then(Value::as_str) {
                 Some(n) => n.to_string(),
                 None => {
-                    send_json(&out_tx, &jsonrpc_error(id, -32602, "missing tool name"));
+                    send_json(&out_tx, &jsonrpc_error(id, -32602, "missing tool name")).await;
                     return;
                 }
             };
@@ -303,7 +305,7 @@ async fn handle_message(
                 Ok(jid) => jid,
                 Err(err) => {
                     let payload = mcp_error_result(&err.to_string());
-                    send_json(&out_tx, &jsonrpc_result(id, payload));
+                    send_json(&out_tx, &jsonrpc_result(id, payload)).await;
                     return;
                 }
             };
@@ -361,9 +363,9 @@ async fn handle_message(
                         }
                         _ => mcp_error_result("job terminated unexpectedly"),
                     };
-                    send_json(&out_tx, &jsonrpc_result(id, payload));
+                    send_json(&out_tx, &jsonrpc_result(id, payload)).await;
                 }
-                Err(err) => send_json(&out_tx, &jsonrpc_result(id, mcp_error_result(&err))),
+                Err(err) => send_json(&out_tx, &jsonrpc_result(id, mcp_error_result(&err))).await,
             }
         }
         other => {
@@ -371,7 +373,8 @@ async fn handle_message(
                 send_json(
                     &out_tx,
                     &jsonrpc_error(id, -32601, format!("method not found: {other}")),
-                );
+                )
+                .await;
             }
         }
     }
@@ -443,9 +446,9 @@ fn mcp_error_result(message: &str) -> Value {
     })
 }
 
-fn send_json(tx: &mpsc::UnboundedSender<String>, value: &Value) {
+async fn send_json(tx: &mpsc::Sender<String>, value: &Value) {
     if let Ok(line) = serde_json::to_string(value) {
-        let _ = tx.send(line);
+        let _ = tx.send(line).await;
     }
 }
 

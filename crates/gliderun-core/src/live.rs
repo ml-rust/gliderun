@@ -196,7 +196,7 @@ enum PendingWsFrame {
 
 #[derive(Clone)]
 struct PriorityWsWriter {
-    critical_tx: mpsc::UnboundedSender<Message>,
+    critical_tx: mpsc::Sender<Message>,
     audio_queue: Arc<std::sync::Mutex<VecDeque<Message>>>,
     audio_notify: Arc<tokio::sync::Notify>,
     frame_slot: Arc<std::sync::Mutex<Option<PendingWsFrame>>>,
@@ -205,9 +205,14 @@ struct PriorityWsWriter {
 
 impl PriorityWsWriter {
     fn send_critical(&self, msg: Message) -> GlideResult<()> {
-        self.critical_tx
-            .send(msg)
-            .map_err(|_| GlideError::Provider("live websocket writer closed".to_string()))
+        self.critical_tx.try_send(msg).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                GlideError::Provider("live websocket critical queue full".to_string())
+            }
+            mpsc::error::TrySendError::Closed(_) => {
+                GlideError::Provider("live websocket writer closed".to_string())
+            }
+        })
     }
 
     fn send_critical_json(&self, payload: &Value) -> GlideResult<()> {
@@ -253,7 +258,7 @@ impl PriorityWsWriter {
 fn spawn_ws_writer(
     mut write: futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
 ) -> PriorityWsWriter {
-    let (critical_tx, mut critical_rx) = mpsc::unbounded_channel::<Message>();
+    let (critical_tx, mut critical_rx) = mpsc::channel::<Message>(128);
     let audio_queue = Arc::new(std::sync::Mutex::new(VecDeque::<Message>::new()));
     let audio_notify = Arc::new(tokio::sync::Notify::new());
     let frame_slot = Arc::new(std::sync::Mutex::new(None::<PendingWsFrame>));

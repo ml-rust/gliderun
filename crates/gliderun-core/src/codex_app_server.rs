@@ -60,7 +60,7 @@ pub enum ActorCmd {
         effort: Option<String>,
         user_prompt: String,
         image_data_urls: Vec<String>,
-        delta_tx: mpsc::UnboundedSender<GlideResult<String>>,
+        delta_tx: mpsc::Sender<GlideResult<String>>,
         ack_tx: oneshot::Sender<GlideResult<(String, String)>>,
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
@@ -129,10 +129,7 @@ impl CodexAppServerHandle {
         effort: Option<String>,
         user_prompt: String,
         image_data_urls: Vec<String>,
-    ) -> GlideResult<(
-        mpsc::UnboundedReceiver<GlideResult<String>>,
-        TurnCancelGuard,
-    )> {
+    ) -> GlideResult<(mpsc::Receiver<GlideResult<String>>, TurnCancelGuard)> {
         struct PendingCancelGuard {
             cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
             armed: bool,
@@ -146,7 +143,7 @@ impl CodexAppServerHandle {
             }
         }
 
-        let (delta_tx, delta_rx) = mpsc::unbounded_channel();
+        let (delta_tx, delta_rx) = mpsc::channel(128);
         let (ack_tx, ack_rx) = oneshot::channel();
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.cmd_tx
@@ -223,8 +220,8 @@ struct ActorState {
     next_id: u64,
     cached_thread_id: Option<String>,
     pending_rpc: HashMap<u64, oneshot::Sender<GlideResult<Value>>>,
-    active_turns: HashMap<(String, String), mpsc::UnboundedSender<GlideResult<String>>>,
-    pending_turn_tx: Option<(String, mpsc::UnboundedSender<GlideResult<String>>)>,
+    active_turns: HashMap<(String, String), mpsc::Sender<GlideResult<String>>>,
+    pending_turn_tx: Option<(String, mpsc::Sender<GlideResult<String>>)>,
 }
 
 impl ActorState {
@@ -253,10 +250,10 @@ impl ActorState {
             let _ = tx.send(Err(GlideError::Provider(reason.to_string())));
         }
         if let Some((_, tx)) = self.pending_turn_tx.take() {
-            let _ = tx.send(Err(GlideError::Provider(reason.to_string())));
+            let _ = tx.try_send(Err(GlideError::Provider(reason.to_string())));
         }
         for (_, tx) in self.active_turns.drain() {
-            let _ = tx.send(Err(GlideError::Provider(reason.to_string())));
+            let _ = tx.try_send(Err(GlideError::Provider(reason.to_string())));
         }
     }
 
@@ -541,7 +538,7 @@ impl ActorState {
         effort: Option<String>,
         user_prompt: String,
         image_data_urls: Vec<String>,
-        delta_tx: mpsc::UnboundedSender<GlideResult<String>>,
+        delta_tx: mpsc::Sender<GlideResult<String>>,
     ) -> GlideResult<(String, String)> {
         self.ensure_started().await?;
         let thread_id = self.ensure_thread(&model).await?;
@@ -674,7 +671,7 @@ impl ActorState {
                                     .map(|(_, tx)| tx)
                             });
                         if let Some(tx) = tx {
-                            let _ = tx.send(Ok(delta.to_string()));
+                            let _ = tx.try_send(Ok(delta.to_string()));
                         }
                     }
                 } else if notif_method == "turn/completed" {
@@ -697,7 +694,7 @@ impl ActorState {
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or(status);
-                            let _ = tx.send(Err(GlideError::Provider(format!(
+                            let _ = tx.try_send(Err(GlideError::Provider(format!(
                                 "codex turn {status}: {msg}"
                             ))));
                         }
@@ -723,7 +720,7 @@ impl ActorState {
                             .and_then(Value::as_str)
                             .or_else(|| params.get("message").and_then(Value::as_str))
                             .unwrap_or("codex turn failed");
-                        let _ = tx.send(Err(GlideError::Provider(msg.to_string())));
+                        let _ = tx.try_send(Err(GlideError::Provider(msg.to_string())));
                     }
                 }
             }
