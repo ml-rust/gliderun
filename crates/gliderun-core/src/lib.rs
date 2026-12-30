@@ -9,6 +9,7 @@
 pub mod backend;
 pub mod doctor;
 pub mod execution;
+pub mod live_orchestrator;
 pub mod runner;
 pub mod screen_hub;
 pub mod secure_mask;
@@ -126,6 +127,10 @@ pub use execution::{
     DEFAULT_SPECULATIVE_TIMEOUT, ExecutionPolicyInput, ExecutionResult,
 };
 pub use instant::parse_instant;
+pub use live_orchestrator::{
+    DEFAULT_SHELL_TYPING_BUFFER_CHARS, LiveFrameGeometry, LiveToolOutcome, LiveUiEffect,
+    ShellTypingBuffer, translate_composite_action, translate_scaled_action_to_desktop,
+};
 pub use memory::{
     TrajectoryLogger, candidate_to_action, candidate_to_actions_for_display,
     default_trajectory_path,
