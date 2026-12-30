@@ -76,7 +76,16 @@ pub const STOP_COMMAND_MAX_SAMPLES: usize = (VOICE_SAMPLE_RATE as usize) * 2;
 pub const TTS_COOLDOWN_MS: u64 = 1_500;
 
 /// Minimum interval between consecutive mid-run `StopCommandOnly` STT checks in milliseconds.
-pub const STOP_CHECK_RATE_LIMIT_MS: u64 = 1_500;
+///
+/// Lowered from `1_500ms` to `150ms` so spoken stop commands cancel promptly without waiting
+/// for a 1.5s cooldown; duplicate audio windows are filtered by [`STOP_CHECK_DEDUP_WINDOW_MS`].
+pub const STOP_CHECK_RATE_LIMIT_MS: u64 = 150;
+
+/// Window during which identical trailing audio clips are suppressed in `StopCommandOnly` mode.
+pub const STOP_CHECK_DEDUP_WINDOW_MS: u64 = 500;
+
+/// Minimum buffered audio before an opt-in mid-utterance streaming stop check fires (250 ms).
+pub const STOP_STREAMING_MIN_SAMPLES: usize = (VOICE_SAMPLE_RATE as usize) / 4;
 
 /// Maximum wait in `WaitingMore` before forcing turn completion in milliseconds.
 pub const SMART_TURN_MAX_WAIT_MS: u64 = 1_800;
@@ -459,6 +468,8 @@ pub struct VoiceCapturePipeline {
     output_state: VoiceOutputState,
     last_tts_text: Option<String>,
     last_stop_check_at: Option<Instant>,
+    last_stop_audio_hash: Option<u64>,
+    streaming_stop_check_enabled: bool,
     smart_turn_enabled: bool,
     predictor: Arc<dyn TurnEndPredictor>,
     trace_bus: Option<TraceBus>,
@@ -528,6 +539,8 @@ impl VoiceCapturePipeline {
             output_state: VoiceOutputState::Silent,
             last_tts_text: None,
             last_stop_check_at: None,
+            last_stop_audio_hash: None,
+            streaming_stop_check_enabled: false,
             smart_turn_enabled: true,
             predictor,
             trace_bus,
@@ -555,6 +568,12 @@ impl VoiceCapturePipeline {
     /// Enables or disables `VoiceTurnAction::PartialAudio` emission (default `false`).
     pub fn set_speculation_partial_enabled(&mut self, enabled: bool) {
         self.speculation_partial_enabled = enabled;
+    }
+
+    /// Enables or disables non-destructive mid-utterance `CheckStopCommand` emission on
+    /// `SpeechChunk` events while in [`VoiceListenMode::StopCommandOnly`] (default `false`).
+    pub fn set_streaming_stop_check_enabled(&mut self, enabled: bool) {
+        self.streaming_stop_check_enabled = enabled;
     }
 
     /// Sets the minimum interval between consecutive `PartialAudio` snapshots in milliseconds.
@@ -656,6 +675,11 @@ impl VoiceCapturePipeline {
 
     /// Updates the active listening mode (`Full`, `StopCommandOnly`, `ConfirmOnly`, `AskUserReply`).
     pub fn set_listen_mode(&mut self, mode: VoiceListenMode) {
+        if self.listen_mode == VoiceListenMode::StopCommandOnly
+            && mode != VoiceListenMode::StopCommandOnly
+        {
+            self.last_stop_audio_hash = None;
+        }
         self.listen_mode = mode;
         if mode == VoiceListenMode::StopCommandOnly
             && self.state == PipelineCaptureState::WaitingMore
@@ -667,6 +691,20 @@ impl VoiceCapturePipeline {
             self.state = PipelineCaptureState::Idle;
             self.reset_turn_metrics();
         }
+    }
+
+    /// Immediately clears active TTS output locking on fast acoustic barge-in (`<100ms`),
+    /// decoupling TTS mute from spoken task-stop detection.
+    ///
+    /// Returns `true` if TTS playback or cooldown lock was active and cleared.
+    pub fn notify_acoustic_barge_in(&mut self, _now: Instant) -> bool {
+        if matches!(self.output_state, VoiceOutputState::Silent) {
+            return false;
+        }
+        self.output_state = VoiceOutputState::Silent;
+        self.last_tts_text = None;
+        self.emit_voice_event("voice_lock", "tts_muted_barge_in", None, None);
+        true
     }
 
     /// Returns the active listening mode.
@@ -1033,6 +1071,13 @@ impl VoiceCapturePipeline {
             PipelineVadEvent::Silence { .. } => None,
             PipelineVadEvent::SpeechChunk { prob } => {
                 self.peak_vad_prob = self.peak_vad_prob.max(prob);
+                if self.streaming_stop_check_enabled
+                    && self.listen_mode == VoiceListenMode::StopCommandOnly
+                    && !self.is_tts_locked_at(now)
+                    && self.raw_ring.len() >= STOP_STREAMING_MIN_SAMPLES
+                {
+                    return self.try_emit_stop_check(now, false);
+                }
                 if self.speculation_partial_enabled
                     && self.listen_mode == VoiceListenMode::Full
                     && !self.is_tts_locked_at(now)
@@ -1295,30 +1340,51 @@ impl VoiceCapturePipeline {
     }
 
     fn check_stop_command_from_ring(&mut self, now: Instant) -> Option<VoiceTurnAction> {
+        self.try_emit_stop_check(now, true)
+    }
+
+    fn try_emit_stop_check(&mut self, now: Instant, clear_ring: bool) -> Option<VoiceTurnAction> {
         let clip = self.raw_ring.trailing(STOP_COMMAND_MAX_SAMPLES);
-        self.raw_ring.clear();
-        self.waiting_preroll.clear();
-        self.waiting_started_at = None;
-        self.pending_asr_pcm = None;
-        self.state = PipelineCaptureState::Idle;
-        self.reset_turn_metrics();
+        if clear_ring {
+            self.raw_ring.clear();
+            self.waiting_preroll.clear();
+            self.waiting_started_at = None;
+            self.pending_asr_pcm = None;
+            self.state = PipelineCaptureState::Idle;
+            self.reset_turn_metrics();
+        }
 
         if clip.is_empty() {
             return None;
         }
-        if let Some(prev) = self.last_stop_check_at {
-            let elapsed = now.saturating_duration_since(prev);
-            if elapsed < Duration::from_millis(STOP_CHECK_RATE_LIMIT_MS) {
-                self.emit_voice_event(
-                    "running_guard",
-                    "rate_limited",
-                    Some(format!("elapsed_ms={}", elapsed.as_millis())),
-                    None,
-                );
-                return None;
-            }
+        let elapsed = self
+            .last_stop_check_at
+            .map(|prev| now.saturating_duration_since(prev));
+        if let Some(elapsed) = elapsed
+            && elapsed < Duration::from_millis(STOP_CHECK_RATE_LIMIT_MS)
+        {
+            self.emit_voice_event(
+                "running_guard",
+                "rate_limited",
+                Some(format!("elapsed_ms={}", elapsed.as_millis())),
+                None,
+            );
+            return None;
+        }
+        let clip_hash = hash_stop_audio_window(&clip);
+        if self.last_stop_audio_hash == Some(clip_hash)
+            && elapsed.is_some_and(|e| e < Duration::from_millis(STOP_CHECK_DEDUP_WINDOW_MS))
+        {
+            self.emit_voice_event(
+                "running_guard",
+                "deduplicated",
+                Some(format!("samples={}", clip.len())),
+                None,
+            );
+            return None;
         }
         self.last_stop_check_at = Some(now);
+        self.last_stop_audio_hash = Some(clip_hash);
         self.emit_voice_event(
             "running_guard",
             "stop_check_queued",
@@ -1370,6 +1436,20 @@ impl VoiceCapturePipeline {
             mode: self.listen_mode,
         })
     }
+}
+
+fn hash_stop_audio_window(pcm: &[f32]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let step = (pcm.len() / 512).max(1);
+    for &sample in pcm.iter().step_by(step) {
+        let q = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+        for b in q.to_le_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash ^= pcm.len() as u64;
+    hash.wrapping_mul(0x0100_0000_01b3)
 }
 
 #[cfg(test)]
@@ -1468,14 +1548,14 @@ mod tests {
             other => panic!("expected CheckStopCommand, got {other:?}"),
         }
 
-        // 400ms later (< 1500ms rate limit) -> must be rate-limited.
+        // 80ms later (< 150ms rate limit) -> must be rate-limited.
         pipe.process_vad_event_with_raw_at(
             PipelineVadEvent::SpeechStart {
                 prob: 0.9,
                 audio: vec![],
             },
             &[0.1f32; 16_000],
-            t0 + Duration::from_millis(900),
+            t0 + Duration::from_millis(540),
         );
         let action2 = pipe.process_vad_event_with_raw_at(
             PipelineVadEvent::SpeechEnd {
@@ -1484,18 +1564,41 @@ mod tests {
                 end_sample: 16_000,
             },
             &[],
-            t0 + Duration::from_millis(1_000),
+            t0 + Duration::from_millis(580),
         );
-        assert!(action2.is_none(), "expected rate limit drop within 1.5s");
+        assert!(action2.is_none(), "expected rate limit drop within 150ms");
 
-        // 1600ms after first stop check (>= 1500ms) -> allowed again.
+        // 200ms after first stop check with IDENTICAL trailing audio -> deduplicated.
+        pipe.process_vad_event_with_raw_at(
+            PipelineVadEvent::SpeechStart {
+                prob: 0.9,
+                audio: vec![],
+            },
+            &five_secs[80_000 - STOP_COMMAND_MAX_SAMPLES..],
+            t0 + Duration::from_millis(680),
+        );
+        let action_dup = pipe.process_vad_event_with_raw_at(
+            PipelineVadEvent::SpeechEnd {
+                audio: vec![],
+                start_sample: 0,
+                end_sample: STOP_COMMAND_MAX_SAMPLES,
+            },
+            &[],
+            t0 + Duration::from_millis(700),
+        );
+        assert!(
+            action_dup.is_none(),
+            "identical audio window inside dedup window must be suppressed"
+        );
+
+        // 250ms after first stop check with NEW audio -> allowed promptly (<< 1.5s).
         pipe.process_vad_event_with_raw_at(
             PipelineVadEvent::SpeechStart {
                 prob: 0.9,
                 audio: vec![],
             },
             &[0.2f32; 8_000],
-            t0 + Duration::from_millis(2_050),
+            t0 + Duration::from_millis(730),
         );
         let action3 = pipe.process_vad_event_with_raw_at(
             PipelineVadEvent::SpeechEnd {
@@ -1504,7 +1607,7 @@ mod tests {
                 end_sample: 8_000,
             },
             &[],
-            t0 + Duration::from_millis(2_100),
+            t0 + Duration::from_millis(750),
         );
         assert!(matches!(
             action3,
@@ -1517,6 +1620,78 @@ mod tests {
             TraceEvent::VoiceEvent { stage, outcome, .. }
             if stage == "running_guard" && outcome == "rate_limited"
         )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            TraceEvent::VoiceEvent { stage, outcome, .. }
+            if stage == "running_guard" && outcome == "deduplicated"
+        )));
+    }
+
+    #[test]
+    fn acoustic_barge_in_mutes_tts_without_affecting_stop_command_mode() {
+        let bus = TraceBus::new(16);
+        let mut rx = bus.subscribe();
+        let predictor = Arc::new(ScriptedPredictor::new(vec![]));
+        let mut pipe = VoiceCapturePipeline::with_predictor(None, predictor, Some(bus));
+        let t0 = Instant::now();
+
+        assert!(!pipe.notify_acoustic_barge_in(t0));
+        pipe.set_output_speaking(Some("Working on it now".to_string()));
+        pipe.set_listen_mode(VoiceListenMode::StopCommandOnly);
+        assert!(pipe.notify_acoustic_barge_in(t0 + Duration::from_millis(40)));
+        assert_eq!(pipe.output_state(), &VoiceOutputState::Silent);
+        assert!(pipe.last_tts_text().is_none());
+        assert_eq!(pipe.listen_mode(), VoiceListenMode::StopCommandOnly);
+
+        let events = collect_events(&mut rx);
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            TraceEvent::VoiceEvent { stage, outcome, .. }
+            if stage == "voice_lock" && outcome == "tts_muted_barge_in"
+        )));
+    }
+
+    #[test]
+    fn streaming_stop_check_emits_mid_utterance_without_clearing_ring() {
+        let predictor = Arc::new(ScriptedPredictor::new(vec![]));
+        let mut pipe = VoiceCapturePipeline::with_predictor(None, predictor, None);
+        pipe.set_listen_mode(VoiceListenMode::StopCommandOnly);
+        pipe.set_streaming_stop_check_enabled(true);
+        let t0 = Instant::now();
+        let chunk = vec![0.15f32; STOP_STREAMING_MIN_SAMPLES];
+
+        assert!(
+            pipe.process_vad_event_with_raw_at(
+                PipelineVadEvent::SpeechStart {
+                    prob: 0.9,
+                    audio: vec![],
+                },
+                &chunk,
+                t0,
+            )
+            .is_none()
+        );
+        let mid = pipe.process_vad_event_with_raw_at(
+            PipelineVadEvent::SpeechChunk { prob: 0.9 },
+            &[],
+            t0 + Duration::from_millis(260),
+        );
+        assert!(matches!(
+            mid,
+            Some(VoiceTurnAction::CheckStopCommand { .. })
+        ));
+        assert!(pipe.raw_ring_len() >= STOP_STREAMING_MIN_SAMPLES);
+
+        // New audio after >= 150ms triggers another rolling stop check.
+        let mid2 = pipe.process_vad_event_with_raw_at(
+            PipelineVadEvent::SpeechChunk { prob: 0.9 },
+            &[0.25f32; 3_200],
+            t0 + Duration::from_millis(420),
+        );
+        assert!(matches!(
+            mid2,
+            Some(VoiceTurnAction::CheckStopCommand { .. })
+        ));
     }
 
     #[test]
