@@ -50,19 +50,9 @@ use crate::task_runtime::DesktopControlLease;
 use crate::trace::{TraceBus, TraceEvent, now_timestamp_ms};
 use crate::voice::{TranscribeRequest, VoiceRegistry};
 
-/// Controls how actions execute after passing the safety gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionMode {
-    /// Plan and evaluate actions without injecting OS events (stops after turn 1).
-    DryRun,
-    /// Execute `Safe` actions immediately; pause on `Confirm` actions.
-    Confirm,
-    /// Read-only visual coaching mode: emits annotations and blocks all desktop mutations.
-    Guide,
-    /// Execute both `Safe` and `Confirm` actions (`Blocked` actions are still refused).
-    Live,
-}
+pub use gliderun_types::{
+    ALL_MONITORS_SENTINEL, ExecutionMode, ExecutionScope, PinnedWindowTarget,
+};
 
 /// Timeout for accessibility tree reads (`read_a11y`, `read_a11y_for_window`).
 pub const A11Y_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
@@ -137,45 +127,6 @@ pub trait AskUserHandler: Send + Sync {
 
     /// Optional synchronous cleanup hook invoked when `ask_user` times out.
     fn on_timeout(&self, _id: &str) {}
-}
-
-/// Sentinel monitor ID indicating all monitors stitched into a composite frame.
-pub const ALL_MONITORS_SENTINEL: &str = "__all__";
-
-/// Execution scope controlling whether the runner operates on the full desktop,
-/// all stitched monitors, a specific monitor, or a pinned background window.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum ExecutionScope {
-    /// Default full-desktop foreground execution.
-    #[default]
-    FullDesktop,
-    /// All monitors stitched into a single composite frame.
-    AllMonitors,
-    /// Execution scoped to a single named monitor.
-    Monitor { monitor_id: String },
-    /// Execution scoped to an explicit subset of `2..N` monitors.
-    Monitors { monitor_ids: Vec<String> },
-    /// Pinned background window execution with strict identity verification.
-    BackgroundWindow {
-        window_id: String,
-        pid: u32,
-        process_start_time_ms: Option<u64>,
-        allow_focus_fallback: bool,
-    },
-    /// Pinned multi-window execution across `2..K` selected windows.
-    Windows {
-        windows: Vec<PinnedWindowTarget>,
-        allow_focus_fallback: bool,
-    },
-}
-
-/// Identity-pinned window target inside [`ExecutionScope::Windows`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PinnedWindowTarget {
-    pub window_id: String,
-    pub pid: u32,
-    #[serde(default)]
-    pub process_start_time_ms: Option<u64>,
 }
 
 /// Normalizes `(scope, monitor_id)` so `ALL_MONITORS_SENTINEL` / `"all"` map to

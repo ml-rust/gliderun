@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::error::{GlideError, GlideResult};
+use gliderun_types::{GlideError, GlideResult};
 
 const MODELS_V1_BASE_URL: &str = "https://github.com/ml-rust/gliderun/releases/download/models-v1";
 

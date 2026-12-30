@@ -7,45 +7,7 @@ const MAX_JOURNAL_ENTRIES: usize = 30;
 const MAX_DEAD_ENDS: usize = 16;
 const DEFAULT_DEAD_END_TTL: u8 = 4;
 
-/// High-level lifecycle phase of a single `GlideRunner` run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunPhase {
-    Idle,
-    Observing,
-    Planning,
-    Executing,
-    Verifying,
-    Recovering,
-    AwaitingConfirm,
-    AwaitingUser,
-    Paused,
-    Done,
-    Aborted,
-}
-
-/// Graduated recovery escalation level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecoveryLevel {
-    L0Healthy,
-    L1Nudge,
-    L2Pivot,
-    L3AskUser,
-    L4Abort,
-}
-
-/// Outcome classification for a single executed or skipped step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StepOutcomeKind {
-    Succeeded,
-    NoOp,
-    Blocked,
-    StaleFlushed,
-    Denied,
-    Failed,
-}
+pub use gliderun_types::{RecoveryLevel, RunPhase, StepOutcomeKind};
 
 /// Compact per-step execution record stored in [`RunState::journal`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

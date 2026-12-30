@@ -12,47 +12,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+pub use gliderun_types::{ConversationTurn, InputSource, TurnOutcome};
 
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 1800;
 const DEFAULT_MAX_TURNS: usize = 16;
 
 /// Thread-safe handle to a shared [`ConversationSession`].
 pub type SharedSession = Arc<Mutex<ConversationSession>>;
-
-/// Origin of a user prompt.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InputSource {
-    #[default]
-    Typed,
-    Voice,
-    Api,
-}
-
-/// Terminal outcome of a conversation turn.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnOutcome {
-    #[default]
-    Completed,
-    Cancelled,
-    Failed,
-}
-
-/// Single user/assistant interaction turn within a [`ConversationSession`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConversationTurn {
-    pub timestamp_secs: u64,
-    pub user_prompt: String,
-    pub assistant_reply: Option<String>,
-    pub actions: Vec<String>,
-    pub active_app: Option<String>,
-    #[serde(default)]
-    pub source: InputSource,
-    #[serde(default)]
-    pub outcome: TurnOutcome,
-}
 
 /// Sliding-window conversation session with idle rotation and JSONL persistence.
 #[derive(Debug, Clone)]

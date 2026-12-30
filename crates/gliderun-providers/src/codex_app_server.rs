@@ -15,7 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::error::{GlideError, GlideResult};
+use gliderun_types::{GlideError, GlideResult};
 
 const DISABLE_TOOL_FLAGS: &[&str] = &[
     "--disable",

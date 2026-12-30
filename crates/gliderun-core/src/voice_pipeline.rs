@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "plugin-voice")]
+use gliderun_providers::axp_cu_plugin_voice;
+
 use crate::smart_turn_install::{SharedSmartTurn, SmartTurnPrediction};
 use crate::trace::{TraceBus, TraceEvent, now_timestamp_ms};
 
@@ -1694,6 +1697,15 @@ mod tests {
         ));
     }
 
+    fn sine_wave(len: usize, freq_hz: f32, amp: f32) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let t = i as f32 / VOICE_SAMPLE_RATE as f32;
+                (2.0 * std::f32::consts::PI * freq_hz * t).sin() * amp
+            })
+            .collect()
+    }
+
     #[test]
     fn waiting_more_freezes_ring_and_preserves_audio_across_resume() {
         let bus = TraceBus::new(64);
@@ -1717,9 +1729,10 @@ mod tests {
         let mut pipe = VoiceCapturePipeline::with_predictor(None, predictor, Some(bus));
 
         let t0 = Instant::now();
-        let part1 = vec![0.11f32; 16_000];
+        // Use AC sine waves so audio survives VoxrEnhance high-pass filtering when `plugin-voice` is unified.
+        let part1 = sine_wave(16_000, 440.0, 0.25);
         let silence = vec![0.0f32; 8_000];
-        let part2 = vec![0.22f32; 16_000];
+        let part2 = sine_wave(16_000, 520.0, 0.25);
 
         pipe.process_vad_event_with_raw_at(
             PipelineVadEvent::SpeechStart {
@@ -1808,7 +1821,8 @@ mod tests {
         )]));
         let mut pipe = VoiceCapturePipeline::with_predictor(None, predictor, None);
         let t0 = Instant::now();
-        let part1 = vec![0.15f32; 16_000];
+        // Use an AC sine wave so audio survives VoxrEnhance high-pass filtering when `plugin-voice` is unified.
+        let part1 = sine_wave(16_000, 440.0, 0.25);
 
         pipe.process_vad_event_with_raw_at(
             PipelineVadEvent::SpeechStart {

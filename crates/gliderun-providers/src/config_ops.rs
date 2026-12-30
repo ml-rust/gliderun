@@ -11,10 +11,10 @@ use crate::config::{
     CustomProviderEntry, CustomVoiceConfig, ProviderApi, default_config_path,
     load_providers_config, resolve_secret, save_credential, save_providers_config, secret_present,
 };
-use crate::error::{GlideError, GlideResult};
 use crate::provider::{
     PlannerRegistry, ProviderSpec, ThinkingLevel, fetch_openai_models, normalize_models_base_url,
 };
+use gliderun_types::{GlideError, GlideResult};
 
 /// Returns the default environment variable name for a built-in provider ID.
 #[must_use]
@@ -400,7 +400,7 @@ pub struct VoiceSetupStatus {
 pub fn get_voice_setup_status() -> VoiceSetupStatus {
     let cfg = load_providers_config(None).ok().flatten();
     let reg = crate::voice::VoiceRegistry::with_defaults_and_config(cfg.as_ref());
-    let vad_path = crate::vad_gate::default_vad_model_path().map(|p| p.display().to_string());
+    let vad_path = crate::vad_install::default_vad_model_path().map(|p| p.display().to_string());
     let whisper_dir =
         crate::whisper_install::default_whisper_models_dir().map(|p| p.display().to_string());
     let tts = crate::tts_install::tts_status();
@@ -426,7 +426,7 @@ pub async fn install_model_by_kind(
 ) -> GlideResult<PathBuf> {
     match kind.trim() {
         "ocr" => crate::ocr_install::install_tiny_ocr_models(dir).await,
-        "vad" => crate::vad_gate::install_vad_model(dir).await,
+        "vad" => crate::vad_install::install_vad_model(dir).await,
         "whisper" => {
             let variant = crate::whisper_install::WhisperModelKind::from_str_loose(
                 model.unwrap_or("base.en-q6"),

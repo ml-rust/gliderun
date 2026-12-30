@@ -18,7 +18,7 @@ use crate::dev_server::{
     CONFIG_WRITE_TOOLS, DevServerConfig, DevServerState, DevServerStateProvider, TOOL_NAMES,
     build_gliderun_provider_with_max_mode,
 };
-use crate::error::{GlideError, GlideResult};
+use gliderun_types::error::{GlideError, GlideResult};
 
 const DESCRIBE_BATCH_SIZE: usize = 32;
 const WAIT_CHUNK_MS: u64 = 5_000;

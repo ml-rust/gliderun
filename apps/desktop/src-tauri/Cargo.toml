@@ -1,11 +1,9 @@
 [package]
 name = "gliderun-desktop"
-version = "0.4.0"
-
-
-edition = "2024"
-rust-version = "1.95"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Tauri v2 desktop shell for Gliderun (powered by axp-cu)"
 
 [lib]
@@ -20,18 +18,21 @@ updater = ["dep:tauri-plugin-updater"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-base64 = "0.22"
-gliderun-core = { path = "../../../crates/gliderun-core", features = ["plugin-voice-whisper", "plugin-voice-vad", "plugin-voice-smart-turn", "plugin-voice-wgpu", "plugin-voice-tts-all"] }
+base64 = { workspace = true }
+gliderun-core = { workspace = true, features = ["plugin-voice-whisper", "plugin-voice-vad", "plugin-voice-smart-turn", "plugin-voice-wgpu", "plugin-voice-tts-all"] }
+gliderun-policy = { workspace = true }
+gliderun-providers = { workspace = true }
+gliderun-types = { workspace = true }
 
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-updater = { version = "2", optional = true }
-tokio = { version = "1", features = ["sync", "time"] }
-uuid = { version = "1", features = ["v4"] }
+tokio = { workspace = true }
+uuid = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = "3.1"
@@ -39,5 +40,5 @@ webkit2gtk = "3.1"
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-single-instance = "2"
 
-[lints.rust]
-unsafe_code = "deny"
+[lints]
+workspace = true

@@ -1,8 +1,10 @@
-//! Error types for Gliderun.
+//! Error types shared across all Gliderun crates.
 
 use thiserror::Error;
 
-/// Unified error type returned by `gliderun-core`.
+use crate::domain::RiskLevel;
+
+/// Unified error type returned by Gliderun crates.
 #[derive(Debug, Error)]
 pub enum GlideError {
     /// Underlying `axp-cu` backend error.
@@ -29,7 +31,7 @@ pub enum GlideError {
     #[error("confirmation required: {action_summary}: {reason}")]
     ConfirmationRequired {
         action_summary: String,
-        risk: crate::safety::RiskLevel,
+        risk: RiskLevel,
         reason: String,
     },
 
@@ -38,5 +40,5 @@ pub enum GlideError {
     Cancelled,
 }
 
-/// Convenience result alias for `gliderun-core`.
+/// Convenience result alias for Gliderun crates.
 pub type GlideResult<T> = Result<T, GlideError>;

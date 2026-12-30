@@ -391,16 +391,16 @@ fn engagement_snapshot_at(
     (ui_state, remaining_ms)
 }
 
-fn parse_addressing_mode(raw: Option<&str>) -> gliderun_core::router::AddressingMode {
+fn parse_addressing_mode(raw: Option<&str>) -> gliderun_core::AddressingMode {
     match raw
         .map(str::trim)
         .unwrap_or("smart")
         .to_ascii_lowercase()
         .as_str()
     {
-        "wake_word" | "wakeword" => gliderun_core::router::AddressingMode::WakeWord,
-        "always" => gliderun_core::router::AddressingMode::Always,
-        _ => gliderun_core::router::AddressingMode::Smart,
+        "wake_word" | "wakeword" => gliderun_core::AddressingMode::WakeWord,
+        "always" => gliderun_core::AddressingMode::Always,
+        _ => gliderun_core::AddressingMode::Smart,
     }
 }
 

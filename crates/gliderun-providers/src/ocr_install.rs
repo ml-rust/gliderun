@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use axp_cu::reactive::{QppOcrConfig, QppOcrEngine, QppOcrTier};
 
-use crate::error::{GlideError, GlideResult};
+use gliderun_types::{GlideError, GlideResult};
 
 const DET_URL: &str =
     "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_det_onnx/resolve/main/inference.onnx";

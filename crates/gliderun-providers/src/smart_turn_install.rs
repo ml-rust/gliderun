@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{GlideError, GlideResult};
+use gliderun_types::{GlideError, GlideResult};
 
 /// Release asset URL for the FP16 Safetensors Smart Turn v3.2 checkpoint.
 pub const SMART_TURN_MODEL_URL: &str =

@@ -713,16 +713,16 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             allow_live,
             allow_config_write,
         } => {
-            let config = gliderun_core::dev_server::DevServerConfig {
+            let config = gliderun_axp::dev_server::DevServerConfig {
                 bind,
                 bootstrap_token: token,
                 publish_discovery,
                 max_mode: max_mode.into(),
                 allow_live,
                 allow_config_write,
-                ..gliderun_core::dev_server::DevServerConfig::default()
+                ..gliderun_axp::dev_server::DevServerConfig::default()
             };
-            gliderun_core::dev_server::serve_dev_server(config, async {
+            gliderun_axp::dev_server::serve_dev_server(config, async {
                 let _ = tokio::signal::ctrl_c().await;
             })
             .await?;
@@ -740,13 +740,13 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
-            let config = gliderun_core::dev_server::DevServerConfig {
+            let config = gliderun_axp::dev_server::DevServerConfig {
                 max_mode: mode.into(),
                 allow_live,
                 allow_config_write,
-                ..gliderun_core::dev_server::DevServerConfig::default()
+                ..gliderun_axp::dev_server::DevServerConfig::default()
             };
-            gliderun_core::axp_stdio::serve_stdio(config).await?;
+            gliderun_axp::axp_stdio::serve_stdio(config).await?;
         }
         Commands::Demo { prompt } => {
             let runner = GlideRunner::new(

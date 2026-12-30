@@ -1,0 +1,31 @@
+[package]
+name = "gliderun-axp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Headless AXP / MCP server and stdio adapter for Gliderun"
+
+[dependencies]
+axp-core = { workspace = true }
+axp-cu = { workspace = true }
+axp-proto = { workspace = true }
+axp-transport = { workspace = true }
+base64 = { workspace = true }
+gliderun-core = { workspace = true }
+gliderun-policy = { workspace = true }
+gliderun-providers = { workspace = true }
+gliderun-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+
+[lints]
+workspace = true

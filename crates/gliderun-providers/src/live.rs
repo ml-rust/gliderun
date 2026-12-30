@@ -20,10 +20,10 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-use crate::action::Action;
 use crate::config::{resolve_secret, secret_present};
-use crate::error::{GlideError, GlideResult};
 use axp_cu::BoxFuture;
+use gliderun_types::Action;
+use gliderun_types::{GlideError, GlideResult};
 
 /// Configuration for opening a realtime [`LiveSession`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,7 +161,7 @@ impl LiveRegistry {
     pub fn statuses(&self) -> Vec<crate::provider::ProviderStatus> {
         self.providers
             .values()
-            .map(|p| crate::provider::ProviderStatus {
+            .map(|p| gliderun_types::ProviderStatus {
                 id: p.id().to_string(),
                 aliases: Vec::new(),
                 default_model: p.default_model().to_string(),

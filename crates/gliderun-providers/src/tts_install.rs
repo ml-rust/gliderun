@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
-use crate::error::{GlideError, GlideResult};
+use gliderun_types::{GlideError, GlideResult};
 
 /// Optional environment variable overriding the local neural TTS model file or directory path.
 pub const TTS_MODEL_ENV_VAR: &str = "GLIDERUN_TTS_MODEL_PATH";

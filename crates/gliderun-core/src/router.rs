@@ -246,17 +246,6 @@ fn strip_smart_openers(mut lower: &str) -> &str {
     lower
 }
 
-/// Detects and strips a leading wake word from `text` regardless of addressing mode,
-/// returning `(stripped_text, matched)`.
-#[must_use]
-pub fn detect_and_strip_wake_word(text: &str, wake_words: &[&str]) -> (String, bool) {
-    let trimmed = text.trim();
-    match strip_wake_word(trimmed, wake_words) {
-        Some(rest) => (rest.to_string(), true),
-        None => (trimmed.to_string(), false),
-    }
-}
-
 fn starts_with_word_or_phrase(lower: &str, prefix: &str) -> bool {
     if !lower.starts_with(prefix) {
         return false;

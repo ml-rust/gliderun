@@ -6,34 +6,7 @@ use crate::config::{ProviderApi, ProvidersConfig};
 use crate::perception::CompositeMonitorLayout;
 use crate::provider::ProviderSpec;
 
-const SECURE_ROLES: &[&str] = &[
-    "password",
-    "passwordtext",
-    "password-text",
-    "securetextfield",
-    "axsecuretextfield",
-    "secret",
-];
-
-const EDITABLE_ROLES: &[&str] = &["textfield", "textbox", "edit", "combobox"];
-
-const SENSITIVE_NAME_TOKENS: &[&str] = &[
-    "password",
-    "passcode",
-    "passphrase",
-    "pin",
-    "secret",
-    "api key",
-    "apikey",
-    "access token",
-    "cvv",
-    "cvc",
-    "ssn",
-    "otp",
-    "2fa",
-    "seed phrase",
-    "recovery key",
-];
+pub use gliderun_policy::is_secure_role_or_name;
 
 fn is_word_char(b: u8) -> bool {
     b.is_ascii_alphanumeric()
@@ -242,26 +215,6 @@ pub fn evaluate_truncation_fail_closed(ctx: &TruncationContext<'_>) -> Truncatio
         return TruncationDecision::FailClosed("a11y_truncated_sensitive_surface_fail_closed");
     }
     TruncationDecision::AllowWithMasking
-}
-
-/// Returns `true` when `role` or `name` (never `text`) indicates a secure input field.
-#[must_use]
-pub fn is_secure_role_or_name(role: &str, name: &str, editable: bool) -> bool {
-    let role_lower = role.trim().to_ascii_lowercase();
-    if SECURE_ROLES.contains(&role_lower.as_str()) {
-        return true;
-    }
-    let is_editable = editable || EDITABLE_ROLES.contains(&role_lower.as_str());
-    if !is_editable {
-        return false;
-    }
-    let name_lower = name.trim().to_ascii_lowercase();
-    if name_lower.is_empty() {
-        return false;
-    }
-    SENSITIVE_NAME_TOKENS
-        .iter()
-        .any(|tok| contains_word_boundary_token(&name_lower, tok))
 }
 
 /// Returns `true` when `node` represents a secure input field.

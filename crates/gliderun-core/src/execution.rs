@@ -11,7 +11,6 @@ use axp_cu::{
     RawFrame, ScreenCapture, UserTakeoverMonitor, WindowInfo, WindowManager, capture_pre_action,
     verify_patch, verify_post_action,
 };
-use serde::{Deserialize, Serialize};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::action::Action;
@@ -27,9 +26,9 @@ use crate::runner::{
     translate_action_for_background_window, verify_pinned_window,
 };
 use crate::safety::{
-    RiskLevel, SafetyBlockKind, SafetyContext, SafetyDecision, SemanticJudgeVerdict,
-    SemanticSafetyJudge, TargetInfo, TrustPolicy, evaluate_action_with_context,
-    needs_semantic_review, sanitize_untrusted_text,
+    RiskLevel, SafetyContext, SafetyDecision, SemanticJudgeVerdict, SemanticSafetyJudge,
+    TargetInfo, TrustPolicy, evaluate_action_with_context, needs_semantic_review,
+    sanitize_untrusted_text,
 };
 use crate::screen_hub::WarmScreenHub;
 use crate::state::format_action_human;
@@ -43,89 +42,9 @@ pub const DEFAULT_SPECULATIVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default dispatch timeout for live-session actions.
 pub const DEFAULT_LIVE_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 
+pub use gliderun_types::{ActionOutcome, ActionProposal, Preconditions, ProposalOrigin};
+
 static CONFIRM_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// Origin of an [`ActionProposal`], used for policy strictness and auditing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProposalOrigin {
-    Planner,
-    Instant,
-    Batch,
-    Speculative,
-    Live,
-    System1,
-}
-
-/// Environment invariants checked before policy execution and revalidated after
-/// acquiring [`DesktopControlLease`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Preconditions {
-    pub expected_frame_seq: Option<u64>,
-    pub expected_window_id: Option<String>,
-    pub pinned_window_id: Option<String>,
-    pub execution_scope: ExecutionScope,
-    pub require_no_modal: bool,
-}
-
-/// Single proposed action entering [`ActionExecutor`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActionProposal {
-    pub id: String,
-    pub task_id: u64,
-    pub action: Action,
-    pub target: Option<TargetInfo>,
-    pub preconditions: Preconditions,
-    pub expected_effect: Option<String>,
-    pub origin: ProposalOrigin,
-}
-
-/// Terminal outcome produced by [`ActionExecutor`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum ActionOutcome {
-    Succeeded {
-        output: String,
-        changed: Option<bool>,
-        changed_ratio: Option<f32>,
-    },
-    Failed {
-        reason: String,
-    },
-    Rejected {
-        risk: RiskLevel,
-        reason: String,
-        block_kind: Option<SafetyBlockKind>,
-    },
-    Cancelled {
-        reason: String,
-    },
-    UnknownEffect {
-        reason: String,
-        requires_reconcile: bool,
-    },
-    PreconditionChanged {
-        reason: String,
-    },
-}
-
-impl ActionOutcome {
-    #[must_use]
-    pub fn is_succeeded(&self) -> bool {
-        matches!(self, Self::Succeeded { .. })
-    }
-
-    #[must_use]
-    pub fn requires_reconcile(&self) -> bool {
-        matches!(
-            self,
-            Self::UnknownEffect {
-                requires_reconcile: true,
-                ..
-            }
-        )
-    }
-}
 
 /// Complete execution record returned by [`ActionExecutor`].
 #[derive(Debug)]

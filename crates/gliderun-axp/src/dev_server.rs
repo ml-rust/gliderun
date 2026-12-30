@@ -20,23 +20,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::ExecutionMode;
-use crate::action::Action;
-use crate::backend::{BackendKind, DesktopBackend};
-use crate::config::{ProvidersConfig, default_config_path, load_providers_config};
-use crate::config_ops::{self, SaveProviderRequest};
-use crate::doctor::{run_doctor, run_doctor_async_with_registry};
-use crate::error::{GlideError, GlideResult};
-use crate::live::{LiveRegistry, LiveSession, LiveSessionConfig};
-use crate::provider::{PlanContext, Planner, PlannerRegistry, ProviderSpec, ProviderStatus};
-use crate::runner::{
+use gliderun_core::backend::{BackendKind, DesktopBackend};
+use gliderun_core::doctor::{run_doctor, run_doctor_async_with_registry};
+use gliderun_core::runner::{
     AskUserReply, AskUserRequest, ConfirmDecision, ConfirmRequest, RunConfig, RunOutcome,
 };
-use crate::safety::{SafetyContext, TargetInfo, evaluate_action_with_context};
-use crate::session::{ConversationSession, SharedSession};
-use crate::state::{DeadEnd, RunState};
-use crate::trace::{TraceBus, TraceEvent};
-use crate::voice::{SpeakOptions, TranscribeRequest, VoiceRegistry};
+use gliderun_core::session::{ConversationSession, SharedSession};
+use gliderun_core::state::{DeadEnd, RunState};
+use gliderun_core::trace::{TraceBus, TraceEvent};
+use gliderun_policy::safety::{SafetyContext, evaluate_action_with_context};
+use gliderun_providers::config::{ProvidersConfig, default_config_path, load_providers_config};
+use gliderun_providers::config_ops::{self, SaveProviderRequest};
+use gliderun_providers::live::{LiveRegistry, LiveSession, LiveSessionConfig};
+use gliderun_providers::provider::{
+    PlanContext, Planner, PlannerRegistry, ProviderSpec, ProviderStatus,
+};
+use gliderun_providers::voice::{SpeakOptions, TranscribeRequest, VoiceRegistry};
+use gliderun_types::ExecutionMode;
+use gliderun_types::action::Action;
+use gliderun_types::domain::TargetInfo;
+use gliderun_types::error::{GlideError, GlideResult};
 
 const MAX_TRACE_EVENTS: usize = 512;
 
@@ -212,8 +215,8 @@ pub struct DevServerState {
     inner: Mutex<DevServerStateInner>,
     session: SharedSession,
     live_session: tokio::sync::Mutex<Option<SharedLiveSession>>,
-    pub(crate) supervisor: Arc<crate::task_runtime::TaskSupervisor>,
-    screen_hub: Mutex<Option<(BackendKind, Arc<crate::screen_hub::WarmScreenHub>)>>,
+    pub(crate) supervisor: Arc<gliderun_core::task_runtime::TaskSupervisor>,
+    screen_hub: Mutex<Option<(BackendKind, Arc<gliderun_core::screen_hub::WarmScreenHub>)>>,
 }
 
 impl Drop for DevServerState {
@@ -237,7 +240,7 @@ impl std::fmt::Debug for DevServerState {
 impl Default for DevServerState {
     fn default() -> Self {
         let session = Arc::new(Mutex::new(ConversationSession::new_in_memory()));
-        let supervisor = Arc::new(crate::task_runtime::TaskSupervisor::new(
+        let supervisor = Arc::new(gliderun_core::task_runtime::TaskSupervisor::new(
             Arc::clone(&session),
             None,
         ));
@@ -321,7 +324,7 @@ impl DevServerState {
     pub(crate) fn screen_hub_for_backend(
         &self,
         backend_kind: BackendKind,
-    ) -> Option<Arc<crate::screen_hub::WarmScreenHub>> {
+    ) -> Option<Arc<gliderun_core::screen_hub::WarmScreenHub>> {
         if backend_kind == BackendKind::Demo {
             return None;
         }
@@ -338,7 +341,9 @@ impl DevServerState {
         if matches!(backend, DesktopBackend::Demo) {
             return None;
         }
-        let hub = Arc::new(crate::screen_hub::WarmScreenHub::start(Arc::new(backend)));
+        let hub = Arc::new(gliderun_core::screen_hub::WarmScreenHub::start(Arc::new(
+            backend,
+        )));
         *guard = Some((backend_kind, Arc::clone(&hub)));
         Some(hub)
     }
@@ -355,7 +360,7 @@ impl DevServerState {
         inner.config_rev += 1;
     }
 
-    fn trace_events_snapshot(&self) -> Vec<crate::TraceEvent> {
+    fn trace_events_snapshot(&self) -> Vec<gliderun_core::TraceEvent> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.trace_events.iter().cloned().collect()
     }
@@ -612,20 +617,20 @@ struct DevSemanticJudge {
     mode: String,
 }
 
-impl crate::safety::SemanticSafetyJudge for DevSemanticJudge {
+impl gliderun_policy::safety::SemanticSafetyJudge for DevSemanticJudge {
     fn judge<'a>(
         &'a self,
         _action: &'a Action,
-        _ctx: &'a crate::safety::SafetyContext<'a>,
-    ) -> axp_cu::BoxFuture<'a, crate::safety::SemanticJudgeVerdict> {
+        _ctx: &'a gliderun_policy::safety::SafetyContext<'a>,
+    ) -> axp_cu::BoxFuture<'a, gliderun_types::domain::SemanticJudgeVerdict> {
         let mode = self.mode.clone();
         Box::pin(async move {
             if mode == "confirm_strict" {
-                crate::safety::SemanticJudgeVerdict::ConfirmStrict {
+                gliderun_types::domain::SemanticJudgeVerdict::ConfirmStrict {
                     reason: "dev semantic judge flagged action".into(),
                 }
             } else {
-                crate::safety::SemanticJudgeVerdict::Safe
+                gliderun_types::domain::SemanticJudgeVerdict::Safe
             }
         })
     }
@@ -707,7 +712,7 @@ struct RunArgs {
     max_turns: Option<usize>,
     l2_thinking_override: Option<String>,
     fallback_provider: Option<String>,
-    trust_policy: Option<crate::safety::TrustPolicy>,
+    trust_policy: Option<gliderun_policy::safety::TrustPolicy>,
     ask_user_timeout_ms: Option<u64>,
     #[serde(default)]
     yes: bool,
@@ -752,7 +757,7 @@ struct SafetyEvalArgs {
     #[serde(default)]
     modal_detected: bool,
     #[serde(default)]
-    trust_policy: Option<crate::safety::TrustPolicy>,
+    trust_policy: Option<gliderun_policy::safety::TrustPolicy>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -800,7 +805,7 @@ struct RunExecParams {
     auto_yes: bool,
     use_session: bool,
     scripted: Option<ScriptedPlanConfig>,
-    trust_policy: Option<crate::safety::TrustPolicy>,
+    trust_policy: Option<gliderun_policy::safety::TrustPolicy>,
 }
 
 struct RunActiveGuard {
@@ -871,15 +876,15 @@ async fn execute_run(
             };
             (spec, None)
         };
-    let semantic_judge: Option<Arc<dyn crate::safety::SemanticSafetyJudge>> =
+    let semantic_judge: Option<Arc<dyn gliderun_policy::safety::SemanticSafetyJudge>> =
         Some(match semantic_judge_mode {
             Some(mode) => Arc::new(DevSemanticJudge { mode }),
-            None => Arc::new(crate::safety::HeuristicSemanticSafetyJudge),
+            None => Arc::new(gliderun_policy::safety::HeuristicSemanticSafetyJudge),
         });
     let l2_thinking_override = params
         .l2_thinking_override
         .as_deref()
-        .map(crate::config_ops::parse_thinking_level)
+        .map(gliderun_providers::config_ops::parse_thinking_level)
         .transpose()
         .map_err(|e| e.to_string())?;
     let fallback_provider = params
@@ -890,7 +895,7 @@ async fn execute_run(
         .map_err(|e| e.to_string())?;
     let scope = if let Some(win_id) = &params.window_id {
         let backend = DesktopBackend::resolve(params.backend_kind).map_err(|e| e.to_string())?;
-        crate::runner::resolve_background_window_scope(
+        gliderun_core::runner::resolve_background_window_scope(
             &backend,
             win_id,
             params.allow_focus_fallback,
@@ -898,17 +903,19 @@ async fn execute_run(
         .await
         .map_err(|e| e.to_string())?
     } else {
-        crate::runner::ExecutionScope::FullDesktop
+        gliderun_types::domain::ExecutionScope::FullDesktop
     };
-    let (scope, monitor_id) = crate::runner::normalize_scope_and_monitor(scope, params.monitor_id);
-    let hub_eligible = crate::runner::is_single_monitor_hub_eligible(&scope, monitor_id.as_deref());
+    let (scope, monitor_id) =
+        gliderun_core::runner::normalize_scope_and_monitor(scope, params.monitor_id);
+    let hub_eligible =
+        gliderun_core::runner::is_single_monitor_hub_eligible(&scope, monitor_id.as_deref());
     let defaults = RunConfig::default();
-    let runtime_max_turns = crate::config::load_runtime_config(None)
+    let runtime_max_turns = gliderun_providers::config::load_runtime_config(None)
         .ok()
         .flatten()
         .map(|cfg| cfg.execution.max_turns)
         .unwrap_or(defaults.max_turns);
-    let runtime_voice = crate::config::load_runtime_config(None)
+    let runtime_voice = gliderun_providers::config::load_runtime_config(None)
         .ok()
         .flatten()
         .map(|cfg| cfg.voice)
@@ -925,7 +932,9 @@ async fn execute_run(
         ..defaults
     };
     let effective_policy = params.trust_policy.unwrap_or_else(|| {
-        crate::safety::load_trust_policy(&crate::safety::default_safety_config_path())
+        gliderun_policy::safety::load_trust_policy(
+            &gliderun_policy::safety::default_safety_config_path(),
+        )
     });
     let seeded_state = {
         let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -943,10 +952,10 @@ async fn execute_run(
     // `auto_yes` is intentionally ignored here: `Confirm`-risk actions always
     // require explicit user approval via `gliderun.confirm`.
     let _ = params.auto_yes;
-    let spec = crate::task_runtime::RunSpec {
+    let spec = gliderun_core::task_runtime::RunSpec {
         prompt: params.prompt,
-        source: crate::session::InputSource::Typed,
-        kind: crate::task_runtime::TaskKind::ComputerUse,
+        source: gliderun_types::domain::InputSource::Typed,
+        kind: gliderun_core::task_runtime::TaskKind::ComputerUse,
         mode: params.mode,
         provider: provider_spec,
         backend_kind: params.backend_kind,
@@ -1031,7 +1040,7 @@ fn resolve_safe_export_path(raw: &std::path::Path) -> Result<std::path::PathBuf,
         }
     }
 
-    let sessions_dir = crate::trace::default_sessions_dir();
+    let sessions_dir = gliderun_core::trace::default_sessions_dir();
     let candidate = if raw.is_relative() {
         sessions_dir.join(raw)
     } else {
@@ -1337,7 +1346,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     let is_demo = matches!(backend, DesktopBackend::Demo);
                     let is_all_monitors = parsed.monitor_id.as_deref().is_some_and(|m| {
                         let t = m.trim();
-                        t.eq_ignore_ascii_case(crate::runner::ALL_MONITORS_SENTINEL)
+                        t.eq_ignore_ascii_case(gliderun_types::domain::ALL_MONITORS_SENTINEL)
                             || t.eq_ignore_ascii_case("all")
                     });
                     let hub = if is_demo
@@ -1367,7 +1376,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     } else {
                         backend.active_window().await.ok().flatten()
                     };
-                    let privacy = crate::config::load_runtime_config(None)
+                    let privacy = gliderun_providers::config::load_runtime_config(None)
                         .ok()
                         .flatten()
                         .unwrap_or_default()
@@ -1377,13 +1386,13 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     } else {
                         let a11y_res = if let Some(win_id) = &parsed.window_id {
                             tokio::time::timeout(
-                                crate::runner::A11Y_READ_TIMEOUT,
+                                gliderun_core::runner::A11Y_READ_TIMEOUT,
                                 backend.read_a11y_for_window(win_id),
                             )
                             .await
                         } else {
                             tokio::time::timeout(
-                                crate::runner::A11Y_READ_TIMEOUT,
+                                gliderun_core::runner::A11Y_READ_TIMEOUT,
                                 backend.read_a11y(),
                             )
                             .await
@@ -1391,7 +1400,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         a11y_res.ok().and_then(Result::ok)
                     };
                     let compact_a11y = raw_a11y.clone().map(|mut raw| {
-                        let _ = crate::secure_mask::redact_secure_a11y_snapshot(&mut raw);
+                        let _ = gliderun_core::secure_mask::redact_secure_a11y_snapshot(&mut raw);
                         compact_a11y_snapshot(
                             &raw,
                             A11yFilter {
@@ -1440,7 +1449,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                             )
                         } else {
                             match tokio::time::timeout(
-                                crate::runner::FOCUSED_NODE_TIMEOUT,
+                                gliderun_core::runner::FOCUSED_NODE_TIMEOUT,
                                 backend.focused_node(),
                             )
                             .await
@@ -1453,8 +1462,8 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                             && privacy.mask_secure_fields
                             && privacy.fail_closed_remote_frames
                         {
-                            let decision = crate::secure_mask::evaluate_truncation_fail_closed(
-                                &crate::secure_mask::TruncationContext {
+                            let decision = gliderun_core::secure_mask::evaluate_truncation_fail_closed(
+                                &gliderun_core::secure_mask::TruncationContext {
                                     raw_a11y_present: raw_a11y.is_some(),
                                     raw_a11y_truncated: raw_a11y
                                         .as_ref()
@@ -1469,12 +1478,12 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                                         .as_ref()
                                         .and_then(|w| w.app_name.as_deref()),
                                     active_window_safe_for_degraded_a11y:
-                                        crate::secure_mask::is_active_window_safe_for_degraded_a11y(
+                                        gliderun_core::secure_mask::is_active_window_safe_for_degraded_a11y(
                                             active_window.as_ref(),
                                         ),
                                 },
                             );
-                            if let crate::secure_mask::TruncationDecision::FailClosed(reason) =
+                            if let gliderun_core::secure_mask::TruncationDecision::FailClosed(reason) =
                                 decision
                             {
                                 return Err(axp_exec_err(format!(
@@ -1483,12 +1492,12 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                             }
                         }
                         let mut composite_layout: Option<
-                            crate::perception::CompositeMonitorLayout,
+                            gliderun_types::domain::CompositeMonitorLayout,
                         > = None;
                         let raw_shot_res = if let Some(win_id) = &parsed.window_id {
                             backend.capture_window_raw(win_id).await
                         } else if is_all_monitors {
-                            match crate::runner::capture_all_monitors_composite(&backend, 2560).await
+                            match gliderun_core::runner::capture_all_monitors_composite(&backend, 2560).await
                             {
                                 Ok((frame, layout)) => {
                                     composite_layout = Some(layout);
@@ -1505,13 +1514,13 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                             Ok(Some(mut raw)) => {
                                 if privacy.mask_secure_fields {
                                     let rects = if let Some(layout) = composite_layout.as_ref() {
-                                        crate::secure_mask::collect_secure_rects_composite(
+                                        gliderun_core::secure_mask::collect_secure_rects_composite(
                                             layout,
                                             focused_node.as_ref(),
                                             raw_a11y.as_ref(),
                                         )
                                     } else {
-                                        crate::secure_mask::collect_secure_rects_px(
+                                        gliderun_core::secure_mask::collect_secure_rects_px(
                                             focused_node.as_ref(),
                                             raw_a11y.as_ref(),
                                             &[],
@@ -1520,7 +1529,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                                         )
                                     };
                                     if !rects.is_empty() {
-                                        let _ = crate::secure_mask::mask_raw_frame_rects(
+                                        let _ = gliderun_core::secure_mask::mask_raw_frame_rects(
                                             &mut raw,
                                             &rects,
                                             privacy.mask_padding_px,
@@ -1548,7 +1557,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         None
                     };
                     let ocr_candidates: Option<Vec<Value>> = if parsed.include_ocr {
-                        let ocr_dir = crate::ocr_install::install_ocr_dir().ok().filter(|dir| {
+                        let ocr_dir = gliderun_providers::ocr_install::install_ocr_dir().ok().filter(|dir| {
                             dir.join("det.onnx").is_file()
                                 && dir.join("rec.onnx").is_file()
                                 && dir.join("dict.txt").is_file()
@@ -1683,7 +1692,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     let scope = if let Some(win_id) = &parsed.window_id {
                         let backend = DesktopBackend::resolve(backend_kind)
                             .map_err(|e| axp_exec_err(e.to_string()))?;
-                        crate::runner::resolve_background_window_scope(
+                        gliderun_core::runner::resolve_background_window_scope(
                             &backend,
                             win_id,
                             parsed.allow_focus_fallback,
@@ -1691,16 +1700,16 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         .await
                         .map_err(|e| axp_exec_err(e.to_string()))?
                     } else {
-                        crate::runner::ExecutionScope::FullDesktop
+                        gliderun_types::domain::ExecutionScope::FullDesktop
                     };
                     let hub_eligible =
-                        crate::runner::is_single_monitor_hub_eligible(&scope, None);
+                        gliderun_core::runner::is_single_monitor_hub_eligible(&scope, None);
                     let screen_hub = if hub_eligible {
                         state.screen_hub_for_backend(backend_kind)
                     } else {
                         None
                     };
-                    let spec = crate::task_runtime::ActionBatchSpec {
+                    let spec = gliderun_core::task_runtime::ActionBatchSpec {
                         actions: parsed.actions,
                         mode,
                         backend: backend_kind,
@@ -1709,19 +1718,19 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         screen_hub,
                         capture_guard: None,
                         trace_bus: None,
-                        semantic_judge: Some(Arc::new(crate::safety::HeuristicSemanticSafetyJudge)),
+                        semantic_judge: Some(Arc::new(gliderun_policy::safety::HeuristicSemanticSafetyJudge)),
                         use_session: false,
                         initial_run_state: None,
                         target_window: parsed.window_id,
                         config: {
-                            let rv = crate::config::load_runtime_config(None)
+                            let rv = gliderun_providers::config::load_runtime_config(None)
                                 .ok()
                                 .flatten()
                                 .map(|cfg| cfg.voice)
                                 .unwrap_or_default();
                             RunConfig {
                                 scope,
-                                trust_policy: crate::safety::TrustPolicy::load_default(),
+                                trust_policy: gliderun_policy::safety::TrustPolicy::load_default(),
                                 preferred_languages: rv.preferred_languages,
                                 response_language_policy: rv.response_language_policy,
                                 ..RunConfig::default()
@@ -2174,7 +2183,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         user_clarifications: &[],
                         trust_policy: parsed
                             .trust_policy
-                            .unwrap_or_else(crate::safety::TrustPolicy::load_default),
+                            .unwrap_or_else(gliderun_policy::safety::TrustPolicy::load_default),
                         execution_mode: ExecutionMode::Confirm,
                     };
                     let decision = evaluate_action_with_context(&parsed.action, &ctx);
@@ -2195,7 +2204,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
             Some(tool_annotations("gliderun.trust_policy_get")),
             |_args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
                 Box::pin(async move {
-                    let policy = crate::safety::TrustPolicy::load_default();
+                    let policy = gliderun_policy::safety::TrustPolicy::load_default();
                     json_out(&policy)
                 })
             },
@@ -2221,9 +2230,9 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                             "trust_policy_save requires --allow-config-write",
                         ));
                     }
-                    let mut policy = crate::safety::TrustPolicy::load_default();
+                    let mut policy = gliderun_policy::safety::TrustPolicy::load_default();
                     if let Some(preset_val) = args.get("preset") {
-                        let preset: crate::safety::SafetyPreset =
+                        let preset: gliderun_types::domain::SafetyPreset =
                             serde_json::from_value(preset_val.clone()).map_err(|e| {
                                 axp_invalid_params(format!("invalid preset: {e}"))
                             })?;
@@ -2239,7 +2248,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                     policy
                         .save_default()
                         .map_err(axp_invalid_params)?;
-                    let reloaded = crate::safety::TrustPolicy::load_default();
+                    let reloaded = gliderun_policy::safety::TrustPolicy::load_default();
                     json_out(&reloaded)
                 })
             },
@@ -2761,7 +2770,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         }
                     }
                     let _temp_guard = temp_path.map(TempFileGuard);
-                    let runtime_voice = crate::config::load_runtime_config(None)
+                    let runtime_voice = gliderun_providers::config::load_runtime_config(None)
                         .ok()
                         .flatten()
                         .map(|cfg| cfg.voice)
@@ -2838,17 +2847,17 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         ..Default::default()
                     };
                     let screen_hub = state.screen_hub_for_backend(backend_kind);
-                    let spec = crate::task_runtime::RunSpec {
+                    let spec = gliderun_core::task_runtime::RunSpec {
                         prompt: transcript.text,
-                        source: crate::session::InputSource::Voice,
-                        kind: crate::task_runtime::TaskKind::ComputerUse,
+                        source: gliderun_types::domain::InputSource::Voice,
+                        kind: gliderun_core::task_runtime::TaskKind::ComputerUse,
                         mode,
                         provider: provider_spec,
                         backend_kind,
                         scope: config.scope.clone(),
                         scope_override: None,
                         config,
-                        trust_policy: Some(crate::safety::TrustPolicy::load_default()),
+                        trust_policy: Some(gliderun_policy::safety::TrustPolicy::load_default()),
                         target_window: None,
                         use_session: true,
                         initial_run_state: None,
@@ -3025,7 +3034,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         let provider = reg
                             .resolve(provider_id)
                             .map_err(|e| axp_exec_err(e.to_string()))?;
-                        let runtime_voice = crate::config::load_runtime_config(None)
+                        let runtime_voice = gliderun_providers::config::load_runtime_config(None)
                             .ok()
                             .flatten()
                             .map(|cfg| cfg.voice)
@@ -3034,7 +3043,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                             model: parsed
                                 .model
                                 .unwrap_or_else(|| provider.default_model().to_string()),
-                            system_prompt: crate::live::append_language_directive(
+                            system_prompt: gliderun_providers::live::append_language_directive(
                                 parsed.system_prompt,
                                 &runtime_voice,
                             ),
@@ -3422,7 +3431,7 @@ pub(crate) fn build_gliderun_provider_with_max_mode(
                         .transpose()?;
                     let events = state.trace_events_snapshot();
                     let event_count = events.len();
-                    let path = crate::trace::export_session_log_to_file(
+                    let path = gliderun_core::trace::export_session_log_to_file(
                         &events,
                         &fmt,
                         safe_path.as_deref(),
@@ -3474,18 +3483,22 @@ pub async fn build_dev_app_state(
                 let mut notify_session = false;
                 if let Some(ds) = dev_state.upgrade() {
                     match &ev {
-                        crate::task_runtime::WorkerEvent::StatusChanged { phase, .. } => {
+                        gliderun_core::task_runtime::WorkerEvent::StatusChanged {
+                            phase, ..
+                        } => {
                             let status_str = match phase {
-                                crate::task_runtime::TaskPhase::Idle
-                                | crate::task_runtime::TaskPhase::Completed
-                                | crate::task_runtime::TaskPhase::Cancelled
-                                | crate::task_runtime::TaskPhase::Failed => "idle",
-                                crate::task_runtime::TaskPhase::Thinking
-                                | crate::task_runtime::TaskPhase::Working => "running",
-                                crate::task_runtime::TaskPhase::AwaitingConfirm => {
+                                gliderun_core::task_runtime::TaskPhase::Idle
+                                | gliderun_core::task_runtime::TaskPhase::Completed
+                                | gliderun_core::task_runtime::TaskPhase::Cancelled
+                                | gliderun_core::task_runtime::TaskPhase::Failed => "idle",
+                                gliderun_core::task_runtime::TaskPhase::Thinking
+                                | gliderun_core::task_runtime::TaskPhase::Working => "running",
+                                gliderun_core::task_runtime::TaskPhase::AwaitingConfirm => {
                                     "awaiting_confirm"
                                 }
-                                crate::task_runtime::TaskPhase::AwaitingAskUser => "awaiting_user",
+                                gliderun_core::task_runtime::TaskPhase::AwaitingAskUser => {
+                                    "awaiting_user"
+                                }
                             };
                             if let Ok(mut inner) = ds.inner.lock() {
                                 inner.status = status_str;
@@ -3493,14 +3506,14 @@ pub async fn build_dev_app_state(
                                 status_rev = inner.status_rev;
                             }
                         }
-                        crate::task_runtime::WorkerEvent::StepSummary { .. } => {
+                        gliderun_core::task_runtime::WorkerEvent::StepSummary { .. } => {
                             if let Ok(inner) = ds.inner.lock() {
                                 trace_rev = Some(inner.trace_rev);
                             }
                         }
-                        crate::task_runtime::WorkerEvent::RunFinished { .. }
-                        | crate::task_runtime::WorkerEvent::RunFailed { .. }
-                        | crate::task_runtime::WorkerEvent::RunCancelled { .. } => {
+                        gliderun_core::task_runtime::WorkerEvent::RunFinished { .. }
+                        | gliderun_core::task_runtime::WorkerEvent::RunFailed { .. }
+                        | gliderun_core::task_runtime::WorkerEvent::RunCancelled { .. } => {
                             notify_session = true;
                             if let Ok(mut inner) = ds.inner.lock() {
                                 inner.status = "idle";

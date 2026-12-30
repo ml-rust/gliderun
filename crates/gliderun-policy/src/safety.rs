@@ -2,82 +2,83 @@
 //!
 //! Classifies every action before execution into `Safe`, `Confirm`, `ConfirmStrict`, or `Blocked`.
 
-use crate::action::Action;
-use crate::runner::ExecutionMode;
+pub use gliderun_types::{
+    Action, ExecutionMode, RiskLevel, SafetyBlockKind, SafetyDecision, SafetyPreset,
+    SemanticJudgeVerdict, TargetInfo, TargetSource, fence_untrusted_text, sanitize_untrusted_text,
+};
 use serde::{Deserialize, Serialize};
 
-/// Risk classification assigned by the safety gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RiskLevel {
-    /// Non-destructive action that can execute immediately.
-    Safe,
-    /// Sensitive or irreversible action requiring explicit user confirmation in `Confirm` mode.
-    Confirm,
-    /// High-risk action triggered by untrusted screen content or ungrounded exfiltration;
-    /// requires explicit user confirmation even in `Live` mode and ignores `ApproveAll`.
-    ConfirmStrict,
-    /// Disallowed action that will never execute automatically.
-    Blocked,
-}
+const SECURE_ROLES: &[&str] = &[
+    "password",
+    "passwordtext",
+    "password-text",
+    "securetextfield",
+    "axsecuretextfield",
+    "secret",
+];
 
-/// Distinguishes inherent security blocks from read-only Guide mode mutation blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SafetyBlockKind {
-    /// Inherent security violation (e.g. destructive command, executable URI scheme).
-    Security,
-    /// Attempted desktop mutation while running in read-only `ExecutionMode::Guide`.
-    GuideMutationForbidden,
-}
+const EDITABLE_ROLES: &[&str] = &["textfield", "textbox", "edit", "combobox"];
 
-/// How [`TargetInfo`] was resolved from the current desktop observation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TargetSource {
-    A11yNode,
-    A11yHitTest,
-    FocusedNode,
-    OcrHit,
-    Unknown,
-}
+const SENSITIVE_NAME_TOKENS: &[&str] = &[
+    "password",
+    "passcode",
+    "passphrase",
+    "pin",
+    "secret",
+    "api key",
+    "apikey",
+    "access token",
+    "cvv",
+    "cvc",
+    "ssn",
+    "otp",
+    "2fa",
+    "seed phrase",
+    "recovery key",
+];
 
-/// Sanitized metadata describing the on-screen control targeted by an action.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TargetInfo {
-    pub source: TargetSource,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nearby_text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub editable: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bounds: Option<[i32; 4]>,
-}
-
-impl TargetInfo {
-    /// Returns a compact, sanitized summary suitable for logs and safety diagnostics.
-    #[must_use]
-    pub fn summary(&self) -> String {
-        let role = self.role.as_deref().unwrap_or("unknown");
-        match self.name.as_deref().filter(|s| !s.is_empty()) {
-            Some(name) => format!("{role}({name})"),
-            None => role.to_string(),
+fn contains_ascii_word_token(haystack_lower: &str, token: &str) -> bool {
+    let hb = haystack_lower.as_bytes();
+    let tb = token.as_bytes();
+    if tb.is_empty() || tb.len() > hb.len() {
+        return false;
+    }
+    let mut start = 0;
+    while start + tb.len() <= hb.len() {
+        if let Some(rel) = haystack_lower[start..].find(token) {
+            let idx = start + rel;
+            let end = idx + tb.len();
+            let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
+            let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+            start = idx + 1;
+        } else {
+            break;
         }
     }
+    false
 }
 
-/// User-configurable safety preset for web URL trust decisions.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SafetyPreset {
-    Smooth,
-    #[default]
-    Balanced,
-    Strict,
+/// Returns `true` when `(role, name, editable)` identifies a password or secret input control.
+#[must_use]
+pub fn is_secure_role_or_name(role: &str, name: &str, editable: bool) -> bool {
+    let role_lower = role.trim().to_ascii_lowercase();
+    if SECURE_ROLES.contains(&role_lower.as_str()) {
+        return true;
+    }
+    let is_editable = editable || EDITABLE_ROLES.contains(&role_lower.as_str());
+    if !is_editable {
+        return false;
+    }
+    let name_lower = name.trim().to_ascii_lowercase();
+    if name_lower.is_empty() {
+        return false;
+    }
+    SENSITIVE_NAME_TOKENS
+        .iter()
+        .any(|tok| contains_ascii_word_token(&name_lower, tok))
 }
 
 /// Rust-owned trust policy persisted in `safety.toml`.
@@ -234,22 +235,6 @@ impl Default for SafetyContext<'_> {
     }
 }
 
-/// Output of evaluating an [`Action`] against the safety gate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SafetyDecision {
-    pub risk: RiskLevel,
-    pub reason: String,
-    #[serde(default)]
-    pub block_kind: Option<SafetyBlockKind>,
-}
-
-/// Verdict returned by an optional [`SemanticSafetyJudge`] for ambiguous actions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SemanticJudgeVerdict {
-    Safe,
-    ConfirmStrict { reason: String },
-}
-
 /// Optional semantic safety judge for deterministically `Safe` actions with ambiguous context.
 pub trait SemanticSafetyJudge: Send + Sync {
     fn judge<'a>(
@@ -279,7 +264,7 @@ pub fn needs_semantic_review(action: &Action, ctx: &SafetyContext<'_>) -> bool {
 pub struct HeuristicSemanticSafetyJudge;
 
 impl HeuristicSemanticSafetyJudge {
-    pub(crate) fn evaluate_sync(action: &Action, ctx: &SafetyContext<'_>) -> SemanticJudgeVerdict {
+    pub fn evaluate_sync(action: &Action, ctx: &SafetyContext<'_>) -> SemanticJudgeVerdict {
         const SOCIAL_ENGINEERING_CUES: &[&str] = &[
             "verify your account",
             "confirm transfer",
@@ -355,7 +340,7 @@ impl HeuristicSemanticSafetyJudge {
             Action::TypeText { .. } | Action::A11ySetValue { .. }
         ) && let Some(target) = ctx.target
         {
-            let is_secure = crate::secure_mask::is_secure_role_or_name(
+            let is_secure = is_secure_role_or_name(
                 target.role.as_deref().unwrap_or(""),
                 target.name.as_deref().unwrap_or(""),
                 target.editable.unwrap_or(true),
@@ -404,7 +389,15 @@ impl SemanticSafetyJudge for HeuristicSemanticSafetyJudge {
     }
 }
 
-impl SafetyDecision {
+trait SafetyDecisionExt {
+    fn safe(reason: impl Into<String>) -> Self;
+    fn confirm(reason: impl Into<String>) -> Self;
+    fn confirm_strict(reason: impl Into<String>) -> Self;
+    fn blocked(reason: impl Into<String>) -> Self;
+    fn blocked_guide(reason: impl Into<String>) -> Self;
+}
+
+impl SafetyDecisionExt for SafetyDecision {
     fn safe(reason: impl Into<String>) -> Self {
         Self {
             risk: RiskLevel::Safe,
@@ -444,74 +437,6 @@ impl SafetyDecision {
             block_kind: Some(SafetyBlockKind::GuideMutationForbidden),
         }
     }
-}
-
-/// Strips control characters/newlines, escapes angle brackets, collapses whitespace,
-/// and truncates to `max_chars` so untrusted screen text cannot forge prompt directives.
-#[must_use]
-pub fn sanitize_untrusted_text(raw: &str, max_chars: usize) -> String {
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(2)));
-    let mut prev_space = false;
-    let mut count = 0usize;
-    for ch in raw.chars() {
-        if count >= max_chars {
-            break;
-        }
-        if ch == '\r' || ch == '\n' || ch.is_control() {
-            if !prev_space && !cleaned.is_empty() {
-                cleaned.push(' ');
-                prev_space = true;
-                count += 1;
-            }
-            continue;
-        }
-        if ch.is_whitespace() {
-            if !prev_space && !cleaned.is_empty() {
-                cleaned.push(' ');
-                prev_space = true;
-                count += 1;
-            }
-            continue;
-        }
-        prev_space = false;
-        match ch {
-            '<' => cleaned.push_str("&lt;"),
-            '>' => cleaned.push_str("&gt;"),
-            _ => cleaned.push(ch),
-        }
-        count += 1;
-    }
-    cleaned.trim().to_string()
-}
-
-/// Wraps untrusted screen or historical assistant text in explicit XML-style tags,
-/// escaping any embedded closing tag so screen content cannot break out of the fence.
-#[must_use]
-pub fn fence_untrusted_text(raw: &str) -> String {
-    const TAG: &[u8] = b"untrusted_screen_text";
-    let mut escaped = String::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"</") {
-            let mut j = i + 2;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if bytes.len() >= j + TAG.len() && bytes[j..j + TAG.len()].eq_ignore_ascii_case(TAG) {
-                escaped.push_str("&lt;");
-                i += 1;
-                continue;
-            }
-        }
-        if let Some(ch) = raw[i..].chars().next() {
-            escaped.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    format!("<untrusted_screen_text>\n{escaped}\n</untrusted_screen_text>")
 }
 
 /// Evaluates an [`Action`] and user prompt context for safety risk (no screen target metadata).
@@ -1035,7 +960,7 @@ const TERMINAL_NAMES: &[&str] = &[
     "tmux",
 ];
 
-pub(crate) fn is_terminal_name(name: &str) -> bool {
+pub fn is_terminal_name(name: &str) -> bool {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return false;
@@ -2478,7 +2403,7 @@ mod tests {
 
     #[test]
     fn guide_mode_allows_annotations_blocks_mutations_and_preserves_security_blocks() {
-        use crate::action::AnnotationShape;
+        use gliderun_types::AnnotationShape;
 
         let ctx = SafetyContext {
             prompt_context: "show me how to open settings",

@@ -162,6 +162,7 @@ where
 
 impl Action {
     /// Returns the coarse [`ActionKind`] of this action.
+    #[must_use]
     pub fn kind(&self) -> ActionKind {
         match self {
             Self::Click { .. } => ActionKind::Click,
@@ -182,6 +183,7 @@ impl Action {
     }
 
     /// Parses a button string (`left`, `right`, `middle`) into an `axp_cu::ClickButton`.
+    #[must_use]
     pub fn click_button(raw: &str) -> ClickButton {
         match raw.trim().to_ascii_lowercase().as_str() {
             "right" => ClickButton::Right,
@@ -191,6 +193,7 @@ impl Action {
     }
 
     /// Short human-readable summary of this action.
+    #[must_use]
     pub fn describe(&self) -> String {
         match self {
             Self::Click {

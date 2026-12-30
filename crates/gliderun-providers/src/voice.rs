@@ -11,7 +11,7 @@ use axp_cu::BoxFuture;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{GlideError, GlideResult};
+use gliderun_types::{GlideError, GlideResult};
 
 /// Input parameters for transcribing an audio file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -745,7 +745,7 @@ pub fn sanitize_transcript(raw: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn normalize_for_phrase_match(raw: &str) -> String {
+pub fn normalize_for_phrase_match(raw: &str) -> String {
     let replaced: String = raw
         .chars()
         .map(|c| match c {
@@ -1168,7 +1168,24 @@ impl VoiceProvider for AxpVoicePluginProvider {
             }
             apply_axp_voice_language_params(&mut args, language.as_deref(), &preferred_languages);
 
-            let backend = crate::backend::DesktopBackend::Demo;
+            struct DemoShell;
+            impl axp_cu::ShellExecutor for DemoShell {
+                fn exec_shell(
+                    &self,
+                    command: &str,
+                ) -> BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+                    let command = command.to_string();
+                    Box::pin(async move {
+                        Ok(axp_cu::ExecResult {
+                            status: "ok".to_string(),
+                            output: format!("demo: {command}"),
+                            error: String::new(),
+                            returncode: 0,
+                        })
+                    })
+                }
+            }
+            let backend = DemoShell;
             let raw =
                 axp_cu::CuPlugin::invoke(&self.plugin, "voice_transcribe", args, &backend).await?;
             let text = raw
@@ -1189,7 +1206,24 @@ impl VoiceProvider for AxpVoicePluginProvider {
     fn inspect_audio<'a>(&'a self, path: &'a str) -> BoxFuture<'a, GlideResult<serde_json::Value>> {
         let path = path.to_string();
         Box::pin(async move {
-            let backend = crate::backend::DesktopBackend::Demo;
+            struct DemoShell;
+            impl axp_cu::ShellExecutor for DemoShell {
+                fn exec_shell(
+                    &self,
+                    command: &str,
+                ) -> BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+                    let command = command.to_string();
+                    Box::pin(async move {
+                        Ok(axp_cu::ExecResult {
+                            status: "ok".to_string(),
+                            output: format!("demo: {command}"),
+                            error: String::new(),
+                            returncode: 0,
+                        })
+                    })
+                }
+            }
+            let backend = DemoShell;
             let val = axp_cu::CuPlugin::invoke(
                 &self.plugin,
                 "voice_inspect_audio",
@@ -1234,7 +1268,7 @@ pub fn transcribe_local_wav_bytes_detailed(
 ) -> Option<GlideResult<LocalTranscribeOutput>> {
     #[cfg(feature = "plugin-voice-whisper")]
     {
-        let pcm_bytes = crate::vad_gate::parse_wav_pcm16_16k_mono(wav_bytes)?;
+        let pcm_bytes = crate::vad_install::parse_wav_pcm16_16k_mono(wav_bytes)?;
         let resolved_dir = model_dir
             .filter(|p| !p.as_os_str().is_empty())
             .map(std::path::Path::to_path_buf)
