@@ -1118,6 +1118,7 @@ pub(crate) async fn push_voice_pcm(
                                     pinned_window_id: None,
                                     execution_scope: active_scope,
                                     require_no_modal: true,
+                                    observation: None,
                                 },
                                 expected_effect: None,
                                 origin: gliderun_core::ProposalOrigin::Speculative,

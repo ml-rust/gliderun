@@ -2526,6 +2526,7 @@ name = "gliderun-desktop"
 version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
+ "gliderun-axp",
  "gliderun-core",
  "gliderun-policy",
  "gliderun-providers",

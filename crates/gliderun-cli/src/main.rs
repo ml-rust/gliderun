@@ -838,6 +838,11 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 .with_semantic_judge(std::sync::Arc::new(
                     gliderun_core::HeuristicSemanticSafetyJudge,
                 ));
+            #[cfg(feature = "dev-server")]
+            {
+                runner =
+                    runner.with_axp_native(gliderun_axp::build_axp_native_registry(&run_runtime));
+            }
 
             let trace_handle = if let Some(path) = trace_file {
                 let bus = gliderun_core::TraceBus::default();

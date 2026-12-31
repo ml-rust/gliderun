@@ -132,7 +132,10 @@ pub fn run() {
             gliderun_core::TaskSupervisor::new(
                 Arc::clone(&shared_session),
                 shared_backend.0.clone(),
-            ),
+            )
+            .with_axp_native(gliderun_axp::build_axp_native_registry(
+                &startup_runtime_cfg,
+            )),
         )))
         .manage(PillCollapsed(AtomicBool::new(false)))
         .manage(TrayCollapseItem(std::sync::Mutex::new(None)))

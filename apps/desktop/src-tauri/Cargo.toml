@@ -19,6 +19,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 base64 = { workspace = true }
+gliderun-axp = { workspace = true }
 gliderun-core = { workspace = true, features = ["plugin-voice-whisper", "plugin-voice-vad", "plugin-voice-smart-turn", "plugin-voice-wgpu", "plugin-voice-tts-all"] }
 gliderun-policy = { workspace = true }
 gliderun-providers = { workspace = true }
