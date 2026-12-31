@@ -1,7 +1,8 @@
 //! Outbound AXP Native client trait and registry for structured app invocation.
 
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Semaphore;
@@ -18,33 +19,10 @@ pub const DEFAULT_DISCOVERY_CONCURRENCY: usize = 8;
 pub const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default TTL for cached per-app AXP capability descriptors.
 pub const DEFAULT_CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(30);
-
-const AXP_READ_ONLY_PREFIXES: &[&str] = &[
-    "get_",
-    "list_",
-    "read_",
-    "query_",
-    "search_",
-    "inspect_",
-    "describe_",
-    "status_",
-];
-
-const AXP_STRICT_TOKENS: &[&str] = &[
-    "delete",
-    "remove",
-    "drop",
-    "wipe",
-    "format",
-    "pay",
-    "purchase",
-    "transfer",
-    "send_money",
-    "exec",
-    "shell",
-    "eval",
-    "sudo",
-];
+/// Base delay for negative-cache exponential backoff after discovery errors/timeouts.
+pub const DEFAULT_NEGATIVE_BACKOFF_BASE: Duration = Duration::from_secs(1);
+/// Maximum delay for negative-cache exponential backoff.
+pub const DEFAULT_NEGATIVE_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 /// Aggregate result of a concurrent capability discovery sweep across registered apps.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -69,24 +47,73 @@ pub trait AxpNativeClient: Send + Sync {
     ) -> axp_cu::BoxFuture<'_, GlideResult<AxpInvokeResult>>;
 }
 
+struct RegisteredClient {
+    client: Arc<dyn AxpNativeClient>,
+    generation: u64,
+}
+
 struct CacheEntry {
+    generation: u64,
     capabilities: Vec<AxpCapabilityDescriptor>,
-    fetched_at: Instant,
+    fetched_at: Option<Instant>,
+    consecutive_failures: u32,
+    next_retry_at: Option<Instant>,
 }
 
 /// Thread-safe registry of outbound [`AxpNativeClient`] adapters keyed by `app_id`,
-/// with bounded concurrent capability discovery and TTL caching.
+/// with registration generations, bounded concurrent capability discovery,
+/// stale-while-revalidate caching, negative exponential backoff, and in-flight dedup.
+///
+/// Lock order invariant: always acquire `clients` -> `cache` -> `in_flight` (never reverse).
 pub struct AxpNativeRegistry {
-    clients: RwLock<HashMap<String, Arc<dyn AxpNativeClient>>>,
+    clients: RwLock<HashMap<String, RegisteredClient>>,
     cache: RwLock<HashMap<String, CacheEntry>>,
+    in_flight: Mutex<HashSet<(String, u64)>>,
+    next_generation: AtomicU64,
     discovery_concurrency: usize,
     discovery_timeout: Duration,
     cache_ttl: Duration,
+    backoff_base: Duration,
+    backoff_max: Duration,
 }
 
 impl Default for AxpNativeRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+struct InFlightBatchGuard {
+    registry: Arc<AxpNativeRegistry>,
+    keys: Vec<(String, u64)>,
+}
+
+impl Drop for InFlightBatchGuard {
+    fn drop(&mut self) {
+        let mut inflight = self
+            .registry
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for pair in self.keys.drain(..) {
+            inflight.remove(&pair);
+        }
+    }
+}
+
+struct InFlightSingleGuard<'a> {
+    registry: &'a AxpNativeRegistry,
+    key: (String, u64),
+}
+
+impl Drop for InFlightSingleGuard<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self
+            .registry
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        inflight.remove(&self.key);
     }
 }
 
@@ -96,9 +123,13 @@ impl AxpNativeRegistry {
         Self {
             clients: RwLock::new(HashMap::new()),
             cache: RwLock::new(HashMap::new()),
+            in_flight: Mutex::new(HashSet::new()),
+            next_generation: AtomicU64::new(0),
             discovery_concurrency: DEFAULT_DISCOVERY_CONCURRENCY,
             discovery_timeout: DEFAULT_DISCOVERY_TIMEOUT,
             cache_ttl: DEFAULT_CAPABILITY_CACHE_TTL,
+            backoff_base: DEFAULT_NEGATIVE_BACKOFF_BASE,
+            backoff_max: DEFAULT_NEGATIVE_BACKOFF_MAX,
         }
     }
 
@@ -116,25 +147,36 @@ impl AxpNativeRegistry {
         self
     }
 
-    pub fn register(&self, client: Arc<dyn AxpNativeClient>) {
-        let key = client.app_id().trim().to_ascii_lowercase();
-        if key.is_empty() {
-            return;
-        }
-        {
-            let mut guard = self.clients.write().unwrap_or_else(|e| e.into_inner());
-            guard.insert(key.clone(), client);
-        }
-        self.invalidate_app(&key);
+    /// Overrides negative-cache exponential backoff base and cap durations.
+    #[must_use]
+    pub fn with_backoff(mut self, base: Duration, max: Duration) -> Self {
+        self.backoff_base = base;
+        self.backoff_max = max.max(base);
+        self
     }
 
+    /// Registers `client` with a new monotonic registration generation and clears
+    /// any previous cache entry for its `app_id` atomically under lock order `clients -> cache`.
+    pub fn register(&self, client: Arc<dyn AxpNativeClient>) -> u64 {
+        let key = client.app_id().trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return 0;
+        }
+        let generation = self.next_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut clients = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        clients.insert(key.clone(), RegisteredClient { client, generation });
+        cache.remove(&key);
+        generation
+    }
+
+    /// Unregisters `app_id` and removes its cache entry atomically under lock order `clients -> cache`.
     pub fn unregister(&self, app_id: &str) -> bool {
         let key = app_id.trim().to_ascii_lowercase();
-        let removed = {
-            let mut guard = self.clients.write().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&key).is_some()
-        };
-        self.invalidate_app(&key);
+        let mut clients = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        let removed = clients.remove(&key).is_some();
+        cache.remove(&key);
         removed
     }
 
@@ -149,15 +191,31 @@ impl AxpNativeRegistry {
         cache.clear();
     }
 
+    /// Returns the monotonic registration generation currently bound to `app_id`.
+    #[must_use]
+    pub fn app_generation(&self, app_id: &str) -> Option<u64> {
+        let key = app_id.trim().to_ascii_lowercase();
+        let clients = self.clients.read().unwrap_or_else(|e| e.into_inner());
+        clients.get(&key).map(|r| r.generation)
+    }
+
+    /// Returns cached **fresh** (non-expired) capabilities for the current registration
+    /// generation of `app_id`. Acquires `clients.read() -> cache.read()` atomically.
     #[must_use]
     pub fn cached_capabilities_for_app(
         &self,
         app_id: &str,
     ) -> Option<Vec<AxpCapabilityDescriptor>> {
         let key = app_id.trim().to_ascii_lowercase();
+        let clients = self.clients.read().unwrap_or_else(|e| e.into_inner());
+        let reg = clients.get(&key)?;
         let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
         let entry = cache.get(&key)?;
-        if entry.fetched_at.elapsed() < self.cache_ttl {
+        if entry.generation == reg.generation
+            && entry
+                .fetched_at
+                .is_some_and(|ts| ts.elapsed() < self.cache_ttl)
+        {
             Some(entry.capabilities.clone())
         } else {
             None
@@ -171,37 +229,83 @@ impl AxpNativeRegistry {
         guard.contains_key(&key)
     }
 
-    fn get(&self, app_id: &str) -> Option<Arc<dyn AxpNativeClient>> {
+    fn get_with_generation(&self, app_id: &str) -> Option<(String, Arc<dyn AxpNativeClient>, u64)> {
         let key = app_id.trim().to_ascii_lowercase();
         let guard = self.clients.read().unwrap_or_else(|e| e.into_inner());
-        guard.get(&key).cloned()
+        let reg = guard.get(&key)?;
+        Some((key, Arc::clone(&reg.client), reg.generation))
     }
 
-    fn snapshot_clients(&self) -> Vec<(String, Arc<dyn AxpNativeClient>)> {
+    fn snapshot_clients(&self) -> Vec<(String, Arc<dyn AxpNativeClient>, u64)> {
         let guard = self.clients.read().unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
-            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .map(|(k, v)| (k.clone(), Arc::clone(&v.client), v.generation))
             .collect()
     }
 
-    fn store_cache_if_registered(&self, key: &str, capabilities: Vec<AxpCapabilityDescriptor>) {
-        if !self.has_app(key) {
-            return;
+    fn store_success_if_current(
+        &self,
+        key: &str,
+        expected_gen: u64,
+        capabilities: Vec<AxpCapabilityDescriptor>,
+    ) -> bool {
+        let clients = self.clients.read().unwrap_or_else(|e| e.into_inner());
+        if clients.get(key).map(|r| r.generation) != Some(expected_gen) {
+            return false;
         }
         let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
         cache.insert(
             key.to_string(),
             CacheEntry {
+                generation: expected_gen,
                 capabilities,
-                fetched_at: Instant::now(),
+                fetched_at: Some(Instant::now()),
+                consecutive_failures: 0,
+                next_retry_at: None,
+            },
+        );
+        true
+    }
+
+    fn compute_backoff(&self, consecutive_failures: u32) -> Duration {
+        let exp = consecutive_failures.saturating_sub(1).min(16);
+        let factor = 1u32 << exp;
+        self.backoff_base
+            .checked_mul(factor)
+            .map(|d| d.min(self.backoff_max))
+            .unwrap_or(self.backoff_max)
+    }
+
+    fn store_failure_if_current(&self, key: &str, expected_gen: u64) {
+        let clients = self.clients.read().unwrap_or_else(|e| e.into_inner());
+        if clients.get(key).map(|r| r.generation) != Some(expected_gen) {
+            return;
+        }
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(entry) = cache.get_mut(key)
+            && entry.generation == expected_gen
+        {
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            entry.next_retry_at = Some(now + self.compute_backoff(entry.consecutive_failures));
+            return;
+        }
+        cache.insert(
+            key.to_string(),
+            CacheEntry {
+                generation: expected_gen,
+                capabilities: Vec::new(),
+                fetched_at: None,
+                consecutive_failures: 1,
+                next_retry_at: Some(now + self.compute_backoff(1)),
             },
         );
     }
 
     async fn discover_clients_bounded(
         &self,
-        clients: Vec<(String, Arc<dyn AxpNativeClient>)>,
+        clients: Vec<(String, Arc<dyn AxpNativeClient>, u64)>,
     ) -> DiscoveryReport {
         if clients.is_empty() {
             return DiscoveryReport::default();
@@ -210,17 +314,22 @@ impl AxpNativeRegistry {
         let timeout = self.discovery_timeout;
         let mut join_set = JoinSet::new();
 
-        for (key, client) in clients {
+        for (key, client, generation) in clients {
             let sem = Arc::clone(&sem);
             join_set.spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
-                    return (key, Err("discovery semaphore closed".to_string()));
+                    return (
+                        key,
+                        generation,
+                        Err("discovery semaphore closed".to_string()),
+                    );
                 };
                 match tokio::time::timeout(timeout, client.discover_capabilities()).await {
-                    Ok(Ok(caps)) => (key, Ok(caps)),
-                    Ok(Err(err)) => (key, Err(err.to_string())),
+                    Ok(Ok(caps)) => (key, generation, Ok(caps)),
+                    Ok(Err(err)) => (key, generation, Err(err.to_string())),
                     Err(_) => (
                         key,
+                        generation,
                         Err(format!(
                             "AXP discovery timed out after {}ms",
                             timeout.as_millis()
@@ -233,11 +342,13 @@ impl AxpNativeRegistry {
         let mut report = DiscoveryReport::default();
         while let Some(joined) = join_set.join_next().await {
             match joined {
-                Ok((key, Ok(caps))) => {
-                    self.store_cache_if_registered(&key, caps.clone());
-                    report.capabilities.extend(caps);
+                Ok((key, generation, Ok(caps))) => {
+                    if self.store_success_if_current(&key, generation, caps.clone()) {
+                        report.capabilities.extend(caps);
+                    }
                 }
-                Ok((key, Err(err))) => {
+                Ok((key, generation, Err(err))) => {
+                    self.store_failure_if_current(&key, generation);
                     report.errors.push((key, err));
                 }
                 Err(err) => {
@@ -253,6 +364,72 @@ impl AxpNativeRegistry {
         report
     }
 
+    /// Synchronous, zero-await capability snapshot for the planning critical path.
+    ///
+    /// Returns cached capabilities (fresh or stale-while-revalidate) for currently registered
+    /// app generations, and spawns a deduplicated, backoff-aware bounded background refresh
+    /// for any missing/expired endpoints.
+    #[must_use]
+    pub fn snapshot_capabilities_for_planning(self: &Arc<Self>) -> Vec<AxpCapabilityDescriptor> {
+        let now = Instant::now();
+        let mut capabilities = Vec::new();
+        let mut candidates = Vec::new();
+
+        {
+            let clients = self.clients.read().unwrap_or_else(|e| e.into_inner());
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            let mut inflight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+
+            for (key, reg) in clients.iter() {
+                let mut needs_refresh = true;
+                if let Some(entry) = cache.get(key)
+                    && entry.generation == reg.generation
+                {
+                    if !entry.capabilities.is_empty() {
+                        capabilities.extend(entry.capabilities.iter().cloned());
+                    }
+                    let is_fresh = entry
+                        .fetched_at
+                        .is_some_and(|ts| now.saturating_duration_since(ts) < self.cache_ttl);
+                    let in_backoff = entry.next_retry_at.is_some_and(|retry| now < retry);
+                    needs_refresh = !is_fresh && !in_backoff;
+                }
+                if needs_refresh && inflight.insert((key.clone(), reg.generation)) {
+                    candidates.push((key.clone(), Arc::clone(&reg.client), reg.generation));
+                }
+            }
+        }
+
+        if !candidates.is_empty() {
+            let claimed_keys: Vec<(String, u64)> =
+                candidates.iter().map(|(k, _, g)| (k.clone(), *g)).collect();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let reg = Arc::clone(self);
+                let guard = InFlightBatchGuard {
+                    registry: Arc::clone(self),
+                    keys: claimed_keys,
+                };
+                handle.spawn(async move {
+                    let _guard = guard;
+                    let _ = reg.discover_clients_bounded(candidates).await;
+                });
+            } else {
+                let mut inflight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                for pair in claimed_keys {
+                    inflight.remove(&pair);
+                }
+            }
+        }
+
+        sort_capabilities(&mut capabilities);
+        capabilities
+    }
+
+    /// Triggers a non-blocking, deduplicated background refresh for stale/missing apps.
+    pub fn trigger_background_refresh(self: &Arc<Self>) {
+        let _ = self.snapshot_capabilities_for_planning();
+    }
+
     /// Discovers capabilities across all registered apps concurrently with per-endpoint timeouts,
     /// isolating failures and returning both capabilities and per-app errors.
     pub async fn discover_all_report(&self) -> DiscoveryReport {
@@ -266,17 +443,31 @@ impl AxpNativeRegistry {
     }
 
     /// Returns cached non-expired capabilities for registered apps, concurrently discovering
-    /// only missing or expired entries.
+    /// only missing or expired entries (respecting negative backoff).
     pub async fn discover_all_cached(&self) -> Vec<AxpCapabilityDescriptor> {
-        let clients = self.snapshot_clients();
+        let now = Instant::now();
         let mut capabilities = Vec::new();
         let mut stale = Vec::new();
 
-        for (key, client) in clients {
-            if let Some(cached) = self.cached_capabilities_for_app(&key) {
-                capabilities.extend(cached);
-            } else {
-                stale.push((key, client));
+        {
+            let clients = self.clients.read().unwrap_or_else(|e| e.into_inner());
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            for (key, reg) in clients.iter() {
+                if let Some(entry) = cache.get(key)
+                    && entry.generation == reg.generation
+                {
+                    let is_fresh = entry
+                        .fetched_at
+                        .is_some_and(|ts| now.saturating_duration_since(ts) < self.cache_ttl);
+                    if is_fresh {
+                        capabilities.extend(entry.capabilities.iter().cloned());
+                        continue;
+                    }
+                    if entry.next_retry_at.is_some_and(|retry| now < retry) {
+                        continue;
+                    }
+                }
+                stale.push((key.clone(), Arc::clone(&reg.client), reg.generation));
             }
         }
 
@@ -288,14 +479,22 @@ impl AxpNativeRegistry {
         capabilities
     }
 
-    pub async fn discover_for_app(
-        &self,
-        app_id: &str,
-    ) -> GlideResult<Vec<AxpCapabilityDescriptor>> {
-        let key = app_id.trim().to_ascii_lowercase();
-        let client = self.get(&key).ok_or_else(|| {
-            GlideError::InvalidInput(format!("AXP Native app `{app_id}` is not registered"))
-        })?;
+    /// Performs targeted, timeout-bounded capability discovery for one registered app,
+    /// updating the cache only if the app's registration generation has not changed.
+    pub async fn refresh_app(&self, app_id: &str) -> GlideResult<Vec<AxpCapabilityDescriptor>> {
+        let Some((key, client, generation)) = self.get_with_generation(app_id) else {
+            return Err(GlideError::InvalidInput(format!(
+                "AXP Native app `{app_id}` is not registered"
+            )));
+        };
+        let _guard = {
+            let mut inflight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            inflight.insert((key.clone(), generation));
+            InFlightSingleGuard {
+                registry: self,
+                key: (key.clone(), generation),
+            }
+        };
         let caps = match tokio::time::timeout(
             self.discovery_timeout,
             client.discover_capabilities(),
@@ -303,16 +502,27 @@ impl AxpNativeRegistry {
         .await
         {
             Ok(Ok(caps)) => caps,
-            Ok(Err(err)) => return Err(err),
+            Ok(Err(err)) => {
+                self.store_failure_if_current(&key, generation);
+                return Err(err);
+            }
             Err(_) => {
+                self.store_failure_if_current(&key, generation);
                 return Err(GlideError::Provider(format!(
                     "AXP discovery for `{app_id}` timed out after {}ms",
                     self.discovery_timeout.as_millis()
                 )));
             }
         };
-        self.store_cache_if_registered(&key, caps.clone());
+        let _ = self.store_success_if_current(&key, generation, caps.clone());
         Ok(caps)
+    }
+
+    pub async fn discover_for_app(
+        &self,
+        app_id: &str,
+    ) -> GlideResult<Vec<AxpCapabilityDescriptor>> {
+        self.refresh_app(app_id).await
     }
 
     pub async fn invoke(
@@ -322,14 +532,20 @@ impl AxpNativeRegistry {
         operation: &str,
         params: serde_json::Value,
     ) -> GlideResult<AxpInvokeResult> {
-        let client = self.get(app_id).ok_or_else(|| {
-            GlideError::InvalidInput(format!("AXP Native app `{app_id}` is not registered"))
-        })?;
+        let Some((_key, client, _gen)) = self.get_with_generation(app_id) else {
+            return Err(GlideError::InvalidInput(format!(
+                "AXP Native app `{app_id}` is not registered"
+            )));
+        };
         client.invoke(capability, operation, params).await
     }
 
-    /// Classifies the lock requirement for an outbound AXP Native operation using cached
-    /// capability metadata first and falling back to a conservative read-only heuristic.
+    /// Classifies the lock requirement for an outbound AXP Native operation.
+    ///
+    /// Returns [`ResourceRequirement::AppShared`] **only** when a fresh (non-expired)
+    /// cached descriptor for the current registration generation explicitly marks the
+    /// operation `read_only && !destructive`. Unknown, missing, or expired operations
+    /// conservatively return [`ResourceRequirement::AppExclusive`].
     #[must_use]
     pub fn resource_requirement_for_axp(
         &self,
@@ -346,19 +562,13 @@ impl AxpNativeRegistry {
                 c.capability.trim().eq_ignore_ascii_case(&norm_cap)
                     && c.operation.trim().eq_ignore_ascii_case(&norm_op)
             })
+            && desc.read_only
+            && !desc.destructive
         {
-            return if desc.read_only && !desc.destructive {
-                ResourceRequirement::AppShared(norm_app)
-            } else {
-                ResourceRequirement::AppExclusive(norm_app)
-            };
+            return ResourceRequirement::AppShared(norm_app);
         }
 
-        if !has_strict_token(&norm_app, capability, operation) && is_read_only_op(&norm_op) {
-            ResourceRequirement::AppShared(norm_app)
-        } else {
-            ResourceRequirement::AppExclusive(norm_app)
-        }
+        ResourceRequirement::AppExclusive(norm_app)
     }
 
     /// Selects the highest-priority [`ExecutionMechanism`] available for the current target.
@@ -402,70 +612,10 @@ fn sort_capabilities(caps: &mut [AxpCapabilityDescriptor]) {
     });
 }
 
-fn is_read_only_op(op_lower: &str) -> bool {
-    op_lower == "status"
-        || AXP_READ_ONLY_PREFIXES
-            .iter()
-            .any(|&prefix| op_lower.starts_with(prefix))
-}
-
-fn contains_ascii_word_token(haystack_lower: &str, token: &str) -> bool {
-    let hb = haystack_lower.as_bytes();
-    let tb = token.as_bytes();
-    if tb.is_empty() || tb.len() > hb.len() {
-        return false;
-    }
-    let mut start = 0;
-    while start + tb.len() <= hb.len() {
-        if let Some(rel) = haystack_lower[start..].find(token) {
-            let idx = start + rel;
-            let end = idx + tb.len();
-            let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
-            let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
-            if left_ok && right_ok {
-                return true;
-            }
-            start = idx + 1;
-        } else {
-            break;
-        }
-    }
-    false
-}
-
-fn split_camel_lower(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 4);
-    let mut prev_lower_or_digit = false;
-    for ch in input.chars() {
-        if ch.is_ascii_uppercase() && prev_lower_or_digit {
-            out.push(' ');
-        }
-        out.push(ch.to_ascii_lowercase());
-        prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
-    }
-    out
-}
-
-fn has_strict_token(app_id: &str, capability: &str, operation: &str) -> bool {
-    for field in [app_id, capability, operation] {
-        let lower = field.to_ascii_lowercase();
-        let split = split_camel_lower(field);
-        for &tok in AXP_STRICT_TOKENS {
-            if contains_ascii_word_token(&lower, tok)
-                || contains_ascii_word_token(&split, tok)
-                || (tok == "send_money" && contains_ascii_word_token(&split, "send money"))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     struct MockAxpClient {
         id: String,
@@ -555,11 +705,13 @@ mod tests {
         let reg = AxpNativeRegistry::new();
         assert!(!reg.has_app("notes"));
 
-        reg.register(Arc::new(MockAxpClient::new(
+        let reg_gen = reg.register(Arc::new(MockAxpClient::new(
             "Notes",
             vec![sample_cap("notes", "list_dir", true, false)],
             ok_result(),
         )));
+        assert!(reg_gen > 0);
+        assert_eq!(reg.app_generation("notes"), Some(reg_gen));
 
         assert!(reg.has_app("notes"));
         assert!(reg.has_app("NOTES"));
@@ -580,6 +732,7 @@ mod tests {
 
         assert!(reg.unregister("NOTES"));
         assert!(!reg.has_app("notes"));
+        assert_eq!(reg.app_generation("notes"), None);
         assert!(reg.cached_capabilities_for_app("notes").is_none());
         assert!(reg.discover_for_app("notes").await.is_err());
     }
@@ -669,8 +822,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resource_requirement_uses_cache_then_read_only_heuristic() {
-        let reg = AxpNativeRegistry::new();
+    async fn unknown_read_prefixed_op_gets_exclusive_resource() {
+        let reg = AxpNativeRegistry::new().with_discovery_config(
+            4,
+            Duration::from_secs(1),
+            Duration::from_millis(50),
+        );
+
+        // Uncached read-prefixed operations MUST conservatively get AppExclusive.
+        assert_eq!(
+            reg.resource_requirement_for_axp("billing", "invoices", "get_next_invoice_number"),
+            ResourceRequirement::AppExclusive("billing".into())
+        );
+        assert_eq!(
+            reg.resource_requirement_for_axp("auth", "sessions", "get_or_create_session"),
+            ResourceRequirement::AppExclusive("auth".into())
+        );
+
         reg.register(Arc::new(MockAxpClient::new(
             "notes",
             vec![
@@ -681,33 +849,105 @@ mod tests {
         )));
         let _ = reg.discover_all().await;
 
-        // Cached descriptor overrides heuristic.
+        // Fresh verified read_only && !destructive descriptor gets AppShared.
         assert_eq!(
             reg.resource_requirement_for_axp("Notes", "files", "fetch_summary"),
             ResourceRequirement::AppShared("notes".into())
         );
+        // Destructive descriptor gets AppExclusive.
         assert_eq!(
             reg.resource_requirement_for_axp("notes", "files", "get_and_wipe"),
             ResourceRequirement::AppExclusive("notes".into())
         );
+        // Expired cache degrades conservatively to AppExclusive.
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(
+            reg.resource_requirement_for_axp("notes", "files", "fetch_summary"),
+            ResourceRequirement::AppExclusive("notes".into())
+        );
+    }
 
-        // Uncached fallback heuristic.
-        assert_eq!(
-            reg.resource_requirement_for_axp("mail", "inbox", "list_threads"),
-            ResourceRequirement::AppShared("mail".into())
+    #[tokio::test]
+    async fn app_restart_generation_discards_stale_in_flight_discovery() {
+        let reg = Arc::new(AxpNativeRegistry::new());
+        let mut instance_a = MockAxpClient::new(
+            "notes",
+            vec![sample_cap("notes", "stale_from_a", true, false)],
+            ok_result(),
         );
-        assert_eq!(
-            reg.resource_requirement_for_axp("mail", "inbox", "get_payload"),
-            ResourceRequirement::AppShared("mail".into())
+        instance_a.delay = Duration::from_millis(120);
+
+        let instance_b = MockAxpClient::new(
+            "notes",
+            vec![sample_cap("notes", "fresh_from_b", true, false)],
+            ok_result(),
         );
-        assert_eq!(
-            reg.resource_requirement_for_axp("mail", "inbox", "delete_thread"),
-            ResourceRequirement::AppExclusive("mail".into())
+
+        let gen_a = reg.register(Arc::new(instance_a));
+        let reg_bg = Arc::clone(&reg);
+        let stale_task = tokio::spawn(async move { reg_bg.discover_for_app("notes").await });
+
+        // Wait briefly so A's discovery is in flight, then restart with instance B.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let gen_b = reg.register(Arc::new(instance_b));
+        assert!(gen_b > gen_a);
+
+        let _ = stale_task.await.expect("stale task join");
+
+        // Instance A's stale result must NOT have populated instance B's cache.
+        assert!(reg.cached_capabilities_for_app("notes").is_none());
+
+        // Discovering now captures instance B's descriptors.
+        let fresh = reg.refresh_app("notes").await.expect("refresh b");
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].operation, "fresh_from_b");
+    }
+
+    #[tokio::test]
+    async fn twenty_unavailable_endpoints_keep_planning_snapshot_instant() {
+        let reg = Arc::new(
+            AxpNativeRegistry::new()
+                .with_discovery_config(8, Duration::from_millis(250), Duration::from_secs(30))
+                .with_backoff(Duration::from_secs(5), Duration::from_secs(60)),
         );
-        assert_eq!(
-            reg.resource_requirement_for_axp("mail", "inbox", "create_draft"),
-            ResourceRequirement::AppExclusive("mail".into())
-        );
+
+        reg.register(Arc::new(MockAxpClient::new(
+            "warm-app",
+            vec![sample_cap("warm-app", "list_items", true, false)],
+            ok_result(),
+        )));
+        let _ = reg.refresh_app("warm-app").await.expect("warm discovery");
+
+        let dead_calls = Arc::new(AtomicUsize::new(0));
+        for i in 0..20 {
+            let mut dead = MockAxpClient::new(&format!("dead-{i}"), vec![], ok_result());
+            dead.delay = Duration::from_millis(100);
+            dead.fail_msg = Some("unreachable".into());
+            dead.discover_calls = Arc::clone(&dead_calls);
+            reg.register(Arc::new(dead));
+        }
+
+        // First call returns warm capabilities instantly without blocking on dead endpoints.
+        let t0 = Instant::now();
+        let snap1 = reg.snapshot_capabilities_for_planning();
+        let elapsed1 = t0.elapsed();
+        assert!(elapsed1 < Duration::from_millis(50), "elapsed={elapsed1:?}");
+        assert_eq!(snap1.len(), 1);
+        assert_eq!(snap1[0].app_id, "warm-app");
+
+        // Second immediate call deduplicates in-flight probes and still returns instantaneously.
+        let snap2 = reg.snapshot_capabilities_for_planning();
+        assert_eq!(snap2.len(), 1);
+
+        // Wait for background sweep to finish and populate negative backoff entries.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let calls_after_first_sweep = dead_calls.load(Ordering::SeqCst);
+        assert_eq!(calls_after_first_sweep, 20);
+
+        // Negative backoff suppresses immediate re-probing.
+        let _ = reg.snapshot_capabilities_for_planning();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(dead_calls.load(Ordering::SeqCst), calls_after_first_sweep);
     }
 
     #[test]

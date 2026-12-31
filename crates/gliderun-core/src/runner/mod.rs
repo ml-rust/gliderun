@@ -18,7 +18,7 @@ use axp_cu::reactive::{ActionPolicy, OcrEngine, TieredConfig, TieredController};
 use crate::axp_native::AxpNativeRegistry;
 use crate::backend::DesktopBackend;
 use crate::error::{GlideError, GlideResult};
-use crate::execution::{ActionExecutor, ResourceScheduler};
+use crate::execution::{ActionExecutor, ExecutionPhaseTracker, ResourceScheduler};
 use crate::memory::TrajectoryLogger;
 use crate::provider::{PlannerRegistry, ProviderSpec};
 use crate::safety::SemanticSafetyJudge;
@@ -79,6 +79,8 @@ pub struct GlideRunner {
     desktop_lease: DesktopControlLease,
     scheduler: Option<ResourceScheduler>,
     axp_native: Option<Arc<AxpNativeRegistry>>,
+    obs_tracker: std::sync::Mutex<crate::perception::ObservationRevisionTracker>,
+    phase_tracker: ExecutionPhaseTracker,
 }
 
 impl GlideRunner {
@@ -155,6 +157,10 @@ impl GlideRunner {
             desktop_lease: DesktopControlLease::new(),
             scheduler: None,
             axp_native: None,
+            obs_tracker: std::sync::Mutex::new(
+                crate::perception::ObservationRevisionTracker::default(),
+            ),
+            phase_tracker: ExecutionPhaseTracker::new(),
         }
     }
 
@@ -193,7 +199,8 @@ impl GlideRunner {
     /// Returns an [`ActionExecutor`] backed by this runner's backend, lease, scheduler, and AXP registry.
     #[must_use]
     pub fn action_executor(&self) -> ActionExecutor {
-        let mut exec = ActionExecutor::new(Arc::clone(&self.backend), self.desktop_lease.clone());
+        let mut exec = ActionExecutor::new(Arc::clone(&self.backend), self.desktop_lease.clone())
+            .with_phase_tracker(self.phase_tracker.clone());
         if let Some(sched) = &self.scheduler {
             exec = exec.with_scheduler(sched.clone());
         }

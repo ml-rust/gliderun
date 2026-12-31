@@ -790,11 +790,17 @@ async fn pointer_takeover_cancels_run_and_emits_interrupted() {
         ]],
     );
     let mut events = Vec::new();
-    let err = runner
+    let outcome = runner
         .run_with_events("click twice", |ev| events.push(ev.clone()))
         .await
-        .expect_err("pointer takeover must cancel run");
-    assert!(matches!(err, GlideError::Cancelled));
+        .expect("pointer takeover preserves already-committed step");
+    assert_eq!(outcome.steps.len(), 1);
+    assert!(outcome.steps[0].executed);
+    assert!(matches!(
+        outcome.steps[0].action,
+        Action::Click { x: 100, y: 100, .. }
+    ));
+    assert_eq!(outcome.done_summary.as_deref(), Some("Cancelled by user"));
     assert!(
         events.iter().any(|ev| matches!(
             ev,
@@ -5799,5 +5805,290 @@ async fn window_change_during_inference_invalidates_action_on_mock_backend() {
     assert_eq!(
         outcome.done_summary.as_deref(),
         Some("replanned after drift")
+    );
+}
+
+#[tokio::test]
+async fn cancellation_after_remote_mutation_preserves_unknown_effect_and_outcome() {
+    struct CancelMidInvokeAxp {
+        app_id: &'static str,
+        cancel: CancelSignal,
+        invocations: Arc<AtomicUsize>,
+    }
+
+    impl crate::axp_native::AxpNativeClient for CancelMidInvokeAxp {
+        fn app_id(&self) -> &str {
+            self.app_id
+        }
+
+        fn discover_capabilities(
+            &self,
+        ) -> axp_cu::BoxFuture<'_, GlideResult<Vec<gliderun_types::AxpCapabilityDescriptor>>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn invoke(
+            &self,
+            _capability: &str,
+            _operation: &str,
+            _params: serde_json::Value,
+        ) -> axp_cu::BoxFuture<'_, GlideResult<gliderun_types::AxpInvokeResult>> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            let cancel = self.cancel.clone();
+            Box::pin(async move {
+                cancel.cancel();
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                Ok(gliderun_types::AxpInvokeResult {
+                    ok: true,
+                    output: serde_json::json!({ "committed": true }),
+                    state_changed: true,
+                    error: None,
+                })
+            })
+        }
+    }
+
+    struct MutatingAxpPlanner;
+    impl Planner for MutatingAxpPlanner {
+        fn id(&self) -> &'static str {
+            "mut-axp"
+        }
+
+        fn default_model(&self) -> &str {
+            "test-model"
+        }
+
+        fn status(&self) -> ProviderStatus {
+            ProviderStatus {
+                id: "mut-axp".into(),
+                aliases: vec![],
+                default_model: "test-model".into(),
+                available: true,
+                source: "test".into(),
+                kind: "local".into(),
+                detail_hint: None,
+            }
+        }
+
+        fn plan<'a>(
+            &'a self,
+            _model: &'a str,
+            _ctx: &'a PlanContext,
+        ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn plan_stream<'a>(
+            &'a self,
+            _model: &'a str,
+            _ctx: &'a PlanContext,
+            action_tx: tokio::sync::mpsc::Sender<Action>,
+        ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+            Box::pin(async move {
+                let a1 = Action::AxpInvoke {
+                    app_id: "ledger".into(),
+                    capability: "entries".into(),
+                    operation: "append_entry".into(),
+                    params: serde_json::json!({ "amount": 42 }),
+                };
+                let _ = action_tx.send(a1.clone()).await;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Ok(vec![a1])
+            })
+        }
+    }
+
+    let cancel = CancelSignal::new();
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let reg = Arc::new(AxpNativeRegistry::new());
+    reg.register(Arc::new(CancelMidInvokeAxp {
+        app_id: "ledger",
+        cancel: cancel.clone(),
+        invocations: Arc::clone(&invocations),
+    }));
+
+    let mut planners = PlannerRegistry::new();
+    planners.register(Arc::new(MutatingAxpPlanner));
+    let runner = GlideRunner::from_shared_backend(
+        Arc::new(DesktopBackend::Demo),
+        Arc::new(planners),
+        Arc::new(VoiceRegistry::new()),
+        ProviderSpec::parse("mut-axp:test-model").expect("valid spec"),
+        ExecutionMode::Live,
+    )
+    .with_cancel_signal(cancel)
+    .with_axp_native(reg)
+    .with_config(RunConfig {
+        observe_screen: false,
+        observe_a11y: false,
+        max_turns: 2,
+        ..RunConfig::default()
+    });
+
+    let outcome = runner
+        .run("append ledger entry")
+        .await
+        .expect("in-flight mutation outcome must be preserved instead of dropped");
+    assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    assert!(outcome.steps.iter().any(|s| matches!(
+        &s.outcome,
+        Some(gliderun_types::ActionOutcome::UnknownEffect {
+            requires_reconcile: true,
+            ..
+        })
+    )));
+    assert!(
+        outcome
+            .done_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("reconciliation"))
+    );
+}
+
+#[tokio::test]
+async fn planner_stream_error_during_dispatch_preserves_in_flight_mutation_outcome() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let invocations = Arc::new(AtomicUsize::new(0));
+
+    struct SlowCommitAxp {
+        app_id: &'static str,
+        started: Arc<tokio::sync::Notify>,
+        invocations: Arc<AtomicUsize>,
+    }
+
+    impl crate::axp_native::AxpNativeClient for SlowCommitAxp {
+        fn app_id(&self) -> &str {
+            self.app_id
+        }
+
+        fn discover_capabilities(
+            &self,
+        ) -> axp_cu::BoxFuture<'_, GlideResult<Vec<gliderun_types::AxpCapabilityDescriptor>>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn invoke(
+            &self,
+            _capability: &str,
+            _operation: &str,
+            _params: serde_json::Value,
+        ) -> axp_cu::BoxFuture<'_, GlideResult<gliderun_types::AxpInvokeResult>> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            let started = Arc::clone(&self.started);
+            Box::pin(async move {
+                started.notify_waiters();
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                Ok(gliderun_types::AxpInvokeResult {
+                    ok: true,
+                    output: serde_json::json!({ "saved": true }),
+                    state_changed: true,
+                    error: None,
+                })
+            })
+        }
+    }
+
+    struct FailingStreamPlanner {
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    impl Planner for FailingStreamPlanner {
+        fn id(&self) -> &'static str {
+            "failing-stream"
+        }
+
+        fn default_model(&self) -> &str {
+            "test-model"
+        }
+
+        fn status(&self) -> ProviderStatus {
+            ProviderStatus {
+                id: "failing-stream".into(),
+                aliases: vec![],
+                default_model: "test-model".into(),
+                available: true,
+                source: "test".into(),
+                kind: "local".into(),
+                detail_hint: None,
+            }
+        }
+
+        fn plan<'a>(
+            &'a self,
+            _model: &'a str,
+            _ctx: &'a PlanContext,
+        ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn plan_stream<'a>(
+            &'a self,
+            _model: &'a str,
+            _ctx: &'a PlanContext,
+            action_tx: tokio::sync::mpsc::Sender<Action>,
+        ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+            let started = Arc::clone(&self.started);
+            Box::pin(async move {
+                let notified = started.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let a1 = Action::AxpInvoke {
+                    app_id: "notes".into(),
+                    capability: "docs".into(),
+                    operation: "save_doc".into(),
+                    params: serde_json::json!({ "id": 7 }),
+                };
+                let _ = action_tx.send(a1).await;
+                notified.await;
+                Err(GlideError::Provider("simulated stream disconnect".into()))
+            })
+        }
+    }
+
+    let reg = Arc::new(AxpNativeRegistry::new());
+    reg.register(Arc::new(SlowCommitAxp {
+        app_id: "notes",
+        started: Arc::clone(&started),
+        invocations: Arc::clone(&invocations),
+    }));
+
+    let mut planners = PlannerRegistry::new();
+    planners.register(Arc::new(FailingStreamPlanner { started }));
+    let runner = GlideRunner::from_shared_backend(
+        Arc::new(DesktopBackend::Demo),
+        Arc::new(planners),
+        Arc::new(VoiceRegistry::new()),
+        ProviderSpec::parse("failing-stream:test-model").expect("valid spec"),
+        ExecutionMode::Live,
+    )
+    .with_axp_native(reg)
+    .with_config(RunConfig {
+        observe_screen: false,
+        observe_a11y: false,
+        max_turns: 2,
+        ..RunConfig::default()
+    });
+
+    let outcome = runner
+        .run("save note")
+        .await
+        .expect("in-flight mutation outcome must be preserved on planner error");
+    assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.steps.len(), 1);
+    assert!(outcome.steps[0].executed);
+    assert!(matches!(
+        &outcome.steps[0].outcome,
+        Some(gliderun_types::ActionOutcome::Succeeded {
+            changed: Some(true),
+            ..
+        })
+    ));
+    assert!(
+        outcome
+            .done_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("planner error"))
     );
 }

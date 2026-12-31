@@ -3,7 +3,7 @@
 //! dispatch with `UnknownEffect` classification.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,10 +48,66 @@ pub const DEFAULT_SPECULATIVE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_LIVE_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub use gliderun_types::{
-    ActionOutcome, ActionProposal, Preconditions, ProposalOrigin, ResourceRequirement,
+    ActionOutcome, ActionProposal, ExecutionPhase, Preconditions, ProposalOrigin,
+    ResourceRequirement,
 };
 
 static CONFIRM_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Lock-free tracker recording the current [`ExecutionPhase`] of an in-flight action.
+#[derive(Clone, Debug)]
+pub struct ExecutionPhaseTracker(Arc<AtomicU8>);
+
+impl Default for ExecutionPhaseTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExecutionPhaseTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicU8::new(Self::encode(
+            ExecutionPhase::Preparing,
+        ))))
+    }
+
+    pub fn set(&self, phase: ExecutionPhase) {
+        self.0.store(Self::encode(phase), Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn get(&self) -> ExecutionPhase {
+        Self::decode(self.0.load(Ordering::Acquire))
+    }
+
+    #[must_use]
+    pub fn is_dispatching_or_later(&self) -> bool {
+        self.0.load(Ordering::Acquire) >= Self::encode(ExecutionPhase::Dispatching)
+    }
+
+    const fn encode(phase: ExecutionPhase) -> u8 {
+        match phase {
+            ExecutionPhase::Preparing => 0,
+            ExecutionPhase::Authorizing => 1,
+            ExecutionPhase::WaitingResource => 2,
+            ExecutionPhase::Dispatching => 3,
+            ExecutionPhase::Verifying => 4,
+            ExecutionPhase::Completed => 5,
+        }
+    }
+
+    const fn decode(raw: u8) -> ExecutionPhase {
+        match raw {
+            0 => ExecutionPhase::Preparing,
+            1 => ExecutionPhase::Authorizing,
+            2 => ExecutionPhase::WaitingResource,
+            3 => ExecutionPhase::Dispatching,
+            4 => ExecutionPhase::Verifying,
+            _ => ExecutionPhase::Completed,
+        }
+    }
+}
 
 /// RAII resource permit returned by [`ResourceScheduler`].
 pub enum ResourcePermit {
@@ -245,6 +301,7 @@ pub struct ActionExecutor {
     lease: DesktopControlLease,
     scheduler: ResourceScheduler,
     axp_native: Option<Arc<AxpNativeRegistry>>,
+    phase_tracker: Option<ExecutionPhaseTracker>,
 }
 
 impl ActionExecutor {
@@ -256,6 +313,25 @@ impl ActionExecutor {
             lease,
             scheduler,
             axp_native: None,
+            phase_tracker: None,
+        }
+    }
+
+    /// Attaches an [`ExecutionPhaseTracker`] updated across every execution phase.
+    #[must_use]
+    pub fn with_phase_tracker(mut self, tracker: ExecutionPhaseTracker) -> Self {
+        self.phase_tracker = Some(tracker);
+        self
+    }
+
+    #[must_use]
+    pub fn phase_tracker(&self) -> Option<&ExecutionPhaseTracker> {
+        self.phase_tracker.as_ref()
+    }
+
+    fn set_phase(&self, phase: ExecutionPhase) {
+        if let Some(tracker) = &self.phase_tracker {
+            tracker.set(phase);
         }
     }
 
@@ -331,7 +407,9 @@ impl ActionExecutor {
         lease_timeout: Duration,
         mut input: ExecutionPolicyInput<'_>,
     ) -> GlideResult<ExecutionResult> {
+        self.set_phase(ExecutionPhase::Preparing);
         if input.cancel_signal.is_cancelled() {
+            self.set_phase(ExecutionPhase::Completed);
             return Ok(cancelled_result(
                 input.turn,
                 proposal.action,
@@ -342,10 +420,14 @@ impl ActionExecutor {
         // Phase 1: check preconditions + safety policy + user confirmation WITHOUT holding the lease.
         let prepared = match self.prepare_and_gate(&proposal, &mut input).await? {
             PrepareOutcome::Ready(p) => *p,
-            PrepareOutcome::Early(res) => return Ok(*res),
+            PrepareOutcome::Early(res) => {
+                self.set_phase(ExecutionPhase::Completed);
+                return Ok(*res);
+            }
         };
 
         // Phase 2: acquire the appropriate resource permit fail-closed before dispatch.
+        self.set_phase(ExecutionPhase::WaitingResource);
         let req = self.resource_requirement(&prepared.action);
         let permit = match self
             .scheduler
@@ -354,18 +436,25 @@ impl ActionExecutor {
         {
             Ok(p) => p,
             Err(GlideError::Cancelled) => {
+                self.set_phase(ExecutionPhase::Completed);
                 return Ok(cancelled_result(
                     input.turn,
                     prepared.action,
                     "cancelled waiting for resource permit",
                 ));
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                self.set_phase(ExecutionPhase::Completed);
+                return Err(err);
+            }
         };
 
         // Phase 3: revalidate preconditions and fresh evidence under permit and dispatch.
-        self.dispatch_under_permit(proposal, prepared, &permit, input)
-            .await
+        let res = self
+            .dispatch_under_permit(proposal, prepared, &permit, input)
+            .await;
+        self.set_phase(ExecutionPhase::Completed);
+        res
     }
 
     /// Executes an [`ActionProposal`] using an already-held [`OwnedSemaphorePermit`].
@@ -375,7 +464,9 @@ impl ActionExecutor {
         _permit: &OwnedSemaphorePermit,
         mut input: ExecutionPolicyInput<'_>,
     ) -> GlideResult<ExecutionResult> {
+        self.set_phase(ExecutionPhase::Preparing);
         if input.cancel_signal.is_cancelled() {
+            self.set_phase(ExecutionPhase::Completed);
             return Ok(cancelled_result(
                 input.turn,
                 proposal.action,
@@ -385,16 +476,22 @@ impl ActionExecutor {
 
         let prepared = match self.prepare_and_gate(&proposal, &mut input).await? {
             PrepareOutcome::Ready(p) => *p,
-            PrepareOutcome::Early(res) => return Ok(*res),
+            PrepareOutcome::Early(res) => {
+                self.set_phase(ExecutionPhase::Completed);
+                return Ok(*res);
+            }
         };
 
-        self.dispatch_under_permit(
-            proposal,
-            prepared,
-            &ResourcePermit::ObservationShared,
-            input,
-        )
-        .await
+        let res = self
+            .dispatch_under_permit(
+                proposal,
+                prepared,
+                &ResourcePermit::ObservationShared,
+                input,
+            )
+            .await;
+        self.set_phase(ExecutionPhase::Completed);
+        res
     }
 
     async fn check_preconditions(
@@ -467,6 +564,126 @@ impl ActionExecutor {
             && let Err(err) = verify_pinned_window(&self.backend, &pre.execution_scope).await
         {
             return Some(format!("pinned window check failed: {err}"));
+        }
+
+        // Action-specific observation identity validation (P0-B).
+        if let Some(obs) = pre.observation.as_ref() {
+            match &proposal.action {
+                Action::AxpInvoke { app_id, .. } => {
+                    if let Some(expected_gen) = obs.app_generation
+                        && let Some(reg) = self.axp_native.as_ref()
+                    {
+                        let current_gen = reg.app_generation(app_id);
+                        if current_gen != Some(expected_gen) {
+                            return Some(format!(
+                                "AXP app `{app_id}` generation changed: expected {expected_gen}, got {}",
+                                current_gen
+                                    .map(|g| g.to_string())
+                                    .unwrap_or_else(|| "none".to_string())
+                            ));
+                        }
+                    }
+                }
+                Action::Capture
+                | Action::Label { .. }
+                | Action::Annotate { .. }
+                | Action::ClearAnnotations
+                | Action::AskUser { .. }
+                | Action::Done { .. } => {}
+                action if !is_demo => {
+                    let check_win_id = !is_background_scope(&pre.execution_scope)
+                        && pre.expected_window_id.is_none();
+                    if check_win_id && let Some(expected_wid) = obs.window_id.as_deref() {
+                        let fetched;
+                        let actual_win = if refresh_active_window || input.active_window.is_none() {
+                            fetched = self.backend.active_window().await.ok().flatten();
+                            fetched.as_ref()
+                        } else {
+                            input.active_window
+                        };
+                        let actual_wid = actual_win.and_then(|w| w.window_id.as_deref());
+                        let matched = actual_wid.is_some_and(|actual| {
+                            actual == expected_wid
+                                || axp_cu::window_id_matches(actual, expected_wid)
+                        });
+                        if !matched {
+                            return Some(format!(
+                                "observed window changed: expected {expected_wid}, got {}",
+                                actual_wid.unwrap_or("none")
+                            ));
+                        }
+                    }
+
+                    let hub_obs = input.screen_hub.map(|h| h.latest_observation_identity());
+                    match action {
+                        Action::TypeText { .. } => {
+                            if let Some(cur) = hub_obs.as_ref()
+                                && obs.focus_revision > 0
+                                && cur.focus_revision != obs.focus_revision
+                            {
+                                return Some(format!(
+                                    "focus revision changed before type_text: expected {}, got {}",
+                                    obs.focus_revision, cur.focus_revision
+                                ));
+                            }
+                            if refresh_active_window
+                                && let Some(expected_focus) = obs.focused_node_id.as_deref()
+                            {
+                                let fresh_focus = tokio::time::timeout(
+                                    FOCUSED_NODE_TIMEOUT,
+                                    self.backend.focused_node(),
+                                )
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .flatten();
+                                let actual_focus = fresh_focus.as_ref().map(format_focused_node_id);
+                                if actual_focus.as_deref() != Some(expected_focus) {
+                                    return Some(format!(
+                                        "focused node changed before type_text: expected {expected_focus}, got {}",
+                                        actual_focus.as_deref().unwrap_or("none")
+                                    ));
+                                }
+                            }
+                        }
+                        Action::Click { .. } | Action::Drag { .. } => {
+                            if let Some(cur) = hub_obs.as_ref()
+                                && obs.layout_revision > 0
+                                && cur.layout_revision != obs.layout_revision
+                            {
+                                return Some(format!(
+                                    "layout revision changed: expected {}, got {}",
+                                    obs.layout_revision, cur.layout_revision
+                                ));
+                            }
+                        }
+                        Action::A11yInvoke { .. } | Action::A11ySetValue { .. } => {
+                            if let Some(cur) = hub_obs.as_ref()
+                                && obs.modal_revision > 0
+                                && cur.modal_revision != obs.modal_revision
+                            {
+                                return Some(format!(
+                                    "modal revision changed: expected {}, got {}",
+                                    obs.modal_revision, cur.modal_revision
+                                ));
+                            }
+                        }
+                        Action::Scroll { .. } => {
+                            if let Some(cur) = hub_obs.as_ref()
+                                && let Some(expected_surf) = obs.surface_id.as_deref()
+                                && let Some(actual_surf) = cur.surface_id.as_deref()
+                                && actual_surf != expected_surf
+                            {
+                                return Some(format!(
+                                    "surface changed before scroll: expected {expected_surf}, got {actual_surf}"
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
         }
 
         None
@@ -565,6 +782,7 @@ impl ActionExecutor {
             }
         }
 
+        self.set_phase(ExecutionPhase::Authorizing);
         let focused = if matches!(action, Action::TypeText { .. }) {
             tokio::time::timeout(FOCUSED_NODE_TIMEOUT, self.backend.focused_node())
                 .await
@@ -1128,6 +1346,7 @@ impl ActionExecutor {
 
         let prompt_lower = input.prompt_context.to_ascii_lowercase();
         let mut axp_changed: Option<bool> = None;
+        self.set_phase(ExecutionPhase::Dispatching);
         let exec_res = if let Action::AxpInvoke {
             app_id,
             capability,
@@ -1212,6 +1431,7 @@ impl ActionExecutor {
             }
         };
 
+        self.set_phase(ExecutionPhase::Verifying);
         if let Some(m) = input.monitor {
             if is_escape_hotkey {
                 m.end_synthetic_escape();
@@ -1852,6 +2072,13 @@ fn map_recoverable_cu_err(err: axp_cu::CuError) -> DispatchError {
     }
 }
 
+fn format_focused_node_id(node: &axp_cu::A11yNode) -> String {
+    format!(
+        "{}:{}:{},{},{}x{}",
+        node.role, node.name, node.x, node.y, node.w, node.h
+    )
+}
+
 fn risk_rank(risk: RiskLevel) -> u8 {
     match risk {
         RiskLevel::Safe => 0,
@@ -2462,6 +2689,7 @@ mod tests {
     struct CommitEvidenceMockBackend {
         active_window: Mutex<Option<WindowInfo>>,
         a11y_nodes: Mutex<Option<Vec<axp_cu::A11yNode>>>,
+        focused_node: Mutex<Option<axp_cu::A11yNode>>,
         modal_frame: AtomicBool,
         dispatch_count: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -2480,6 +2708,7 @@ mod tests {
                     process_start_time_ms: None,
                 })),
                 a11y_nodes: Mutex::new(Some(Vec::new())),
+                focused_node: Mutex::new(None),
                 modal_frame: AtomicBool::new(false),
                 dispatch_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
@@ -2637,6 +2866,13 @@ mod tests {
                     None => Err(axp_cu::CuError::Backend("a11y unavailable".into())),
                 }
             })
+        }
+
+        fn focused_node(
+            &self,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<axp_cu::A11yNode>>> {
+            let node = self.focused_node.lock().unwrap().clone();
+            Box::pin(async move { Ok(node) })
         }
     }
 
@@ -2845,5 +3081,77 @@ mod tests {
                 if reason.contains("accessibility evidence unavailable")
         ));
         assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn same_window_focus_change_rejects_stale_type_text_on_mock_backend() {
+        let mock = Arc::new(CommitEvidenceMockBackend::new("win-a"));
+        let dispatch_count = Arc::clone(&mock.dispatch_count);
+        let win_a = mock.active_window.lock().unwrap().clone().unwrap();
+        let email_node = axp_cu::A11yNode {
+            role: "textfield".into(),
+            name: "Email".into(),
+            text: String::new(),
+            x: 10,
+            y: 20,
+            w: 180,
+            h: 30,
+            editable: true,
+            focused: true,
+        };
+        let password_node = axp_cu::A11yNode {
+            role: "textfield".into(),
+            name: "Notes".into(),
+            text: String::new(),
+            x: 10,
+            y: 80,
+            w: 180,
+            h: 30,
+            editable: true,
+            focused: true,
+        };
+        // Focus moved inside the same window ("win-a") before commit.
+        *mock.focused_node.lock().unwrap() = Some(password_node);
+        let expected_focus_id = format_focused_node_id(&email_node);
+
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&mock) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let tracker = ExecutionPhaseTracker::new();
+        let exec = ActionExecutor::new(backend, DesktopControlLease::new())
+            .with_phase_tracker(tracker.clone());
+
+        let mut prop = base_proposal(
+            Action::TypeText {
+                text: "hello@example.com".into(),
+                press_enter: false,
+            },
+            ProposalOrigin::Planner,
+        );
+        prop.preconditions.expected_window_id = Some("win-a".into());
+        prop.preconditions.observation = Some(gliderun_types::ObservationIdentity {
+            revision: 1,
+            window_id: Some("win-a".into()),
+            focused_node_id: Some(expected_focus_id),
+            focus_revision: 1,
+            ..gliderun_types::ObservationIdentity::default()
+        });
+
+        let mut ctx = TestCtx::new();
+        let res = exec
+            .execute(
+                prop,
+                Duration::from_secs(1),
+                ctx.input("type email", Some(&win_a), false),
+            )
+            .await
+            .expect("returns precondition changed");
+        assert_eq!(tracker.get(), ExecutionPhase::Completed);
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            res.outcome,
+            ActionOutcome::PreconditionChanged { ref reason }
+                if reason.contains("focused node changed")
+        ));
     }
 }

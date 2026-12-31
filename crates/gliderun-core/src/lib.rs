@@ -45,22 +45,23 @@ pub use gliderun_providers::{
 // Flat re-exports from gliderun-types
 pub use axp_native::{
     AxpNativeClient, AxpNativeRegistry, DEFAULT_CAPABILITY_CACHE_TTL,
-    DEFAULT_DISCOVERY_CONCURRENCY, DEFAULT_DISCOVERY_TIMEOUT, DiscoveryReport,
+    DEFAULT_DISCOVERY_CONCURRENCY, DEFAULT_DISCOVERY_TIMEOUT, DEFAULT_NEGATIVE_BACKOFF_BASE,
+    DEFAULT_NEGATIVE_BACKOFF_MAX, DiscoveryReport,
 };
 pub use gliderun_types::{
     ALL_MONITORS_SENTINEL, Action, ActionKind, ActionOutcome, ActionProposal, ActionSpeed,
     AllDisplaysMode, AnnotationShape, AxpCapabilityDescriptor, AxpEndpointConfig, AxpInvokeResult,
     CdpConfig, CompositeMonitorLayout, CompositeMonitorPlacement, ConversationTurn,
     CustomProviderEntry, CustomVoiceConfig, DEFAULT_MAX_TURNS, ExecutionConfig, ExecutionMechanism,
-    ExecutionMode, ExecutionScope, GlideError, GlideResult, InputSource, MAX_ALLOWED_TURNS,
-    MAX_PREFERRED_LANGUAGES, Observation, ObservationFrame, ObservationIdentity,
+    ExecutionMode, ExecutionPhase, ExecutionScope, GlideError, GlideResult, InputSource,
+    MAX_ALLOWED_TURNS, MAX_PREFERRED_LANGUAGES, Observation, ObservationFrame, ObservationIdentity,
     PinnedWindowTarget, Preconditions, PrivacyConfig, ProposalOrigin, ProviderApi, ProviderSpec,
     ProviderStatus, ProvidersConfig, RecoveryLevel, ResourceRequirement, ResponseLanguagePolicy,
     RiskLevel, RoutingProfile, RunPhase, RuntimeConfig, SafetyBlockKind, SafetyDecision,
-    SafetyPreset, SemanticJudgeVerdict, SpeculationConfig, StepOutcomeKind, System1Config,
-    TargetInfo, TargetSource, ThinkingLevel, TurnOutcome, VoiceConfig, fence_untrusted_text,
-    format_llm_language_directive_for, language_display_name, normalize_language_code,
-    sanitize_untrusted_text, select_best_mechanism, validate_env_var_name,
+    SafetyPreset, SemanticJudgeVerdict, SpeculationConfig, StepOutcomeKind, SubmissionPolicy,
+    System1Config, TargetInfo, TargetSource, ThinkingLevel, TurnOutcome, VoiceConfig,
+    fence_untrusted_text, format_llm_language_directive_for, language_display_name,
+    normalize_language_code, sanitize_untrusted_text, select_best_mechanism, validate_env_var_name,
 };
 
 // Flat re-exports from gliderun-policy
@@ -131,8 +132,8 @@ pub use engagement::{
 };
 pub use execution::{
     ActionExecutor, DEFAULT_LEASE_TIMEOUT, DEFAULT_LIVE_ACTION_TIMEOUT,
-    DEFAULT_SPECULATIVE_TIMEOUT, ExecutionPolicyInput, ExecutionResult, ResourcePermit,
-    ResourceScheduler,
+    DEFAULT_SPECULATIVE_TIMEOUT, ExecutionPhaseTracker, ExecutionPolicyInput, ExecutionResult,
+    ResourcePermit, ResourceScheduler,
 };
 pub use instant::parse_instant;
 pub use live_orchestrator::{
@@ -144,11 +145,11 @@ pub use memory::{
     default_trajectory_path,
 };
 pub use perception::{
-    CoordTransform, DEFAULT_OCR_CACHE_CAPACITY, MultiSurfaceEntry, MultiSurfaceLayout, OcrCacheKey,
-    OcrCacheLookup, OcrResultCache, SurfaceKind, compute_structural_hash,
-    decode_screenshot_to_raw_frame, detect_foreground_modal_bounds, display_geometry_from_window,
-    format_window_display_title, is_shell_noise_window, normalize_app_name, resolve_target_info,
-    stitch_monitors, translate_action_from_multi_surface,
+    CoordTransform, DEFAULT_OCR_CACHE_CAPACITY, MultiSurfaceEntry, MultiSurfaceLayout,
+    ObservationRevisionTracker, OcrCacheKey, OcrCacheLookup, OcrResultCache, SurfaceKind,
+    compute_structural_hash, decode_screenshot_to_raw_frame, detect_foreground_modal_bounds,
+    display_geometry_from_window, format_window_display_title, is_shell_noise_window,
+    normalize_app_name, resolve_target_info, stitch_monitors, translate_action_from_multi_surface,
 };
 pub use router::{
     AddressingClassifier, AddressingContext, AddressingDecision, AddressingMode, IntentKind,

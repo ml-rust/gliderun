@@ -1523,13 +1523,26 @@ impl GlideRunner {
 
                     let step_started = Instant::now();
                     let needs_pre = action_needs_pre_frame(&action);
-                    let turn_preconditions = build_turn_preconditions(
-                        turn,
-                        &turn_scope,
+                    let app_generation = match &action {
+                        Action::AxpInvoke { app_id, .. } => self
+                            .axp_native
+                            .as_ref()
+                            .and_then(|r| r.app_generation(app_id)),
+                        _ => None,
+                    };
+                    let obs_identity = self.snapshot_turn_observation(
+                        observed_watch.1,
                         active_win.as_ref(),
                         last_acted_surface_id.as_deref(),
-                        multi_surface_layout.is_some() || composite_layout.is_some(),
+                        raw_a11y.as_ref(),
                         observation.modal_detected,
+                    );
+                    let turn_preconditions = build_turn_preconditions(
+                        &turn_scope,
+                        active_win.as_ref(),
+                        observation.modal_detected,
+                        obs_identity,
+                        app_generation,
                     );
                     let (exec, _exec_outcome) = match self
                         .run_step_with_preconditions(
@@ -1899,7 +1912,7 @@ impl GlideRunner {
                     (planner.clone(), model.clone())
                 };
                 let axp_capabilities = match self.axp_native.as_ref() {
-                    Some(reg) => reg.discover_all_cached().await,
+                    Some(reg) => reg.snapshot_capabilities_for_planning(),
                     None => Vec::new(),
                 };
                 let ctx = PlanContext {
@@ -1935,8 +1948,13 @@ impl GlideRunner {
                     && self.screen_hub.is_some()
                     && !matches!(self.mode, ExecutionMode::DryRun | ExecutionMode::Guide)
                     && consecutive_stale_aborts < 3;
+                let stop_dispatch_flag = Arc::new(AtomicBool::new(false));
+                let stop_dispatch_notify = Arc::new(tokio::sync::Notify::new());
+                let exec_stop_flag = Arc::clone(&stop_dispatch_flag);
+                let exec_stop_notify = Arc::clone(&stop_dispatch_notify);
                 let inner_res: GlideResult<()> = {
                     let exec_fut = async {
+                        let mut preserved_in_turn = false;
                         run_state.phase = RunPhase::Executing;
                         self.emit_trace(TraceEvent::PhaseChanged {
                             turn,
@@ -1945,11 +1963,18 @@ impl GlideRunner {
                             timestamp_ms: now_timestamp_ms(),
                         });
                         loop {
+                            if exec_stop_flag.load(Ordering::Acquire)
+                                || self.cancel_signal.is_cancelled()
+                            {
+                                break;
+                            }
                             let action = tokio::select! {
                                 biased;
+                                _ = exec_stop_notify.notified() => {
+                                    break;
+                                }
                                 _ = self.cancel_signal.cancelled() => {
-                                    let _ = self.backend.release_all_inputs().await;
-                                    return Err(GlideError::Cancelled);
+                                    break;
                                 }
                                 changed = async {
                                     match hub_rx.as_mut() {
@@ -2217,15 +2242,28 @@ impl GlideRunner {
                             } else {
                                 action
                             };
-                            let turn_preconditions = build_turn_preconditions(
-                                turn,
-                                &turn_scope,
+                            let app_generation = match &action {
+                                Action::AxpInvoke { app_id, .. } => self
+                                    .axp_native
+                                    .as_ref()
+                                    .and_then(|r| r.app_generation(app_id)),
+                                _ => None,
+                            };
+                            let obs_identity = self.snapshot_turn_observation(
+                                watch_frame_seq,
                                 active_win.as_ref(),
                                 last_acted_surface_id.as_deref(),
-                                multi_surface_layout.is_some() || composite_layout.is_some(),
+                                raw_a11y.as_ref(),
                                 modal_detected,
                             );
-                            let (exec, _exec_outcome) = self
+                            let turn_preconditions = build_turn_preconditions(
+                                &turn_scope,
+                                active_win.as_ref(),
+                                modal_detected,
+                                obs_identity,
+                                app_generation,
+                            );
+                            let (exec, _exec_outcome) = match self
                                 .run_step_with_preconditions(
                                     turn,
                                     action,
@@ -2264,7 +2302,19 @@ impl GlideRunner {
                                         monitor_id: resolved_monitor_id.as_deref(),
                                     },
                                 )
-                                .await?;
+                                .await
+                            {
+                                Ok(res) => res,
+                                Err(GlideError::Cancelled) if preserved_in_turn => {
+                                    break;
+                                }
+                                Err(err) => return Err(err),
+                            };
+                            if exec.step.executed
+                                || matches!(exec.outcome, ActionOutcome::UnknownEffect { .. })
+                            {
+                                preserved_in_turn = true;
+                            }
                             if let Some(c) = exec.changed {
                                 turn_changed = Some(turn_changed.unwrap_or(false) || c);
                             }
@@ -2455,6 +2505,23 @@ impl GlideRunner {
                                     break;
                                 }
                                 ActionOutcome::UnknownEffect { reason, .. } => {
+                                    if exec_stop_flag.load(Ordering::Acquire)
+                                        || self.cancel_signal.is_cancelled()
+                                    {
+                                        self.emit_trace(TraceEvent::SupervisorDecision {
+                                            turn,
+                                            kind: "unknown_effect_reconcile".to_string(),
+                                            level: run_state.recovery_level,
+                                            reason: reason.clone(),
+                                            timestamp_ms: now_timestamp_ms(),
+                                        });
+                                        run_state.phase = RunPhase::AwaitingUser;
+                                        done_summary = Some(format!(
+                                            "Stopped for reconciliation after uncertain action effect: {reason}"
+                                        ));
+                                        finished = true;
+                                        break;
+                                    }
                                     if let Some(summary) = self
                                         .handle_unknown_effect_reconcile(
                                             turn,
@@ -2495,6 +2562,15 @@ impl GlideRunner {
                                 ActionOutcome::Succeeded { .. }
                                 | ActionOutcome::Rejected { .. }
                                 | ActionOutcome::Cancelled { .. } => {}
+                            }
+
+                            if exec_stop_flag.load(Ordering::Acquire)
+                                || self.cancel_signal.is_cancelled()
+                            {
+                                if preserved_in_turn {
+                                    finished = true;
+                                }
+                                break;
                             }
 
                             let cand = action_to_candidate(&step_action);
@@ -2680,41 +2756,91 @@ impl GlideRunner {
                                     && consecutive_stale_aborts < 3;
                             }
                         }
-                        Ok::<(), GlideError>(())
+                        Ok::<bool, GlideError>(preserved_in_turn)
                     };
-                    tokio::pin!(plan_fut);
-                    tokio::pin!(exec_fut);
-                    let mut plan_done = false;
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = self.cancel_signal.cancelled() => {
-                                let _ = self.backend.release_all_inputs().await;
-                                break Err(GlideError::Cancelled);
-                            }
-                            res = &mut plan_fut, if !plan_done => {
-                                if let Err(err) = res {
-                                    break Err(err);
+                    let (exec_res, cancel_requested, mut deferred_plan_err) = {
+                        tokio::pin!(plan_fut);
+                        tokio::pin!(exec_fut);
+                        let mut plan_done = false;
+                        let mut cancel_requested = self.cancel_signal.is_cancelled();
+                        let mut deferred_plan_err: Option<GlideError> = None;
+                        let exec_res = loop {
+                            tokio::select! {
+                                biased;
+                                _ = self.cancel_signal.cancelled(), if !cancel_requested => {
+                                    cancel_requested = true;
+                                    plan_done = true;
+                                    stop_dispatch_flag.store(true, Ordering::Release);
+                                    stop_dispatch_notify.notify_waiters();
                                 }
-                                plan_done = true;
-                            }
-                            res = &mut exec_fut => {
-                                break res;
-                            }
-                            Some(Ok(())) = async {
-                                match takeover_rx.as_mut() {
-                                    Some(rx) => Some(rx.changed().await),
-                                    None => std::future::pending().await,
+                                res = &mut plan_fut, if !plan_done => {
+                                    if let Err(err) = res {
+                                        deferred_plan_err = Some(err);
+                                        stop_dispatch_flag.store(true, Ordering::Release);
+                                        stop_dispatch_notify.notify_waiters();
+                                        if !self.phase_tracker.is_dispatching_or_later() {
+                                            self.cancel_signal.cancel();
+                                        }
+                                    }
+                                    plan_done = true;
                                 }
-                            } => {
-                                if monitor.as_ref().and_then(|m| m.latest()).is_some() {
-                                    takeover.store(true, Ordering::Relaxed);
-                                    self.cancel_signal.cancel();
-                                    let _ = self.backend.release_all_inputs().await;
-                                    break Err(GlideError::Cancelled);
+                                res = &mut exec_fut => {
+                                    break res;
                                 }
+                                Some(Ok(())) = async {
+                                    match takeover_rx.as_mut() {
+                                        Some(rx) => Some(rx.changed().await),
+                                        None => std::future::pending().await,
+                                    }
+                                }, if !cancel_requested => {
+                                    if monitor.as_ref().and_then(|m| m.latest()).is_some() {
+                                        takeover.store(true, Ordering::Relaxed);
+                                        self.cancel_signal.cancel();
+                                        cancel_requested = true;
+                                        plan_done = true;
+                                        stop_dispatch_flag.store(true, Ordering::Release);
+                                        stop_dispatch_notify.notify_waiters();
+                                    }
+                                }
+                            }
+                        };
+                        (exec_res, cancel_requested, deferred_plan_err)
+                    };
+                    if cancel_requested || self.cancel_signal.is_cancelled() {
+                        let _ = self.backend.release_all_inputs().await;
+                    }
+                    match exec_res {
+                        Ok(true) => {
+                            let had_plan_err = deferred_plan_err.is_some();
+                            if done_summary.is_none() {
+                                if let Some(err) = deferred_plan_err.take() {
+                                    done_summary =
+                                        Some(format!("Stopped after planner error: {err}"));
+                                } else if cancel_requested || self.cancel_signal.is_cancelled() {
+                                    done_summary = Some("Cancelled by user".into());
+                                }
+                            }
+                            if had_plan_err || cancel_requested || self.cancel_signal.is_cancelled()
+                            {
+                                if takeover.load(Ordering::Relaxed) {
+                                    on_event(&RunEvent::Interrupted {
+                                        reason: "user takeover".into(),
+                                    });
+                                }
+                                finished = true;
+                            }
+                            Ok(())
+                        }
+                        Ok(false) => {
+                            if let Some(err) = deferred_plan_err {
+                                Err(err)
+                            } else if cancel_requested || self.cancel_signal.is_cancelled() {
+                                Err(GlideError::Cancelled)
+                            } else {
+                                Ok(())
                             }
                         }
+                        Err(err) => Err(err),
                     }
                 };
                 if let Err(err) = inner_res {
@@ -3128,6 +3254,69 @@ impl GlideRunner {
         )))
     }
 
+    fn snapshot_turn_observation(
+        &self,
+        frame_seq: u64,
+        active_win: Option<&WindowInfo>,
+        surface_id: Option<&str>,
+        raw_a11y: Option<&axp_cu::A11ySnapshot>,
+        modal_detected: bool,
+    ) -> ObservationIdentity {
+        if let Some(hub) = self.screen_hub.as_ref() {
+            let hub_obs = hub.latest_observation_identity();
+            if hub_obs.revision > 0 {
+                return hub_obs;
+            }
+        }
+        let mut layout_rects = Vec::new();
+        let mut modal_bounds = Vec::new();
+        let mut focused_node_id: Option<String> = None;
+        let mut focused_role_or_name: Option<String> = None;
+        let mut a11y_modal = false;
+        if let Some(snap) = raw_a11y {
+            for node in &snap.nodes {
+                let rect = (node.w > 0 && node.h > 0).then_some(axp_cu::Rect {
+                    x: node.x,
+                    y: node.y,
+                    width: node.w as u32,
+                    height: node.h as u32,
+                });
+                if let Some(r) = rect {
+                    layout_rects.push(r);
+                }
+                if matches!(
+                    node.role.to_ascii_lowercase().as_str(),
+                    "dialog" | "alertdialog"
+                ) {
+                    a11y_modal = true;
+                    if let Some(r) = rect {
+                        modal_bounds.push(r);
+                    }
+                }
+                if node.focused && focused_node_id.is_none() {
+                    focused_node_id = Some(format!(
+                        "{}:{}:{},{},{}x{}",
+                        node.role, node.name, node.x, node.y, node.w, node.h
+                    ));
+                    focused_role_or_name = Some(format!("{}:{}", node.role, node.name));
+                }
+            }
+        }
+        self.obs_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update(
+                frame_seq,
+                active_win,
+                surface_id,
+                &layout_rects,
+                focused_node_id.as_deref(),
+                focused_role_or_name.as_deref(),
+                &modal_bounds,
+                modal_detected || a11y_modal,
+            )
+    }
+
     fn maybe_init_takeover_monitor(&self, scope: &ExecutionScope) -> Option<UserTakeoverMonitor> {
         let allow_focus_fallback = Self::background_scope_for(scope)
             .map(|(_, _, _, allow)| allow)
@@ -3143,12 +3332,11 @@ impl GlideRunner {
 }
 
 fn build_turn_preconditions(
-    turn: usize,
     turn_scope: &ExecutionScope,
     active_win: Option<&WindowInfo>,
-    last_acted_surface_id: Option<&str>,
-    has_layout: bool,
     modal_detected: bool,
+    mut observation: ObservationIdentity,
+    app_generation: Option<u64>,
 ) -> Preconditions {
     let pinned_window_id = match turn_scope {
         ExecutionScope::BackgroundWindow { window_id, .. } => Some(window_id.clone()),
@@ -3167,15 +3355,9 @@ fn build_turn_preconditions(
     } else {
         active_win.and_then(|w| w.window_id.clone())
     };
-    let observation = ObservationIdentity {
-        revision: turn as u64,
-        window_id: active_win.and_then(|w| w.window_id.clone()),
-        window_title: active_win.map(|w| w.title.clone()),
-        surface_id: last_acted_surface_id.map(ToOwned::to_owned),
-        layout_revision: u64::from(has_layout),
-        focus_revision: turn as u64,
-        modal_revision: u64::from(modal_detected),
-    };
+    if app_generation.is_some() {
+        observation.app_generation = app_generation;
+    }
     Preconditions {
         expected_frame_seq: None,
         expected_window_id,

@@ -105,6 +105,7 @@ impl Default for HubIntervals {
 struct HubInner {
     state: RwLock<WarmFrameState>,
     a11y: RwLock<Option<WarmA11ySnapshot>>,
+    revision_tracker: RwLock<crate::perception::ObservationRevisionTracker>,
     a11y_sub: Mutex<Option<axp_cu::A11yEventSubscription>>,
     a11y_event_epoch: AtomicU64,
     a11y_prefetch_in_flight: AtomicBool,
@@ -198,6 +199,7 @@ impl WarmScreenHub {
         let inner = Arc::new(HubInner {
             state: RwLock::new(WarmFrameState::default()),
             a11y: RwLock::new(None),
+            revision_tracker: RwLock::new(crate::perception::ObservationRevisionTracker::default()),
             a11y_sub: Mutex::new(None),
             a11y_event_epoch: AtomicU64::new(0),
             a11y_prefetch_in_flight: AtomicBool::new(false),
@@ -315,6 +317,16 @@ impl WarmScreenHub {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Returns the latest perception-owned [`gliderun_types::ObservationIdentity`].
+    #[must_use]
+    pub fn latest_observation_identity(&self) -> gliderun_types::ObservationIdentity {
+        self.inner
+            .revision_tracker
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .current()
     }
 
     /// Requests a single on-demand capture refresh without switching out of [`HubCadence::Idle`].
@@ -451,6 +463,52 @@ impl WarmScreenHub {
             if inner.a11y_event_epoch.load(Ordering::Acquire) != bound_event_epoch {
                 return;
             }
+            let mut layout_rects = Vec::new();
+            let mut modal_bounds = Vec::new();
+            let mut modal_detected = false;
+            let mut focused_node_id: Option<String> = None;
+            let mut focused_role_or_name: Option<String> = None;
+            for node in &raw_a11y.nodes {
+                let rect = (node.w > 0 && node.h > 0).then_some(axp_cu::Rect {
+                    x: node.x,
+                    y: node.y,
+                    width: node.w as u32,
+                    height: node.h as u32,
+                });
+                if let Some(r) = rect {
+                    layout_rects.push(r);
+                }
+                if matches!(
+                    node.role.to_ascii_lowercase().as_str(),
+                    "dialog" | "alertdialog"
+                ) {
+                    modal_detected = true;
+                    if let Some(r) = rect {
+                        modal_bounds.push(r);
+                    }
+                }
+                if node.focused && focused_node_id.is_none() {
+                    focused_node_id = Some(format!(
+                        "{}:{}:{},{},{}x{}",
+                        node.role, node.name, node.x, node.y, node.w, node.h
+                    ));
+                    focused_role_or_name = Some(format!("{}:{}", node.role, node.name));
+                }
+            }
+            let _ = inner
+                .revision_tracker
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .update(
+                    bound_frame_seq,
+                    active_win.as_ref(),
+                    None,
+                    &layout_rects,
+                    focused_node_id.as_deref(),
+                    focused_role_or_name.as_deref(),
+                    &modal_bounds,
+                    modal_detected,
+                );
             *a11y_guard = Some(WarmA11ySnapshot {
                 raw_a11y,
                 candidates,
@@ -566,7 +624,7 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
                     if let Ok((raw, frame_hash, Ok(luma))) = processed {
                         let unchanged = last_hash == Some(frame_hash);
 
-                        let notify_change = {
+                        let (notify_change, curr_seq) = {
                             let mut guard = inner.state.write().unwrap_or_else(|e| e.into_inner());
                             let mut changed = guard.active_window_id != active_window_id;
                             guard.raw_capture_supported = true;
@@ -593,8 +651,13 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
                                 last_luma = Some(luma);
                                 changed = true;
                             }
-                            changed
+                            (changed, guard.frame_seq)
                         };
+                        let _ = inner
+                            .revision_tracker
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .update_frame_and_window(curr_seq, active_window.as_ref(), None);
                         if notify_change {
                             while a11y_rx.try_recv().is_ok() {}
                             inner.a11y_event_epoch.fetch_add(1, Ordering::Release);
@@ -605,7 +668,7 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
                 }
                 Ok(None) => {
                     let now = Instant::now();
-                    let notify_change = {
+                    let (notify_change, curr_seq) = {
                         let mut guard = inner.state.write().unwrap_or_else(|e| e.into_inner());
                         let changed = guard.active_window_id != active_window_id;
                         guard.raw_capture_supported = false;
@@ -614,8 +677,13 @@ async fn poll_loop(backend: Arc<DesktopBackend>, inner: Arc<HubInner>, intervals
                         guard.active_window_title = active_window_title;
                         guard.active_window_app = active_window_app;
                         guard.last_verified_at = now;
-                        changed
+                        (changed, guard.frame_seq)
                     };
+                    let _ = inner
+                        .revision_tracker
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .update_frame_and_window(curr_seq, active_window.as_ref(), None);
                     if notify_change {
                         while a11y_rx.try_recv().is_ok() {}
                         inner.a11y_event_epoch.fetch_add(1, Ordering::Release);

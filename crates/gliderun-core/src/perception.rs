@@ -3,8 +3,10 @@ use axp_cu::reactive::{
 };
 use axp_cu::{
     A11ySnapshot, CompactA11ySnapshot, CoordSpace, DisplayGeometry, InputCoordSpace, LumaGrid,
-    MonitorInfo, PixelFormat, RawFrame, Screenshot, WindowInfo,
+    MonitorInfo, PixelFormat, RawFrame, Rect, Screenshot, WindowInfo,
 };
+
+use gliderun_types::ObservationIdentity;
 
 use crate::error::{GlideError, GlideResult};
 
@@ -2394,5 +2396,367 @@ pub fn translate_action_from_multi_surface(layout: &MultiSurfaceLayout, action: 
             }
         }
         other => other,
+    }
+}
+
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+fn hash_sorted_rects(rects: &[Rect], extra: Option<Rect>, seed: u64) -> u64 {
+    let mut all: Vec<(i32, i32, u32, u32)> =
+        Vec::with_capacity(rects.len() + usize::from(extra.is_some()));
+    if let Some(r) = extra {
+        all.push((r.x, r.y, r.width, r.height));
+    }
+    for r in rects {
+        all.push((r.x, r.y, r.width, r.height));
+    }
+    all.sort_unstable();
+    let mut h = seed;
+    for (x, y, w, ht) in all {
+        fnv1a_update(&mut h, &x.to_le_bytes());
+        fnv1a_update(&mut h, &y.to_le_bytes());
+        fnv1a_update(&mut h, &w.to_le_bytes());
+        fnv1a_update(&mut h, &ht.to_le_bytes());
+    }
+    h
+}
+
+fn hash_focus(
+    window_id: Option<&str>,
+    focused_node_id: Option<&str>,
+    focused_role_or_name: Option<&str>,
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for part in [window_id, focused_node_id, focused_role_or_name] {
+        fnv1a_update(&mut h, &[u8::from(part.is_some())]);
+        if let Some(s) = part {
+            fnv1a_update(&mut h, s.as_bytes());
+            fnv1a_update(&mut h, &[0xff]);
+        }
+    }
+    h
+}
+
+/// Perception-owned tracker maintaining monotonic [`ObservationIdentity`] revisions
+/// computed from real frame sequence, window, layout, focus, and modal fingerprints.
+#[derive(Debug, Clone, Default)]
+pub struct ObservationRevisionTracker {
+    identity: ObservationIdentity,
+    initialized: bool,
+    last_frame_seq: u64,
+    last_window_id: Option<String>,
+    last_window_title: Option<String>,
+    last_surface_id: Option<String>,
+    last_layout_fp: u64,
+    last_focus_fp: u64,
+    last_modal_detected: bool,
+    last_modal_fp: u64,
+}
+
+impl ObservationRevisionTracker {
+    /// Returns the most recently computed [`ObservationIdentity`].
+    #[must_use]
+    pub fn current(&self) -> ObservationIdentity {
+        self.identity.clone()
+    }
+
+    /// Updates frame and active-window metadata while preserving cached A11y focus/layout/modal
+    /// state if the active window ID did not change (clearing them on window change).
+    pub fn update_frame_and_window(
+        &mut self,
+        frame_seq: u64,
+        active_window: Option<&WindowInfo>,
+        surface_id: Option<&str>,
+    ) -> ObservationIdentity {
+        let win_id = active_window
+            .and_then(|w| w.window_id.as_deref())
+            .map(str::to_string);
+        if self.initialized && win_id == self.last_window_id {
+            let win_title = active_window.map(|w| w.title.clone());
+            let surf = surface_id.map(str::to_string);
+            let changed = frame_seq != self.last_frame_seq
+                || win_title != self.last_window_title
+                || surf != self.last_surface_id;
+            if changed {
+                self.last_frame_seq = frame_seq;
+                self.last_window_title = win_title.clone();
+                self.last_surface_id = surf.clone();
+                self.identity.revision = self.identity.revision.saturating_add(1);
+                self.identity.window_title = win_title;
+                self.identity.surface_id = surf;
+            }
+            return self.identity.clone();
+        }
+        self.update(
+            frame_seq,
+            active_window,
+            surface_id,
+            &[],
+            None,
+            None,
+            &[],
+            false,
+        )
+    }
+
+    /// Updates all observation fingerprints and increments only the revisions that changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        frame_seq: u64,
+        active_window: Option<&WindowInfo>,
+        surface_id: Option<&str>,
+        layout_rects: &[Rect],
+        focused_node_id: Option<&str>,
+        focused_role_or_name: Option<&str>,
+        modal_bounds: &[Rect],
+        modal_detected: bool,
+    ) -> ObservationIdentity {
+        let win_id = active_window
+            .and_then(|w| w.window_id.as_deref())
+            .map(str::to_string);
+        let win_title = active_window.map(|w| w.title.clone());
+        let surf = surface_id.map(str::to_string);
+        let focused_id = focused_node_id.map(str::to_string);
+
+        let layout_fp = hash_sorted_rects(
+            layout_rects,
+            active_window.and_then(|w| w.bounds),
+            0xcbf2_9ce4_8422_2325u64,
+        );
+        let focus_fp = hash_focus(win_id.as_deref(), focused_node_id, focused_role_or_name);
+        let modal_fp = hash_sorted_rects(
+            modal_bounds,
+            None,
+            if modal_detected {
+                0x9e37_79b9_7f4a_7c15u64
+            } else {
+                0xcbf2_9ce4_8422_2325u64
+            },
+        );
+        let modal_fingerprint = if modal_detected || !modal_bounds.is_empty() {
+            Some(modal_fp)
+        } else {
+            None
+        };
+
+        if !self.initialized {
+            self.initialized = true;
+            self.identity = ObservationIdentity {
+                revision: 1,
+                window_id: win_id.clone(),
+                window_title: win_title.clone(),
+                surface_id: surf.clone(),
+                layout_revision: 1,
+                focus_revision: 1,
+                modal_revision: u64::from(modal_detected),
+                focused_node_id: focused_id,
+                app_generation: None,
+                modal_fingerprint,
+            };
+        } else {
+            let frame_changed = frame_seq != self.last_frame_seq;
+            let layout_changed = layout_fp != self.last_layout_fp;
+            let focus_changed = win_id != self.last_window_id || focus_fp != self.last_focus_fp;
+            let modal_changed =
+                modal_detected != self.last_modal_detected || modal_fp != self.last_modal_fp;
+            let surface_changed = surf != self.last_surface_id;
+            let title_changed = win_title != self.last_window_title;
+
+            if layout_changed {
+                self.identity.layout_revision = self.identity.layout_revision.saturating_add(1);
+            }
+            if focus_changed {
+                self.identity.focus_revision = self.identity.focus_revision.saturating_add(1);
+            }
+            if modal_changed {
+                self.identity.modal_revision = self.identity.modal_revision.saturating_add(1);
+            }
+            if frame_changed
+                || layout_changed
+                || focus_changed
+                || modal_changed
+                || surface_changed
+                || title_changed
+            {
+                self.identity.revision = self.identity.revision.saturating_add(1);
+            }
+            self.identity.window_id = win_id.clone();
+            self.identity.window_title = win_title.clone();
+            self.identity.surface_id = surf.clone();
+            self.identity.focused_node_id = focused_id;
+            self.identity.modal_fingerprint = modal_fingerprint;
+        }
+
+        self.last_frame_seq = frame_seq;
+        self.last_window_id = win_id;
+        self.last_window_title = win_title;
+        self.last_surface_id = surf;
+        self.last_layout_fp = layout_fp;
+        self.last_focus_fp = focus_fp;
+        self.last_modal_detected = modal_detected;
+        self.last_modal_fp = modal_fp;
+        self.identity.clone()
+    }
+}
+
+#[cfg(test)]
+mod observation_revision_tests {
+    use super::*;
+
+    fn win(id: &str, title: &str, bounds: Rect) -> WindowInfo {
+        WindowInfo {
+            title: title.into(),
+            bounds: Some(bounds),
+            focused: true,
+            coord_space: InputCoordSpace::PhysicalPixels,
+            window_id: Some(id.into()),
+            app_name: Some("App".into()),
+            pid: Some(1),
+            process_start_time_ms: None,
+        }
+    }
+
+    #[test]
+    fn tracker_keeps_revisions_stable_and_tracks_focus_modal_and_layout() {
+        let mut tracker = ObservationRevisionTracker::default();
+        let w = win(
+            "w1",
+            "Editor",
+            Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+        );
+        let btn = Rect {
+            x: 10,
+            y: 10,
+            width: 100,
+            height: 30,
+        };
+
+        let id1 = tracker.update(
+            1,
+            Some(&w),
+            Some("d1"),
+            &[btn],
+            Some("n1"),
+            Some("btn"),
+            &[],
+            false,
+        );
+        assert_eq!(id1.revision, 1);
+        assert_eq!(id1.layout_revision, 1);
+        assert_eq!(id1.focus_revision, 1);
+        assert_eq!(id1.modal_revision, 0);
+        assert_eq!(id1.modal_fingerprint, None);
+
+        // Unchanged screen keeps identical revisions.
+        let id2 = tracker.update(
+            1,
+            Some(&w),
+            Some("d1"),
+            &[btn],
+            Some("n1"),
+            Some("btn"),
+            &[],
+            false,
+        );
+        assert_eq!(id2, id1);
+
+        // Two focus moves inside the same window increment focus_revision twice.
+        let id3 = tracker.update(
+            1,
+            Some(&w),
+            Some("d1"),
+            &[btn],
+            Some("n2"),
+            Some("input"),
+            &[],
+            false,
+        );
+        assert_eq!(id3.focus_revision, id1.focus_revision + 1);
+        assert_eq!(id3.layout_revision, id1.layout_revision);
+        assert_eq!(id3.revision, id1.revision + 1);
+
+        let id4 = tracker.update(
+            1,
+            Some(&w),
+            Some("d1"),
+            &[btn],
+            Some("n3"),
+            Some("save"),
+            &[],
+            false,
+        );
+        assert_eq!(id4.focus_revision, id1.focus_revision + 2);
+        assert_eq!(id4.revision, id1.revision + 2);
+
+        // Modal appears, then replaced by another modal -> modal_revision increments both times.
+        let m1 = Rect {
+            x: 100,
+            y: 100,
+            width: 200,
+            height: 150,
+        };
+        let m2 = Rect {
+            x: 120,
+            y: 120,
+            width: 260,
+            height: 180,
+        };
+        let id5 = tracker.update(
+            1,
+            Some(&w),
+            Some("d1"),
+            &[btn],
+            Some("n3"),
+            Some("save"),
+            &[m1],
+            true,
+        );
+        assert_eq!(id5.modal_revision, id4.modal_revision + 1);
+        assert!(id5.modal_fingerprint.is_some());
+
+        let id6 = tracker.update(
+            1,
+            Some(&w),
+            Some("d1"),
+            &[btn],
+            Some("n3"),
+            Some("save"),
+            &[m2],
+            true,
+        );
+        assert_eq!(id6.modal_revision, id5.modal_revision + 1);
+        assert_ne!(id6.modal_fingerprint, id5.modal_fingerprint);
+
+        // Layout change increments layout_revision without bumping focus_revision or modal_revision.
+        let btn_moved = Rect {
+            x: 40,
+            y: 20,
+            width: 100,
+            height: 30,
+        };
+        let id7 = tracker.update(
+            1,
+            Some(&w),
+            Some("d1"),
+            &[btn_moved],
+            Some("n3"),
+            Some("save"),
+            &[m2],
+            true,
+        );
+        assert_eq!(id7.layout_revision, id6.layout_revision + 1);
+        assert_eq!(id7.focus_revision, id6.focus_revision);
+        assert_eq!(id7.modal_revision, id6.modal_revision);
     }
 }

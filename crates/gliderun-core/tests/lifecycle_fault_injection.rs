@@ -25,10 +25,10 @@ use gliderun_core::task_runtime::{
 };
 use gliderun_core::{
     Action, ActionOutcome, ActionProposal, AxpCapabilityDescriptor, AxpInvokeResult,
-    ExecutionMechanism, ExecutionMode, ExecutionScope, GlideError, GlideResult, OcrCacheLookup,
-    OcrResultCache, PlanContext, Planner, PlannerRegistry, Preconditions, ProposalOrigin,
-    ProviderSpec, ProviderStatus, RoutingProfile, TrustPolicy, VoiceRegistry,
-    select_best_mechanism,
+    ExecutionMechanism, ExecutionMode, ExecutionScope, GlideError, GlideResult,
+    ObservationIdentity, OcrCacheLookup, OcrResultCache, PlanContext, Planner, PlannerRegistry,
+    Preconditions, ProposalOrigin, ProviderSpec, ProviderStatus, ResourceRequirement,
+    RoutingProfile, SubmissionPolicy, TrustPolicy, VoiceRegistry, select_best_mechanism,
 };
 use serde_json::json;
 
@@ -251,6 +251,7 @@ async fn batch_execution_aborts_on_window_precondition_mismatch() {
             }],
             mode: ExecutionMode::Confirm,
             backend: BackendKind::Demo,
+            submission_policy: SubmissionPolicy::ReplaceForeground,
             config: RunConfig {
                 scope: ExecutionScope::BackgroundWindow {
                     window_id: "missing-window-id-999".into(),
@@ -370,6 +371,7 @@ async fn task_tree_cancel_all_cancels_children_and_clears_state() {
             source: InputSource::Typed,
             kind: TaskKind::ComputerUse,
             mode: ExecutionMode::DryRun,
+            submission_policy: SubmissionPolicy::ReplaceForeground,
             provider: ProviderSpec::demo(),
             backend_kind: BackendKind::Demo,
             scope: ExecutionScope::FullDesktop,
@@ -815,6 +817,8 @@ async fn t1_axp_mutation_unknown_effect_executes_exactly_once_in_runner() {
     });
     let axp_reg = AxpNativeRegistry::new();
     axp_reg.register(client);
+    // Warm capability cache since planning snapshots are non-blocking.
+    let _ = axp_reg.refresh_app("notes").await.expect("warm notes");
 
     let planner = Arc::new(ScriptedPlanner::new(vec![
         vec![Action::AxpInvoke {
@@ -882,6 +886,8 @@ async fn t2_batch_unknown_effect_stops_remaining_actions() {
     });
     let axp_reg = AxpNativeRegistry::new();
     axp_reg.register(client);
+    // Warm capability cache since planning snapshots are non-blocking.
+    let _ = axp_reg.refresh_app("notes").await.expect("warm notes");
 
     let runner = GlideRunner::new(
         DesktopBackend::Demo,
@@ -1236,6 +1242,8 @@ async fn t10_uncertain_axp_mutation_never_triggers_visual_fallback() {
     });
     let axp_reg = AxpNativeRegistry::new();
     axp_reg.register(client);
+    // Warm capability cache since planning snapshots are non-blocking.
+    let _ = axp_reg.refresh_app("billing").await.expect("warm billing");
 
     let planner = Arc::new(ScriptedPlanner::new(vec![
         vec![Action::AxpInvoke {
@@ -1357,6 +1365,7 @@ async fn t12_cli_desktop_headless_share_equivalent_policy_and_config() {
             actions: vec![confirm_action.clone()],
             mode: ExecutionMode::Live,
             backend: BackendKind::Demo,
+            submission_policy: SubmissionPolicy::ReplaceForeground,
             config: cfg_cli.clone(),
             expected_frame_seq: None,
             screen_hub: None,
@@ -1424,4 +1433,318 @@ async fn t12_cli_desktop_headless_share_equivalent_policy_and_config() {
                 .is_ok_and(|o| o.steps.iter().all(|s| !s.executed)),
         "batch path must not execute Confirm without approval"
     );
+}
+
+// --- Stage 3 counterfactual tests (T13..T16) ---
+
+#[tokio::test]
+async fn t13_unknown_read_prefixed_axp_op_acquires_exclusive_resource() {
+    let reg = AxpNativeRegistry::new().with_discovery_config(
+        4,
+        Duration::from_millis(500),
+        Duration::from_millis(20),
+    );
+    let client = Arc::new(MockAxpClient {
+        app_id: "billing".into(),
+        caps: vec![AxpCapabilityDescriptor {
+            app_id: "billing".into(),
+            capability: "invoices".into(),
+            operation: "get_invoice".into(),
+            description: "Read-only invoice lookup".into(),
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            input_schema: None,
+        }],
+        next_result: AxpInvokeResult {
+            ok: true,
+            output: json!({"id": "1"}),
+            state_changed: false,
+            error: None,
+        },
+        invoke_calls: Arc::new(AtomicUsize::new(0)),
+    });
+    reg.register(client);
+
+    // Unknown read-prefixed operations without verified descriptor MUST be AppExclusive.
+    assert_eq!(
+        reg.resource_requirement_for_axp("billing", "invoices", "get_next_invoice_number"),
+        ResourceRequirement::AppExclusive("billing".into())
+    );
+    assert_eq!(
+        reg.resource_requirement_for_axp("billing", "auth", "get_or_create_session"),
+        ResourceRequirement::AppExclusive("billing".into())
+    );
+
+    // Fresh verified read_only && !destructive descriptor gets AppShared.
+    let _ = reg.refresh_app("billing").await.expect("refresh billing");
+    assert_eq!(
+        reg.resource_requirement_for_axp("billing", "invoices", "get_invoice"),
+        ResourceRequirement::AppShared("billing".into())
+    );
+
+    // After TTL expires, even a previously read-only descriptor reverts to AppExclusive.
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    assert_eq!(
+        reg.resource_requirement_for_axp("billing", "invoices", "get_invoice"),
+        ResourceRequirement::AppExclusive("billing".into())
+    );
+}
+
+struct SlowDiscoveryAxpClient {
+    app_id: String,
+    delay: Duration,
+    op_name: String,
+    fail: bool,
+}
+
+impl AxpNativeClient for SlowDiscoveryAxpClient {
+    fn app_id(&self) -> &str {
+        &self.app_id
+    }
+
+    fn discover_capabilities(&self) -> BoxFuture<'_, GlideResult<Vec<AxpCapabilityDescriptor>>> {
+        let delay = self.delay;
+        let app_id = self.app_id.clone();
+        let op_name = self.op_name.clone();
+        let fail = self.fail;
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            if fail {
+                return Err(GlideError::Provider("endpoint unavailable".into()));
+            }
+            Ok(vec![AxpCapabilityDescriptor {
+                app_id,
+                capability: "items".into(),
+                operation: op_name,
+                description: "test op".into(),
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                input_schema: None,
+            }])
+        })
+    }
+
+    fn invoke(
+        &self,
+        _capability: &str,
+        _operation: &str,
+        _params: serde_json::Value,
+    ) -> BoxFuture<'_, GlideResult<AxpInvokeResult>> {
+        Box::pin(async move {
+            Ok(AxpInvokeResult {
+                ok: true,
+                output: json!({}),
+                state_changed: false,
+                error: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn t14_app_restart_during_discovery_discards_old_capabilities_and_invalidates_stale_generation()
+ {
+    let reg = Arc::new(AxpNativeRegistry::new());
+    let gen_a = reg.register(Arc::new(SlowDiscoveryAxpClient {
+        app_id: "notes".into(),
+        delay: Duration::from_millis(80),
+        op_name: "old_op_v1".into(),
+        fail: false,
+    }));
+
+    // Start discovery for instance A.
+    let reg_a = Arc::clone(&reg);
+    let discover_a = tokio::spawn(async move { reg_a.refresh_app("notes").await });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // App restarts under same app_id with instance B.
+    let gen_b = reg.register(Arc::new(SlowDiscoveryAxpClient {
+        app_id: "notes".into(),
+        delay: Duration::from_millis(5),
+        op_name: "new_op_v2".into(),
+        fail: false,
+    }));
+    assert_ne!(gen_a, gen_b);
+    let caps_b = reg.refresh_app("notes").await.expect("refresh B");
+    assert_eq!(caps_b[0].operation, "new_op_v2");
+
+    // Let stale discovery A finish; cache must retain B's capabilities.
+    let _ = discover_a.await.expect("join A");
+    let cached = reg
+        .cached_capabilities_for_app("notes")
+        .expect("cached B caps");
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].operation, "new_op_v2");
+
+    // An Action::AxpInvoke carrying instance A's app_generation must fail with PreconditionChanged.
+    let executor = ActionExecutor::new(Arc::new(DesktopBackend::Demo), DesktopControlLease::new())
+        .with_axp_native(reg);
+    let trust = TrustPolicy::default();
+    let mut copy_win = None;
+    let mut cursor = None;
+    let mut editable = None;
+    let approve_all = AtomicBool::new(false);
+    let takeover = AtomicBool::new(false);
+    let cancel = CancelSignal::new();
+    let res = executor
+        .execute(
+            ActionProposal {
+                id: "stale-gen".into(),
+                task_id: 1,
+                action: Action::AxpInvoke {
+                    app_id: "notes".into(),
+                    capability: "items".into(),
+                    operation: "new_op_v2".into(),
+                    params: json!({}),
+                },
+                target: None,
+                preconditions: Preconditions {
+                    expected_frame_seq: None,
+                    expected_window_id: None,
+                    pinned_window_id: None,
+                    execution_scope: ExecutionScope::FullDesktop,
+                    require_no_modal: false,
+                    observation: Some(ObservationIdentity {
+                        app_generation: Some(gen_a),
+                        ..ObservationIdentity::default()
+                    }),
+                },
+                expected_effect: None,
+                origin: ProposalOrigin::Planner,
+            },
+            Duration::from_millis(200),
+            basic_policy_input(
+                ExecutionMode::Confirm,
+                &trust,
+                &mut copy_win,
+                &mut cursor,
+                &mut editable,
+                &approve_all,
+                &takeover,
+                &cancel,
+            ),
+        )
+        .await
+        .expect("executor result");
+    assert!(
+        matches!(res.outcome, ActionOutcome::PreconditionChanged { .. }),
+        "expected PreconditionChanged for stale app_generation, got {:?}",
+        res.outcome
+    );
+}
+
+#[tokio::test]
+async fn t15_twenty_unavailable_axp_endpoints_keep_warm_planning_responsive() {
+    let reg = Arc::new(AxpNativeRegistry::new().with_discovery_config(
+        4,
+        Duration::from_millis(500),
+        Duration::from_secs(30),
+    ));
+    reg.register(Arc::new(SlowDiscoveryAxpClient {
+        app_id: "warm".into(),
+        delay: Duration::from_millis(2),
+        op_name: "warm_op".into(),
+        fail: false,
+    }));
+    let _ = reg.refresh_app("warm").await.expect("warm cache");
+
+    for i in 0..20 {
+        reg.register(Arc::new(SlowDiscoveryAxpClient {
+            app_id: format!("dead-{i}"),
+            delay: Duration::from_millis(400),
+            op_name: "never".into(),
+            fail: true,
+        }));
+    }
+
+    let t0 = Instant::now();
+    let snap = reg.snapshot_capabilities_for_planning();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "planning snapshot blocked for {elapsed:?} with 20 dead endpoints"
+    );
+    assert!(
+        snap.iter()
+            .any(|c| c.app_id == "warm" && c.operation == "warm_op"),
+        "expected warm capability in planning snapshot, got {snap:?}"
+    );
+}
+
+#[tokio::test]
+async fn t16_two_independent_supervisor_tasks_complete_concurrently_without_cancellation() {
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let calls_a = Arc::new(AtomicUsize::new(0));
+    let calls_b = Arc::new(AtomicUsize::new(0));
+    let axp_reg = AxpNativeRegistry::new();
+    axp_reg.register(Arc::new(BarrierAxpClient {
+        app_id: "app-a".into(),
+        barrier: Arc::clone(&barrier),
+        calls: Arc::clone(&calls_a),
+    }));
+    axp_reg.register(Arc::new(BarrierAxpClient {
+        app_id: "app-b".into(),
+        barrier: Arc::clone(&barrier),
+        calls: Arc::clone(&calls_b),
+    }));
+    let axp_reg = Arc::new(axp_reg);
+    let session = Arc::new(std::sync::Mutex::new(ConversationSession::new_in_memory()));
+    let sup = TaskSupervisor::new(session, Some(Arc::new(DesktopBackend::Demo)))
+        .with_axp_native(Arc::clone(&axp_reg));
+
+    let make_spec = |app_id: &'static str, op: &'static str| {
+        let planner = Arc::new(ScriptedPlanner::new(vec![
+            vec![Action::AxpInvoke {
+                app_id: app_id.into(),
+                capability: "items".into(),
+                operation: op.into(),
+                params: json!({}),
+            }],
+            vec![Action::Done {
+                summary: format!("{app_id} done"),
+            }],
+        ]));
+        gliderun_core::task_runtime::RunSpec {
+            prompt: format!("run {app_id}"),
+            source: InputSource::Typed,
+            kind: TaskKind::ComputerUse,
+            mode: ExecutionMode::Confirm,
+            submission_policy: SubmissionPolicy::Concurrent,
+            provider: ProviderSpec::demo(),
+            backend_kind: BackendKind::Demo,
+            scope: ExecutionScope::FullDesktop,
+            config: RunConfig::default(),
+            trust_policy: Some(TrustPolicy::default()),
+            target_window: None,
+            use_session: false,
+            initial_run_state: None,
+            semantic_judge: None,
+            custom_planners: Some(registry_with_planner(planner)),
+            voice: None,
+            cached_ocr: None,
+            trace_bus: None,
+            screen_hub: None,
+            scope_override: None,
+            capture_guard: None,
+        }
+    };
+
+    let h_a = sup
+        .submit_computer_use(make_spec("app-a", "get_sync_a"))
+        .expect("submit app-a");
+    let h_b = sup
+        .submit_computer_use(make_spec("app-b", "get_sync_b"))
+        .expect("submit app-b");
+
+    let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(h_a.wait(), h_b.wait())
+    })
+    .await
+    .expect("two concurrent AXP supervisor tasks must both cross barrier");
+    assert!(res_a.is_ok(), "app-a failed: {res_a:?}");
+    assert!(res_b.is_ok(), "app-b failed: {res_b:?}");
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+    assert_eq!(calls_b.load(Ordering::SeqCst), 1);
 }
