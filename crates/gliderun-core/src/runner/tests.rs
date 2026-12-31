@@ -273,9 +273,11 @@ async fn instant_stop_aborts_in_flight_plan_stream_quickly() {
             &'a self,
             _model: &'a str,
             _ctx: &'a PlanContext,
-            _action_tx: tokio::sync::mpsc::Sender<Action>,
+            action_tx: tokio::sync::mpsc::Sender<Action>,
         ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
-            Box::pin(async {
+            Box::pin(async move {
+                // Like a real provider, keep the channel open while the plan is running.
+                let _action_tx = action_tx;
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 Ok(vec![])
             })
