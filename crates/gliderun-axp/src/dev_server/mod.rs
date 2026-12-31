@@ -14,7 +14,7 @@ use std::sync::Arc;
 use axp_core::InProcessProvider;
 use gliderun_types::ExecutionMode;
 
-pub use http::{build_dev_app_state, serve_dev_server};
+pub use http::{build_dev_app_state, build_dev_app_state_with_state, serve_dev_server};
 pub use state::DevServerState;
 pub(crate) use state::DevServerStateProvider;
 pub(crate) use tools::{CONFIG_WRITE_TOOLS, TOOL_NAMES};

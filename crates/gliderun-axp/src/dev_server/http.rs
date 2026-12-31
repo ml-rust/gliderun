@@ -16,7 +16,14 @@ use super::{DevServerConfig, build_gliderun_provider_with_max_mode};
 pub async fn build_dev_app_state(
     config: &DevServerConfig,
 ) -> GlideResult<(AppState, Arc<DevServerState>, String)> {
-    let state = Arc::new(DevServerState::new());
+    build_dev_app_state_with_state(config, Arc::new(DevServerState::new())).await
+}
+
+/// Build [`AppState`] using an explicit [`DevServerState`] (e.g. with a pre-wired AXP registry).
+pub async fn build_dev_app_state_with_state(
+    config: &DevServerConfig,
+    state: Arc<DevServerState>,
+) -> GlideResult<(AppState, Arc<DevServerState>, String)> {
     let provider = build_gliderun_provider_with_max_mode(
         Arc::clone(&state),
         config.allow_live,

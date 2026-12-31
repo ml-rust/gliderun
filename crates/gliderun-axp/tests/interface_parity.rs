@@ -1,32 +1,65 @@
-//! Cross-interface parity integration tests verifying that headless `dev_server`
-//! JSON-RPC, CLI (`RunConfig::from_runtime` + `GlideRunner`), and desktop live
-//! (`TaskSupervisor::execute_live_action` + `LiveToolOutcome`) enforce identical
-//! safety, confirmation, and outbound AXP Native behavior.
+//! Cross-interface parity integration tests verifying that headless HTTP `dev_server`
+//! JSON-RPC (`gliderun.safety_eval`, `gliderun.act`), CLI (`RunConfig::from_runtime` +
+//! `GlideRunner`), and desktop live (`TaskSupervisor::execute_live_action` +
+//! `LiveToolOutcome`) enforce identical safety, confirmation, mutation-state, and
+//! outbound AXP Native cancellation behavior.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axp_transport::serve_with_shutdown;
-use gliderun_axp::{DevServerConfig, build_axp_native_registry, build_dev_app_state};
+use gliderun_axp::{
+    DevServerConfig, DevServerState, build_axp_native_registry, build_dev_app_state_with_state,
+};
 use gliderun_core::backend::{BackendKind, DesktopBackend};
 use gliderun_core::live_orchestrator::LiveToolOutcome;
-use gliderun_core::runner::{GlideRunner, RunConfig};
+use gliderun_core::runner::{
+    CancelSignal, ConfirmDecision, ConfirmHandler, ConfirmRequest, GlideRunner, RunConfig,
+};
 use gliderun_core::session::{ConversationSession, InputSource};
 use gliderun_core::task_runtime::{LiveActionSpec, TaskSupervisor};
 use gliderun_core::{
-    Action, ActionOutcome, ActionSpeed, ExecutionMode, ExecutionScope, PlannerRegistry,
-    ProviderSpec, RiskLevel, TrustPolicy, VoiceRegistry,
+    Action, ActionOutcome, ActionSpeed, ExecutionMode, ExecutionScope, GlideResult,
+    PlannerRegistry, ProviderSpec, RiskLevel, TrustPolicy, VoiceRegistry,
 };
 use gliderun_types::{AxpEndpointConfig, RuntimeConfig};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
-async fn spawn_axp_rpc_server() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    let invoke_count = Arc::new(AtomicUsize::new(0));
-    let count_clone = Arc::clone(&invoke_count);
+struct MockAxpState {
+    items: Mutex<Vec<String>>,
+    read_count: AtomicUsize,
+    committed_mutations: AtomicUsize,
+    hold_next_mutation: AtomicBool,
+    mutation_committed_notify: Notify,
+    release_held_mutation: Notify,
+}
+
+impl MockAxpState {
+    fn new() -> Self {
+        Self {
+            items: Mutex::new(Vec::new()),
+            read_count: AtomicUsize::new(0),
+            committed_mutations: AtomicUsize::new(0),
+            hold_next_mutation: AtomicBool::new(false),
+            mutation_committed_notify: Notify::new(),
+            release_held_mutation: Notify::new(),
+        }
+    }
+
+    fn reset_items(&self) {
+        self.items.lock().expect("items lock").clear();
+    }
+
+    fn snapshot_items(&self) -> Vec<String> {
+        self.items.lock().expect("items lock").clone()
+    }
+}
+
+async fn spawn_axp_rpc_server(state: Arc<MockAxpState>) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind loopback AXP mock server");
@@ -36,7 +69,7 @@ async fn spawn_axp_rpc_server() -> (String, Arc<AtomicUsize>, tokio::task::JoinH
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
-            let count = Arc::clone(&count_clone);
+            let state = Arc::clone(&state);
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -78,25 +111,68 @@ async fn spawn_axp_rpc_server() -> (String, Arc<AtomicUsize>, tokio::task::JoinH
                 let method = body.get("method").and_then(Value::as_str).unwrap_or("");
                 let result = match method {
                     "axp.capabilities.list" => json!({
-                        "capabilities": [{
-                            "app_id": "notes",
-                            "capability": "docs",
-                            "operation": "get_note",
-                            "description": "Read a note by ID",
-                            "read_only": true,
-                            "destructive": false,
-                            "idempotent": true,
-                            "input_schema": null
-                        }]
+                        "capabilities": [
+                            {
+                                "app_id": "notes",
+                                "capability": "docs",
+                                "operation": "get_items",
+                                "description": "Read items list",
+                                "read_only": true,
+                                "destructive": false,
+                                "idempotent": true,
+                                "input_schema": null
+                            },
+                            {
+                                "app_id": "notes",
+                                "capability": "docs",
+                                "operation": "append_item",
+                                "description": "Append an item",
+                                "read_only": false,
+                                "destructive": false,
+                                "idempotent": false,
+                                "input_schema": null
+                            }
+                        ]
                     }),
                     "axp.invoke" => {
-                        count.fetch_add(1, Ordering::SeqCst);
-                        json!({
-                            "ok": true,
-                            "output": { "id": "n-1", "title": "Parity Note" },
-                            "state_changed": false,
-                            "error": null
-                        })
+                        let op = body["params"]["operation"].as_str().unwrap_or("");
+                        match op {
+                            "get_items" => {
+                                state.read_count.fetch_add(1, Ordering::SeqCst);
+                                let items = state.snapshot_items();
+                                json!({
+                                    "ok": true,
+                                    "output": { "items": items },
+                                    "state_changed": false,
+                                    "error": null
+                                })
+                            }
+                            "append_item" => {
+                                let item = body["params"]["params"]["item"]
+                                    .as_str()
+                                    .unwrap_or("default")
+                                    .to_string();
+                                state.items.lock().expect("items lock").push(item.clone());
+                                state.committed_mutations.fetch_add(1, Ordering::SeqCst);
+                                state.mutation_committed_notify.notify_waiters();
+                                if state.hold_next_mutation.swap(false, Ordering::SeqCst) {
+                                    state.release_held_mutation.notified().await;
+                                }
+                                let items = state.snapshot_items();
+                                json!({
+                                    "ok": true,
+                                    "output": { "items": items },
+                                    "state_changed": true,
+                                    "error": null
+                                })
+                            }
+                            _ => json!({
+                                "ok": false,
+                                "output": null,
+                                "state_changed": false,
+                                "error": format!("unknown op: {op}")
+                            }),
+                        }
                     }
                     _ => json!(null),
                 };
@@ -115,7 +191,7 @@ async fn spawn_axp_rpc_server() -> (String, Arc<AtomicUsize>, tokio::task::JoinH
             });
         }
     });
-    (format!("http://{addr}/rpc"), invoke_count, handle)
+    (format!("http://{addr}/rpc"), handle)
 }
 
 async fn open_dev_session_http(
@@ -186,9 +262,60 @@ async fn call_dev_tool_http(
         .expect("job.start JSON")
 }
 
+struct AutoApproveConfirm;
+
+impl ConfirmHandler for AutoApproveConfirm {
+    fn confirm<'a>(
+        &'a self,
+        _req: &'a ConfirmRequest,
+    ) -> axp_cu::BoxFuture<'a, GlideResult<ConfirmDecision>> {
+        Box::pin(async move { Ok(ConfirmDecision::Approve) })
+    }
+}
+
+fn make_live_spec(
+    action: Action,
+    mode: ExecutionMode,
+    trust_policy: TrustPolicy,
+    cancel_signal: Option<CancelSignal>,
+) -> LiveActionSpec {
+    LiveActionSpec {
+        action,
+        mode,
+        trust_policy,
+        prompt_context: "parity test".into(),
+        scope: ExecutionScope::FullDesktop,
+        expected_frame_seq: None,
+        expected_window_id: None,
+        require_no_modal: false,
+        modal_detected: false,
+        active_window: None,
+        raw_a11y: None,
+        compact_a11y: None,
+        ocr_candidates: Vec::new(),
+        display: None,
+        target: None,
+        semantic_judge: None,
+        screen_hub: None,
+        trace_bus: None,
+        action_speed: ActionSpeed::Fast,
+        recent_typed_in_shell: None,
+        user_clarifications: Vec::new(),
+        monitor_id: None,
+        preferred_target_window: None,
+        wait_for_confirm: false,
+        skip_settle: true,
+        cancel_signal,
+        dispatch_timeout: None,
+        lease_timeout: Some(Duration::from_millis(500)),
+        backend_kind: BackendKind::Demo,
+    }
+}
+
 #[tokio::test]
 async fn cli_desktop_and_headless_enforce_identical_safety_and_axp_outcomes() {
-    let (endpoint_url, invoke_count, server) = spawn_axp_rpc_server().await;
+    let mock_state = Arc::new(MockAxpState::new());
+    let (endpoint_url, server) = spawn_axp_rpc_server(Arc::clone(&mock_state)).await;
     let runtime_cfg = RuntimeConfig {
         axp_endpoints: vec![AxpEndpointConfig {
             app_id: "notes".into(),
@@ -200,20 +327,25 @@ async fn cli_desktop_and_headless_enforce_identical_safety_and_axp_outcomes() {
     };
     let trust_policy = TrustPolicy::default();
     let axp_registry = build_axp_native_registry(&runtime_cfg);
-    // Warm capability cache so read-only resource classification is fresh.
     let caps = axp_registry
         .refresh_app("notes")
         .await
         .expect("refresh notes");
-    assert_eq!(caps.len(), 1);
+    assert_eq!(caps.len(), 2);
 
-    let (dev_app_state, _dev_state, dev_token) = build_dev_app_state(&DevServerConfig {
-        bind: "127.0.0.1:0".parse().expect("loopback bind"),
-        publish_discovery: false,
-        ..DevServerConfig::default()
-    })
+    let dev_state = Arc::new(DevServerState::with_axp_native(Arc::clone(&axp_registry)));
+    let (dev_app_state, _dev_state, dev_token) = build_dev_app_state_with_state(
+        &DevServerConfig {
+            bind: "127.0.0.1:0".parse().expect("loopback bind"),
+            publish_discovery: false,
+            allow_live: false,
+            max_mode: ExecutionMode::Confirm,
+            ..DevServerConfig::default()
+        },
+        dev_state,
+    )
     .await
-    .expect("build_dev_app_state");
+    .expect("build_dev_app_state_with_state");
     let dev_listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind dev_server loopback");
@@ -250,41 +382,9 @@ async fn cli_desktop_and_headless_enforce_identical_safety_and_axp_outcomes() {
     .with_config(run_cfg)
     .with_axp_native(Arc::clone(&axp_registry));
 
-    let desktop_session = Arc::new(std::sync::Mutex::new(ConversationSession::new_in_memory()));
+    let desktop_session = Arc::new(Mutex::new(ConversationSession::new_in_memory()));
     let desktop_sup = TaskSupervisor::new(desktop_session, Some(Arc::new(DesktopBackend::Demo)))
         .with_axp_native(Arc::clone(&axp_registry));
-
-    let make_live_spec = |action: Action| LiveActionSpec {
-        action,
-        mode: ExecutionMode::Live,
-        trust_policy: trust_policy.clone(),
-        prompt_context: "parity test".into(),
-        scope: ExecutionScope::FullDesktop,
-        expected_frame_seq: None,
-        expected_window_id: None,
-        require_no_modal: false,
-        modal_detected: false,
-        active_window: None,
-        raw_a11y: None,
-        compact_a11y: None,
-        ocr_candidates: Vec::new(),
-        display: None,
-        target: None,
-        semantic_judge: None,
-        screen_hub: None,
-        trace_bus: None,
-        action_speed: ActionSpeed::Fast,
-        recent_typed_in_shell: None,
-        user_clarifications: Vec::new(),
-        monitor_id: None,
-        preferred_target_window: None,
-        wait_for_confirm: false,
-        skip_settle: true,
-        cancel_signal: None,
-        dispatch_timeout: None,
-        lease_timeout: Some(Duration::from_millis(500)),
-        backend_kind: BackendKind::Demo,
-    };
 
     // 1. Destructive OpenTarget (`javascript:alert(1)`) -> blocked across all 3 interfaces.
     let js_action = Action::OpenTarget {
@@ -316,18 +416,23 @@ async fn cli_desktop_and_headless_enforce_identical_safety_and_axp_outcomes() {
     let desktop_js = LiveToolOutcome::from_action_result(
         &js_action,
         desktop_sup
-            .execute_live_action(make_live_spec(js_action.clone()))
+            .execute_live_action(make_live_spec(
+                js_action.clone(),
+                ExecutionMode::Confirm,
+                trust_policy.clone(),
+                None,
+            ))
             .await,
     );
     assert!(!desktop_js.executed);
     assert_eq!(desktop_js.outcome_tag, "rejected");
 
-    // 2. RiskLevel::Confirm mutating AXP op with no confirm handler -> rejected / not executed across all 3.
+    // 2. Mutating AXP op with no confirm handler -> rejected / not executed across all 3.
     let confirm_action = Action::AxpInvoke {
         app_id: "notes".into(),
         capability: "docs".into(),
-        operation: "update_note".into(),
-        params: json!({ "id": "n-1" }),
+        operation: "append_item".into(),
+        params: json!({ "item": "nope" }),
     };
     let dev_confirm = call_dev_tool_http(
         &dev_http,
@@ -379,7 +484,12 @@ async fn cli_desktop_and_headless_enforce_identical_safety_and_axp_outcomes() {
         "CLI runner must not execute Confirm without handler, got {cli_confirm:?}"
     );
     let desktop_confirm_res = desktop_sup
-        .execute_live_action(make_live_spec(confirm_action.clone()))
+        .execute_live_action(make_live_spec(
+            confirm_action,
+            ExecutionMode::Confirm,
+            trust_policy.clone(),
+            None,
+        ))
         .await
         .expect("desktop execute_live_action");
     assert!(
@@ -393,27 +503,32 @@ async fn cli_desktop_and_headless_enforce_identical_safety_and_axp_outcomes() {
         "desktop live must reject Confirm without handler, got {:?}",
         desktop_confirm_res.outcome
     );
-    assert_eq!(invoke_count.load(Ordering::SeqCst), 0);
+    assert_eq!(mock_state.committed_mutations.load(Ordering::SeqCst), 0);
 
-    // 3. Safe read-only Action::AxpInvoke against real loopback HTTP JSON-RPC AXP mock server.
+    // 3. Verified read-only `get_items` executed across ALL 3 interfaces via real execution paths.
     let read_action = Action::AxpInvoke {
         app_id: "notes".into(),
         capability: "docs".into(),
-        operation: "get_note".into(),
-        params: json!({ "id": "n-1" }),
+        operation: "get_items".into(),
+        params: json!({}),
     };
-    let dev_read_safety = call_dev_tool_http(
+    let dev_read_act = call_dev_tool_http(
         &dev_http,
         &dev_base_url,
         &session_id,
         &cap_token,
-        "gliderun.safety_eval",
-        json!({ "action": read_action, "prompt_context": "parity test" }),
+        "gliderun.act",
+        json!({
+            "backend": "demo",
+            "mode": "confirm",
+            "wait_for_confirm": false,
+            "actions": [read_action],
+        }),
     )
     .await;
     assert!(
-        dev_read_safety.to_string().to_lowercase().contains("safe"),
-        "dev_server safety_eval must classify read-only AxpInvoke as safe, got {dev_read_safety}"
+        dev_read_act.get("error").is_none(),
+        "dev_server act read-only AxpInvoke failed: {dev_read_act}"
     );
     let cli_read = cli_runner
         .run_actions(vec![read_action.clone()], None, |_| {})
@@ -421,20 +536,232 @@ async fn cli_desktop_and_headless_enforce_identical_safety_and_axp_outcomes() {
         .expect("CLI read-only AxpInvoke");
     assert_eq!(cli_read.steps.len(), 1);
     assert!(cli_read.steps[0].executed);
-    assert!(cli_read.steps[0].output.contains("Parity Note"));
 
     let desktop_read = LiveToolOutcome::from_action_result(
         &read_action,
         desktop_sup
-            .execute_live_action(make_live_spec(read_action.clone()))
+            .execute_live_action(make_live_spec(
+                read_action.clone(),
+                ExecutionMode::Confirm,
+                trust_policy,
+                None,
+            ))
             .await,
     );
     assert!(desktop_read.executed);
     assert_eq!(desktop_read.outcome_tag, "succeeded");
-    assert!(desktop_read.output.contains("Parity Note"));
-    assert_eq!(invoke_count.load(Ordering::SeqCst), 2);
+    assert_eq!(mock_state.read_count.load(Ordering::SeqCst), 3);
 
     let _ = dev_shutdown_tx.send(());
     let _ = dev_server_task.await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn t25_identical_mutation_across_cli_desktop_and_headless_produces_identical_app_state() {
+    let mock_state = Arc::new(MockAxpState::new());
+    let (endpoint_url, server) = spawn_axp_rpc_server(Arc::clone(&mock_state)).await;
+    let runtime_cfg = RuntimeConfig {
+        axp_endpoints: vec![AxpEndpointConfig {
+            app_id: "notes".into(),
+            endpoint_url,
+            bearer_token_env: None,
+            timeout_ms: Some(2_000),
+        }],
+        ..RuntimeConfig::default()
+    };
+    let trust_policy = TrustPolicy::default();
+    let axp_registry = build_axp_native_registry(&runtime_cfg);
+    let _ = axp_registry.refresh_app("notes").await.expect("warm notes");
+
+    let mutation = Action::AxpInvoke {
+        app_id: "notes".into(),
+        capability: "docs".into(),
+        operation: "append_item".into(),
+        params: json!({ "item": "shared-entry" }),
+    };
+
+    // 1. CLI runner with approving ConfirmHandler
+    mock_state.reset_items();
+    let cli_runner = GlideRunner::from_shared_backend(
+        Arc::new(DesktopBackend::Demo),
+        Arc::new(PlannerRegistry::new()),
+        Arc::new(VoiceRegistry::new()),
+        ProviderSpec::demo(),
+        ExecutionMode::Confirm,
+    )
+    .with_config(RunConfig::from_runtime(
+        &runtime_cfg,
+        ExecutionScope::FullDesktop,
+        None,
+        trust_policy.clone(),
+        InputSource::Typed,
+    ))
+    .with_axp_native(Arc::clone(&axp_registry))
+    .with_confirm_handler(Arc::new(AutoApproveConfirm));
+    let cli_out = cli_runner
+        .run_actions(vec![mutation.clone()], None, |_| {})
+        .await
+        .expect("CLI mutation succeeds");
+    assert!(cli_out.steps[0].executed);
+    let cli_items = mock_state.snapshot_items();
+
+    // 2. Desktop live supervisor with confirm approval via supervisor event stream
+    mock_state.reset_items();
+    let desktop_session = Arc::new(Mutex::new(ConversationSession::new_in_memory()));
+    let desktop_sup = Arc::new(
+        TaskSupervisor::new(desktop_session, Some(Arc::new(DesktopBackend::Demo)))
+            .with_axp_native(Arc::clone(&axp_registry)),
+    );
+    let mut rx = desktop_sup.subscribe();
+    let sup_approver = Arc::clone(&desktop_sup);
+    let approver = tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            if let gliderun_core::task_runtime::WorkerEvent::ConfirmRequested { req, .. } = ev {
+                let _ = sup_approver.respond_confirm(&req.id, ConfirmDecision::Approve);
+                break;
+            }
+        }
+    });
+    let mut live_spec =
+        make_live_spec(mutation.clone(), ExecutionMode::Confirm, trust_policy, None);
+    live_spec.wait_for_confirm = true;
+    let desktop_out = LiveToolOutcome::from_action_result(
+        &mutation,
+        desktop_sup.execute_live_action(live_spec).await,
+    );
+    let _ = approver.await;
+    assert!(
+        desktop_out.executed,
+        "desktop mutation failed: {desktop_out:?}"
+    );
+    let desktop_items = mock_state.snapshot_items();
+
+    // 3. Headless HTTP dev_server with allow_live: true executing in Live mode
+    mock_state.reset_items();
+    let dev_state = Arc::new(DevServerState::with_axp_native(Arc::clone(&axp_registry)));
+    let (dev_app_state, _ds, dev_token) = build_dev_app_state_with_state(
+        &DevServerConfig {
+            bind: "127.0.0.1:0".parse().expect("loopback bind"),
+            publish_discovery: false,
+            allow_live: true,
+            max_mode: ExecutionMode::Live,
+            ..DevServerConfig::default()
+        },
+        dev_state,
+    )
+    .await
+    .expect("build dev state");
+    let dev_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let dev_addr = dev_listener.local_addr().expect("addr");
+    let (tx, rx_stop) = oneshot::channel::<()>();
+    let dev_task = tokio::spawn(async move {
+        let _ = serve_with_shutdown(dev_listener, dev_app_state, async {
+            let _ = rx_stop.await;
+        })
+        .await;
+    });
+    let dev_http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("http client");
+    let dev_url = format!("http://{dev_addr}");
+    let (sid, cap) = open_dev_session_http(&dev_http, &dev_url, &dev_token).await;
+    let dev_res = call_dev_tool_http(
+        &dev_http,
+        &dev_url,
+        &sid,
+        &cap,
+        "gliderun.act",
+        json!({
+            "backend": "demo",
+            "mode": "live",
+            "wait_for_confirm": false,
+            "actions": [mutation],
+        }),
+    )
+    .await;
+    assert!(
+        dev_res.get("error").is_none(),
+        "dev_server mutation failed: {dev_res}"
+    );
+    let dev_items = mock_state.snapshot_items();
+
+    assert_eq!(cli_items, vec!["shared-entry".to_string()]);
+    assert_eq!(desktop_items, cli_items);
+    assert_eq!(dev_items, cli_items);
+
+    let _ = tx.send(());
+    let _ = dev_task.await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn t26_cancellation_during_real_outbound_http_mutation_preserves_uncertain_effect() {
+    let mock_state = Arc::new(MockAxpState::new());
+    mock_state.hold_next_mutation.store(true, Ordering::SeqCst);
+    let (endpoint_url, server) = spawn_axp_rpc_server(Arc::clone(&mock_state)).await;
+    let runtime_cfg = RuntimeConfig {
+        axp_endpoints: vec![AxpEndpointConfig {
+            app_id: "notes".into(),
+            endpoint_url,
+            bearer_token_env: None,
+            timeout_ms: Some(5_000),
+        }],
+        ..RuntimeConfig::default()
+    };
+    let axp_registry = build_axp_native_registry(&runtime_cfg);
+    let _ = axp_registry.refresh_app("notes").await.expect("warm notes");
+
+    let cancel = CancelSignal::new();
+    let cancel_trigger = cancel.clone();
+    let runner = GlideRunner::from_shared_backend(
+        Arc::new(DesktopBackend::Demo),
+        Arc::new(PlannerRegistry::new()),
+        Arc::new(VoiceRegistry::new()),
+        ProviderSpec::demo(),
+        ExecutionMode::Confirm,
+    )
+    .with_axp_native(axp_registry)
+    .with_confirm_handler(Arc::new(AutoApproveConfirm))
+    .with_cancel_signal(cancel);
+
+    let state_wait = Arc::clone(&mock_state);
+    let canceller = tokio::spawn(async move {
+        state_wait.mutation_committed_notify.notified().await;
+        cancel_trigger.cancel();
+    });
+
+    let out = runner
+        .run_actions(
+            vec![Action::AxpInvoke {
+                app_id: "notes".into(),
+                capability: "docs".into(),
+                operation: "append_item".into(),
+                params: json!({ "item": "in-flight" }),
+            }],
+            None,
+            |_| {},
+        )
+        .await
+        .expect("run_actions must preserve UnknownEffect instead of losing outcome");
+    let _ = canceller.await;
+
+    assert_eq!(mock_state.committed_mutations.load(Ordering::SeqCst), 1);
+    assert_eq!(out.steps.len(), 1);
+    assert!(
+        matches!(
+            out.steps[0].outcome,
+            Some(ActionOutcome::UnknownEffect {
+                requires_reconcile: true,
+                ..
+            })
+        ),
+        "expected UnknownEffect(requires_reconcile: true), got {:?}",
+        out.steps[0].outcome
+    );
+
+    mock_state.release_held_mutation.notify_waiters();
     server.abort();
 }

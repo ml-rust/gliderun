@@ -26,6 +26,7 @@ pub(super) fn register(
 ) -> InProcessProviderBuilder {
     let doctor_state = Arc::clone(&state);
     let trace_state = Arc::clone(&state);
+    let safety_state = Arc::clone(&state);
     let export_log_state = Arc::clone(&state);
 
     builder
@@ -104,9 +105,25 @@ pub(super) fn register(
             None,
             Some(tool_annotations("gliderun.safety_eval")),
             move |args: &Value, _ctx: InvocationContext| -> InProcessFuture<'_> {
+                let state = Arc::clone(&safety_state);
                 Box::pin(async move {
                     let parsed: SafetyEvalArgs = serde_json::from_value(args.clone())
                         .map_err(|e| axp_invalid_params(format!("invalid safety_eval args: {e}")))?;
+                    let axp_effect_class = match &parsed.action {
+                        gliderun_types::Action::AxpInvoke {
+                            app_id,
+                            capability,
+                            operation,
+                            ..
+                        } => Some(
+                            state
+                                .supervisor
+                                .axp_native()
+                                .map(|r| r.effect_class_for_axp(app_id, capability, operation))
+                                .unwrap_or(gliderun_types::EffectClass::Unknown),
+                        ),
+                        _ => None,
+                    };
                     let ctx = SafetyContext {
                         prompt_context: parsed.prompt_context.as_deref().unwrap_or(""),
                         target: parsed.target.as_ref(),
@@ -120,6 +137,7 @@ pub(super) fn register(
                             .trust_policy
                             .unwrap_or_else(gliderun_policy::safety::TrustPolicy::load_default),
                         execution_mode: ExecutionMode::Confirm,
+                        axp_effect_class,
                     };
                     let decision = evaluate_action_with_context(&parsed.action, &ctx);
                     json_out(&decision)
