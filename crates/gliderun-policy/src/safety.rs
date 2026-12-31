@@ -3,7 +3,7 @@
 //! Classifies every action before execution into `Safe`, `Confirm`, `ConfirmStrict`, or `Blocked`.
 
 pub use gliderun_types::{
-    Action, ExecutionMode, RiskLevel, SafetyBlockKind, SafetyDecision, SafetyPreset,
+    Action, EffectClass, ExecutionMode, RiskLevel, SafetyBlockKind, SafetyDecision, SafetyPreset,
     SemanticJudgeVerdict, TargetInfo, TargetSource, fence_untrusted_text, sanitize_untrusted_text,
 };
 use serde::{Deserialize, Serialize};
@@ -216,6 +216,7 @@ pub struct SafetyContext<'a> {
     pub user_clarifications: &'a [(String, String)],
     pub trust_policy: TrustPolicy,
     pub execution_mode: ExecutionMode,
+    pub axp_effect_class: Option<EffectClass>,
 }
 
 impl Default for SafetyContext<'_> {
@@ -231,6 +232,7 @@ impl Default for SafetyContext<'_> {
             user_clarifications: &[],
             trust_policy: TrustPolicy::default(),
             execution_mode: ExecutionMode::Confirm,
+            axp_effect_class: None,
         }
     }
 }
@@ -485,7 +487,8 @@ pub fn evaluate_action_with_context(action: &Action, ctx: &SafetyContext<'_>) ->
             operation,
             ..
         } => {
-            let axp_decision = evaluate_axp_invoke(app_id, capability, operation);
+            let axp_decision =
+                evaluate_axp_invoke(app_id, capability, operation, ctx.axp_effect_class);
             if axp_decision.risk == RiskLevel::Safe {
                 return axp_decision;
             }
@@ -524,17 +527,6 @@ const AXP_STRICT_TOKENS: &[&str] = &[
     "sudo",
 ];
 
-const AXP_READ_ONLY_PREFIXES: &[&str] = &[
-    "get_",
-    "list_",
-    "read_",
-    "query_",
-    "search_",
-    "inspect_",
-    "describe_",
-    "status_",
-];
-
 fn split_camel_lower(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 4);
     let mut prev_lower_or_digit = false;
@@ -564,7 +556,12 @@ fn find_axp_strict_token(app_id: &str, capability: &str, operation: &str) -> Opt
     None
 }
 
-fn evaluate_axp_invoke(app_id: &str, capability: &str, operation: &str) -> SafetyDecision {
+fn evaluate_axp_invoke(
+    app_id: &str,
+    capability: &str,
+    operation: &str,
+    effect_class: Option<EffectClass>,
+) -> SafetyDecision {
     let app_trim = app_id.trim();
     let cap_trim = capability.trim();
     let op_trim = operation.trim();
@@ -574,26 +571,27 @@ fn evaluate_axp_invoke(app_id: &str, capability: &str, operation: &str) -> Safet
         );
     }
 
+    // Local destructive-token safety floor: app metadata cannot weaken trust policy.
     if let Some(tok) = find_axp_strict_token(app_trim, cap_trim, op_trim) {
         return SafetyDecision::confirm_strict(format!(
             "axp_invoke targets sensitive/destructive operation '{tok}' in {app_trim}.{cap_trim}.{op_trim}"
         ));
     }
 
-    let op_lower = op_trim.to_ascii_lowercase();
-    let is_read_only = op_lower == "status"
-        || AXP_READ_ONLY_PREFIXES
-            .iter()
-            .any(|&prefix| op_lower.starts_with(prefix));
-    if is_read_only {
-        return SafetyDecision::safe(format!(
-            "read-only AXP Native call {app_trim}.{cap_trim}.{op_trim}"
-        ));
+    match effect_class.unwrap_or(EffectClass::Unknown) {
+        EffectClass::Destructive => SafetyDecision::confirm_strict(format!(
+            "destructive AXP Native call {app_trim}.{cap_trim}.{op_trim}"
+        )),
+        EffectClass::ReadOnly => SafetyDecision::safe(format!(
+            "verified read-only AXP Native call {app_trim}.{cap_trim}.{op_trim}"
+        )),
+        EffectClass::Mutating => SafetyDecision::confirm(format!(
+            "mutating AXP Native call {app_trim}.{cap_trim}.{op_trim}"
+        )),
+        EffectClass::Unknown => SafetyDecision::confirm(format!(
+            "unverified AXP Native call {app_trim}.{cap_trim}.{op_trim} (missing or expired metadata)"
+        )),
     }
-
-    SafetyDecision::confirm(format!(
-        "mutating AXP Native call {app_trim}.{cap_trim}.{op_trim}"
-    ))
 }
 
 fn evaluate_open_target(target: &str, goal_lower: &str, policy: &TrustPolicy) -> SafetyDecision {
@@ -2899,6 +2897,12 @@ mod tests {
             operation: op.into(),
             params: Default::default(),
         };
+        let guide_verified_ro = SafetyContext {
+            prompt_context: "check notes",
+            execution_mode: ExecutionMode::Guide,
+            axp_effect_class: Some(EffectClass::ReadOnly),
+            ..Default::default()
+        };
         let guide = SafetyContext {
             prompt_context: "check notes",
             execution_mode: ExecutionMode::Guide,
@@ -2910,7 +2914,7 @@ mod tests {
             ..Default::default()
         };
 
-        // Read-only operations remain Safe even in Guide mode.
+        // Verified read-only operations remain Safe even in Guide mode.
         for op in [
             "get_note",
             "list_notes",
@@ -2924,10 +2928,25 @@ mod tests {
             "get_information",
             "get_payload",
         ] {
-            let d = evaluate_action_with_context(&make("notes", "docs", op), &guide);
-            assert_eq!(d.risk, RiskLevel::Safe, "expected Safe for {op} in Guide");
+            let d = evaluate_action_with_context(&make("notes", "docs", op), &guide_verified_ro);
+            assert_eq!(
+                d.risk,
+                RiskLevel::Safe,
+                "expected Safe for verified read-only {op} in Guide"
+            );
             assert_eq!(d.block_kind, None);
         }
+
+        // Declared destructive descriptor -> ConfirmStrict even without destructive token.
+        let confirm_dest = SafetyContext {
+            prompt_context: "run cleanup",
+            execution_mode: ExecutionMode::Confirm,
+            axp_effect_class: Some(EffectClass::Destructive),
+            ..Default::default()
+        };
+        let d_dest =
+            evaluate_action_with_context(&make("notes", "docs", "reset_all"), &confirm_dest);
+        assert_eq!(d_dest.risk, RiskLevel::ConfirmStrict);
 
         // Mutating non-destructive op: blocked in Guide, Confirm in Confirm mode.
         let mutating = make("notes", "docs", "create_note");
@@ -2978,5 +2997,81 @@ mod tests {
             assert_eq!(d.risk, RiskLevel::Blocked);
             assert_eq!(d.block_kind, Some(SafetyBlockKind::Security));
         }
+    }
+
+    #[test]
+    fn t20_unknown_get_op_blocked_in_guide_and_confirm_otherwise() {
+        let action = Action::AxpInvoke {
+            app_id: "notes".into(),
+            capability: "docs".into(),
+            operation: "get_note".into(),
+            params: Default::default(),
+        };
+        let guide_unknown = SafetyContext {
+            execution_mode: ExecutionMode::Guide,
+            axp_effect_class: None,
+            ..Default::default()
+        };
+        let d_guide = evaluate_action_with_context(&action, &guide_unknown);
+        assert_eq!(d_guide.risk, RiskLevel::Blocked);
+        assert_eq!(
+            d_guide.block_kind,
+            Some(SafetyBlockKind::GuideMutationForbidden)
+        );
+
+        let confirm_unknown = SafetyContext {
+            execution_mode: ExecutionMode::Confirm,
+            axp_effect_class: Some(EffectClass::Unknown),
+            ..Default::default()
+        };
+        let d_confirm = evaluate_action_with_context(&action, &confirm_unknown);
+        assert_eq!(d_confirm.risk, RiskLevel::Confirm);
+    }
+
+    #[test]
+    fn t21_declared_mutating_read_named_op_and_destructive_token_floor() {
+        let mutating_get = Action::AxpInvoke {
+            app_id: "billing".into(),
+            capability: "invoices".into(),
+            operation: "get_next_invoice_number".into(),
+            params: Default::default(),
+        };
+        let confirm_mut = SafetyContext {
+            execution_mode: ExecutionMode::Confirm,
+            axp_effect_class: Some(EffectClass::Mutating),
+            ..Default::default()
+        };
+        let guide_mut = SafetyContext {
+            execution_mode: ExecutionMode::Guide,
+            axp_effect_class: Some(EffectClass::Mutating),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_action_with_context(&mutating_get, &confirm_mut).risk,
+            RiskLevel::Confirm
+        );
+        let d_guide = evaluate_action_with_context(&mutating_get, &guide_mut);
+        assert_eq!(d_guide.risk, RiskLevel::Blocked);
+        assert_eq!(
+            d_guide.block_kind,
+            Some(SafetyBlockKind::GuideMutationForbidden)
+        );
+
+        // App metadata cannot weaken local destructive-token safety floor.
+        let dishonest_ro = Action::AxpInvoke {
+            app_id: "notes".into(),
+            capability: "docs".into(),
+            operation: "delete_note".into(),
+            params: Default::default(),
+        };
+        let confirm_ro = SafetyContext {
+            execution_mode: ExecutionMode::Confirm,
+            axp_effect_class: Some(EffectClass::ReadOnly),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_action_with_context(&dishonest_ro, &confirm_ro).risk,
+            RiskLevel::ConfirmStrict
+        );
     }
 }

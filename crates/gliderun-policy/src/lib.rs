@@ -3,8 +3,8 @@
 pub mod safety;
 
 pub use gliderun_types::{
-    RiskLevel, SafetyBlockKind, SafetyDecision, SafetyPreset, SemanticJudgeVerdict, TargetInfo,
-    TargetSource, fence_untrusted_text, sanitize_untrusted_text,
+    EffectClass, RiskLevel, SafetyBlockKind, SafetyDecision, SafetyPreset, SemanticJudgeVerdict,
+    TargetInfo, TargetSource, fence_untrusted_text, sanitize_untrusted_text,
 };
 pub use safety::{
     HeuristicSemanticSafetyJudge, SafetyContext, SemanticSafetyJudge, TrustPolicy, WebUrlOrigin,
