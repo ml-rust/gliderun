@@ -359,6 +359,33 @@ impl ActionOutcome {
     }
 }
 
+/// Classified side-effect level for an outbound AXP Native operation.
+///
+/// Missing, expired, or unverified operations MUST default to [`Self::Unknown`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectClass {
+    ReadOnly,
+    Mutating,
+    Destructive,
+    #[default]
+    Unknown,
+}
+
+impl EffectClass {
+    /// Derives [`EffectClass`] from a verified [`AxpCapabilityDescriptor`].
+    #[must_use]
+    pub fn from_descriptor(desc: &AxpCapabilityDescriptor) -> Self {
+        if desc.destructive {
+            Self::Destructive
+        } else if desc.read_only {
+            Self::ReadOnly
+        } else {
+            Self::Mutating
+        }
+    }
+}
+
 /// Metadata describing an operation exposed by an AXP Native application provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AxpCapabilityDescriptor {
@@ -898,6 +925,22 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&desc).expect("serialize descriptor"))
                 .expect("deserialize descriptor");
         assert_eq!(desc_rt, desc);
+        assert_eq!(EffectClass::from_descriptor(&desc), EffectClass::ReadOnly);
+
+        let mut mut_desc = desc.clone();
+        mut_desc.read_only = false;
+        assert_eq!(
+            EffectClass::from_descriptor(&mut_desc),
+            EffectClass::Mutating
+        );
+
+        let mut dest_desc = desc;
+        dest_desc.destructive = true;
+        assert_eq!(
+            EffectClass::from_descriptor(&dest_desc),
+            EffectClass::Destructive
+        );
+        assert_eq!(EffectClass::default(), EffectClass::Unknown);
 
         let res = AxpInvokeResult {
             ok: true,

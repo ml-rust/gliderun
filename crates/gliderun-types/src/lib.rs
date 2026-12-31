@@ -21,12 +21,12 @@ pub use config::{
 };
 pub use domain::{
     ALL_MONITORS_SENTINEL, ActionOutcome, ActionProposal, AxpCapabilityDescriptor, AxpInvokeResult,
-    CompositeMonitorLayout, CompositeMonitorPlacement, ConversationTurn, ExecutionMechanism,
-    ExecutionMode, ExecutionPhase, ExecutionScope, InputSource, Observation, ObservationFrame,
-    ObservationIdentity, PinnedWindowTarget, Preconditions, ProposalOrigin, ProviderStatus,
-    RecoveryLevel, ResourceRequirement, RiskLevel, RunPhase, SafetyBlockKind, SafetyDecision,
-    SafetyPreset, SemanticJudgeVerdict, StepOutcomeKind, SubmissionPolicy, TargetInfo,
-    TargetSource, TurnOutcome, select_best_mechanism,
+    CompositeMonitorLayout, CompositeMonitorPlacement, ConversationTurn, EffectClass,
+    ExecutionMechanism, ExecutionMode, ExecutionPhase, ExecutionScope, InputSource, Observation,
+    ObservationFrame, ObservationIdentity, PinnedWindowTarget, Preconditions, ProposalOrigin,
+    ProviderStatus, RecoveryLevel, ResourceRequirement, RiskLevel, RunPhase, SafetyBlockKind,
+    SafetyDecision, SafetyPreset, SemanticJudgeVerdict, StepOutcomeKind, SubmissionPolicy,
+    TargetInfo, TargetSource, TurnOutcome, select_best_mechanism,
 };
 pub use error::{GlideError, GlideResult};
 pub use sanitize::{fence_untrusted_text, sanitize_untrusted_text};
