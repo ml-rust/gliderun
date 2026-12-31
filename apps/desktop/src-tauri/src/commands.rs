@@ -1342,6 +1342,7 @@ pub(crate) async fn run_prompt_inner(
         source,
         kind: gliderun_core::TaskKind::ComputerUse,
         mode,
+        submission_policy: gliderun_core::SubmissionPolicy::ReplaceForeground,
         provider: spec,
         backend_kind,
         scope,

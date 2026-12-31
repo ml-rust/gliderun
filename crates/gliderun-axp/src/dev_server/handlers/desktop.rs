@@ -616,6 +616,7 @@ pub(super) fn register(
                         backend: backend_kind,
                         expected_frame_seq: parsed.expected_frame_seq,
                         wait_for_confirm: parsed.wait_for_confirm,
+                        submission_policy: gliderun_types::SubmissionPolicy::ReplaceForeground,
                         screen_hub,
                         capture_guard: None,
                         trace_bus: None,

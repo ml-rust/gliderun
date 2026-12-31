@@ -238,6 +238,7 @@ pub(super) fn register(
                         source: gliderun_types::domain::InputSource::Voice,
                         kind: gliderun_core::task_runtime::TaskKind::ComputerUse,
                         mode,
+                        submission_policy: gliderun_types::SubmissionPolicy::ReplaceForeground,
                         provider: provider_spec,
                         backend_kind,
                         scope: config.scope.clone(),

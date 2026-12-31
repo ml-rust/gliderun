@@ -244,7 +244,9 @@ pub fn build_axp_native_registry(runtime_cfg: &RuntimeConfig) -> Arc<AxpNativeRe
             }
         }
     }
-    Arc::new(registry)
+    let registry = Arc::new(registry);
+    registry.trigger_background_refresh();
+    registry
 }
 
 #[cfg(test)]

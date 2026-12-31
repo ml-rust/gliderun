@@ -594,6 +594,7 @@ pub(in crate::dev_server) async fn execute_run(
         source: gliderun_types::domain::InputSource::Typed,
         kind: gliderun_core::task_runtime::TaskKind::ComputerUse,
         mode: params.mode,
+        submission_policy: gliderun_types::SubmissionPolicy::ReplaceForeground,
         provider: provider_spec,
         backend_kind: params.backend_kind,
         scope: config.scope.clone(),
