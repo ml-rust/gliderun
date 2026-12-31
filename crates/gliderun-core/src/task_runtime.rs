@@ -24,7 +24,7 @@ use crate::error::{GlideError, GlideResult};
 use crate::execution::{
     ActionExecutor, ActionOutcome, ActionProposal, DEFAULT_LEASE_TIMEOUT,
     DEFAULT_LIVE_ACTION_TIMEOUT, DEFAULT_SPECULATIVE_TIMEOUT, ExecutionPolicyInput,
-    ExecutionResult, Preconditions, ProposalOrigin,
+    ExecutionResult, Preconditions, ProposalOrigin, ResourceScheduler,
 };
 use crate::provider::{PlannerRegistry, ProviderSpec};
 use crate::runner::{
@@ -633,6 +633,7 @@ impl AskUserHandler for SupervisorAskUserBridge {
 pub struct TaskSupervisor {
     next_run_id: AtomicU64,
     desktop_lease: DesktopControlLease,
+    scheduler: ResourceScheduler,
     active_desktop: Arc<Mutex<Option<ActiveDesktopSlot>>>,
     background_tasks: Arc<Mutex<HashMap<RunId, BackgroundSlot>>>,
     children: Arc<Mutex<HashMap<RunId, Vec<RunId>>>>,
@@ -643,15 +644,19 @@ pub struct TaskSupervisor {
     session: SharedSession,
     shared_backend: Option<Arc<DesktopBackend>>,
     axp_native: Option<Arc<AxpNativeRegistry>>,
+    screen_hub: Option<Arc<crate::screen_hub::WarmScreenHub>>,
 }
 
 impl TaskSupervisor {
     #[must_use]
     pub fn new(session: SharedSession, shared_backend: Option<Arc<DesktopBackend>>) -> Self {
         let (events_tx, _) = broadcast::channel(256);
+        let desktop_lease = DesktopControlLease::new();
+        let scheduler = ResourceScheduler::new(desktop_lease.clone());
         Self {
             next_run_id: AtomicU64::new(1),
-            desktop_lease: DesktopControlLease::new(),
+            desktop_lease,
+            scheduler,
             active_desktop: Arc::new(Mutex::new(None)),
             background_tasks: Arc::new(Mutex::new(HashMap::new())),
             children: Arc::new(Mutex::new(HashMap::new())),
@@ -662,6 +667,7 @@ impl TaskSupervisor {
             session,
             shared_backend,
             axp_native: None,
+            screen_hub: None,
         }
     }
 
@@ -669,6 +675,13 @@ impl TaskSupervisor {
     #[must_use]
     pub fn with_axp_native(mut self, registry: Arc<AxpNativeRegistry>) -> Self {
         self.axp_native = Some(registry);
+        self
+    }
+
+    /// Attaches a shared [`crate::screen_hub::WarmScreenHub`] used for fresh speculative commit evidence.
+    #[must_use]
+    pub fn with_screen_hub(mut self, hub: Arc<crate::screen_hub::WarmScreenHub>) -> Self {
+        self.screen_hub = Some(hub);
         self
     }
 
@@ -685,11 +698,12 @@ impl TaskSupervisor {
         }
     }
 
-    /// Returns a [`TaskSupervisor`] action executor sharing this supervisor's backend and lease.
+    /// Returns a [`TaskSupervisor`] action executor sharing this supervisor's backend, lease, and scheduler.
     #[must_use]
     pub fn action_executor(&self) -> Option<ActionExecutor> {
         self.shared_backend.as_ref().map(|b| {
-            let exec = ActionExecutor::new(Arc::clone(b), self.desktop_lease.clone());
+            let exec = ActionExecutor::new(Arc::clone(b), self.desktop_lease.clone())
+                .with_scheduler(self.scheduler.clone());
             match &self.axp_native {
                 Some(reg) => exec.with_axp_native(Arc::clone(reg)),
                 None => exec,
@@ -734,6 +748,7 @@ impl TaskSupervisor {
 
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let desktop_lease = self.desktop_lease.clone();
+        let scheduler = self.scheduler.clone();
         let active_desktop = Arc::clone(&self.active_desktop);
         let children = Arc::clone(&self.children);
         let pending_confirm = Arc::clone(&self.pending_confirm);
@@ -874,6 +889,7 @@ impl TaskSupervisor {
                                 spec.mode,
                             )
                             .with_desktop_lease(desktop_lease.clone())
+                            .with_scheduler(scheduler.clone())
                             .with_config(config)
                             .with_cancel_signal(cancel.clone())
                             .with_confirm_handler(Arc::new(SupervisorConfirmBridge {
@@ -1064,6 +1080,7 @@ impl TaskSupervisor {
 
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let desktop_lease = self.desktop_lease.clone();
+        let scheduler = self.scheduler.clone();
         let active_desktop = Arc::clone(&self.active_desktop);
         let children = Arc::clone(&self.children);
         let pending_confirm = Arc::clone(&self.pending_confirm);
@@ -1164,6 +1181,7 @@ impl TaskSupervisor {
                                 spec.mode,
                             )
                             .with_desktop_lease(desktop_lease.clone())
+                            .with_scheduler(scheduler.clone())
                             .with_config(spec.config)
                             .with_cancel_signal(cancel.clone())
                             .with_run_id(run_id)
@@ -1644,6 +1662,11 @@ impl TaskSupervisor {
         &self.desktop_lease
     }
 
+    #[must_use]
+    pub fn scheduler(&self) -> &ResourceScheduler {
+        &self.scheduler
+    }
+
     /// Executes a single live-session action through [`ActionExecutor`], enforcing
     /// lease acquisition, precondition revalidation, policy/semantic-judge evaluation,
     /// `Confirm` prompting (never auto-allowing `Confirm`), self-window bounds, and
@@ -1660,7 +1683,8 @@ impl TaskSupervisor {
         } else {
             Arc::new(DesktopBackend::resolve(spec.backend_kind)?)
         };
-        let mut executor = ActionExecutor::new(backend, self.desktop_lease.clone());
+        let mut executor = ActionExecutor::new(backend, self.desktop_lease.clone())
+            .with_scheduler(self.scheduler.clone());
         if let Some(reg) = self.axp_native.as_ref() {
             executor = executor.with_axp_native(Arc::clone(reg));
         }
@@ -1682,6 +1706,7 @@ impl TaskSupervisor {
                 pinned_window_id: None,
                 execution_scope: spec.scope,
                 require_no_modal: spec.require_no_modal,
+                observation: None,
             },
             expected_effect: None,
             origin: ProposalOrigin::Live,
@@ -1779,7 +1804,8 @@ impl TaskSupervisor {
             });
         };
 
-        let mut executor = ActionExecutor::new(Arc::clone(backend), self.desktop_lease.clone());
+        let mut executor = ActionExecutor::new(Arc::clone(backend), self.desktop_lease.clone())
+            .with_scheduler(self.scheduler.clone());
         if let Some(reg) = self.axp_native.as_ref() {
             executor = executor.with_axp_native(Arc::clone(reg));
         }
@@ -1820,7 +1846,7 @@ impl TaskSupervisor {
             last_targeted_editable_node_id: &mut last_editable,
             monitor: None,
             reused_pre_frame: None,
-            screen_hub: None,
+            screen_hub: self.screen_hub.as_ref(),
             confirm_handler: None,
             semantic_judge: None,
             trace_bus: None,
@@ -1958,6 +1984,7 @@ mod tests {
             },
             executed: true,
             output: "clicked".into(),
+            outcome: None,
         });
         match reducer.reduce_run_event(&step_ev) {
             Some(WorkerEvent::StepSummary {

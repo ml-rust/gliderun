@@ -1,3 +1,4 @@
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axp_cu::reactive::{
@@ -61,6 +62,7 @@ fn scene_and_ocr_candidates_render_into_plan_context() {
         session_id: None,
         preferred_languages: Vec::new(),
         response_language_policy: crate::config::ResponseLanguagePolicy::default(),
+        axp_capabilities: Vec::new(),
     };
     let rendered = ctx.render_user_text();
     assert!(rendered.contains("Foreground modal detected"));
@@ -271,7 +273,7 @@ async fn instant_stop_aborts_in_flight_plan_stream_quickly() {
             &'a self,
             _model: &'a str,
             _ctx: &'a PlanContext,
-            _on_action: &'a mut (dyn FnMut(Action) + Send),
+            _action_tx: tokio::sync::mpsc::Sender<Action>,
         ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
             Box::pin(async {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
@@ -390,7 +392,7 @@ impl Planner for SlowStreamingPlanner {
         &'a self,
         _model: &'a str,
         _ctx: &'a PlanContext,
-        on_action: &'a mut (dyn FnMut(Action) + Send),
+        action_tx: tokio::sync::mpsc::Sender<Action>,
     ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
         Box::pin(async move {
             let a1 = Action::Scroll {
@@ -399,7 +401,7 @@ impl Planner for SlowStreamingPlanner {
                 clicks: -1,
                 surface: None,
             };
-            on_action(a1.clone());
+            let _ = action_tx.send(a1.clone()).await;
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             let a2 = Action::Done {
                 summary: "done streaming".into(),
@@ -407,7 +409,7 @@ impl Planner for SlowStreamingPlanner {
             if let Ok(mut guard) = self.stream_finished_at.lock() {
                 *guard = Some(std::time::Instant::now());
             }
-            on_action(a2.clone());
+            let _ = action_tx.send(a2.clone()).await;
             Ok(vec![a1, a2])
         })
     }
@@ -1340,14 +1342,16 @@ async fn l2_pivot_escalates_thinking_override_to_high() {
             &'a self,
             _model: &'a str,
             ctx: &'a PlanContext,
-            on_action: &'a mut (dyn FnMut(Action) + Send),
+            action_tx: tokio::sync::mpsc::Sender<Action>,
         ) -> axp_cu::BoxFuture<'a, GlideResult<Vec<Action>>> {
             self.recorded.lock().unwrap().push(ctx.thinking_override);
             let act = Action::Done {
                 summary: "done".into(),
             };
-            on_action(act.clone());
-            Box::pin(async move { Ok(vec![act]) })
+            Box::pin(async move {
+                let _ = action_tx.send(act.clone()).await;
+                Ok(vec![act])
+            })
         }
     }
 
@@ -1463,7 +1467,7 @@ async fn semantic_safety_judge_upgrades_safe_click_to_confirm_strict_in_live() {
             &'a self,
             _model: &'a str,
             _ctx: &'a PlanContext,
-            on_action: &'a mut (dyn FnMut(Action) + Send),
+            action_tx: tokio::sync::mpsc::Sender<Action>,
         ) -> axp_cu::BoxFuture<'a, GlideResult<Vec<Action>>> {
             let act = Action::Click {
                 x: 100,
@@ -1472,8 +1476,10 @@ async fn semantic_safety_judge_upgrades_safe_click_to_confirm_strict_in_live() {
                 double: false,
                 surface: None,
             };
-            on_action(act.clone());
-            Box::pin(async move { Ok(vec![act]) })
+            Box::pin(async move {
+                let _ = action_tx.send(act.clone()).await;
+                Ok(vec![act])
+            })
         }
     }
 
@@ -5508,4 +5514,290 @@ async fn run_cached_ocr_matches_extract_and_merge_on_hidpi_negative_origin() {
     assert_eq!(partial.len(), 1);
     assert_eq!(partial[0].bbox, baseline[0].bbox);
     assert_eq!(partial[0].action, baseline[0].action);
+}
+
+#[tokio::test]
+async fn window_change_during_inference_invalidates_action_on_mock_backend() {
+    use std::sync::atomic::AtomicBool;
+
+    struct WindowSwitchMockBackend {
+        active_window: Arc<Mutex<Option<WindowInfo>>>,
+        click_count: Arc<AtomicUsize>,
+    }
+
+    impl axp_cu::ScreenCapture for WindowSwitchMockBackend {
+        fn capture_screen(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::Screenshot>> {
+            Box::pin(async {
+                Ok(axp_cu::Screenshot {
+                    bytes: Vec::new(),
+                    mime_type: "image/jpeg".into(),
+                    width: Some(320),
+                    height: Some(180),
+                })
+            })
+        }
+
+        fn capture_raw(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<RawFrame>>> {
+            Box::pin(async {
+                Ok(Some(RawFrame {
+                    width: 320,
+                    height: 180,
+                    format: axp_cu::PixelFormat::Rgba8,
+                    bytes: vec![120u8; 320 * 180 * 4],
+                    display: None,
+                }))
+            })
+        }
+
+        fn active_window(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<WindowInfo>>> {
+            let win = self.active_window.lock().unwrap().clone();
+            Box::pin(async move { Ok(win) })
+        }
+
+        fn cursor_state(
+            &self,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<axp_cu::CursorState>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    impl axp_cu::InputInjector for WindowSwitchMockBackend {
+        fn click(
+            &self,
+            _x: i32,
+            _y: i32,
+            _button: axp_cu::ClickButton,
+            _double: bool,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            self.click_count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".into(),
+                    output: "clicked".into(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn type_text(
+            &self,
+            _text: &str,
+            _press_enter: bool,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".into(),
+                    output: "typed".into(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn hotkey(
+            &self,
+            _keys: &[String],
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".into(),
+                    output: "hotkey".into(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn scroll(
+            &self,
+            _x: i32,
+            _y: i32,
+            _clicks: i32,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".into(),
+                    output: "scroll".into(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::A11yReader for WindowSwitchMockBackend {
+        fn read_a11y(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<A11ySnapshot>> {
+            Box::pin(async {
+                Ok(A11ySnapshot {
+                    nodes: Vec::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::ShellExecutor for WindowSwitchMockBackend {
+        fn exec_shell(
+            &self,
+            _command: &str,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".into(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::Clipboard for WindowSwitchMockBackend {
+        fn read_clipboard(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<String>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn write_clipboard(&self, _text: &str) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl axp_cu::WindowManager for WindowSwitchMockBackend {
+        fn list_windows(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Vec<WindowInfo>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn focus_window<'a>(
+            &'a self,
+            _id_or_title: &'a str,
+        ) -> axp_cu::BoxFuture<'a, axp_cu::CuResult<WindowInfo>> {
+            Box::pin(async { Err(axp_cu::CuError::Unsupported("mock".into())) })
+        }
+    }
+
+    struct DriftDuringInferencePlanner {
+        active_window: Arc<Mutex<Option<WindowInfo>>>,
+        switched: AtomicBool,
+    }
+
+    impl Planner for DriftDuringInferencePlanner {
+        fn id(&self) -> &'static str {
+            "drift-planner"
+        }
+
+        fn default_model(&self) -> &str {
+            "test-model"
+        }
+
+        fn status(&self) -> ProviderStatus {
+            ProviderStatus {
+                id: "drift-planner".into(),
+                aliases: vec![],
+                default_model: "test-model".into(),
+                available: true,
+                source: "test".into(),
+                kind: "local".into(),
+                detail_hint: None,
+            }
+        }
+
+        fn plan<'a>(
+            &'a self,
+            _model: &'a str,
+            _ctx: &'a PlanContext,
+        ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+            Box::pin(async {
+                Ok(vec![Action::Done {
+                    summary: "done".into(),
+                }])
+            })
+        }
+
+        fn plan_stream<'a>(
+            &'a self,
+            _model: &'a str,
+            _ctx: &'a PlanContext,
+            action_tx: tokio::sync::mpsc::Sender<Action>,
+        ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+            let act = if !self.switched.swap(true, Ordering::AcqRel) {
+                *self.active_window.lock().unwrap() = Some(WindowInfo {
+                    title: "Different App".into(),
+                    app_name: Some("otherapp".into()),
+                    window_id: Some("win-b".into()),
+                    pid: Some(200),
+                    bounds: None,
+                    focused: true,
+                    coord_space: Default::default(),
+                    process_start_time_ms: None,
+                });
+                Action::Click {
+                    x: 100,
+                    y: 100,
+                    button: "left".into(),
+                    double: false,
+                    surface: None,
+                }
+            } else {
+                Action::Done {
+                    summary: "replanned after drift".into(),
+                }
+            };
+            Box::pin(async move {
+                let _ = action_tx.send(act.clone()).await;
+                Ok(vec![act])
+            })
+        }
+    }
+
+    let active_window = Arc::new(Mutex::new(Some(WindowInfo {
+        title: "Target App".into(),
+        app_name: Some("targetapp".into()),
+        window_id: Some("win-a".into()),
+        pid: Some(100),
+        bounds: None,
+        focused: true,
+        coord_space: Default::default(),
+        process_start_time_ms: None,
+    })));
+    let click_count = Arc::new(AtomicUsize::new(0));
+    let backend = Arc::new(DesktopBackend::Mock(Arc::new(WindowSwitchMockBackend {
+        active_window: Arc::clone(&active_window),
+        click_count: Arc::clone(&click_count),
+    })));
+    let mut planners = PlannerRegistry::new();
+    planners.register(Arc::new(DriftDuringInferencePlanner {
+        active_window,
+        switched: AtomicBool::new(false),
+    }));
+    let runner = GlideRunner::from_shared_backend(
+        backend,
+        Arc::new(planners),
+        Arc::new(VoiceRegistry::new()),
+        ProviderSpec::parse("drift-planner:test-model").expect("valid spec"),
+        ExecutionMode::Live,
+    )
+    .with_config(RunConfig {
+        observe_screen: false,
+        observe_a11y: false,
+        max_turns: 3,
+        ..RunConfig::default()
+    });
+
+    let outcome = runner
+        .run("click target")
+        .await
+        .expect("runner replans after precondition change");
+    assert_eq!(click_count.load(Ordering::SeqCst), 0);
+    assert!(outcome.steps.iter().any(|s| {
+        !s.executed
+            && matches!(
+                &s.outcome,
+                Some(gliderun_types::ActionOutcome::PreconditionChanged { .. })
+            )
+    }));
+    assert_eq!(
+        outcome.done_summary.as_deref(),
+        Some("replanned after drift")
+    );
 }

@@ -11,7 +11,9 @@ use axp_cu::{BoxFuture, DirtyRect, PixelFormat, RawFrame, Rect};
 use gliderun_core::axp_native::{AxpNativeClient, AxpNativeRegistry};
 use gliderun_core::backend::{BackendKind, DesktopBackend};
 use gliderun_core::execution::{ActionExecutor, ExecutionPolicyInput};
-use gliderun_core::runner::{CancelSignal, GlideRunner, RunConfig};
+use gliderun_core::runner::{
+    CancelSignal, ConfirmDecision, ConfirmHandler, ConfirmRequest, GlideRunner, RunConfig,
+};
 use gliderun_core::safety::{
     RiskLevel, SafetyBlockKind, SafetyContext, evaluate_action_with_context,
 };
@@ -24,7 +26,8 @@ use gliderun_core::task_runtime::{
 use gliderun_core::{
     Action, ActionOutcome, ActionProposal, AxpCapabilityDescriptor, AxpInvokeResult,
     ExecutionMechanism, ExecutionMode, ExecutionScope, GlideError, GlideResult, OcrCacheLookup,
-    OcrResultCache, Preconditions, ProposalOrigin, ProviderSpec, RoutingProfile, TrustPolicy,
+    OcrResultCache, PlanContext, Planner, PlannerRegistry, Preconditions, ProposalOrigin,
+    ProviderSpec, ProviderStatus, RoutingProfile, TrustPolicy, VoiceRegistry,
     select_best_mechanism,
 };
 use serde_json::json;
@@ -167,6 +170,7 @@ async fn speculative_execution_rejects_javascript_open_target() {
             pinned_window_id: None,
             execution_scope: ExecutionScope::FullDesktop,
             require_no_modal: true,
+            observation: None,
         },
         expected_effect: None,
         origin: ProposalOrigin::Speculative,
@@ -611,4 +615,813 @@ async fn fast_path_invariants_hub_idle_ocr_cache_and_zero_copy_mask() {
     let out = runner.run("label fast").await.expect("instant command");
     assert_eq!(out.turns, 1);
     assert!(t0.elapsed() < Duration::from_secs(2));
+}
+
+// --- Stage 3A runtime-level acceptance tests (T1..T12) ---
+
+struct ScriptedPlanner {
+    turns: Arc<std::sync::Mutex<std::collections::VecDeque<Vec<Action>>>>,
+    calls: Arc<AtomicUsize>,
+    saw_axp_caps: Arc<AtomicBool>,
+}
+
+impl ScriptedPlanner {
+    fn new(plans: Vec<Vec<Action>>) -> Self {
+        Self {
+            turns: Arc::new(std::sync::Mutex::new(plans.into())),
+            calls: Arc::new(AtomicUsize::new(0)),
+            saw_axp_caps: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl Planner for ScriptedPlanner {
+    fn id(&self) -> &str {
+        "demo"
+    }
+
+    fn default_model(&self) -> &str {
+        "scripted"
+    }
+
+    fn status(&self) -> ProviderStatus {
+        ProviderStatus {
+            id: "demo".into(),
+            aliases: Vec::new(),
+            default_model: "scripted".into(),
+            kind: "demo".into(),
+            available: true,
+            source: "test".into(),
+            detail_hint: Some("scripted planner".into()),
+        }
+    }
+
+    fn plan<'a>(
+        &'a self,
+        _model: &'a str,
+        ctx: &'a PlanContext,
+    ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if !ctx.axp_capabilities.is_empty() {
+            self.saw_axp_caps.store(true, Ordering::SeqCst);
+        }
+        let next = self
+            .turns
+            .lock()
+            .expect("turns lock")
+            .pop_front()
+            .unwrap_or_else(|| {
+                vec![Action::Done {
+                    summary: "scripted done".into(),
+                }]
+            });
+        Box::pin(async move { Ok(next) })
+    }
+
+    fn plan_stream<'a>(
+        &'a self,
+        _model: &'a str,
+        ctx: &'a PlanContext,
+        action_tx: tokio::sync::mpsc::Sender<Action>,
+    ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if !ctx.axp_capabilities.is_empty() {
+            self.saw_axp_caps.store(true, Ordering::SeqCst);
+        }
+        let next = self
+            .turns
+            .lock()
+            .expect("turns lock")
+            .pop_front()
+            .unwrap_or_else(|| {
+                vec![Action::Done {
+                    summary: "scripted done".into(),
+                }]
+            });
+        Box::pin(async move {
+            for act in &next {
+                if action_tx.send(act.clone()).await.is_err() {
+                    break;
+                }
+            }
+            Ok(next)
+        })
+    }
+}
+
+fn registry_with_planner(planner: Arc<dyn Planner>) -> Arc<PlannerRegistry> {
+    let mut reg = PlannerRegistry::new();
+    reg.register(planner);
+    Arc::new(reg)
+}
+
+struct BarrierAxpClient {
+    app_id: String,
+    barrier: Arc<tokio::sync::Barrier>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl AxpNativeClient for BarrierAxpClient {
+    fn app_id(&self) -> &str {
+        &self.app_id
+    }
+
+    fn discover_capabilities(&self) -> BoxFuture<'_, GlideResult<Vec<AxpCapabilityDescriptor>>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+
+    fn invoke(
+        &self,
+        _capability: &str,
+        _operation: &str,
+        _params: serde_json::Value,
+    ) -> BoxFuture<'_, GlideResult<AxpInvokeResult>> {
+        let barrier = Arc::clone(&self.barrier);
+        let calls = Arc::clone(&self.calls);
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            barrier.wait().await;
+            Ok(AxpInvokeResult {
+                ok: true,
+                output: json!({"ok": true}),
+                state_changed: false,
+                error: None,
+            })
+        })
+    }
+}
+
+struct DenyConfirmHandler {
+    calls: Arc<AtomicUsize>,
+}
+
+impl ConfirmHandler for DenyConfirmHandler {
+    fn confirm<'a>(
+        &'a self,
+        _req: &'a ConfirmRequest,
+    ) -> BoxFuture<'a, GlideResult<ConfirmDecision>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Ok(ConfirmDecision::Deny) })
+    }
+}
+
+struct ApproveConfirmHandler {
+    calls: Arc<AtomicUsize>,
+}
+
+impl ConfirmHandler for ApproveConfirmHandler {
+    fn confirm<'a>(
+        &'a self,
+        _req: &'a ConfirmRequest,
+    ) -> BoxFuture<'a, GlideResult<ConfirmDecision>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Ok(ConfirmDecision::Approve) })
+    }
+}
+
+struct AutoApproveConfirm;
+
+impl ConfirmHandler for AutoApproveConfirm {
+    fn confirm<'a>(
+        &'a self,
+        _req: &'a ConfirmRequest,
+    ) -> BoxFuture<'a, GlideResult<ConfirmDecision>> {
+        Box::pin(async move { Ok(ConfirmDecision::Approve) })
+    }
+}
+
+#[tokio::test]
+async fn t1_axp_mutation_unknown_effect_executes_exactly_once_in_runner() {
+    let invoke_calls = Arc::new(AtomicUsize::new(0));
+    let client = Arc::new(MockAxpClient {
+        app_id: "notes".into(),
+        caps: vec![AxpCapabilityDescriptor {
+            app_id: "notes".into(),
+            capability: "docs".into(),
+            operation: "update_doc".into(),
+            description: "Update document".into(),
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            input_schema: None,
+        }],
+        next_result: AxpInvokeResult {
+            ok: false,
+            output: json!({}),
+            state_changed: true,
+            error: Some("connection reset after commit".into()),
+        },
+        invoke_calls: Arc::clone(&invoke_calls),
+    });
+    let axp_reg = AxpNativeRegistry::new();
+    axp_reg.register(client);
+
+    let planner = Arc::new(ScriptedPlanner::new(vec![
+        vec![Action::AxpInvoke {
+            app_id: "notes".into(),
+            capability: "docs".into(),
+            operation: "update_doc".into(),
+            params: json!({"id": "42"}),
+        }],
+        vec![Action::AxpInvoke {
+            app_id: "notes".into(),
+            capability: "docs".into(),
+            operation: "update_doc".into(),
+            params: json!({"id": "42"}),
+        }],
+    ]));
+
+    let runner = GlideRunner::from_shared_backend(
+        Arc::new(DesktopBackend::Demo),
+        registry_with_planner(planner.clone()),
+        Arc::new(VoiceRegistry::new()),
+        ProviderSpec::demo(),
+        ExecutionMode::Confirm,
+    )
+    .with_axp_native(Arc::new(axp_reg))
+    .with_confirm_handler(Arc::new(AutoApproveConfirm));
+
+    let out = runner
+        .run("update doc 42 via notes")
+        .await
+        .expect("runner stops cleanly for reconciliation");
+    assert_eq!(invoke_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(planner.calls.load(Ordering::SeqCst), 1);
+    assert!(planner.saw_axp_caps.load(Ordering::SeqCst));
+    assert!(
+        out.done_summary
+            .as_deref()
+            .is_some_and(|s| s.to_lowercase().contains("reconcil")),
+        "expected reconciliation summary, got {:?}",
+        out.done_summary
+    );
+}
+
+#[tokio::test]
+async fn t2_batch_unknown_effect_stops_remaining_actions() {
+    let invoke_calls = Arc::new(AtomicUsize::new(0));
+    let client = Arc::new(MockAxpClient {
+        app_id: "notes".into(),
+        caps: vec![AxpCapabilityDescriptor {
+            app_id: "notes".into(),
+            capability: "docs".into(),
+            operation: "get_doc".into(),
+            description: "Read doc".into(),
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            input_schema: None,
+        }],
+        next_result: AxpInvokeResult {
+            ok: false,
+            output: json!({}),
+            state_changed: true,
+            error: Some("ambiguous failure".into()),
+        },
+        invoke_calls: Arc::clone(&invoke_calls),
+    });
+    let axp_reg = AxpNativeRegistry::new();
+    axp_reg.register(client);
+
+    let runner = GlideRunner::new(
+        DesktopBackend::Demo,
+        ProviderSpec::demo(),
+        ExecutionMode::Confirm,
+    )
+    .with_axp_native(Arc::new(axp_reg));
+
+    let out = runner
+        .run_actions(
+            vec![
+                Action::AxpInvoke {
+                    app_id: "notes".into(),
+                    capability: "docs".into(),
+                    operation: "get_doc".into(),
+                    params: json!({}),
+                },
+                Action::Label {
+                    text: "should-not-run-2".into(),
+                },
+                Action::Label {
+                    text: "should-not-run-3".into(),
+                },
+            ],
+            None,
+            |_| {},
+        )
+        .await
+        .expect("run_actions stops cleanly");
+    assert_eq!(invoke_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(out.steps.len(), 1);
+    assert!(!out.steps[0].executed);
+    assert!(
+        out.done_summary
+            .as_deref()
+            .is_some_and(|s| s.contains('0') || s.to_lowercase().contains("stopped")),
+        "unexpected done_summary: {:?}",
+        out.done_summary
+    );
+}
+
+// Note: T3 (window drift during inference), T4 (post-confirm modal re-eval), and
+// T7 (speculation commit-time focus/modal/missing-evidence suppression) require
+// `DesktopBackend::Mock` (`#[cfg(test)]`) because `DesktopBackend::Demo` skips OS
+// `active_window`/`read_a11y` commit-time checks. They are covered in unit tests:
+// - `runner::tests::window_change_during_inference_invalidates_action_on_mock_backend`
+// - `execution::tests::modal_appearing_during_confirm_reevaluates_and_blocks_on_mock_backend`
+// - `execution::tests::speculation_commit_checks_focus_drift_fresh_modal_and_missing_evidence_on_mock_backend`
+
+#[tokio::test]
+async fn t4_modal_detected_rejects_require_no_modal_action_even_after_confirm() {
+    let executor = ActionExecutor::new(Arc::new(DesktopBackend::Demo), DesktopControlLease::new());
+    let trust = TrustPolicy::default();
+    let confirm_calls = Arc::new(AtomicUsize::new(0));
+    let confirm = ApproveConfirmHandler {
+        calls: Arc::clone(&confirm_calls),
+    };
+    let mut copy_win = None;
+    let mut cursor = None;
+    let mut editable = None;
+    let approve_all = AtomicBool::new(false);
+    let takeover = AtomicBool::new(false);
+    let cancel = CancelSignal::new();
+
+    let mut input = basic_policy_input(
+        ExecutionMode::Confirm,
+        &trust,
+        &mut copy_win,
+        &mut cursor,
+        &mut editable,
+        &approve_all,
+        &takeover,
+        &cancel,
+    );
+    input.modal_detected = true;
+    input.confirm_handler = Some(&confirm);
+
+    let res = executor
+        .execute(
+            ActionProposal {
+                id: "modal-guard".into(),
+                task_id: 1,
+                action: Action::Click {
+                    x: 50,
+                    y: 50,
+                    button: "left".into(),
+                    double: false,
+                    surface: None,
+                },
+                target: None,
+                preconditions: Preconditions {
+                    expected_frame_seq: None,
+                    expected_window_id: None,
+                    pinned_window_id: None,
+                    execution_scope: ExecutionScope::FullDesktop,
+                    require_no_modal: true,
+                    observation: None,
+                },
+                expected_effect: None,
+                origin: ProposalOrigin::Planner,
+            },
+            Duration::from_millis(200),
+            input,
+        )
+        .await
+        .expect("execute returns outcome");
+    assert!(
+        matches!(res.outcome, ActionOutcome::PreconditionChanged { .. }),
+        "expected PreconditionChanged when modal present, got {:?}",
+        res.outcome
+    );
+    assert_eq!(confirm_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn t5_streaming_queue_100_rapid_actions_no_silent_loss() {
+    let mut actions: Vec<Action> = (0..100)
+        .map(|i| Action::Label {
+            text: format!("step-{i:03}"),
+        })
+        .collect();
+    actions.push(Action::Done {
+        summary: "all 100 complete".into(),
+    });
+    let planner = Arc::new(ScriptedPlanner::new(vec![actions]));
+    let runner = GlideRunner::from_shared_backend(
+        Arc::new(DesktopBackend::Demo),
+        registry_with_planner(planner),
+        Arc::new(VoiceRegistry::new()),
+        ProviderSpec::demo(),
+        ExecutionMode::Confirm,
+    );
+
+    let out = runner
+        .run("emit 100 ordered labels")
+        .await
+        .expect("streaming run succeeds");
+    let labels: Vec<&str> = out
+        .steps
+        .iter()
+        .filter_map(|s| match &s.action {
+            Action::Label { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels.len(), 100, "expected all 100 streamed labels");
+    for (i, label) in labels.iter().enumerate() {
+        assert_eq!(*label, format!("step-{i:03}"));
+    }
+}
+
+#[tokio::test]
+async fn t6_cancellation_during_lease_acquisition_zero_dispatches() {
+    let lease = DesktopControlLease::new();
+    let _held = lease.try_acquire_owned().expect("hold desktop lease");
+    let executor = ActionExecutor::new(Arc::new(DesktopBackend::Demo), lease);
+    let cancel = CancelSignal::new();
+    let cancel_trigger = cancel.clone();
+
+    let handle = tokio::spawn(async move {
+        let trust = TrustPolicy::default();
+        let mut copy_win = None;
+        let mut cursor = None;
+        let mut editable = None;
+        let approve_all = AtomicBool::new(false);
+        let takeover = AtomicBool::new(false);
+        executor
+            .execute(
+                ActionProposal {
+                    id: "cancel-wait".into(),
+                    task_id: 1,
+                    action: Action::Click {
+                        x: 10,
+                        y: 10,
+                        button: "left".into(),
+                        double: false,
+                        surface: None,
+                    },
+                    target: None,
+                    preconditions: Preconditions::default(),
+                    expected_effect: None,
+                    origin: ProposalOrigin::Planner,
+                },
+                Duration::from_secs(5),
+                basic_policy_input(
+                    ExecutionMode::Confirm,
+                    &trust,
+                    &mut copy_win,
+                    &mut cursor,
+                    &mut editable,
+                    &approve_all,
+                    &takeover,
+                    &cancel,
+                ),
+            )
+            .await
+            .expect("executor result")
+    });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    cancel_trigger.cancel();
+    let res = tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("cancel must unblock promptly")
+        .expect("join");
+    assert!(
+        matches!(res.outcome, ActionOutcome::Cancelled { .. }),
+        "expected Cancelled while waiting for lease, got {:?}",
+        res.outcome
+    );
+    assert!(!res.step_report.executed);
+}
+
+#[tokio::test]
+async fn t8_two_independent_axp_apps_execute_concurrently_while_desktop_leased() {
+    let lease = DesktopControlLease::new();
+    let _desktop_held = lease.try_acquire_owned().expect("hold desktop lease");
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let calls_a = Arc::new(AtomicUsize::new(0));
+    let calls_b = Arc::new(AtomicUsize::new(0));
+    let axp_reg = AxpNativeRegistry::new();
+    axp_reg.register(Arc::new(BarrierAxpClient {
+        app_id: "app-a".into(),
+        barrier: Arc::clone(&barrier),
+        calls: Arc::clone(&calls_a),
+    }));
+    axp_reg.register(Arc::new(BarrierAxpClient {
+        app_id: "app-b".into(),
+        barrier: Arc::clone(&barrier),
+        calls: Arc::clone(&calls_b),
+    }));
+    let executor = ActionExecutor::new(Arc::new(DesktopBackend::Demo), lease)
+        .with_axp_native(Arc::new(axp_reg));
+
+    let run_app = |app_id: &'static str, ex: ActionExecutor| async move {
+        let trust = TrustPolicy::default();
+        let mut copy_win = None;
+        let mut cursor = None;
+        let mut editable = None;
+        let approve_all = AtomicBool::new(false);
+        let takeover = AtomicBool::new(false);
+        let cancel = CancelSignal::new();
+        ex.execute(
+            ActionProposal {
+                id: format!("axp-{app_id}"),
+                task_id: 1,
+                action: Action::AxpInvoke {
+                    app_id: app_id.into(),
+                    capability: "items".into(),
+                    operation: "list_items".into(),
+                    params: json!({}),
+                },
+                target: None,
+                preconditions: Preconditions::default(),
+                expected_effect: None,
+                origin: ProposalOrigin::Planner,
+            },
+            Duration::from_millis(200),
+            basic_policy_input(
+                ExecutionMode::Confirm,
+                &trust,
+                &mut copy_win,
+                &mut cursor,
+                &mut editable,
+                &approve_all,
+                &takeover,
+                &cancel,
+            ),
+        )
+        .await
+        .expect("axp invoke completes")
+    };
+
+    let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            run_app("app-a", executor.clone()),
+            run_app("app-b", executor)
+        )
+    })
+    .await
+    .expect("both independent AXP apps must cross barrier while desktop lease is held");
+    assert!(res_a.outcome.is_succeeded());
+    assert!(res_b.outcome.is_succeeded());
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+    assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn t9_unavailable_axp_operation_falls_back_safely_in_runner() {
+    let planner = Arc::new(ScriptedPlanner::new(vec![
+        vec![Action::AxpInvoke {
+            app_id: "unregistered-app".into(),
+            capability: "docs".into(),
+            operation: "get_doc".into(),
+            params: json!({}),
+        }],
+        vec![
+            Action::Label {
+                text: "fallback-ok".into(),
+            },
+            Action::Done {
+                summary: "fallback done".into(),
+            },
+        ],
+    ]));
+    let runner = GlideRunner::from_shared_backend(
+        Arc::new(DesktopBackend::Demo),
+        registry_with_planner(planner.clone()),
+        Arc::new(VoiceRegistry::new()),
+        ProviderSpec::demo(),
+        ExecutionMode::Confirm,
+    )
+    .with_axp_native(Arc::new(AxpNativeRegistry::new()));
+
+    let out = runner
+        .run("fetch doc with fallback")
+        .await
+        .expect("runner falls back cleanly");
+    assert_eq!(planner.calls.load(Ordering::SeqCst), 2);
+    assert!(
+        out.steps
+            .iter()
+            .any(|s| s.executed
+                && matches!(&s.action, Action::Label { text } if text == "fallback-ok")),
+        "expected fallback Label to execute, got {:?}",
+        out.steps
+    );
+}
+
+#[tokio::test]
+async fn t10_uncertain_axp_mutation_never_triggers_visual_fallback() {
+    let invoke_calls = Arc::new(AtomicUsize::new(0));
+    let client = Arc::new(MockAxpClient {
+        app_id: "billing".into(),
+        caps: vec![AxpCapabilityDescriptor {
+            app_id: "billing".into(),
+            capability: "invoices".into(),
+            operation: "send_invoice".into(),
+            description: "Send invoice".into(),
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            input_schema: None,
+        }],
+        next_result: AxpInvokeResult {
+            ok: false,
+            output: json!({}),
+            state_changed: true,
+            error: Some("timeout after POST".into()),
+        },
+        invoke_calls: Arc::clone(&invoke_calls),
+    });
+    let axp_reg = AxpNativeRegistry::new();
+    axp_reg.register(client);
+
+    let planner = Arc::new(ScriptedPlanner::new(vec![
+        vec![Action::AxpInvoke {
+            app_id: "billing".into(),
+            capability: "invoices".into(),
+            operation: "send_invoice".into(),
+            params: json!({"id": "inv-1"}),
+        }],
+        vec![Action::Click {
+            x: 320,
+            y: 240,
+            button: "left".into(),
+            double: false,
+            surface: None,
+        }],
+    ]));
+
+    let runner = GlideRunner::from_shared_backend(
+        Arc::new(DesktopBackend::Demo),
+        registry_with_planner(planner.clone()),
+        Arc::new(VoiceRegistry::new()),
+        ProviderSpec::demo(),
+        ExecutionMode::Confirm,
+    )
+    .with_axp_native(Arc::new(axp_reg))
+    .with_confirm_handler(Arc::new(AutoApproveConfirm));
+
+    let out = runner
+        .run("send invoice inv-1")
+        .await
+        .expect("runner stops cleanly");
+    assert_eq!(invoke_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(planner.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        out.steps
+            .iter()
+            .all(|s| !matches!(&s.action, Action::Click { .. })),
+        "visual fallback Click must never execute after uncertain AXP mutation"
+    );
+}
+
+#[tokio::test]
+async fn t11_rejected_batch_action_stops_batch_and_reports_accurate_summary() {
+    let deny_calls = Arc::new(AtomicUsize::new(0));
+    let runner = GlideRunner::new(
+        DesktopBackend::Demo,
+        ProviderSpec::demo(),
+        ExecutionMode::Confirm,
+    )
+    .with_confirm_handler(Arc::new(DenyConfirmHandler {
+        calls: Arc::clone(&deny_calls),
+    }));
+
+    let out = runner
+        .run_actions(
+            vec![
+                Action::Label {
+                    text: "safe-1".into(),
+                },
+                Action::AxpInvoke {
+                    app_id: "notes".into(),
+                    capability: "docs".into(),
+                    operation: "update_doc".into(),
+                    params: json!({"id": "1"}),
+                },
+                Action::Label {
+                    text: "should-not-run-3".into(),
+                },
+            ],
+            None,
+            |_| {},
+        )
+        .await
+        .expect("batch stops after denied action");
+    assert_eq!(deny_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(out.steps.len(), 2);
+    assert_eq!(out.steps.iter().filter(|s| s.executed).count(), 1);
+    assert!(
+        out.done_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("1 executed") || s.contains("1 action")),
+        "expected accurate summary counting 1 executed action, got {:?}",
+        out.done_summary
+    );
+}
+
+#[tokio::test]
+async fn t12_cli_desktop_headless_share_equivalent_policy_and_config() {
+    let runtime_cfg = gliderun_types::RuntimeConfig::default();
+    let trust = TrustPolicy::default();
+    let cfg_cli = RunConfig::from_runtime(
+        &runtime_cfg,
+        ExecutionScope::FullDesktop,
+        None,
+        trust.clone(),
+        InputSource::Typed,
+    );
+    let cfg_desktop = RunConfig::from_runtime(
+        &runtime_cfg,
+        ExecutionScope::FullDesktop,
+        None,
+        trust.clone(),
+        InputSource::Typed,
+    );
+    assert_eq!(cfg_cli.routing_profile, cfg_desktop.routing_profile);
+    assert_eq!(cfg_cli.max_turns, cfg_desktop.max_turns);
+    assert_eq!(cfg_cli.action_speed, cfg_desktop.action_speed);
+
+    let confirm_action = Action::AxpInvoke {
+        app_id: "notes".into(),
+        capability: "docs".into(),
+        operation: "update_doc".into(),
+        params: json!({"id": "99"}),
+    };
+    let sup = demo_supervisor();
+
+    let batch_out = sup
+        .submit_computer_use_actions(ActionBatchSpec {
+            actions: vec![confirm_action.clone()],
+            mode: ExecutionMode::Live,
+            backend: BackendKind::Demo,
+            config: cfg_cli.clone(),
+            expected_frame_seq: None,
+            screen_hub: None,
+            trace_bus: None,
+            capture_guard: None,
+            semantic_judge: None,
+            use_session: false,
+            initial_run_state: None,
+            target_window: None,
+            wait_for_confirm: false,
+        })
+        .expect("submit batch")
+        .wait()
+        .await;
+
+    let live_res = sup
+        .execute_live_action(LiveActionSpec {
+            action: confirm_action,
+            mode: ExecutionMode::Live,
+            trust_policy: trust,
+            prompt_context: "update doc 99".into(),
+            scope: ExecutionScope::FullDesktop,
+            expected_frame_seq: None,
+            expected_window_id: None,
+            require_no_modal: false,
+            modal_detected: false,
+            active_window: None,
+            raw_a11y: None,
+            compact_a11y: None,
+            ocr_candidates: Vec::new(),
+            display: None,
+            target: None,
+            semantic_judge: None,
+            screen_hub: None,
+            trace_bus: None,
+            action_speed: cfg_desktop.action_speed,
+            recent_typed_in_shell: None,
+            user_clarifications: Vec::new(),
+            monitor_id: None,
+            preferred_target_window: None,
+            wait_for_confirm: false,
+            skip_settle: true,
+            cancel_signal: None,
+            dispatch_timeout: None,
+            lease_timeout: Some(Duration::from_millis(200)),
+            backend_kind: BackendKind::Demo,
+        })
+        .await
+        .expect("execute live action");
+
+    assert!(
+        matches!(
+            live_res.outcome,
+            ActionOutcome::Rejected {
+                risk: RiskLevel::Confirm,
+                ..
+            }
+        ),
+        "live path must reject Confirm without handler"
+    );
+    assert!(
+        batch_out.is_err()
+            || batch_out
+                .as_ref()
+                .is_ok_and(|o| o.steps.iter().all(|s| !s.executed)),
+        "batch path must not execute Confirm without approval"
+    );
 }

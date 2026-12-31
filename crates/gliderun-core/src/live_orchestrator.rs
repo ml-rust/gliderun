@@ -447,7 +447,7 @@ mod tests {
 
     fn dummy_exec_result(outcome: ActionOutcome) -> ExecutionResult {
         ExecutionResult {
-            outcome,
+            outcome: outcome.clone(),
             step_report: StepReport {
                 turn: 1,
                 action: Action::Done {
@@ -461,6 +461,7 @@ mod tests {
                 },
                 executed: false,
                 output: String::new(),
+                outcome: Some(outcome.clone()),
             },
             safety: SafetyDecision {
                 risk: RiskLevel::Safe,

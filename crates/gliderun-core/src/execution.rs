@@ -2,26 +2,30 @@
 //! safety policy, confirmation gates, self-window protection, and bounded
 //! dispatch with `UnknownEffect` classification.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axp_cu::reactive::candidates_from_a11y;
 use axp_cu::{
-    A11yReader, A11ySnapshot, CompactA11ySnapshot, InputInjector, PatchVerifyConfig, ProbeTarget,
-    RawFrame, ScreenCapture, UserTakeoverMonitor, WindowInfo, WindowManager, capture_pre_action,
-    verify_patch, verify_post_action,
+    A11yFilter, A11yReader, A11ySnapshot, CompactA11ySnapshot, InputInjector, PatchVerifyConfig,
+    ProbeTarget, RawFrame, ScreenCapture, UserTakeoverMonitor, WindowInfo, WindowManager,
+    capture_pre_action, compact_a11y_snapshot, verify_patch, verify_post_action,
 };
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock};
 
 use crate::action::Action;
 use crate::axp_native::AxpNativeRegistry;
 use crate::backend::DesktopBackend;
 use crate::config::ActionSpeed;
-use crate::error::GlideResult;
-use crate::perception::{CoordTransform, resolve_target_info_with_ocr_and_focused};
+use crate::error::{GlideError, GlideResult};
+use crate::perception::{
+    CoordTransform, detect_foreground_modal_bounds, resolve_target_info_with_ocr_and_focused,
+};
 use crate::runner::{
-    BackgroundActionTranslation, CancelSignal, ConfirmDecision, ConfirmHandler, ConfirmRequest,
-    ExecutionMode, ExecutionScope, FOCUSED_NODE_TIMEOUT, ScopeCapture, StepReport,
+    A11Y_READ_TIMEOUT, BackgroundActionTranslation, CancelSignal, ConfirmDecision, ConfirmHandler,
+    ConfirmRequest, ExecutionMode, ExecutionScope, FOCUSED_NODE_TIMEOUT, ScopeCapture, StepReport,
     action_needs_pre_frame, effective_drag_duration_ms, is_copy_or_cut_hotkey,
     is_gliderun_protected_window, is_gliderun_window, post_action_check_for, settle_timeout_ms,
     translate_action_for_background_window, verify_pinned_window,
@@ -43,9 +47,130 @@ pub const DEFAULT_SPECULATIVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default dispatch timeout for live-session actions.
 pub const DEFAULT_LIVE_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub use gliderun_types::{ActionOutcome, ActionProposal, Preconditions, ProposalOrigin};
+pub use gliderun_types::{
+    ActionOutcome, ActionProposal, Preconditions, ProposalOrigin, ResourceRequirement,
+};
 
 static CONFIRM_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// RAII resource permit returned by [`ResourceScheduler`].
+pub enum ResourcePermit {
+    ObservationShared,
+    DesktopInput(OwnedSemaphorePermit),
+    AppShared(OwnedRwLockReadGuard<()>),
+    AppExclusive(OwnedRwLockWriteGuard<()>),
+}
+
+/// Coordinates exclusive desktop input leases alongside per-app shared/exclusive locks
+/// so structured AXP Native calls and read-only observations run without stalling on
+/// physical OS input locks.
+#[derive(Clone)]
+pub struct ResourceScheduler {
+    desktop_lease: DesktopControlLease,
+    app_locks: Arc<Mutex<HashMap<String, Arc<RwLock<()>>>>>,
+}
+
+impl Default for ResourceScheduler {
+    fn default() -> Self {
+        Self::new(DesktopControlLease::new())
+    }
+}
+
+impl ResourceScheduler {
+    #[must_use]
+    pub fn new(desktop_lease: DesktopControlLease) -> Self {
+        Self {
+            desktop_lease,
+            app_locks: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    #[must_use]
+    pub fn desktop_lease(&self) -> &DesktopControlLease {
+        &self.desktop_lease
+    }
+
+    fn app_lock(&self, app_id: &str) -> Arc<RwLock<()>> {
+        let key = app_id.trim().to_ascii_lowercase();
+        let mut guard = self.app_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(RwLock::new(()))),
+        )
+    }
+
+    /// Attempts to acquire the requested resource without waiting.
+    #[must_use]
+    pub fn try_acquire_for(
+        &self,
+        task_id: u64,
+        req: &ResourceRequirement,
+    ) -> Option<ResourcePermit> {
+        match req {
+            ResourceRequirement::ObservationShared => Some(ResourcePermit::ObservationShared),
+            ResourceRequirement::DesktopInput => self
+                .desktop_lease
+                .try_acquire_owned_for(task_id)
+                .map(ResourcePermit::DesktopInput),
+            ResourceRequirement::AppShared(app_id) => self
+                .app_lock(app_id)
+                .try_read_owned()
+                .ok()
+                .map(ResourcePermit::AppShared),
+            ResourceRequirement::AppExclusive(app_id) => self
+                .app_lock(app_id)
+                .try_write_owned()
+                .ok()
+                .map(ResourcePermit::AppExclusive),
+        }
+    }
+
+    /// Acquires the requested resource with timeout and cancellation safety.
+    pub async fn acquire(
+        &self,
+        task_id: u64,
+        req: &ResourceRequirement,
+        timeout: Duration,
+        cancel: &CancelSignal,
+    ) -> GlideResult<ResourcePermit> {
+        if cancel.is_cancelled() {
+            return Err(GlideError::Cancelled);
+        }
+        match req {
+            ResourceRequirement::ObservationShared => Ok(ResourcePermit::ObservationShared),
+            ResourceRequirement::DesktopInput => self
+                .desktop_lease
+                .acquire_owned_for_task(task_id, timeout, cancel)
+                .await
+                .map(ResourcePermit::DesktopInput),
+            ResourceRequirement::AppShared(app_id) => {
+                let lock = self.app_lock(app_id);
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(GlideError::Cancelled),
+                    () = tokio::time::sleep(timeout) => Err(GlideError::Provider(format!(
+                        "timed out waiting for shared app lock `{app_id}` after {}ms",
+                        timeout.as_millis()
+                    ))),
+                    guard = lock.read_owned() => Ok(ResourcePermit::AppShared(guard)),
+                }
+            }
+            ResourceRequirement::AppExclusive(app_id) => {
+                let lock = self.app_lock(app_id);
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(GlideError::Cancelled),
+                    () = tokio::time::sleep(timeout) => Err(GlideError::Provider(format!(
+                        "timed out waiting for exclusive app lock `{app_id}` after {}ms",
+                        timeout.as_millis()
+                    ))),
+                    guard = lock.write_owned() => Ok(ResourcePermit::AppExclusive(guard)),
+                }
+            }
+        }
+    }
+}
 
 /// Complete execution record returned by [`ActionExecutor`].
 #[derive(Debug)]
@@ -104,6 +229,7 @@ struct PreparedExecution {
     safety: SafetyDecision,
     target: Option<TargetInfo>,
     target_editable: Option<bool>,
+    did_confirm: bool,
 }
 
 enum PrepareOutcome {
@@ -117,17 +243,28 @@ enum PrepareOutcome {
 pub struct ActionExecutor {
     backend: Arc<DesktopBackend>,
     lease: DesktopControlLease,
+    scheduler: ResourceScheduler,
     axp_native: Option<Arc<AxpNativeRegistry>>,
 }
 
 impl ActionExecutor {
     #[must_use]
     pub fn new(backend: Arc<DesktopBackend>, lease: DesktopControlLease) -> Self {
+        let scheduler = ResourceScheduler::new(lease.clone());
         Self {
             backend,
             lease,
+            scheduler,
             axp_native: None,
         }
+    }
+
+    /// Attaches a shared [`ResourceScheduler`] (and syncs its desktop lease).
+    #[must_use]
+    pub fn with_scheduler(mut self, scheduler: ResourceScheduler) -> Self {
+        self.lease = scheduler.desktop_lease().clone();
+        self.scheduler = scheduler;
+        self
     }
 
     /// Attaches an outbound [`AxpNativeRegistry`] for dispatching [`Action::AxpInvoke`].
@@ -147,9 +284,47 @@ impl ActionExecutor {
         &self.lease
     }
 
-    /// Evaluates policy and confirmation without holding the desktop lease, then
-    /// acquires [`DesktopControlLease`] (failing closed on timeout/cancel),
-    /// revalidates preconditions, and executes the action.
+    #[must_use]
+    pub fn scheduler(&self) -> &ResourceScheduler {
+        &self.scheduler
+    }
+
+    /// Classifies the [`ResourceRequirement`] for an [`Action`] before acquisition.
+    #[must_use]
+    pub fn resource_requirement(&self, action: &Action) -> ResourceRequirement {
+        match action {
+            Action::AxpInvoke {
+                app_id,
+                capability,
+                operation,
+                ..
+            } => {
+                if let Some(reg) = self.axp_native.as_ref() {
+                    reg.resource_requirement_for_axp(app_id, capability, operation)
+                } else {
+                    ResourceRequirement::AppExclusive(app_id.trim().to_ascii_lowercase())
+                }
+            }
+            Action::Capture
+            | Action::Label { .. }
+            | Action::Annotate { .. }
+            | Action::ClearAnnotations
+            | Action::AskUser { .. }
+            | Action::Done { .. } => ResourceRequirement::ObservationShared,
+            Action::Click { .. }
+            | Action::Drag { .. }
+            | Action::Scroll { .. }
+            | Action::TypeText { .. }
+            | Action::Hotkey { .. }
+            | Action::A11yInvoke { .. }
+            | Action::A11ySetValue { .. }
+            | Action::OpenTarget { .. } => ResourceRequirement::DesktopInput,
+        }
+    }
+
+    /// Evaluates policy and confirmation without holding a resource permit, then
+    /// acquires the required [`ResourcePermit`] (failing closed on timeout/cancel),
+    /// revalidates preconditions and fresh evidence, and executes the action.
     pub async fn execute(
         &self,
         proposal: ActionProposal,
@@ -170,14 +345,26 @@ impl ActionExecutor {
             PrepareOutcome::Early(res) => return Ok(*res),
         };
 
-        // Phase 2: acquire lease fail-closed before touching physical OS inputs.
-        let permit = self
-            .lease
-            .acquire_owned_for_task(proposal.task_id, lease_timeout, input.cancel_signal)
-            .await?;
+        // Phase 2: acquire the appropriate resource permit fail-closed before dispatch.
+        let req = self.resource_requirement(&prepared.action);
+        let permit = match self
+            .scheduler
+            .acquire(proposal.task_id, &req, lease_timeout, input.cancel_signal)
+            .await
+        {
+            Ok(p) => p,
+            Err(GlideError::Cancelled) => {
+                return Ok(cancelled_result(
+                    input.turn,
+                    prepared.action,
+                    "cancelled waiting for resource permit",
+                ));
+            }
+            Err(err) => return Err(err),
+        };
 
-        // Phase 3: revalidate preconditions under lease and dispatch.
-        self.dispatch_under_lease(proposal, prepared, &permit, input)
+        // Phase 3: revalidate preconditions and fresh evidence under permit and dispatch.
+        self.dispatch_under_permit(proposal, prepared, &permit, input)
             .await
     }
 
@@ -185,7 +372,7 @@ impl ActionExecutor {
     pub async fn execute_with_lease(
         &self,
         proposal: ActionProposal,
-        permit: &OwnedSemaphorePermit,
+        _permit: &OwnedSemaphorePermit,
         mut input: ExecutionPolicyInput<'_>,
     ) -> GlideResult<ExecutionResult> {
         if input.cancel_signal.is_cancelled() {
@@ -201,8 +388,13 @@ impl ActionExecutor {
             PrepareOutcome::Early(res) => return Ok(*res),
         };
 
-        self.dispatch_under_lease(proposal, prepared, permit, input)
-            .await
+        self.dispatch_under_permit(
+            proposal,
+            prepared,
+            &ResourcePermit::ObservationShared,
+            input,
+        )
+        .await
     }
 
     async fn check_preconditions(
@@ -295,10 +487,11 @@ impl ActionExecutor {
                 reason: reason.clone(),
                 block_kind: None,
             };
+            let outcome = ActionOutcome::PreconditionChanged {
+                reason: reason.clone(),
+            };
             return Ok(PrepareOutcome::Early(Box::new(ExecutionResult {
-                outcome: ActionOutcome::PreconditionChanged {
-                    reason: reason.clone(),
-                },
+                outcome: outcome.clone(),
                 step_report: StepReport {
                     turn: input.turn,
                     action,
@@ -306,6 +499,7 @@ impl ActionExecutor {
                     safety: safety.clone(),
                     executed: false,
                     output: format!("precondition changed: {reason}"),
+                    outcome: Some(outcome),
                 },
                 safety,
                 target: proposal.target.clone(),
@@ -346,12 +540,13 @@ impl ActionExecutor {
                         reason: reason.clone(),
                         block_kind: None,
                     };
+                    let outcome = ActionOutcome::Rejected {
+                        risk: RiskLevel::Blocked,
+                        reason: reason.clone(),
+                        block_kind: None,
+                    };
                     return Ok(PrepareOutcome::Early(Box::new(ExecutionResult {
-                        outcome: ActionOutcome::Rejected {
-                            risk: RiskLevel::Blocked,
-                            reason: reason.clone(),
-                            block_kind: None,
-                        },
+                        outcome: outcome.clone(),
                         step_report: StepReport {
                             turn: input.turn,
                             action: original_action,
@@ -359,6 +554,7 @@ impl ActionExecutor {
                             safety: safety.clone(),
                             executed: false,
                             output: format!("background window blocked: {reason}"),
+                            outcome: Some(outcome),
                         },
                         safety,
                         target: None,
@@ -448,12 +644,13 @@ impl ActionExecutor {
         }
 
         if safety.risk == RiskLevel::Blocked {
+            let outcome = ActionOutcome::Rejected {
+                risk: RiskLevel::Blocked,
+                reason: safety.reason.clone(),
+                block_kind: safety.block_kind,
+            };
             return Ok(PrepareOutcome::Early(Box::new(ExecutionResult {
-                outcome: ActionOutcome::Rejected {
-                    risk: RiskLevel::Blocked,
-                    reason: safety.reason.clone(),
-                    block_kind: safety.block_kind,
-                },
+                outcome: outcome.clone(),
                 step_report: StepReport {
                     turn: input.turn,
                     action,
@@ -461,6 +658,7 @@ impl ActionExecutor {
                     safety: safety.clone(),
                     executed: false,
                     output: safety.reason.clone(),
+                    outcome: Some(outcome),
                 },
                 safety,
                 target,
@@ -470,12 +668,13 @@ impl ActionExecutor {
         }
 
         if input.mode == ExecutionMode::DryRun {
+            let outcome = ActionOutcome::Succeeded {
+                output: "dry-run (not executed)".into(),
+                changed: None,
+                changed_ratio: None,
+            };
             return Ok(PrepareOutcome::Early(Box::new(ExecutionResult {
-                outcome: ActionOutcome::Succeeded {
-                    output: "dry-run (not executed)".into(),
-                    changed: None,
-                    changed_ratio: None,
-                },
+                outcome: outcome.clone(),
                 step_report: StepReport {
                     turn: input.turn,
                     action,
@@ -483,6 +682,7 @@ impl ActionExecutor {
                     safety: safety.clone(),
                     executed: false,
                     output: "dry-run (not executed)".into(),
+                    outcome: Some(outcome),
                 },
                 safety,
                 target,
@@ -503,14 +703,16 @@ impl ActionExecutor {
                     || (input.mode == ExecutionMode::Confirm
                         && !input.approve_all.load(Ordering::Relaxed))));
 
+        let mut did_confirm = false;
         if needs_confirm {
             let Some(handler) = input.confirm_handler else {
+                let outcome = ActionOutcome::Rejected {
+                    risk: safety.risk,
+                    reason: safety.reason.clone(),
+                    block_kind: safety.block_kind,
+                };
                 return Ok(PrepareOutcome::Early(Box::new(ExecutionResult {
-                    outcome: ActionOutcome::Rejected {
-                        risk: safety.risk,
-                        reason: safety.reason.clone(),
-                        block_kind: safety.block_kind,
-                    },
+                    outcome: outcome.clone(),
                     step_report: StepReport {
                         turn: input.turn,
                         action,
@@ -518,6 +720,7 @@ impl ActionExecutor {
                         safety: safety.clone(),
                         executed: false,
                         output: format!("confirmation required: {}", safety.reason),
+                        outcome: Some(outcome),
                     },
                     safety,
                     target,
@@ -571,19 +774,23 @@ impl ActionExecutor {
                 });
             }
             match decision {
-                ConfirmDecision::Approve => {}
+                ConfirmDecision::Approve => {
+                    did_confirm = true;
+                }
                 ConfirmDecision::ApproveAll => {
+                    did_confirm = true;
                     if !is_strict && !strict_origin_confirm {
                         input.approve_all.store(true, Ordering::Relaxed);
                     }
                 }
                 ConfirmDecision::Deny => {
+                    let outcome = ActionOutcome::Rejected {
+                        risk: safety.risk,
+                        reason: "denied by user".into(),
+                        block_kind: safety.block_kind,
+                    };
                     return Ok(PrepareOutcome::Early(Box::new(ExecutionResult {
-                        outcome: ActionOutcome::Rejected {
-                            risk: safety.risk,
-                            reason: "denied by user".into(),
-                            block_kind: safety.block_kind,
-                        },
+                        outcome: outcome.clone(),
                         step_report: StepReport {
                             turn: input.turn,
                             action,
@@ -591,6 +798,7 @@ impl ActionExecutor {
                             safety: safety.clone(),
                             executed: false,
                             output: "denied by user".into(),
+                            outcome: Some(outcome),
                         },
                         safety,
                         target,
@@ -607,44 +815,206 @@ impl ActionExecutor {
             safety,
             target,
             target_editable,
+            did_confirm,
         })))
     }
 
-    async fn dispatch_under_lease(
+    async fn check_fresh_commit_evidence(
+        &self,
+        proposal: &ActionProposal,
+        prepared: &PreparedExecution,
+        input: &ExecutionPolicyInput<'_>,
+    ) -> Option<String> {
+        if matches!(*self.backend, DesktopBackend::Demo)
+            || matches!(prepared.action, Action::AxpInvoke { .. })
+        {
+            return None;
+        }
+        let is_speculative = proposal.origin == ProposalOrigin::Speculative;
+        let check_post_confirm = prepared.did_confirm && !input.modal_detected;
+        if !is_speculative && !check_post_confirm {
+            return None;
+        }
+
+        let fresh_win = self.backend.active_window().await.ok().flatten();
+        if is_speculative {
+            let Some(ref win) = fresh_win else {
+                return Some("speculative commit aborted: active window unavailable".to_string());
+            };
+            let expected_wid = proposal
+                .preconditions
+                .expected_window_id
+                .as_deref()
+                .or_else(|| input.active_window.and_then(|w| w.window_id.as_deref()));
+            if let Some(exp) = expected_wid {
+                let actual = win.window_id.as_deref();
+                let matched = actual.is_some_and(|a| a == exp || axp_cu::window_id_matches(a, exp));
+                if !matched {
+                    return Some(format!(
+                        "speculative commit aborted: active window changed (expected {exp}, got {})",
+                        actual.unwrap_or("none")
+                    ));
+                }
+            }
+        } else if let Some(exp) = input.active_window.and_then(|w| w.window_id.as_deref()) {
+            let actual = fresh_win.as_ref().and_then(|w| w.window_id.as_deref());
+            let matched = actual.is_some_and(|a| a == exp || axp_cu::window_id_matches(a, exp));
+            if !matched {
+                return Some(format!(
+                    "post-confirm precondition changed: active window drifted (expected {exp}, got {})",
+                    actual.unwrap_or("none")
+                ));
+            }
+        }
+
+        let active_wid = fresh_win.as_ref().and_then(|w| w.window_id.as_deref());
+        let hub_state = input.screen_hub.map(|hub| hub.latest());
+        let hub_frame_arc = hub_state
+            .as_ref()
+            .and_then(|st| st.frame.as_ref().map(|f| Arc::clone(&f.frame)));
+        let mut fresh_candidates = Vec::new();
+        let fresh_raw_a11y = if let Some(hub) = input.screen_hub
+            && let Some(st) = hub_state.as_ref()
+            && let Some(warm) = hub.latest_a11y_fresh(1_500, st.frame_seq, active_wid)
+        {
+            fresh_candidates = warm.candidates;
+            Some(warm.raw_a11y)
+        } else {
+            tokio::time::timeout(A11Y_READ_TIMEOUT, self.backend.read_a11y())
+                .await
+                .ok()
+                .and_then(Result::ok)
+        };
+
+        if is_speculative && fresh_raw_a11y.is_none() {
+            return Some(
+                "speculative commit aborted: fresh accessibility evidence unavailable".to_string(),
+            );
+        }
+
+        let fresh_compact = fresh_raw_a11y.as_ref().map(|snap| {
+            compact_a11y_snapshot(
+                snap,
+                A11yFilter {
+                    interactive_only: true,
+                    drop_empty_labels: true,
+                    max_text_len: 120,
+                    max_nodes: Some(200),
+                },
+            )
+        });
+        if fresh_candidates.is_empty()
+            && let Some(compact) = fresh_compact.as_ref()
+        {
+            fresh_candidates = candidates_from_a11y(compact, None);
+        }
+        let fresh_raw_frame: Option<RawFrame>;
+        let frame_ref = if let Some(arc) = hub_frame_arc.as_deref() {
+            Some(arc)
+        } else {
+            fresh_raw_frame =
+                tokio::time::timeout(Duration::from_millis(500), self.backend.capture_raw())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten();
+            fresh_raw_frame.as_ref()
+        };
+        let a11y_modal = fresh_raw_a11y.as_ref().is_some_and(|snap| {
+            snap.nodes.iter().any(|n| {
+                matches!(
+                    n.role.to_ascii_lowercase().as_str(),
+                    "dialog" | "alertdialog"
+                )
+            })
+        });
+        let modal_now =
+            a11y_modal || detect_foreground_modal_bounds(frame_ref, &fresh_candidates).is_some();
+
+        if modal_now {
+            if is_speculative {
+                return Some("speculative commit aborted: foreground modal detected".to_string());
+            }
+            if proposal.preconditions.require_no_modal {
+                return Some(
+                    "post-confirm precondition changed: foreground modal appeared".to_string(),
+                );
+            }
+            let reeval_ctx = SafetyContext {
+                prompt_context: input.prompt_context,
+                target: prepared.target.as_ref(),
+                active_window_title: fresh_win
+                    .as_ref()
+                    .or(input.active_window)
+                    .map(|w| w.title.as_str()),
+                active_window_app: fresh_win
+                    .as_ref()
+                    .or(input.active_window)
+                    .and_then(|w| w.app_name.as_deref()),
+                modal_detected: true,
+                recent_copy_window: input.recent_copy_window.as_deref(),
+                recent_typed_in_shell: input.recent_typed_in_shell,
+                user_clarifications: input.user_clarifications,
+                trust_policy: input.trust_policy.clone(),
+                execution_mode: input.mode,
+            };
+            let new_safety = evaluate_action_with_context(&prepared.action, &reeval_ctx);
+            if risk_rank(new_safety.risk) > risk_rank(prepared.safety.risk) {
+                return Some(format!(
+                    "post-confirm risk escalated ({:?} -> {:?}) after modal appeared: {}",
+                    prepared.safety.risk, new_safety.risk, new_safety.reason
+                ));
+            }
+        }
+
+        None
+    }
+
+    async fn dispatch_under_permit(
         &self,
         proposal: ActionProposal,
         prepared: PreparedExecution,
-        _permit: &OwnedSemaphorePermit,
+        _permit: &ResourcePermit,
         input: ExecutionPolicyInput<'_>,
     ) -> GlideResult<ExecutionResult> {
         let turn_scope = &proposal.preconditions.execution_scope;
+
+        if input.cancel_signal.is_cancelled() {
+            return Ok(cancelled_result(
+                input.turn,
+                prepared.action,
+                "cancelled after acquiring resource permit",
+            ));
+        }
+
+        // Revalidate preconditions and fresh commit evidence under the held permit.
+        let reval_reason = match self.check_preconditions(&proposal, &input, true).await {
+            Some(reason) => Some(reason),
+            None => {
+                self.check_fresh_commit_evidence(&proposal, &prepared, &input)
+                    .await
+            }
+        };
         let PreparedExecution {
             action,
             description,
             safety,
             target,
             target_editable,
+            did_confirm: _,
         } = prepared;
 
-        if input.cancel_signal.is_cancelled() {
-            return Ok(cancelled_result(
-                input.turn,
-                action,
-                "cancelled after acquiring lease",
-            ));
-        }
-
-        // Revalidate preconditions under the held lease to close TOCTOU windows.
-        if let Some(reason) = self.check_preconditions(&proposal, &input, true).await {
+        if let Some(reason) = reval_reason {
             let safety = SafetyDecision {
                 risk: RiskLevel::Blocked,
                 reason: reason.clone(),
                 block_kind: None,
             };
+            let outcome = ActionOutcome::PreconditionChanged {
+                reason: reason.clone(),
+            };
             return Ok(ExecutionResult {
-                outcome: ActionOutcome::PreconditionChanged {
-                    reason: reason.clone(),
-                },
+                outcome: outcome.clone(),
                 step_report: StepReport {
                     turn: input.turn,
                     action,
@@ -652,6 +1022,7 @@ impl ActionExecutor {
                     safety: safety.clone(),
                     executed: false,
                     output: format!("precondition changed: {reason}"),
+                    outcome: Some(outcome),
                 },
                 safety,
                 target,
@@ -862,12 +1233,13 @@ impl ActionExecutor {
                     reason: reason.clone(),
                     block_kind: None,
                 };
+                let outcome = ActionOutcome::Rejected {
+                    risk: RiskLevel::Blocked,
+                    reason: reason.clone(),
+                    block_kind: None,
+                };
                 return Ok(ExecutionResult {
-                    outcome: ActionOutcome::Rejected {
-                        risk: RiskLevel::Blocked,
-                        reason: reason.clone(),
-                        block_kind: None,
-                    },
+                    outcome: outcome.clone(),
                     step_report: StepReport {
                         turn: input.turn,
                         action,
@@ -875,6 +1247,7 @@ impl ActionExecutor {
                         safety: blocked_safety.clone(),
                         executed: false,
                         output: reason,
+                        outcome: Some(outcome),
                     },
                     safety: blocked_safety,
                     target,
@@ -883,10 +1256,11 @@ impl ActionExecutor {
                 });
             }
             Err(DispatchError::InvalidOrUnsupported(reason)) => {
+                let outcome = ActionOutcome::Failed {
+                    reason: reason.clone(),
+                };
                 return Ok(ExecutionResult {
-                    outcome: ActionOutcome::Failed {
-                        reason: reason.clone(),
-                    },
+                    outcome: outcome.clone(),
                     step_report: StepReport {
                         turn: input.turn,
                         action,
@@ -894,6 +1268,7 @@ impl ActionExecutor {
                         safety: safety.clone(),
                         executed: false,
                         output: reason,
+                        outcome: Some(outcome),
                     },
                     safety,
                     target: None,
@@ -902,11 +1277,12 @@ impl ActionExecutor {
                 });
             }
             Err(DispatchError::UnknownEffect(reason)) => {
+                let outcome = ActionOutcome::UnknownEffect {
+                    reason: reason.clone(),
+                    requires_reconcile: true,
+                };
                 return Ok(ExecutionResult {
-                    outcome: ActionOutcome::UnknownEffect {
-                        reason: reason.clone(),
-                        requires_reconcile: true,
-                    },
+                    outcome: outcome.clone(),
                     step_report: StepReport {
                         turn: input.turn,
                         action,
@@ -914,6 +1290,7 @@ impl ActionExecutor {
                         safety: safety.clone(),
                         executed: false,
                         output: format!("[unknown effect — reconcile before retry] {reason}"),
+                        outcome: Some(outcome),
                     },
                     safety,
                     target,
@@ -1073,12 +1450,13 @@ impl ActionExecutor {
             output.push_str(" [no visual change detected]");
         }
 
+        let outcome = ActionOutcome::Succeeded {
+            output: output.clone(),
+            changed,
+            changed_ratio,
+        };
         Ok(ExecutionResult {
-            outcome: ActionOutcome::Succeeded {
-                output: output.clone(),
-                changed,
-                changed_ratio,
-            },
+            outcome: outcome.clone(),
             step_report: StepReport {
                 turn: input.turn,
                 action,
@@ -1086,6 +1464,7 @@ impl ActionExecutor {
                 safety: safety.clone(),
                 executed: true,
                 output,
+                outcome: Some(outcome),
             },
             safety,
             target,
@@ -1473,6 +1852,15 @@ fn map_recoverable_cu_err(err: axp_cu::CuError) -> DispatchError {
     }
 }
 
+fn risk_rank(risk: RiskLevel) -> u8 {
+    match risk {
+        RiskLevel::Safe => 0,
+        RiskLevel::Confirm => 1,
+        RiskLevel::ConfirmStrict => 2,
+        RiskLevel::Blocked => 3,
+    }
+}
+
 fn cancelled_result(turn: usize, action: Action, reason: &str) -> ExecutionResult {
     let description = format_action_human(&action, None);
     let safety = SafetyDecision {
@@ -1480,10 +1868,11 @@ fn cancelled_result(turn: usize, action: Action, reason: &str) -> ExecutionResul
         reason: reason.to_string(),
         block_kind: None,
     };
+    let outcome = ActionOutcome::Cancelled {
+        reason: reason.to_string(),
+    };
     ExecutionResult {
-        outcome: ActionOutcome::Cancelled {
-            reason: reason.to_string(),
-        },
+        outcome: outcome.clone(),
         step_report: StepReport {
             turn,
             action,
@@ -1491,6 +1880,7 @@ fn cancelled_result(turn: usize, action: Action, reason: &str) -> ExecutionResul
             safety: safety.clone(),
             executed: false,
             output: reason.to_string(),
+            outcome: Some(outcome),
         },
         safety,
         target: None,
@@ -1977,5 +2367,483 @@ mod tests {
         assert!(
             matches!(missing_res.outcome, ActionOutcome::Failed { reason } if reason.contains("fall back"))
         );
+    }
+
+    #[tokio::test]
+    async fn resource_scheduler_isolates_apps_and_allows_axp_during_desktop_lease() {
+        let sched = ResourceScheduler::new(DesktopControlLease::new());
+        let cancel = CancelSignal::new();
+
+        // Hold exclusive desktop input lease.
+        let desktop_permit = sched
+            .acquire(
+                1,
+                &ResourceRequirement::DesktopInput,
+                Duration::from_secs(1),
+                &cancel,
+            )
+            .await
+            .expect("desktop permit");
+        assert!(
+            sched
+                .try_acquire_for(2, &ResourceRequirement::DesktopInput)
+                .is_none()
+        );
+
+        // Shared observation and per-app locks proceed while DesktopInput is held.
+        let _obs = sched
+            .try_acquire_for(2, &ResourceRequirement::ObservationShared)
+            .expect("observation shared must not wait for desktop lease");
+        let app_a_read_1 = sched
+            .try_acquire_for(2, &ResourceRequirement::AppShared("docs".into()))
+            .expect("first shared app lock");
+        let app_a_read_2 = sched
+            .try_acquire_for(3, &ResourceRequirement::AppShared("docs".into()))
+            .expect("second shared app lock");
+        assert!(
+            sched
+                .try_acquire_for(4, &ResourceRequirement::AppExclusive("docs".into()))
+                .is_none()
+        );
+        let _app_b_write = sched
+            .try_acquire_for(4, &ResourceRequirement::AppExclusive("mail".into()))
+            .expect("different app exclusive lock must not contend");
+
+        drop(app_a_read_1);
+        drop(app_a_read_2);
+        let _app_a_write = sched
+            .try_acquire_for(4, &ResourceRequirement::AppExclusive("docs".into()))
+            .expect("exclusive lock succeeds after readers drop");
+        drop(desktop_permit);
+        assert!(
+            sched
+                .try_acquire_for(2, &ResourceRequirement::DesktopInput)
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn axp_read_only_executes_while_desktop_lease_is_held() {
+        let reg = Arc::new(AxpNativeRegistry::new());
+        reg.register(Arc::new(StubAxpClient {
+            app_id: "notes",
+            outcome: Ok(gliderun_types::AxpInvokeResult {
+                ok: true,
+                output: serde_json::json!({ "title": "hello" }),
+                state_changed: false,
+                error: None,
+            }),
+        }));
+
+        let lease = DesktopControlLease::new();
+        let _held = lease.acquire_owned().await;
+        let exec = ActionExecutor::new(Arc::new(DesktopBackend::Demo), lease).with_axp_native(reg);
+        let mut ctx = TestCtx::new();
+
+        let res = exec
+            .execute(
+                base_proposal(
+                    Action::AxpInvoke {
+                        app_id: "notes".into(),
+                        capability: "docs".into(),
+                        operation: "get_title".into(),
+                        params: serde_json::Value::Null,
+                    },
+                    ProposalOrigin::Planner,
+                ),
+                Duration::from_millis(50),
+                ctx.input("read note title", None, false),
+            )
+            .await
+            .expect("read-only axp_invoke must not wait for desktop lease");
+        assert!(res.outcome.is_succeeded());
+    }
+
+    struct CommitEvidenceMockBackend {
+        active_window: Mutex<Option<WindowInfo>>,
+        a11y_nodes: Mutex<Option<Vec<axp_cu::A11yNode>>>,
+        modal_frame: AtomicBool,
+        dispatch_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CommitEvidenceMockBackend {
+        fn new(win_id: &str) -> Self {
+            Self {
+                active_window: Mutex::new(Some(WindowInfo {
+                    title: format!("App {win_id}"),
+                    app_name: Some("testapp".into()),
+                    window_id: Some(win_id.into()),
+                    pid: Some(42),
+                    bounds: None,
+                    focused: true,
+                    coord_space: Default::default(),
+                    process_start_time_ms: None,
+                })),
+                a11y_nodes: Mutex::new(Some(Vec::new())),
+                modal_frame: AtomicBool::new(false),
+                dispatch_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        fn make_modal_frame() -> RawFrame {
+            let (w, h) = (320usize, 180usize);
+            let mut bytes = vec![85u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = (y * w + x) * 4;
+                    let rgb = if y < 23 {
+                        [50, 50, 50]
+                    } else if x < 76 {
+                        [40, 40, 40]
+                    } else if (90..230).contains(&x) && (40..140).contains(&y) {
+                        [235, 235, 235]
+                    } else {
+                        [85, 85, 85]
+                    };
+                    bytes[idx] = rgb[0];
+                    bytes[idx + 1] = rgb[1];
+                    bytes[idx + 2] = rgb[2];
+                    bytes[idx + 3] = 255;
+                }
+            }
+            RawFrame {
+                width: w as u32,
+                height: h as u32,
+                format: axp_cu::PixelFormat::Rgba8,
+                bytes,
+                display: None,
+            }
+        }
+    }
+
+    impl axp_cu::ScreenCapture for CommitEvidenceMockBackend {
+        fn capture_screen(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::Screenshot>> {
+            Box::pin(async {
+                Ok(axp_cu::Screenshot {
+                    bytes: Vec::new(),
+                    mime_type: "image/jpeg".into(),
+                    width: Some(320),
+                    height: Some(180),
+                })
+            })
+        }
+
+        fn capture_raw(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<RawFrame>>> {
+            let is_modal = self.modal_frame.load(Ordering::Acquire);
+            Box::pin(async move {
+                Ok(Some(if is_modal {
+                    Self::make_modal_frame()
+                } else {
+                    RawFrame {
+                        width: 320,
+                        height: 180,
+                        format: axp_cu::PixelFormat::Rgba8,
+                        bytes: vec![120u8; 320 * 180 * 4],
+                        display: None,
+                    }
+                }))
+            })
+        }
+
+        fn active_window(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<WindowInfo>>> {
+            let win = self.active_window.lock().unwrap().clone();
+            Box::pin(async move { Ok(win) })
+        }
+
+        fn cursor_state(
+            &self,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<axp_cu::CursorState>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    impl axp_cu::InputInjector for CommitEvidenceMockBackend {
+        fn click(
+            &self,
+            _x: i32,
+            _y: i32,
+            _button: axp_cu::ClickButton,
+            _double: bool,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            self.dispatch_count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".into(),
+                    output: "mock click".into(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn type_text(
+            &self,
+            _text: &str,
+            _press_enter: bool,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            self.dispatch_count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".into(),
+                    output: "mock type".into(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn hotkey(
+            &self,
+            _keys: &[String],
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            self.dispatch_count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".into(),
+                    output: "mock hotkey".into(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn scroll(
+            &self,
+            _x: i32,
+            _y: i32,
+            _clicks: i32,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            self.dispatch_count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".into(),
+                    output: "mock scroll".into(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::A11yReader for CommitEvidenceMockBackend {
+        fn read_a11y(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<A11ySnapshot>> {
+            let nodes = self.a11y_nodes.lock().unwrap().clone();
+            Box::pin(async move {
+                match nodes {
+                    Some(nodes) => Ok(A11ySnapshot {
+                        nodes,
+                        truncated: false,
+                    }),
+                    None => Err(axp_cu::CuError::Backend("a11y unavailable".into())),
+                }
+            })
+        }
+    }
+
+    impl axp_cu::ShellExecutor for CommitEvidenceMockBackend {
+        fn exec_shell(
+            &self,
+            _command: &str,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".into(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::Clipboard for CommitEvidenceMockBackend {
+        fn read_clipboard(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<String>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn write_clipboard(&self, _text: &str) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl axp_cu::WindowManager for CommitEvidenceMockBackend {
+        fn list_windows(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Vec<WindowInfo>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn focus_window<'a>(
+            &'a self,
+            _id_or_title: &'a str,
+        ) -> axp_cu::BoxFuture<'a, axp_cu::CuResult<WindowInfo>> {
+            Box::pin(async { Err(axp_cu::CuError::Unsupported("mock".into())) })
+        }
+    }
+
+    struct InjectModalConfirm {
+        backend: Arc<CommitEvidenceMockBackend>,
+    }
+
+    impl ConfirmHandler for InjectModalConfirm {
+        fn confirm<'a>(
+            &'a self,
+            _req: &'a ConfirmRequest,
+        ) -> axp_cu::BoxFuture<'a, GlideResult<ConfirmDecision>> {
+            let backend = Arc::clone(&self.backend);
+            Box::pin(async move {
+                *backend.a11y_nodes.lock().unwrap() = Some(vec![axp_cu::A11yNode {
+                    role: "dialog".into(),
+                    name: "Confirm Delete".into(),
+                    text: "Are you sure?".into(),
+                    x: 90,
+                    y: 40,
+                    w: 140,
+                    h: 100,
+                    editable: false,
+                    focused: true,
+                }]);
+                backend.modal_frame.store(true, Ordering::Release);
+                Ok(ConfirmDecision::Approve)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn modal_appearing_during_confirm_reevaluates_and_blocks_on_mock_backend() {
+        let mock = Arc::new(CommitEvidenceMockBackend::new("win-a"));
+        let dispatch_count = Arc::clone(&mock.dispatch_count);
+        let win_a = mock.active_window.lock().unwrap().clone().unwrap();
+        let confirm = InjectModalConfirm {
+            backend: Arc::clone(&mock),
+        };
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&mock) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let exec = ActionExecutor::new(backend, DesktopControlLease::new());
+
+        let mut prop = base_proposal(
+            Action::Hotkey {
+                keys: vec!["ctrl".into(), "q".into()],
+            },
+            ProposalOrigin::Planner,
+        );
+        prop.preconditions.expected_window_id = Some("win-a".into());
+        prop.preconditions.require_no_modal = true;
+
+        let mut ctx = TestCtx::new();
+        let mut input = ctx.input("close app", Some(&win_a), false);
+        input.mode = ExecutionMode::Confirm;
+        input.confirm_handler = Some(&confirm);
+
+        let res = exec
+            .execute(prop, Duration::from_secs(1), input)
+            .await
+            .expect("returns precondition changed");
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+        assert!(!res.step_report.executed);
+        assert!(matches!(
+            res.outcome,
+            ActionOutcome::PreconditionChanged { ref reason } if reason.contains("modal")
+        ));
+    }
+
+    #[tokio::test]
+    async fn speculation_commit_checks_focus_drift_fresh_modal_and_missing_evidence_on_mock_backend()
+     {
+        let mock = Arc::new(CommitEvidenceMockBackend::new("win-a"));
+        let dispatch_count = Arc::clone(&mock.dispatch_count);
+        let win_a = mock.active_window.lock().unwrap().clone().unwrap();
+        let backend = Arc::new(DesktopBackend::Mock(
+            Arc::clone(&mock) as Arc<dyn crate::backend::MockBackend>
+        ));
+        let exec = ActionExecutor::new(backend, DesktopControlLease::new());
+
+        let make_spec = || {
+            let mut p = base_proposal(
+                Action::Scroll {
+                    x: 10,
+                    y: 10,
+                    clicks: -1,
+                    surface: None,
+                },
+                ProposalOrigin::Speculative,
+            );
+            p.preconditions.expected_window_id = Some("win-a".into());
+            p.preconditions.require_no_modal = true;
+            p
+        };
+
+        // (a) Active window drifted between prep and commit.
+        *mock.active_window.lock().unwrap() = Some(WindowInfo {
+            title: "App win-b".into(),
+            app_name: Some("otherapp".into()),
+            window_id: Some("win-b".into()),
+            pid: Some(99),
+            bounds: None,
+            focused: true,
+            coord_space: Default::default(),
+            process_start_time_ms: None,
+        });
+        let mut ctx = TestCtx::new();
+        let drift_res = exec
+            .execute(
+                make_spec(),
+                Duration::from_secs(1),
+                ctx.input("", Some(&win_a), false),
+            )
+            .await
+            .expect("drift result");
+        assert!(matches!(
+            drift_res.outcome,
+            ActionOutcome::PreconditionChanged { .. }
+        ));
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+
+        // (b) Fresh modal detected at commit time.
+        *mock.active_window.lock().unwrap() = Some(win_a.clone());
+        *mock.a11y_nodes.lock().unwrap() = Some(vec![axp_cu::A11yNode {
+            role: "dialog".into(),
+            name: "Confirm".into(),
+            text: String::new(),
+            x: 90,
+            y: 40,
+            w: 140,
+            h: 100,
+            editable: false,
+            focused: true,
+        }]);
+        mock.modal_frame.store(true, Ordering::Release);
+        let mut ctx = TestCtx::new();
+        let modal_res = exec
+            .execute(
+                make_spec(),
+                Duration::from_secs(1),
+                ctx.input("", Some(&win_a), false),
+            )
+            .await
+            .expect("modal result");
+        assert!(matches!(
+            modal_res.outcome,
+            ActionOutcome::PreconditionChanged { ref reason } if reason.contains("modal")
+        ));
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
+
+        // (c) Missing/unavailable fresh A11y evidence at commit time.
+        mock.modal_frame.store(false, Ordering::Release);
+        *mock.a11y_nodes.lock().unwrap() = None;
+        let mut ctx = TestCtx::new();
+        let missing_res = exec
+            .execute(
+                make_spec(),
+                Duration::from_secs(1),
+                ctx.input("", Some(&win_a), false),
+            )
+            .await
+            .expect("missing a11y result");
+        assert!(matches!(
+            missing_res.outcome,
+            ActionOutcome::PreconditionChanged { ref reason }
+                if reason.contains("accessibility evidence unavailable")
+        ));
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 0);
     }
 }

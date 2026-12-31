@@ -259,7 +259,7 @@ impl Default for RunConfig {
 }
 
 /// Outcome of a single planned step.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepReport {
     pub turn: usize,
     pub action: Action,
@@ -267,10 +267,13 @@ pub struct StepReport {
     pub safety: SafetyDecision,
     pub executed: bool,
     pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<gliderun_types::ActionOutcome>,
 }
 
 /// Streaming event emitted during a run (shared by CLI and Tauri UI).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RunEvent {
     TurnStarted {
@@ -297,12 +300,12 @@ pub enum RunEvent {
 #[derive(Debug)]
 pub(super) struct StepExec {
     pub(super) step: StepReport,
+    pub(super) outcome: gliderun_types::ActionOutcome,
     pub(super) changed: Option<bool>,
     pub(super) changed_ratio: Option<f32>,
     pub(super) post_frame: Option<RawFrame>,
     pub(super) target_editable: Option<bool>,
     pub(super) target: Option<crate::safety::TargetInfo>,
-    pub(super) failed: bool,
 }
 
 pub(crate) struct ScopeCapture<'a> {
@@ -352,7 +355,7 @@ pub(super) struct StepSafetyInput<'a> {
 }
 
 /// Final result of running a user prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunOutcome {
     pub prompt: String,
     pub source: String,

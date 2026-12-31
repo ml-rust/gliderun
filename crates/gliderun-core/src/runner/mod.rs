@@ -18,7 +18,7 @@ use axp_cu::reactive::{ActionPolicy, OcrEngine, TieredConfig, TieredController};
 use crate::axp_native::AxpNativeRegistry;
 use crate::backend::DesktopBackend;
 use crate::error::{GlideError, GlideResult};
-use crate::execution::ActionExecutor;
+use crate::execution::{ActionExecutor, ResourceScheduler};
 use crate::memory::TrajectoryLogger;
 use crate::provider::{PlannerRegistry, ProviderSpec};
 use crate::safety::SemanticSafetyJudge;
@@ -77,6 +77,7 @@ pub struct GlideRunner {
     run_id_override: Option<u64>,
     scope_override: Option<Arc<std::sync::RwLock<ExecutionScope>>>,
     desktop_lease: DesktopControlLease,
+    scheduler: Option<ResourceScheduler>,
     axp_native: Option<Arc<AxpNativeRegistry>>,
 }
 
@@ -152,8 +153,17 @@ impl GlideRunner {
             run_id_override: None,
             scope_override: None,
             desktop_lease: DesktopControlLease::new(),
+            scheduler: None,
             axp_native: None,
         }
+    }
+
+    /// Attaches a shared [`ResourceScheduler`] (and syncs its `desktop_lease`).
+    #[must_use]
+    pub fn with_scheduler(mut self, scheduler: ResourceScheduler) -> Self {
+        self.desktop_lease = scheduler.desktop_lease().clone();
+        self.scheduler = Some(scheduler);
+        self
     }
 
     /// Attaches an outbound [`AxpNativeRegistry`] for dispatching [`Action::AxpInvoke`].
@@ -180,14 +190,17 @@ impl GlideRunner {
             .stats()
     }
 
-    /// Returns an [`ActionExecutor`] backed by this runner's backend and lease.
+    /// Returns an [`ActionExecutor`] backed by this runner's backend, lease, scheduler, and AXP registry.
     #[must_use]
     pub fn action_executor(&self) -> ActionExecutor {
-        let exec = ActionExecutor::new(Arc::clone(&self.backend), self.desktop_lease.clone());
-        match &self.axp_native {
-            Some(reg) => exec.with_axp_native(Arc::clone(reg)),
-            None => exec,
+        let mut exec = ActionExecutor::new(Arc::clone(&self.backend), self.desktop_lease.clone());
+        if let Some(sched) = &self.scheduler {
+            exec = exec.with_scheduler(sched.clone());
         }
+        if let Some(reg) = &self.axp_native {
+            exec = exec.with_axp_native(Arc::clone(reg));
+        }
+        exec
     }
 
     fn ensure_provider_allowed(

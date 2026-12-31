@@ -9,13 +9,15 @@ use axp_cu::reactive::{
     TrajectoryRecord, analyze_scene, candidates_from_a11y,
 };
 use axp_cu::{
-    A11yReader, CompactA11ySnapshot, InputInjector, PatchVerifyConfig, RawFrame, ScreenCapture,
-    TakeoverConfig, UserTakeoverMonitor, WindowInfo, verify_patch,
+    A11yFilter, A11yReader, CompactA11ySnapshot, InputInjector, PatchVerifyConfig, RawFrame,
+    ScreenCapture, TakeoverConfig, UserTakeoverMonitor, WindowInfo, compact_a11y_snapshot,
+    verify_patch,
 };
 use base64::Engine;
 
 use crate::action::Action;
 use crate::error::{GlideError, GlideResult};
+use crate::execution::{ActionOutcome, Preconditions, ProposalOrigin};
 use crate::memory::candidate_to_actions_for_display;
 use crate::perception::{
     CoordTransform, SurfaceKind, compute_structural_hash, resolve_target_info_with_ocr_and_focused,
@@ -31,6 +33,7 @@ use crate::state::{
 use crate::supervisor::{RecoveryEngine, SupervisorOutcome, SupervisorStepInput};
 use crate::system1::{System1TurnContext, extract_prompt_type_payload};
 use crate::trace::{TraceEvent, now_timestamp_ms};
+use gliderun_types::ObservationIdentity;
 
 use super::GlideRunner;
 use super::config::*;
@@ -1509,6 +1512,7 @@ impl GlideRunner {
                             executed: self.mode != ExecutionMode::DryRun,
                             output: text.clone(),
                             action: action.clone(),
+                            outcome: None,
                         };
                         done_summary = Some(text.clone());
                         on_event(&RunEvent::StepCompleted(step.clone()));
@@ -1519,15 +1523,24 @@ impl GlideRunner {
 
                     let step_started = Instant::now();
                     let needs_pre = action_needs_pre_frame(&action);
-                    let exec = match self
-                        .run_step(
+                    let turn_preconditions = build_turn_preconditions(
+                        turn,
+                        &turn_scope,
+                        active_win.as_ref(),
+                        last_acted_surface_id.as_deref(),
+                        multi_surface_layout.is_some() || composite_layout.is_some(),
+                        observation.modal_detected,
+                    );
+                    let (exec, _exec_outcome) = match self
+                        .run_step_with_preconditions(
                             turn,
                             action,
+                            ProposalOrigin::System1,
+                            turn_preconditions,
                             &approve_all,
                             &mut expected_cursor,
                             &takeover,
                             &mut last_targeted_editable_node_id,
-                            &turn_scope,
                             StepSafetyInput {
                                 step: step_counter,
                                 prompt_context: trimmed,
@@ -1555,7 +1568,7 @@ impl GlideRunner {
                         )
                         .await
                     {
-                        Ok(exec) => exec,
+                        Ok(res) => res,
                         Err(GlideError::Cancelled) if takeover.load(Ordering::Relaxed) => {
                             on_event(&RunEvent::Interrupted {
                                 reason: "user takeover".into(),
@@ -1622,14 +1635,19 @@ impl GlideRunner {
                         (Some(a), Some(b)) => window_identity_changed(a, b),
                         _ => false,
                     };
-                    let step_outcome = if exec.failed {
-                        StepOutcomeKind::Failed
-                    } else if !step_executed {
-                        StepOutcomeKind::Denied
-                    } else if exec.changed == Some(false) {
-                        StepOutcomeKind::NoOp
-                    } else {
-                        StepOutcomeKind::Succeeded
+                    let step_outcome = match &exec.outcome {
+                        ActionOutcome::Succeeded { changed, .. } => {
+                            if *changed == Some(false) {
+                                StepOutcomeKind::NoOp
+                            } else {
+                                StepOutcomeKind::Succeeded
+                            }
+                        }
+                        ActionOutcome::Rejected { .. } => StepOutcomeKind::Denied,
+                        ActionOutcome::Failed { .. }
+                        | ActionOutcome::UnknownEffect { .. }
+                        | ActionOutcome::PreconditionChanged { .. }
+                        | ActionOutcome::Cancelled { .. } => StepOutcomeKind::Failed,
                     };
                     let step_dsl = format_action_human(&step_action, exec.target.as_ref());
                     self.emit_trace(TraceEvent::ActionExecuted {
@@ -1713,18 +1731,59 @@ impl GlideRunner {
                         break;
                     }
 
-                    if matches!(
-                        step_outcome,
-                        StepOutcomeKind::Failed | StepOutcomeKind::Denied | StepOutcomeKind::NoOp
-                    ) {
-                        let action_key = crate::state::normalized_action_key(&step_action);
-                        run_state.record_dead_end(action_key, pre_step_struct_hash, &step_output);
-                        if matches!(
-                            step_outcome,
-                            StepOutcomeKind::Failed | StepOutcomeKind::Denied
-                        ) {
+                    match &exec.outcome {
+                        ActionOutcome::PreconditionChanged { reason } => {
+                            self.emit_trace(TraceEvent::SupervisorDecision {
+                                turn,
+                                kind: "precondition_changed".to_string(),
+                                level: run_state.recovery_level,
+                                reason: reason.clone(),
+                                timestamp_ms: now_timestamp_ms(),
+                            });
                             break;
                         }
+                        ActionOutcome::UnknownEffect { reason, .. } => {
+                            if let Some(summary) = self
+                                .handle_unknown_effect_reconcile(
+                                    turn,
+                                    step_counter,
+                                    reason,
+                                    &mut run_state,
+                                    monitor.as_ref(),
+                                    terminal_cancel_reason,
+                                    &mut on_event,
+                                )
+                                .await?
+                            {
+                                done_summary = Some(summary);
+                                finished = true;
+                            } else {
+                                actions_since_ask = Some(0);
+                                anti_ping_pong_used = false;
+                            }
+                            break;
+                        }
+                        ActionOutcome::Failed { .. } | ActionOutcome::Rejected { .. } => {
+                            let action_key = crate::state::normalized_action_key(&step_action);
+                            run_state.record_dead_end(
+                                action_key,
+                                pre_step_struct_hash,
+                                &step_output,
+                            );
+                            break;
+                        }
+                        ActionOutcome::Succeeded {
+                            changed: Some(false),
+                            ..
+                        } => {
+                            let action_key = crate::state::normalized_action_key(&step_action);
+                            run_state.record_dead_end(
+                                action_key,
+                                pre_step_struct_hash,
+                                &step_output,
+                            );
+                        }
+                        ActionOutcome::Succeeded { .. } | ActionOutcome::Cancelled { .. } => {}
                     }
 
                     let cand = action_to_candidate(&step_action);
@@ -1839,6 +1898,10 @@ impl GlideRunner {
                 } else {
                     (planner.clone(), model.clone())
                 };
+                let axp_capabilities = match self.axp_native.as_ref() {
+                    Some(reg) => reg.discover_all_cached().await,
+                    None => Vec::new(),
+                };
                 let ctx = PlanContext {
                     prompt: trimmed.to_string(),
                     observation,
@@ -1851,28 +1914,11 @@ impl GlideRunner {
                         .and_then(|s| s.lock().ok().map(|guard| guard.session_id().to_string())),
                     preferred_languages: self.config.preferred_languages.clone(),
                     response_language_policy: self.config.response_language_policy,
+                    axp_capabilities,
                 };
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<Action>(32);
-                let stream_overflow = Arc::new(AtomicBool::new(false));
-                let overflow_flag = Arc::clone(&stream_overflow);
                 let started = std::time::Instant::now();
-                let plan_fut = async {
-                    let tx = tx;
-                    let res = turn_planner
-                        .plan_stream(&turn_model, &ctx, &mut |act| {
-                            if let Err(err) = tx.try_send(act)
-                                && matches!(err, tokio::sync::mpsc::error::TrySendError::Full(_))
-                                && !overflow_flag.swap(true, Ordering::Relaxed)
-                            {
-                                eprintln!(
-                                    "warn: planner action queue full (cap=32); dropping excess streamed actions"
-                                );
-                            }
-                        })
-                        .await;
-                    drop(tx);
-                    res
-                };
+                let plan_fut = turn_planner.plan_stream(&turn_model, &ctx, tx);
                 let mut count = 0usize;
                 let mut turn_changed: Option<bool> = None;
                 let mut turn_changed_ratio: Option<f32> = None;
@@ -2029,6 +2075,7 @@ impl GlideRunner {
                                     executed: self.mode != ExecutionMode::DryRun,
                                     output: text.clone(),
                                     action: action.clone(),
+                                    outcome: None,
                                 };
                                 done_summary = Some(text.clone());
                                 on_event(&RunEvent::StepCompleted(step.clone()));
@@ -2045,6 +2092,7 @@ impl GlideRunner {
                                     executed: self.mode != ExecutionMode::DryRun,
                                     output: question.clone(),
                                     action: action.clone(),
+                                    outcome: None,
                                 };
                                 on_event(&RunEvent::StepCompleted(step.clone()));
                                 steps.push(step);
@@ -2169,15 +2217,24 @@ impl GlideRunner {
                             } else {
                                 action
                             };
-                            let exec = self
-                                .run_step(
+                            let turn_preconditions = build_turn_preconditions(
+                                turn,
+                                &turn_scope,
+                                active_win.as_ref(),
+                                last_acted_surface_id.as_deref(),
+                                multi_surface_layout.is_some() || composite_layout.is_some(),
+                                modal_detected,
+                            );
+                            let (exec, _exec_outcome) = self
+                                .run_step_with_preconditions(
                                     turn,
                                     action,
+                                    ProposalOrigin::Planner,
+                                    turn_preconditions,
                                     &approve_all,
                                     &mut expected_cursor,
                                     &takeover,
                                     &mut last_targeted_editable_node_id,
-                                    &turn_scope,
                                     StepSafetyInput {
                                         step: step_counter,
                                         skip_settle,
@@ -2273,16 +2330,26 @@ impl GlideRunner {
                                 _ => false,
                             };
 
-                            let step_outcome = if exec.failed {
-                                StepOutcomeKind::Failed
-                            } else if !step_executed {
-                                StepOutcomeKind::Denied
-                            } else if exec.changed == Some(false) {
-                                StepOutcomeKind::NoOp
-                            } else {
-                                StepOutcomeKind::Succeeded
+                            let step_outcome = match &exec.outcome {
+                                ActionOutcome::Succeeded { changed, .. } => {
+                                    if *changed == Some(false) {
+                                        StepOutcomeKind::NoOp
+                                    } else {
+                                        StepOutcomeKind::Succeeded
+                                    }
+                                }
+                                ActionOutcome::Rejected { .. } => StepOutcomeKind::Denied,
+                                ActionOutcome::Failed { .. }
+                                | ActionOutcome::UnknownEffect { .. }
+                                | ActionOutcome::PreconditionChanged { .. }
+                                | ActionOutcome::Cancelled { .. } => StepOutcomeKind::Failed,
                             };
-                            if exec.failed {
+                            if matches!(
+                                exec.outcome,
+                                ActionOutcome::Failed { .. }
+                                    | ActionOutcome::UnknownEffect { .. }
+                                    | ActionOutcome::PreconditionChanged { .. }
+                            ) {
                                 skip_settle = false;
                             }
                             let step_dsl = format_action_human(&step_action, exec.target.as_ref());
@@ -2376,23 +2443,58 @@ impl GlideRunner {
                                 break;
                             }
 
-                            if exec.failed {
-                                let failed_output =
-                                    steps.last().map(|s| s.output.as_str()).unwrap_or_default();
-                                let action_key = crate::state::normalized_action_key(&step_action);
-                                run_state.record_dead_end(
-                                    action_key,
-                                    pre_step_struct_hash,
-                                    failed_output,
-                                );
-                                let dir = crate::CoachDirective {
-                                    level: crate::RecoveryLevel::L1Nudge,
-                                    reason: failed_output.to_string(),
-                                    constraint: "Previous action failed with invalid or unsupported input; choose a different valid action.".into(),
-                                    bump_thinking: false,
-                                };
-                                run_state.active_directive = Some(dir);
-                                break;
+                            match &exec.outcome {
+                                ActionOutcome::PreconditionChanged { reason } => {
+                                    self.emit_trace(TraceEvent::SupervisorDecision {
+                                        turn,
+                                        kind: "precondition_changed".to_string(),
+                                        level: run_state.recovery_level,
+                                        reason: reason.clone(),
+                                        timestamp_ms: now_timestamp_ms(),
+                                    });
+                                    break;
+                                }
+                                ActionOutcome::UnknownEffect { reason, .. } => {
+                                    if let Some(summary) = self
+                                        .handle_unknown_effect_reconcile(
+                                            turn,
+                                            step_counter,
+                                            reason,
+                                            &mut run_state,
+                                            monitor.as_ref(),
+                                            terminal_cancel_reason,
+                                            &mut on_event,
+                                        )
+                                        .await?
+                                    {
+                                        done_summary = Some(summary);
+                                        finished = true;
+                                    } else {
+                                        actions_since_ask = Some(0);
+                                        anti_ping_pong_used = false;
+                                    }
+                                    break;
+                                }
+                                ActionOutcome::Failed { reason } => {
+                                    let action_key =
+                                        crate::state::normalized_action_key(&step_action);
+                                    run_state.record_dead_end(
+                                        action_key,
+                                        pre_step_struct_hash,
+                                        reason,
+                                    );
+                                    let dir = crate::CoachDirective {
+                                        level: crate::RecoveryLevel::L1Nudge,
+                                        reason: reason.clone(),
+                                        constraint: "Previous action failed with invalid or unsupported input; choose a different valid action.".into(),
+                                        bump_thinking: false,
+                                    };
+                                    run_state.active_directive = Some(dir);
+                                    break;
+                                }
+                                ActionOutcome::Succeeded { .. }
+                                | ActionOutcome::Rejected { .. }
+                                | ActionOutcome::Cancelled { .. } => {}
                             }
 
                             let cand = action_to_candidate(&step_action);
@@ -2917,6 +3019,115 @@ impl GlideRunner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_unknown_effect_reconcile<F>(
+        &self,
+        turn: usize,
+        step_counter: usize,
+        reason: &str,
+        run_state: &mut RunState,
+        monitor: Option<&UserTakeoverMonitor>,
+        terminal_cancel_reason: &mut Option<String>,
+        on_event: &mut F,
+    ) -> GlideResult<Option<String>>
+    where
+        F: FnMut(&RunEvent),
+    {
+        self.emit_trace(TraceEvent::SupervisorDecision {
+            turn,
+            kind: "unknown_effect_reconcile".to_string(),
+            level: run_state.recovery_level,
+            reason: reason.to_string(),
+            timestamp_ms: now_timestamp_ms(),
+        });
+        let obs_note = if matches!(*self.backend, crate::backend::DesktopBackend::Demo) {
+            "demo backend (no live observation)".to_string()
+        } else {
+            let win = self.backend.active_window().await.ok().flatten();
+            let a11y_nodes = tokio::time::timeout(A11Y_READ_TIMEOUT, self.backend.read_a11y())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|s| compact_a11y_snapshot(&s, A11yFilter::default()).nodes.len());
+            let win_label = win
+                .as_ref()
+                .map(|w| crate::safety::sanitize_untrusted_text(&w.title, 80))
+                .unwrap_or_else(|| "none".to_string());
+            match a11y_nodes {
+                Some(n) => format!("active_window={win_label}, a11y_nodes={n}"),
+                None => format!("active_window={win_label}, a11y=unavailable"),
+            }
+        };
+        if let Some(handler) = &self.ask_user_handler {
+            run_state.phase = RunPhase::AwaitingUser;
+            self.emit_trace(TraceEvent::PhaseChanged {
+                turn,
+                phase: run_state.phase,
+                recovery_level: run_state.recovery_level,
+                timestamp_ms: now_timestamp_ms(),
+            });
+            let question = format!(
+                "An action had an uncertain effect ({reason}; observed: {obs_note}). Please check the screen and confirm how to proceed."
+            );
+            let req = AskUserRequest {
+                id: format!("reconcile-{turn}-{step_counter}"),
+                question: question.clone(),
+                diagnosis: Some(obs_note),
+                turn,
+            };
+            match self
+                .await_ask_user(
+                    handler.as_ref(),
+                    &req,
+                    turn,
+                    monitor,
+                    terminal_cancel_reason,
+                    on_event,
+                )
+                .await?
+            {
+                AskUserReply::Reply { text } => {
+                    self.emit_trace(TraceEvent::UserDecision {
+                        timestamp_ms: now_timestamp_ms(),
+                        turn,
+                        kind: "unknown_effect_reconcile".to_string(),
+                        decision: "reply".to_string(),
+                        detail: Some(crate::sanitize_untrusted_text(&text, 160)),
+                    });
+                    run_state.on_user_clarification(question, text);
+                    return Ok(None);
+                }
+                AskUserReply::ResumedAfterManualAction => {
+                    self.emit_trace(TraceEvent::UserDecision {
+                        timestamp_ms: now_timestamp_ms(),
+                        turn,
+                        kind: "unknown_effect_reconcile".to_string(),
+                        decision: "resumed_after_manual_action".to_string(),
+                        detail: None,
+                    });
+                    run_state
+                        .on_user_clarification(question, "User reconciled the screen manually");
+                    return Ok(None);
+                }
+                AskUserReply::Cancel => {
+                    self.emit_trace(TraceEvent::UserDecision {
+                        timestamp_ms: now_timestamp_ms(),
+                        turn,
+                        kind: "unknown_effect_reconcile".to_string(),
+                        decision: "cancel".to_string(),
+                        detail: None,
+                    });
+                    run_state.phase = RunPhase::Aborted;
+                    return Ok(Some("Cancelled by user".into()));
+                }
+            }
+        }
+        run_state.phase = RunPhase::AwaitingUser;
+        Ok(Some(format!(
+            "Stopped for reconciliation after uncertain action effect: {reason}"
+        )))
+    }
+
     fn maybe_init_takeover_monitor(&self, scope: &ExecutionScope) -> Option<UserTakeoverMonitor> {
         let allow_focus_fallback = Self::background_scope_for(scope)
             .map(|(_, _, _, allow)| allow)
@@ -2928,5 +3139,49 @@ impl GlideRunner {
         } else {
             None
         }
+    }
+}
+
+fn build_turn_preconditions(
+    turn: usize,
+    turn_scope: &ExecutionScope,
+    active_win: Option<&WindowInfo>,
+    last_acted_surface_id: Option<&str>,
+    has_layout: bool,
+    modal_detected: bool,
+) -> Preconditions {
+    let pinned_window_id = match turn_scope {
+        ExecutionScope::BackgroundWindow { window_id, .. } => Some(window_id.clone()),
+        ExecutionScope::Windows { windows, .. } => windows.first().map(|w| w.window_id.clone()),
+        ExecutionScope::FullDesktop
+        | ExecutionScope::AllMonitors
+        | ExecutionScope::Monitor { .. }
+        | ExecutionScope::Monitors { .. } => None,
+    };
+    let is_background = matches!(
+        turn_scope,
+        ExecutionScope::BackgroundWindow { .. } | ExecutionScope::Windows { .. }
+    );
+    let expected_window_id = if is_background {
+        None
+    } else {
+        active_win.and_then(|w| w.window_id.clone())
+    };
+    let observation = ObservationIdentity {
+        revision: turn as u64,
+        window_id: active_win.and_then(|w| w.window_id.clone()),
+        window_title: active_win.map(|w| w.title.clone()),
+        surface_id: last_acted_surface_id.map(ToOwned::to_owned),
+        layout_revision: u64::from(has_layout),
+        focus_revision: turn as u64,
+        modal_revision: u64::from(modal_detected),
+    };
+    Preconditions {
+        expected_frame_seq: None,
+        expected_window_id,
+        pinned_window_id,
+        execution_scope: turn_scope.clone(),
+        require_no_modal: !modal_detected,
+        observation: Some(observation),
     }
 }

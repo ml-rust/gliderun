@@ -72,6 +72,7 @@ impl GlideRunner {
         let mut last_targeted_editable_node_id: Option<String> = None;
         let mut reused_pre_frame: Option<RawFrame> = None;
         let mut steps: Vec<StepReport> = Vec::with_capacity(actions.len());
+        let mut stop_reason: Option<String> = None;
         let batch_scope = self.resolve_current_scope();
         let initial_window_id = if is_demo {
             None
@@ -168,6 +169,7 @@ impl GlideRunner {
                 pinned_window_id,
                 execution_scope: batch_scope.clone(),
                 require_no_modal: !initial_modal_detected,
+                observation: None,
             };
 
             let (exec, outcome) = self
@@ -203,7 +205,7 @@ impl GlideRunner {
                     },
                 )
                 .await?;
-            if let ActionOutcome::PreconditionChanged { reason } = outcome {
+            if let ActionOutcome::PreconditionChanged { reason } = &outcome {
                 return Err(GlideError::InvalidInput(format!(
                     "precondition changed before action #{turn}: {reason}"
                 )));
@@ -211,15 +213,41 @@ impl GlideRunner {
             reused_pre_frame = exec.post_frame;
             on_event(&RunEvent::StepCompleted(exec.step.clone()));
             steps.push(exec.step);
+            if !outcome.is_succeeded() {
+                stop_reason = Some(match outcome {
+                    ActionOutcome::UnknownEffect { reason, .. } => {
+                        format!("stopped after uncertain effect at action #{turn}: {reason}")
+                    }
+                    ActionOutcome::Failed { reason } => {
+                        format!("stopped after failure at action #{turn}: {reason}")
+                    }
+                    ActionOutcome::Rejected { reason, .. } => {
+                        format!("stopped after rejected action #{turn}: {reason}")
+                    }
+                    ActionOutcome::Cancelled { reason } => {
+                        format!("stopped after cancellation at action #{turn}: {reason}")
+                    }
+                    ActionOutcome::PreconditionChanged { reason } => {
+                        format!("stopped after precondition change at action #{turn}: {reason}")
+                    }
+                    ActionOutcome::Succeeded { .. } => unreachable!(),
+                });
+                break;
+            }
         }
 
+        let executed_count = steps.iter().filter(|s| s.executed).count();
+        let done_summary = Some(match stop_reason {
+            Some(reason) => format!("Executed {executed_count} action(s) ({reason})"),
+            None => format!("Executed {executed_count} action(s)"),
+        });
         Ok(RunOutcome {
             prompt: String::new(),
             source: "axp_act".to_string(),
             mode: self.mode,
             backend: self.backend.label().to_string(),
             turns: steps.len(),
-            done_summary: Some(format!("Executed {} action(s)", steps.len())),
+            done_summary,
             steps,
         })
     }
@@ -247,6 +275,7 @@ impl GlideRunner {
             pinned_window_id: None,
             execution_scope: turn_scope.clone(),
             require_no_modal: false,
+            observation: None,
         };
         let (exec, _outcome) = self
             .run_step_with_preconditions(
@@ -333,12 +362,12 @@ impl GlideRunner {
             } => Ok((
                 StepExec {
                     step: res.step_report,
+                    outcome: res.outcome.clone(),
                     changed: None,
                     changed_ratio: None,
                     post_frame: None,
                     target_editable: None,
                     target: res.target,
-                    failed: false,
                 },
                 res.outcome,
             )),
@@ -363,12 +392,12 @@ impl GlideRunner {
             ActionOutcome::Rejected { .. } => Ok((
                 StepExec {
                     step: res.step_report,
+                    outcome: res.outcome.clone(),
                     changed: None,
                     changed_ratio: None,
                     post_frame: None,
                     target_editable: None,
                     target: res.target,
-                    failed: false,
                 },
                 res.outcome,
             )),
@@ -379,12 +408,12 @@ impl GlideRunner {
             } => Ok((
                 StepExec {
                     step: res.step_report,
+                    outcome: res.outcome.clone(),
                     changed: *changed,
                     changed_ratio: *changed_ratio,
                     post_frame: res.post_frame,
                     target_editable: res.target_editable,
                     target: res.target,
-                    failed: false,
                 },
                 res.outcome,
             )),
@@ -393,12 +422,12 @@ impl GlideRunner {
             | ActionOutcome::PreconditionChanged { .. } => Ok((
                 StepExec {
                     step: res.step_report,
+                    outcome: res.outcome.clone(),
                     changed: Some(false),
                     changed_ratio: None,
                     post_frame: None,
                     target_editable: None,
                     target: res.target,
-                    failed: true,
                 },
                 res.outcome,
             )),
