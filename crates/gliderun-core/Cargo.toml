@@ -34,5 +34,15 @@ futures-util = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 
+[dev-dependencies]
+fluxbench = "0.2.1"
+
+[lib]
+bench = false
+
+[[bench]]
+name = "runtime_budgets"
+harness = false
+
 [lints]
 workspace = true
