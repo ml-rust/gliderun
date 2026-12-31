@@ -236,6 +236,29 @@ pub enum ProposalOrigin {
     System1,
 }
 
+/// Fine-grained phase reached while processing an [`ActionProposal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionPhase {
+    Preparing,
+    Authorizing,
+    WaitingResource,
+    Dispatching,
+    Verifying,
+    Completed,
+}
+
+/// Concurrency policy controlling how `TaskSupervisor` handles a newly submitted task.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionPolicy {
+    #[default]
+    ReplaceForeground,
+    Enqueue,
+    Concurrent,
+    RejectIfBusy,
+}
+
 /// Canonical identity of the observation against which an action was planned.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ObservationIdentity {
@@ -246,6 +269,12 @@ pub struct ObservationIdentity {
     pub layout_revision: u64,
     pub focus_revision: u64,
     pub modal_revision: u64,
+    #[serde(default)]
+    pub focused_node_id: Option<String>,
+    #[serde(default)]
+    pub app_generation: Option<u64>,
+    #[serde(default)]
+    pub modal_fingerprint: Option<u64>,
 }
 
 /// Resource lock requirement classified before dispatching an action or observation.
@@ -931,6 +960,9 @@ mod tests {
             layout_revision: 2,
             focus_revision: 3,
             modal_revision: 1,
+            focused_node_id: Some("btn_save".into()),
+            app_generation: Some(4),
+            modal_fingerprint: Some(0xdead_beef),
         };
         let pre = Preconditions {
             observation: Some(obs.clone()),
@@ -940,6 +972,36 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&pre).expect("serialize pre"))
                 .expect("deserialize pre");
         assert_eq!(pre_rt.observation, Some(obs));
+
+        for phase in [
+            ExecutionPhase::Preparing,
+            ExecutionPhase::Authorizing,
+            ExecutionPhase::WaitingResource,
+            ExecutionPhase::Dispatching,
+            ExecutionPhase::Verifying,
+            ExecutionPhase::Completed,
+        ] {
+            let rt: ExecutionPhase =
+                serde_json::from_value(serde_json::to_value(phase).expect("serialize phase"))
+                    .expect("deserialize phase");
+            assert_eq!(rt, phase);
+        }
+
+        assert_eq!(
+            SubmissionPolicy::default(),
+            SubmissionPolicy::ReplaceForeground
+        );
+        for pol in [
+            SubmissionPolicy::ReplaceForeground,
+            SubmissionPolicy::Enqueue,
+            SubmissionPolicy::Concurrent,
+            SubmissionPolicy::RejectIfBusy,
+        ] {
+            let rt: SubmissionPolicy =
+                serde_json::from_value(serde_json::to_value(pol).expect("serialize policy"))
+                    .expect("deserialize policy");
+            assert_eq!(rt, pol);
+        }
 
         for req in [
             ResourceRequirement::ObservationShared,
