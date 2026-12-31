@@ -1,5 +1,6 @@
 //! Outbound HTTP JSON-RPC 2.0 client implementing [`gliderun_core::AxpNativeClient`].
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -7,11 +8,14 @@ use axp_cu::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use gliderun_core::AxpNativeClient;
-use gliderun_types::{AxpCapabilityDescriptor, AxpInvokeResult, GlideError, GlideResult};
+use gliderun_core::{AxpNativeClient, AxpNativeRegistry};
+use gliderun_types::{
+    AxpCapabilityDescriptor, AxpInvokeResult, GlideError, GlideResult, RuntimeConfig,
+};
 
 const METHOD_CAPABILITIES_LIST: &str = "axp.capabilities.list";
 const METHOD_INVOKE: &str = "axp.invoke";
+const DEFAULT_AXP_ENDPOINT_TIMEOUT_MS: u64 = 5_000;
 
 /// HTTP JSON-RPC 2.0 client for talking to an AXP Native application provider.
 pub struct HttpAxpNativeClient {
@@ -207,6 +211,40 @@ impl AxpNativeClient for HttpAxpNativeClient {
             })
         })
     }
+}
+
+/// Builds an [`AxpNativeRegistry`] from configured [`RuntimeConfig::axp_endpoints`].
+///
+/// Malformed endpoint entries are logged and skipped instead of panicking.
+#[must_use]
+pub fn build_axp_native_registry(runtime_cfg: &RuntimeConfig) -> Arc<AxpNativeRegistry> {
+    let registry = AxpNativeRegistry::new();
+    for ep in &runtime_cfg.axp_endpoints {
+        let token = ep
+            .bearer_token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .and_then(|name| std::env::var(name).ok())
+            .filter(|v| !v.trim().is_empty());
+        let timeout = Duration::from_millis(
+            ep.timeout_ms
+                .filter(|ms| *ms > 0)
+                .unwrap_or(DEFAULT_AXP_ENDPOINT_TIMEOUT_MS),
+        );
+        match HttpAxpNativeClient::new(&ep.app_id, &ep.endpoint_url, token, timeout) {
+            Ok(client) => {
+                registry.register(Arc::new(client));
+            }
+            Err(err) => {
+                eprintln!(
+                    "gliderun-axp: skipping invalid axp_endpoint {:?} ({:?}): {err}",
+                    ep.app_id, ep.endpoint_url
+                );
+            }
+        }
+    }
+    Arc::new(registry)
 }
 
 #[cfg(test)]
@@ -458,5 +496,29 @@ mod tests {
             .expect_err("expected timeout");
         server.abort();
         assert!(matches!(err, GlideError::Provider(_)));
+    }
+
+    #[test]
+    fn build_axp_native_registry_registers_valid_endpoints_and_skips_invalid() {
+        let cfg = RuntimeConfig {
+            axp_endpoints: vec![
+                gliderun_types::AxpEndpointConfig {
+                    app_id: "notes".into(),
+                    endpoint_url: "http://127.0.0.1:9999/rpc".into(),
+                    bearer_token_env: Some("GLIDERUN_TEST_NONEXISTENT_TOKEN_VAR".into()),
+                    timeout_ms: Some(1_500),
+                },
+                gliderun_types::AxpEndpointConfig {
+                    app_id: "   ".into(),
+                    endpoint_url: "http://127.0.0.1:9998/rpc".into(),
+                    bearer_token_env: None,
+                    timeout_ms: None,
+                },
+            ],
+            ..RuntimeConfig::default()
+        };
+        let registry = build_axp_native_registry(&cfg);
+        assert!(registry.has_app("notes"));
+        assert!(!registry.has_app(""));
     }
 }

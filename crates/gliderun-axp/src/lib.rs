@@ -10,4 +10,4 @@ pub use dev_server::{
     build_gliderun_provider, build_gliderun_provider_with_options, effective_max_mode,
     mode_allowed, serve_dev_server,
 };
-pub use outbound::HttpAxpNativeClient;
+pub use outbound::{HttpAxpNativeClient, build_axp_native_registry};

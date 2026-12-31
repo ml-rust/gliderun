@@ -57,10 +57,15 @@ impl std::fmt::Debug for DevServerState {
 impl Default for DevServerState {
     fn default() -> Self {
         let session = Arc::new(Mutex::new(ConversationSession::new_in_memory()));
-        let supervisor = Arc::new(gliderun_core::task_runtime::TaskSupervisor::new(
-            Arc::clone(&session),
-            None,
-        ));
+        let runtime_cfg = gliderun_providers::config::load_runtime_config(None)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let axp_native = crate::outbound::build_axp_native_registry(&runtime_cfg);
+        let supervisor = Arc::new(
+            gliderun_core::task_runtime::TaskSupervisor::new(Arc::clone(&session), None)
+                .with_axp_native(axp_native),
+        );
         Self {
             inner: Mutex::new(DevServerStateInner::default()),
             session,
