@@ -236,6 +236,28 @@ pub enum ProposalOrigin {
     System1,
 }
 
+/// Canonical identity of the observation against which an action was planned.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ObservationIdentity {
+    pub revision: u64,
+    pub window_id: Option<String>,
+    pub window_title: Option<String>,
+    pub surface_id: Option<String>,
+    pub layout_revision: u64,
+    pub focus_revision: u64,
+    pub modal_revision: u64,
+}
+
+/// Resource lock requirement classified before dispatching an action or observation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "app_id", rename_all = "snake_case")]
+pub enum ResourceRequirement {
+    ObservationShared,
+    DesktopInput,
+    AppShared(String),
+    AppExclusive(String),
+}
+
 /// Environment invariants checked before policy evaluation and revalidated after
 /// acquiring the desktop control lease.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +267,8 @@ pub struct Preconditions {
     pub pinned_window_id: Option<String>,
     pub execution_scope: ExecutionScope,
     pub require_no_modal: bool,
+    #[serde(default)]
+    pub observation: Option<ObservationIdentity>,
 }
 
 /// Single proposed action entering the unified action executor.
@@ -895,5 +919,38 @@ mod tests {
             ]),
             Some(ExecutionMechanism::Deterministic)
         );
+    }
+
+    #[test]
+    fn observation_identity_and_resource_requirement_serde_round_trip() {
+        let obs = ObservationIdentity {
+            revision: 7,
+            window_id: Some("w1".into()),
+            window_title: Some("Notes".into()),
+            surface_id: Some("display_1".into()),
+            layout_revision: 2,
+            focus_revision: 3,
+            modal_revision: 1,
+        };
+        let pre = Preconditions {
+            observation: Some(obs.clone()),
+            ..Preconditions::default()
+        };
+        let pre_rt: Preconditions =
+            serde_json::from_value(serde_json::to_value(&pre).expect("serialize pre"))
+                .expect("deserialize pre");
+        assert_eq!(pre_rt.observation, Some(obs));
+
+        for req in [
+            ResourceRequirement::ObservationShared,
+            ResourceRequirement::DesktopInput,
+            ResourceRequirement::AppShared("notes".into()),
+            ResourceRequirement::AppExclusive("mail".into()),
+        ] {
+            let rt: ResourceRequirement =
+                serde_json::from_value(serde_json::to_value(&req).expect("serialize req"))
+                    .expect("deserialize req");
+            assert_eq!(rt, req);
+        }
     }
 }

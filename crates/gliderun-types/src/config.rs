@@ -663,6 +663,17 @@ pub fn format_llm_language_directive_for(
     }
 }
 
+/// Configuration for an outbound AXP Native HTTP JSON-RPC 2.0 application endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AxpEndpointConfig {
+    pub app_id: String,
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub bearer_token_env: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
 /// Top-level runtime configuration (`~/.config/gliderun/config.toml`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -673,12 +684,31 @@ pub struct RuntimeConfig {
     pub privacy: PrivacyConfig,
     pub speculation: SpeculationConfig,
     pub voice: VoiceConfig,
+    #[serde(default)]
+    pub axp_endpoints: Vec<AxpEndpointConfig>,
 }
 
 impl RuntimeConfig {
-    /// Normalizes canonicalized fields (e.g. `voice.preferred_languages`).
+    /// Normalizes canonicalized fields (e.g. `voice.preferred_languages`, `axp_endpoints`).
     pub fn normalize(&mut self) {
         self.voice.normalize();
+        self.axp_endpoints = self
+            .axp_endpoints
+            .drain(..)
+            .filter_map(|mut ep| {
+                ep.app_id = ep.app_id.trim().to_ascii_lowercase();
+                ep.endpoint_url = ep.endpoint_url.trim().to_string();
+                ep.bearer_token_env = ep
+                    .bearer_token_env
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if ep.app_id.is_empty() || ep.endpoint_url.is_empty() {
+                    None
+                } else {
+                    Some(ep)
+                }
+            })
+            .collect();
     }
 
     /// Parses a [`RuntimeConfig`] from TOML, normalizes fields, and validates invariants.
@@ -772,6 +802,17 @@ impl RuntimeConfig {
                 )));
             }
         }
+        for ep in &self.axp_endpoints {
+            if let Some(env_name) = &ep.bearer_token_env {
+                validate_env_var_name("axp_endpoints.bearer_token_env", env_name)?;
+            }
+            if ep.timeout_ms == Some(0) {
+                return Err(GlideError::InvalidInput(format!(
+                    "axp_endpoints.{}.timeout_ms must be greater than 0",
+                    ep.app_id
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -832,5 +873,48 @@ qwen = "high"
             Some(ThinkingLevel::Medium)
         );
         assert!(validate_env_var_name("bad", "sk-123456").is_err());
+    }
+
+    #[test]
+    fn runtime_config_normalizes_and_validates_axp_endpoints() {
+        let raw = r#"
+[[axp_endpoints]]
+app_id = "  Notes  "
+endpoint_url = "  http://127.0.0.1:9100/rpc  "
+bearer_token_env = "  NOTES_AXP_TOKEN  "
+timeout_ms = 2500
+
+[[axp_endpoints]]
+app_id = "   "
+endpoint_url = "http://127.0.0.1:9101/rpc"
+"#;
+        let cfg = RuntimeConfig::from_toml(raw).expect("valid runtime config");
+        assert_eq!(cfg.axp_endpoints.len(), 1);
+        assert_eq!(cfg.axp_endpoints[0].app_id, "notes");
+        assert_eq!(
+            cfg.axp_endpoints[0].endpoint_url,
+            "http://127.0.0.1:9100/rpc"
+        );
+        assert_eq!(
+            cfg.axp_endpoints[0].bearer_token_env.as_deref(),
+            Some("NOTES_AXP_TOKEN")
+        );
+        assert_eq!(cfg.axp_endpoints[0].timeout_ms, Some(2500));
+
+        let bad_timeout = r#"
+[[axp_endpoints]]
+app_id = "notes"
+endpoint_url = "http://127.0.0.1:9100/rpc"
+timeout_ms = 0
+"#;
+        assert!(RuntimeConfig::from_toml(bad_timeout).is_err());
+
+        let bad_env = r#"
+[[axp_endpoints]]
+app_id = "notes"
+endpoint_url = "http://127.0.0.1:9100/rpc"
+bearer_token_env = "sk-not-an-env"
+"#;
+        assert!(RuntimeConfig::from_toml(bad_env).is_err());
     }
 }
