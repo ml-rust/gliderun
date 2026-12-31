@@ -6,7 +6,7 @@
 //! - Pending `Confirm` / `AskUser` oneshot gates drained atomically on cancel or replacement.
 //! - [`EventReducer`] translating internal [`RunEvent`]s into clean [`WorkerEvent`]s.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -495,15 +495,21 @@ impl EventReducer {
     }
 }
 
-struct ActiveDesktopSlot {
-    run_id: RunId,
+type PriorTaskWait = (RunId, Arc<AtomicBool>, Arc<Notify>);
+
+struct TaskEntry {
     cancel: CancelSignal,
     done: Arc<AtomicBool>,
     done_notify: Arc<Notify>,
+    #[allow(dead_code)]
+    is_concurrent: bool,
 }
 
-struct BackgroundSlot {
-    cancel: CancelSignal,
+#[derive(Default)]
+struct SchedulerState {
+    tasks: HashMap<RunId, TaskEntry>,
+    foreground: Option<RunId>,
+    queue: VecDeque<RunId>,
 }
 
 struct PendingConfirmEntry {
@@ -637,8 +643,8 @@ pub struct TaskSupervisor {
     next_run_id: AtomicU64,
     desktop_lease: DesktopControlLease,
     scheduler: ResourceScheduler,
-    active_desktop: Arc<Mutex<Option<ActiveDesktopSlot>>>,
-    background_tasks: Arc<Mutex<HashMap<RunId, BackgroundSlot>>>,
+    sched_state: Arc<Mutex<SchedulerState>>,
+    queue_notify: Arc<Notify>,
     children: Arc<Mutex<HashMap<RunId, Vec<RunId>>>>,
     pending_confirm: Arc<Mutex<HashMap<String, PendingConfirmEntry>>>,
     pending_ask_user: Arc<Mutex<HashMap<String, PendingAskUserEntry>>>,
@@ -660,8 +666,8 @@ impl TaskSupervisor {
             next_run_id: AtomicU64::new(1),
             desktop_lease,
             scheduler,
-            active_desktop: Arc::new(Mutex::new(None)),
-            background_tasks: Arc::new(Mutex::new(HashMap::new())),
+            sched_state: Arc::new(Mutex::new(SchedulerState::default())),
+            queue_notify: Arc::new(Notify::new()),
             children: Arc::new(Mutex::new(HashMap::new())),
             pending_confirm: Arc::new(Mutex::new(HashMap::new())),
             pending_ask_user: Arc::new(Mutex::new(HashMap::new())),
@@ -679,6 +685,11 @@ impl TaskSupervisor {
     pub fn with_axp_native(mut self, registry: Arc<AxpNativeRegistry>) -> Self {
         self.axp_native = Some(registry);
         self
+    }
+
+    #[must_use]
+    pub fn axp_native(&self) -> Option<&Arc<AxpNativeRegistry>> {
+        self.axp_native.as_ref()
     }
 
     /// Attaches a shared [`crate::screen_hub::WarmScreenHub`] used for fresh speculative commit evidence.
@@ -714,6 +725,108 @@ impl TaskSupervisor {
         })
     }
 
+    fn enqueue_or_claim_task(
+        &self,
+        run_id: RunId,
+        policy: SubmissionPolicy,
+        cancel: &CancelSignal,
+        done: &Arc<AtomicBool>,
+        done_notify: &Arc<Notify>,
+    ) -> GlideResult<(Option<PriorTaskWait>, bool)> {
+        if policy == SubmissionPolicy::Concurrent {
+            let mut st = self
+                .sched_state
+                .lock()
+                .map_err(|_| GlideError::Provider("sched_state mutex poisoned".into()))?;
+            st.tasks.insert(
+                run_id,
+                TaskEntry {
+                    cancel: cancel.clone(),
+                    done: Arc::clone(done),
+                    done_notify: Arc::clone(done_notify),
+                    is_concurrent: true,
+                },
+            );
+            drop(st);
+            if let Ok(mut snap) = self.snapshot.lock() {
+                snap.active_background_runs.push(run_id);
+            }
+            return Ok((None, false));
+        }
+
+        let (replace_target, must_wait) = {
+            let mut st = self
+                .sched_state
+                .lock()
+                .map_err(|_| GlideError::Provider("sched_state mutex poisoned".into()))?;
+            match policy {
+                SubmissionPolicy::RejectIfBusy => {
+                    if st.foreground.is_some() || !st.queue.is_empty() {
+                        return Err(GlideError::Provider("desktop busy".into()));
+                    }
+                    st.tasks.insert(
+                        run_id,
+                        TaskEntry {
+                            cancel: cancel.clone(),
+                            done: Arc::clone(done),
+                            done_notify: Arc::clone(done_notify),
+                            is_concurrent: false,
+                        },
+                    );
+                    st.foreground = Some(run_id);
+                    (None, false)
+                }
+                SubmissionPolicy::ReplaceForeground => {
+                    let prior = st.foreground.take().and_then(|old_id| {
+                        st.tasks.get(&old_id).map(|entry| {
+                            entry.cancel.cancel();
+                            (
+                                old_id,
+                                Arc::clone(&entry.done),
+                                Arc::clone(&entry.done_notify),
+                            )
+                        })
+                    });
+                    st.tasks.insert(
+                        run_id,
+                        TaskEntry {
+                            cancel: cancel.clone(),
+                            done: Arc::clone(done),
+                            done_notify: Arc::clone(done_notify),
+                            is_concurrent: false,
+                        },
+                    );
+                    st.foreground = Some(run_id);
+                    (prior, false)
+                }
+                SubmissionPolicy::Enqueue => {
+                    st.tasks.insert(
+                        run_id,
+                        TaskEntry {
+                            cancel: cancel.clone(),
+                            done: Arc::clone(done),
+                            done_notify: Arc::clone(done_notify),
+                            is_concurrent: false,
+                        },
+                    );
+                    if st.foreground.is_none() && st.queue.is_empty() {
+                        st.foreground = Some(run_id);
+                        (None, false)
+                    } else {
+                        st.queue.push_back(run_id);
+                        (None, true)
+                    }
+                }
+                SubmissionPolicy::Concurrent => unreachable!(),
+            }
+        };
+        if let Some((old_id, _, _)) = &replace_target {
+            self.drain_pending_for_run(*old_id);
+            self.cancel_children_of(*old_id);
+        }
+        Ok((replace_target, must_wait))
+    }
+
     pub fn submit_computer_use(&self, spec: RunSpec) -> GlideResult<TaskHandle> {
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
         let cancel = CancelSignal::new();
@@ -721,52 +834,13 @@ impl TaskSupervisor {
         let done_notify = Arc::new(Notify::new());
         let is_concurrent = spec.submission_policy == SubmissionPolicy::Concurrent;
 
-        let prior_done = if is_concurrent {
-            if let Ok(mut bg) = self.background_tasks.lock() {
-                bg.insert(
-                    run_id,
-                    BackgroundSlot {
-                        cancel: cancel.clone(),
-                    },
-                );
-            }
-            if let Ok(mut snap) = self.snapshot.lock() {
-                snap.active_background_runs.push(run_id);
-            }
-            None
-        } else {
-            let mut active = self
-                .active_desktop
-                .lock()
-                .map_err(|_| GlideError::Provider("active_desktop mutex poisoned".into()))?;
-            let prior = match spec.submission_policy {
-                SubmissionPolicy::RejectIfBusy => {
-                    if active.is_some() {
-                        return Err(GlideError::Provider("desktop busy".into()));
-                    }
-                    None
-                }
-                SubmissionPolicy::Enqueue => active
-                    .take()
-                    .map(|old| (old.run_id, old.done, old.done_notify, false)),
-                SubmissionPolicy::ReplaceForeground => active.take().map(|old| {
-                    old.cancel.cancel();
-                    self.drain_pending_for_run(old.run_id);
-                    (old.run_id, old.done, old.done_notify, true)
-                }),
-                SubmissionPolicy::Concurrent => unreachable!(),
-            };
-            *active = Some(ActiveDesktopSlot {
-                run_id,
-                cancel: cancel.clone(),
-                done: Arc::clone(&done),
-                done_notify: Arc::clone(&done_notify),
-            });
-            prior
-        };
-        if let Some((old_id, _, _, true)) = &prior_done {
-            self.cancel_children_of(*old_id);
-        }
+        let (replace_target, must_wait_queue) = self.enqueue_or_claim_task(
+            run_id,
+            spec.submission_policy,
+            &cancel,
+            &done,
+            &done_notify,
+        )?;
 
         let effective_kind = if is_concurrent {
             TaskKind::Background
@@ -783,8 +857,8 @@ impl TaskSupervisor {
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let desktop_lease = self.desktop_lease.clone();
         let scheduler = self.scheduler.clone();
-        let active_desktop = Arc::clone(&self.active_desktop);
-        let background_tasks = Arc::clone(&self.background_tasks);
+        let sched_state = Arc::clone(&self.sched_state);
+        let queue_notify = Arc::clone(&self.queue_notify);
         let children = Arc::clone(&self.children);
         let pending_confirm = Arc::clone(&self.pending_confirm);
         let pending_ask_user = Arc::clone(&self.pending_ask_user);
@@ -795,7 +869,8 @@ impl TaskSupervisor {
         let axp_native = self.axp_native.clone();
 
         tokio::spawn(async move {
-            if let Some((_, old_done, old_notify, cancel_prior)) = prior_done {
+            let mut cancelled_in_queue = false;
+            if let Some((_, old_done, old_notify)) = replace_target {
                 let wait_fut = async {
                     while !old_done.load(Ordering::Acquire) {
                         let notified = old_notify.notified();
@@ -807,26 +882,47 @@ impl TaskSupervisor {
                         notified.await;
                     }
                 };
-                if cancel_prior {
-                    tokio::select! {
-                        res = tokio::time::timeout(Duration::from_secs(5), wait_fut) => {
-                            if res.is_err() {
-                                eprintln!(
-                                    "warn: run_id={run_id} timed out after 5s waiting for prior task to finish; acquiring desktop_lease fail-closed"
-                                );
-                            }
+                tokio::select! {
+                    res = tokio::time::timeout(Duration::from_secs(5), wait_fut) => {
+                        if res.is_err() {
+                            eprintln!(
+                                "warn: run_id={run_id} timed out after 5s waiting for prior task to finish; acquiring desktop_lease fail-closed"
+                            );
                         }
-                        () = cancel.cancelled() => {}
                     }
-                } else {
+                    () = cancel.cancelled() => {}
+                }
+            } else if must_wait_queue {
+                loop {
+                    if cancel.is_cancelled() {
+                        cancelled_in_queue = true;
+                        break;
+                    }
+                    let notified = queue_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    {
+                        let mut st = sched_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.foreground.is_none() && st.queue.front() == Some(&run_id) {
+                            let _ = st.queue.pop_front();
+                            st.foreground = Some(run_id);
+                            break;
+                        }
+                    }
                     tokio::select! {
-                        () = wait_fut => {}
-                        () = cancel.cancelled() => {}
+                        biased;
+                        () = cancel.cancelled() => {
+                            cancelled_in_queue = true;
+                            break;
+                        }
+                        () = notified => {}
                     }
                 }
             }
 
-            let lease_res = if is_concurrent {
+            let lease_res = if cancelled_in_queue {
+                Err(GlideError::Cancelled)
+            } else if is_concurrent {
                 if cancel.is_cancelled() {
                     Err(GlideError::Cancelled)
                 } else {
@@ -1052,10 +1148,15 @@ impl TaskSupervisor {
             let terminal = reducer.reduce_terminal(&result);
 
             drain_pending_maps(&pending_confirm, &pending_ask_user, run_id);
-            if is_concurrent {
-                if let Ok(mut bg) = background_tasks.lock() {
-                    bg.remove(&run_id);
+            if let Ok(mut st) = sched_state.lock() {
+                st.tasks.remove(&run_id);
+                st.queue.retain(|id| *id != run_id);
+                if st.foreground == Some(run_id) {
+                    st.foreground = None;
                 }
+                queue_notify.notify_waiters();
+            }
+            if is_concurrent {
                 if let Ok(mut map) = children.lock() {
                     map.remove(&run_id);
                     for list in map.values_mut() {
@@ -1087,12 +1188,6 @@ impl TaskSupervisor {
 
             let _ = events_tx.send(terminal);
 
-            if !is_concurrent
-                && let Ok(mut active) = active_desktop.lock()
-                && active.as_ref().is_some_and(|slot| slot.run_id == run_id)
-            {
-                *active = None;
-            }
             done.store(true, Ordering::Release);
             done_notify.notify_waiters();
 
@@ -1117,52 +1212,13 @@ impl TaskSupervisor {
         let done_notify = Arc::new(Notify::new());
         let is_concurrent = spec.submission_policy == SubmissionPolicy::Concurrent;
 
-        let prior_done = if is_concurrent {
-            if let Ok(mut bg) = self.background_tasks.lock() {
-                bg.insert(
-                    run_id,
-                    BackgroundSlot {
-                        cancel: cancel.clone(),
-                    },
-                );
-            }
-            if let Ok(mut snap) = self.snapshot.lock() {
-                snap.active_background_runs.push(run_id);
-            }
-            None
-        } else {
-            let mut active = self
-                .active_desktop
-                .lock()
-                .map_err(|_| GlideError::Provider("active_desktop mutex poisoned".into()))?;
-            let prior = match spec.submission_policy {
-                SubmissionPolicy::RejectIfBusy => {
-                    if active.is_some() {
-                        return Err(GlideError::Provider("desktop busy".into()));
-                    }
-                    None
-                }
-                SubmissionPolicy::Enqueue => active
-                    .take()
-                    .map(|old| (old.run_id, old.done, old.done_notify, false)),
-                SubmissionPolicy::ReplaceForeground => active.take().map(|old| {
-                    old.cancel.cancel();
-                    self.drain_pending_for_run(old.run_id);
-                    (old.run_id, old.done, old.done_notify, true)
-                }),
-                SubmissionPolicy::Concurrent => unreachable!(),
-            };
-            *active = Some(ActiveDesktopSlot {
-                run_id,
-                cancel: cancel.clone(),
-                done: Arc::clone(&done),
-                done_notify: Arc::clone(&done_notify),
-            });
-            prior
-        };
-        if let Some((old_id, _, _, true)) = &prior_done {
-            self.cancel_children_of(*old_id);
-        }
+        let (replace_target, must_wait_queue) = self.enqueue_or_claim_task(
+            run_id,
+            spec.submission_policy,
+            &cancel,
+            &done,
+            &done_notify,
+        )?;
 
         let effective_kind = if is_concurrent {
             TaskKind::Background
@@ -1179,8 +1235,8 @@ impl TaskSupervisor {
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let desktop_lease = self.desktop_lease.clone();
         let scheduler = self.scheduler.clone();
-        let active_desktop = Arc::clone(&self.active_desktop);
-        let background_tasks = Arc::clone(&self.background_tasks);
+        let sched_state = Arc::clone(&self.sched_state);
+        let queue_notify = Arc::clone(&self.queue_notify);
         let children = Arc::clone(&self.children);
         let pending_confirm = Arc::clone(&self.pending_confirm);
         let pending_ask_user = Arc::clone(&self.pending_ask_user);
@@ -1191,7 +1247,8 @@ impl TaskSupervisor {
         let axp_native = self.axp_native.clone();
 
         tokio::spawn(async move {
-            if let Some((_, old_done, old_notify, cancel_prior)) = prior_done {
+            let mut cancelled_in_queue = false;
+            if let Some((_, old_done, old_notify)) = replace_target {
                 let wait_fut = async {
                     while !old_done.load(Ordering::Acquire) {
                         let notified = old_notify.notified();
@@ -1203,26 +1260,47 @@ impl TaskSupervisor {
                         notified.await;
                     }
                 };
-                if cancel_prior {
-                    tokio::select! {
-                        res = tokio::time::timeout(Duration::from_secs(5), wait_fut) => {
-                            if res.is_err() {
-                                eprintln!(
-                                    "warn: run_id={run_id} timed out after 5s waiting for prior task to finish; acquiring desktop_lease fail-closed"
-                                );
-                            }
+                tokio::select! {
+                    res = tokio::time::timeout(Duration::from_secs(5), wait_fut) => {
+                        if res.is_err() {
+                            eprintln!(
+                                "warn: run_id={run_id} timed out after 5s waiting for prior task to finish; acquiring desktop_lease fail-closed"
+                            );
                         }
-                        () = cancel.cancelled() => {}
                     }
-                } else {
+                    () = cancel.cancelled() => {}
+                }
+            } else if must_wait_queue {
+                loop {
+                    if cancel.is_cancelled() {
+                        cancelled_in_queue = true;
+                        break;
+                    }
+                    let notified = queue_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    {
+                        let mut st = sched_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.foreground.is_none() && st.queue.front() == Some(&run_id) {
+                            let _ = st.queue.pop_front();
+                            st.foreground = Some(run_id);
+                            break;
+                        }
+                    }
                     tokio::select! {
-                        () = wait_fut => {}
-                        () = cancel.cancelled() => {}
+                        biased;
+                        () = cancel.cancelled() => {
+                            cancelled_in_queue = true;
+                            break;
+                        }
+                        () = notified => {}
                     }
                 }
             }
 
-            let lease_res = if is_concurrent {
+            let lease_res = if cancelled_in_queue {
+                Err(GlideError::Cancelled)
+            } else if is_concurrent {
                 if cancel.is_cancelled() {
                     Err(GlideError::Cancelled)
                 } else {
@@ -1428,10 +1506,15 @@ impl TaskSupervisor {
             let terminal = reducer.reduce_terminal(&result);
 
             drain_pending_maps(&pending_confirm, &pending_ask_user, run_id);
-            if is_concurrent {
-                if let Ok(mut bg) = background_tasks.lock() {
-                    bg.remove(&run_id);
+            if let Ok(mut st) = sched_state.lock() {
+                st.tasks.remove(&run_id);
+                st.queue.retain(|id| *id != run_id);
+                if st.foreground == Some(run_id) {
+                    st.foreground = None;
                 }
+                queue_notify.notify_waiters();
+            }
+            if is_concurrent {
                 if let Ok(mut map) = children.lock() {
                     map.remove(&run_id);
                     for list in map.values_mut() {
@@ -1463,12 +1546,6 @@ impl TaskSupervisor {
 
             let _ = events_tx.send(terminal);
 
-            if !is_concurrent
-                && let Ok(mut active) = active_desktop.lock()
-                && active.as_ref().is_some_and(|slot| slot.run_id == run_id)
-            {
-                *active = None;
-            }
             done.store(true, Ordering::Release);
             done_notify.notify_waiters();
 
@@ -1494,12 +1571,17 @@ impl TaskSupervisor {
     {
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
         let cancel = CancelSignal::new();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_notify = Arc::new(Notify::new());
 
-        if let Ok(mut bg) = self.background_tasks.lock() {
-            bg.insert(
+        if let Ok(mut st) = self.sched_state.lock() {
+            st.tasks.insert(
                 run_id,
-                BackgroundSlot {
+                TaskEntry {
                     cancel: cancel.clone(),
+                    done: Arc::clone(&done),
+                    done_notify: Arc::clone(&done_notify),
+                    is_concurrent: true,
                 },
             );
         }
@@ -1515,15 +1597,15 @@ impl TaskSupervisor {
         });
 
         let (outcome_tx, outcome_rx) = oneshot::channel();
-        let background_tasks = Arc::clone(&self.background_tasks);
+        let sched_state = Arc::clone(&self.sched_state);
         let children = Arc::clone(&self.children);
         let events_tx = self.events_tx.clone();
         let snapshot = Arc::clone(&self.snapshot);
 
         tokio::spawn(async move {
             let result = work(run_id, cancel).await;
-            if let Ok(mut bg) = background_tasks.lock() {
-                bg.remove(&run_id);
+            if let Ok(mut st) = sched_state.lock() {
+                st.tasks.remove(&run_id);
             }
             if let Ok(mut map) = children.lock() {
                 map.remove(&run_id);
@@ -1534,6 +1616,8 @@ impl TaskSupervisor {
             if let Ok(mut snap) = snapshot.lock() {
                 snap.active_background_runs.retain(|id| *id != run_id);
             }
+            done.store(true, Ordering::Release);
+            done_notify.notify_waiters();
             let reducer = EventReducer::new(run_id);
             let _ = events_tx.send(reducer.reduce_terminal(&result));
             let _ = outcome_tx.send(result);
@@ -1578,17 +1662,10 @@ impl TaskSupervisor {
 
     fn cancel_single_id(&self, id: RunId) -> bool {
         let mut cancelled = false;
-        if let Ok(active) = self.active_desktop.lock()
-            && let Some(slot) = active.as_ref()
-            && slot.run_id == id
+        if let Ok(st) = self.sched_state.lock()
+            && let Some(entry) = st.tasks.get(&id)
         {
-            slot.cancel.cancel();
-            cancelled = true;
-        }
-        if let Ok(bg) = self.background_tasks.lock()
-            && let Some(slot) = bg.get(&id)
-        {
-            slot.cancel.cancel();
+            entry.cancel.cancel();
             cancelled = true;
         }
         if cancelled {
@@ -1597,21 +1674,13 @@ impl TaskSupervisor {
         cancelled
     }
 
-    /// Cancels `active_desktop` and all background tasks.
+    /// Cancels every running foreground, queued FIFO, and concurrent task.
     pub fn cancel_all(&self) -> usize {
-        let mut ids: Vec<RunId> = Vec::new();
-        if let Ok(active) = self.active_desktop.lock()
-            && let Some(slot) = active.as_ref()
-        {
-            ids.push(slot.run_id);
-        }
-        if let Ok(bg) = self.background_tasks.lock() {
-            for id in bg.keys() {
-                if !ids.contains(id) {
-                    ids.push(*id);
-                }
-            }
-        }
+        let ids: Vec<RunId> = self
+            .sched_state
+            .lock()
+            .map(|st| st.tasks.keys().copied().collect())
+            .unwrap_or_default();
         let mut count = 0usize;
         for id in ids {
             if self.cancel_single_id(id) {
@@ -1912,11 +1981,11 @@ impl TaskSupervisor {
             });
         }
         {
-            let active = self
-                .active_desktop
+            let st = self
+                .sched_state
                 .lock()
-                .map_err(|_| GlideError::Provider("active_desktop mutex poisoned".into()))?;
-            if active.is_some() {
+                .map_err(|_| GlideError::Provider("sched_state mutex poisoned".into()))?;
+            if st.foreground.is_some() {
                 return Ok(ActionOutcome::PreconditionChanged {
                     reason: "active desktop task running".to_string(),
                 });
@@ -2634,5 +2703,102 @@ mod tests {
         let r2 = h2.wait().await.expect("h2 must finish after h1");
         assert_eq!(r1.turns, 1);
         assert_eq!(r2.turns, 1);
+    }
+
+    fn label_batch(policy: SubmissionPolicy, label: &str) -> ActionBatchSpec {
+        ActionBatchSpec {
+            actions: vec![Action::Label { text: label.into() }],
+            mode: ExecutionMode::Live,
+            backend: BackendKind::Demo,
+            expected_frame_seq: None,
+            wait_for_confirm: false,
+            screen_hub: None,
+            capture_guard: None,
+            trace_bus: None,
+            config: RunConfig::default(),
+            semantic_judge: None,
+            use_session: false,
+            initial_run_state: None,
+            target_window: None,
+            submission_policy: policy,
+        }
+    }
+
+    #[tokio::test]
+    async fn t17_enqueue_cancel_all_cancels_running_and_all_queued_tasks() {
+        let session = Arc::new(Mutex::new(ConversationSession::new_in_memory()));
+        let supervisor = TaskSupervisor::new(session, Some(Arc::new(DesktopBackend::Demo)));
+        let _held = supervisor.desktop_lease().acquire_owned().await;
+
+        let a = supervisor
+            .submit_computer_use_actions(label_batch(SubmissionPolicy::ReplaceForeground, "a"))
+            .expect("submit a");
+        let b = supervisor
+            .submit_computer_use_actions(label_batch(SubmissionPolicy::Enqueue, "b"))
+            .expect("enqueue b");
+        let c = supervisor
+            .submit_computer_use_actions(label_batch(SubmissionPolicy::Enqueue, "c"))
+            .expect("enqueue c");
+
+        let cancelled = supervisor.cancel_all();
+        assert_eq!(cancelled, 3, "cancel_all must cancel A, B, and C");
+        assert!(matches!(a.wait().await, Err(GlideError::Cancelled)));
+        assert!(matches!(b.wait().await, Err(GlideError::Cancelled)));
+        assert!(matches!(c.wait().await, Err(GlideError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn t18_cancelling_middle_queued_task_keeps_later_task_waiting_for_running_task() {
+        let session = Arc::new(Mutex::new(ConversationSession::new_in_memory()));
+        let supervisor = TaskSupervisor::new(session, Some(Arc::new(DesktopBackend::Demo)));
+        let _held = supervisor.desktop_lease().acquire_owned().await;
+
+        let a = supervisor
+            .submit_computer_use_actions(label_batch(SubmissionPolicy::ReplaceForeground, "a"))
+            .expect("submit a");
+        let b = supervisor
+            .submit_computer_use_actions(label_batch(SubmissionPolicy::Enqueue, "b"))
+            .expect("enqueue b");
+        let c = supervisor
+            .submit_computer_use_actions(label_batch(SubmissionPolicy::Enqueue, "c"))
+            .expect("enqueue c");
+
+        // Cancel middle task B while A still owns foreground.
+        assert!(supervisor.cancel(Some(b.run_id)));
+        assert!(matches!(b.wait().await, Err(GlideError::Cancelled)));
+
+        // Foreground must still be A (not C!).
+        let fg = supervisor.sched_state.lock().unwrap().foreground;
+        assert_eq!(fg, Some(a.run_id));
+
+        // Release desktop lease: A completes first, then C runs strictly after A.
+        drop(_held);
+        let ra = a.wait().await.expect("a completes");
+        let rc = c.wait().await.expect("c completes after a");
+        assert_eq!(ra.turns, 1);
+        assert_eq!(rc.turns, 1);
+    }
+
+    #[tokio::test]
+    async fn t19_cancelling_running_task_by_id_works_after_subsequent_tasks_enqueued() {
+        let session = Arc::new(Mutex::new(ConversationSession::new_in_memory()));
+        let supervisor = TaskSupervisor::new(session, Some(Arc::new(DesktopBackend::Demo)));
+        let _held = supervisor.desktop_lease().acquire_owned().await;
+
+        let a = supervisor
+            .submit_computer_use_actions(label_batch(SubmissionPolicy::ReplaceForeground, "a"))
+            .expect("submit a");
+        let b = supervisor
+            .submit_computer_use_actions(label_batch(SubmissionPolicy::Enqueue, "b"))
+            .expect("enqueue b");
+
+        // Cancelling A by ID must still find and cancel A even after B enqueued behind it.
+        assert!(supervisor.cancel(Some(a.run_id)));
+        assert!(matches!(a.wait().await, Err(GlideError::Cancelled)));
+
+        // Once lease drops, queued B becomes foreground and completes cleanly.
+        drop(_held);
+        let rb = b.wait().await.expect("b promotes and completes");
+        assert_eq!(rb.turns, 1);
     }
 }

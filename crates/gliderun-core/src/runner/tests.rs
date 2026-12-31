@@ -6092,3 +6092,475 @@ async fn planner_stream_error_during_dispatch_preserves_in_flight_mutation_outco
             .is_some_and(|s| s.contains("planner error"))
     );
 }
+
+#[tokio::test]
+async fn t22_focus_change_during_slow_inference_rejects_stale_type_text() {
+    use std::sync::atomic::AtomicBool;
+
+    let email_node = axp_cu::A11yNode {
+        role: "textfield".into(),
+        name: "Email".into(),
+        text: String::new(),
+        x: 10,
+        y: 20,
+        w: 180,
+        h: 30,
+        editable: true,
+        focused: true,
+    };
+    let search_node = axp_cu::A11yNode {
+        role: "textfield".into(),
+        name: "Search".into(),
+        text: String::new(),
+        x: 10,
+        y: 80,
+        w: 180,
+        h: 30,
+        editable: true,
+        focused: true,
+    };
+
+    struct FocusShiftMockBackend {
+        a11y_nodes: Arc<Mutex<Vec<axp_cu::A11yNode>>>,
+        focused: Arc<Mutex<Option<axp_cu::A11yNode>>>,
+        typed_count: Arc<AtomicUsize>,
+    }
+
+    impl axp_cu::ScreenCapture for FocusShiftMockBackend {
+        fn capture_screen(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::Screenshot>> {
+            Box::pin(async {
+                Ok(axp_cu::Screenshot {
+                    bytes: Vec::new(),
+                    mime_type: "image/jpeg".into(),
+                    width: Some(320),
+                    height: Some(180),
+                })
+            })
+        }
+
+        fn capture_raw(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<RawFrame>>> {
+            Box::pin(async {
+                Ok(Some(RawFrame {
+                    width: 320,
+                    height: 180,
+                    format: axp_cu::PixelFormat::Rgba8,
+                    bytes: vec![120u8; 320 * 180 * 4],
+                    display: None,
+                }))
+            })
+        }
+
+        fn active_window(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<WindowInfo>>> {
+            Box::pin(async {
+                Ok(Some(WindowInfo {
+                    title: "Login".into(),
+                    app_name: Some("browser".into()),
+                    window_id: Some("win-login".into()),
+                    pid: Some(100),
+                    bounds: None,
+                    focused: true,
+                    coord_space: Default::default(),
+                    process_start_time_ms: None,
+                }))
+            })
+        }
+
+        fn cursor_state(
+            &self,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<axp_cu::CursorState>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    impl axp_cu::InputInjector for FocusShiftMockBackend {
+        fn click(
+            &self,
+            _x: i32,
+            _y: i32,
+            _button: axp_cu::ClickButton,
+            _double: bool,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".into(),
+                    output: "click".into(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn type_text(
+            &self,
+            _text: &str,
+            _press_enter: bool,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            self.typed_count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".into(),
+                    output: "typed".into(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn hotkey(
+            &self,
+            _keys: &[String],
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".into(),
+                    output: "hotkey".into(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn scroll(
+            &self,
+            _x: i32,
+            _y: i32,
+            _clicks: i32,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".into(),
+                    output: "scroll".into(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::A11yReader for FocusShiftMockBackend {
+        fn read_a11y(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<A11ySnapshot>> {
+            let nodes = self.a11y_nodes.lock().unwrap().clone();
+            Box::pin(async move {
+                Ok(A11ySnapshot {
+                    nodes,
+                    truncated: false,
+                })
+            })
+        }
+
+        fn focused_node(
+            &self,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<axp_cu::A11yNode>>> {
+            let node = self.focused.lock().unwrap().clone();
+            Box::pin(async move { Ok(node) })
+        }
+    }
+
+    impl axp_cu::ShellExecutor for FocusShiftMockBackend {
+        fn exec_shell(
+            &self,
+            _command: &str,
+        ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+            Box::pin(async {
+                Ok(axp_cu::ExecResult {
+                    status: "ok".into(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    impl axp_cu::Clipboard for FocusShiftMockBackend {
+        fn read_clipboard(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<String>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn write_clipboard(&self, _text: &str) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl axp_cu::WindowManager for FocusShiftMockBackend {
+        fn list_windows(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Vec<WindowInfo>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn focus_window<'a>(
+            &'a self,
+            _id_or_title: &'a str,
+        ) -> axp_cu::BoxFuture<'a, axp_cu::CuResult<WindowInfo>> {
+            Box::pin(async { Err(axp_cu::CuError::Unsupported("mock".into())) })
+        }
+    }
+
+    struct ShiftFocusPlanner {
+        focused: Arc<Mutex<Option<axp_cu::A11yNode>>>,
+        next_focus: axp_cu::A11yNode,
+        shifted: AtomicBool,
+    }
+
+    impl Planner for ShiftFocusPlanner {
+        fn id(&self) -> &'static str {
+            "shift-focus"
+        }
+
+        fn default_model(&self) -> &str {
+            "test-model"
+        }
+
+        fn status(&self) -> ProviderStatus {
+            ProviderStatus {
+                id: "shift-focus".into(),
+                aliases: vec![],
+                default_model: "test-model".into(),
+                available: true,
+                source: "test".into(),
+                kind: "local".into(),
+                detail_hint: None,
+            }
+        }
+
+        fn plan<'a>(
+            &'a self,
+            _model: &'a str,
+            _ctx: &'a PlanContext,
+        ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn plan_stream<'a>(
+            &'a self,
+            _model: &'a str,
+            _ctx: &'a PlanContext,
+            action_tx: tokio::sync::mpsc::Sender<Action>,
+        ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+            let act = if !self.shifted.swap(true, Ordering::AcqRel) {
+                *self.focused.lock().unwrap() = Some(self.next_focus.clone());
+                Action::TypeText {
+                    text: "hello@example.com".into(),
+                    press_enter: false,
+                }
+            } else {
+                Action::Done {
+                    summary: "replanned after focus shift".into(),
+                }
+            };
+            Box::pin(async move {
+                let _ = action_tx.send(act.clone()).await;
+                Ok(vec![act])
+            })
+        }
+    }
+
+    let focused = Arc::new(Mutex::new(Some(email_node.clone())));
+    let a11y_nodes = Arc::new(Mutex::new(vec![email_node]));
+    let typed_count = Arc::new(AtomicUsize::new(0));
+    let backend = Arc::new(DesktopBackend::Mock(Arc::new(FocusShiftMockBackend {
+        a11y_nodes,
+        focused: Arc::clone(&focused),
+        typed_count: Arc::clone(&typed_count),
+    })));
+    let mut planners = PlannerRegistry::new();
+    planners.register(Arc::new(ShiftFocusPlanner {
+        focused,
+        next_focus: search_node,
+        shifted: AtomicBool::new(false),
+    }));
+    let runner = GlideRunner::from_shared_backend(
+        backend,
+        Arc::new(planners),
+        Arc::new(VoiceRegistry::new()),
+        ProviderSpec::parse("shift-focus:test-model").expect("valid spec"),
+        ExecutionMode::Live,
+    )
+    .with_config(RunConfig {
+        observe_screen: false,
+        observe_a11y: true,
+        max_turns: 3,
+        ..RunConfig::default()
+    });
+
+    let outcome = runner
+        .run("enter email")
+        .await
+        .expect("runner replans after same-window focus shift");
+    assert_eq!(typed_count.load(Ordering::SeqCst), 0);
+    assert!(outcome.steps.iter().any(|s| {
+        !s.executed
+            && matches!(
+                &s.outcome,
+                Some(gliderun_types::ActionOutcome::PreconditionChanged { reason })
+                    if reason.contains("focused node changed")
+            )
+    }));
+    assert_eq!(
+        outcome.done_summary.as_deref(),
+        Some("replanned after focus shift")
+    );
+}
+
+#[tokio::test]
+async fn t23_axp_app_generation_change_during_inference_rejects_old_proposal() {
+    use std::sync::atomic::AtomicBool;
+
+    struct CountingAxpClient {
+        app_id: &'static str,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl crate::axp_native::AxpNativeClient for CountingAxpClient {
+        fn app_id(&self) -> &str {
+            self.app_id
+        }
+
+        fn discover_capabilities(
+            &self,
+        ) -> axp_cu::BoxFuture<'_, GlideResult<Vec<gliderun_types::AxpCapabilityDescriptor>>>
+        {
+            Box::pin(async {
+                Ok(vec![gliderun_types::AxpCapabilityDescriptor {
+                    app_id: self.app_id.into(),
+                    capability: "docs".into(),
+                    operation: "get_note".into(),
+                    description: "read note".into(),
+                    read_only: true,
+                    idempotent: false,
+                    destructive: false,
+                    input_schema: Some(serde_json::json!({})),
+                }])
+            })
+        }
+
+        fn invoke(
+            &self,
+            _capability: &str,
+            _operation: &str,
+            _params: serde_json::Value,
+        ) -> axp_cu::BoxFuture<'_, GlideResult<gliderun_types::AxpInvokeResult>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(gliderun_types::AxpInvokeResult {
+                    ok: true,
+                    output: serde_json::json!({ "title": "note" }),
+                    state_changed: false,
+                    error: None,
+                })
+            })
+        }
+    }
+
+    struct RestartAppDuringPlan {
+        reg: Arc<AxpNativeRegistry>,
+        b_calls: Arc<AtomicUsize>,
+        restarted: AtomicBool,
+    }
+
+    impl Planner for RestartAppDuringPlan {
+        fn id(&self) -> &'static str {
+            "restart-app"
+        }
+
+        fn default_model(&self) -> &str {
+            "test-model"
+        }
+
+        fn status(&self) -> ProviderStatus {
+            ProviderStatus {
+                id: "restart-app".into(),
+                aliases: vec![],
+                default_model: "test-model".into(),
+                available: true,
+                source: "test".into(),
+                kind: "local".into(),
+                detail_hint: None,
+            }
+        }
+
+        fn plan<'a>(
+            &'a self,
+            _model: &'a str,
+            _ctx: &'a PlanContext,
+        ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn plan_stream<'a>(
+            &'a self,
+            _model: &'a str,
+            _ctx: &'a PlanContext,
+            action_tx: tokio::sync::mpsc::Sender<Action>,
+        ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+            let act = if !self.restarted.swap(true, Ordering::AcqRel) {
+                self.reg.register(Arc::new(CountingAxpClient {
+                    app_id: "notes",
+                    calls: Arc::clone(&self.b_calls),
+                }));
+                Action::AxpInvoke {
+                    app_id: "notes".into(),
+                    capability: "docs".into(),
+                    operation: "get_note".into(),
+                    params: serde_json::json!({}),
+                }
+            } else {
+                Action::Done {
+                    summary: "replanned after app restart".into(),
+                }
+            };
+            Box::pin(async move {
+                let _ = action_tx.send(act.clone()).await;
+                Ok(vec![act])
+            })
+        }
+    }
+
+    let a_calls = Arc::new(AtomicUsize::new(0));
+    let b_calls = Arc::new(AtomicUsize::new(0));
+    let reg = Arc::new(AxpNativeRegistry::new());
+    reg.register(Arc::new(CountingAxpClient {
+        app_id: "notes",
+        calls: Arc::clone(&a_calls),
+    }));
+    let _ = reg.refresh_app("notes").await.expect("warm gen A");
+
+    let mut planners = PlannerRegistry::new();
+    planners.register(Arc::new(RestartAppDuringPlan {
+        reg: Arc::clone(&reg),
+        b_calls: Arc::clone(&b_calls),
+        restarted: AtomicBool::new(false),
+    }));
+    let runner = GlideRunner::from_shared_backend(
+        Arc::new(DesktopBackend::Demo),
+        Arc::new(planners),
+        Arc::new(VoiceRegistry::new()),
+        ProviderSpec::parse("restart-app:test-model").expect("valid spec"),
+        ExecutionMode::Live,
+    )
+    .with_axp_native(reg)
+    .with_config(RunConfig {
+        observe_screen: false,
+        observe_a11y: false,
+        max_turns: 3,
+        ..RunConfig::default()
+    });
+
+    let outcome = runner
+        .run("read note")
+        .await
+        .expect("runner replans after app generation change");
+    assert_eq!(a_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(b_calls.load(Ordering::SeqCst), 0);
+    assert!(outcome.steps.iter().any(|s| {
+        !s.executed
+            && matches!(
+                &s.outcome,
+                Some(gliderun_types::ActionOutcome::PreconditionChanged { reason })
+                    if reason.contains("generation changed")
+            )
+    }));
+    assert_eq!(
+        outcome.done_summary.as_deref(),
+        Some("replanned after app restart")
+    );
+}

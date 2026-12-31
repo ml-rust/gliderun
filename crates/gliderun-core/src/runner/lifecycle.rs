@@ -1383,6 +1383,18 @@ impl GlideRunner {
 
             turns_completed = turn;
             let mut finished = false;
+            let frozen_turn_obs = self.snapshot_turn_observation(
+                observed_watch.1,
+                active_win.as_ref(),
+                last_acted_surface_id.as_deref(),
+                raw_a11y.as_ref(),
+                observation.modal_detected,
+            );
+            let frozen_app_generations = self
+                .axp_native
+                .as_ref()
+                .map(|r| r.snapshot_generations())
+                .unwrap_or_default();
 
             if let Some((actions, step_source, tier_used, chosen_id, latency_ms)) = system1_actions
             {
@@ -1524,24 +1536,16 @@ impl GlideRunner {
                     let step_started = Instant::now();
                     let needs_pre = action_needs_pre_frame(&action);
                     let app_generation = match &action {
-                        Action::AxpInvoke { app_id, .. } => self
-                            .axp_native
-                            .as_ref()
-                            .and_then(|r| r.app_generation(app_id)),
+                        Action::AxpInvoke { app_id, .. } => frozen_app_generations
+                            .get(&app_id.trim().to_ascii_lowercase())
+                            .copied(),
                         _ => None,
                     };
-                    let obs_identity = self.snapshot_turn_observation(
-                        observed_watch.1,
-                        active_win.as_ref(),
-                        last_acted_surface_id.as_deref(),
-                        raw_a11y.as_ref(),
-                        observation.modal_detected,
-                    );
                     let turn_preconditions = build_turn_preconditions(
                         &turn_scope,
                         active_win.as_ref(),
                         observation.modal_detected,
-                        obs_identity,
+                        frozen_turn_obs.clone(),
                         app_generation,
                     );
                     let (exec, _exec_outcome) = match self
@@ -2243,24 +2247,16 @@ impl GlideRunner {
                                 action
                             };
                             let app_generation = match &action {
-                                Action::AxpInvoke { app_id, .. } => self
-                                    .axp_native
-                                    .as_ref()
-                                    .and_then(|r| r.app_generation(app_id)),
+                                Action::AxpInvoke { app_id, .. } => frozen_app_generations
+                                    .get(&app_id.trim().to_ascii_lowercase())
+                                    .copied(),
                                 _ => None,
                             };
-                            let obs_identity = self.snapshot_turn_observation(
-                                watch_frame_seq,
-                                active_win.as_ref(),
-                                last_acted_surface_id.as_deref(),
-                                raw_a11y.as_ref(),
-                                modal_detected,
-                            );
                             let turn_preconditions = build_turn_preconditions(
                                 &turn_scope,
                                 active_win.as_ref(),
                                 modal_detected,
-                                obs_identity,
+                                frozen_turn_obs.clone(),
                                 app_generation,
                             );
                             let (exec, _exec_outcome) = match self
@@ -3254,7 +3250,7 @@ impl GlideRunner {
         )))
     }
 
-    fn snapshot_turn_observation(
+    pub(super) fn snapshot_turn_observation(
         &self,
         frame_seq: u64,
         active_win: Option<&WindowInfo>,

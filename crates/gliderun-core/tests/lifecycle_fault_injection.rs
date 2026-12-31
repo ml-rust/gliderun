@@ -336,7 +336,7 @@ async fn unknown_effect_sets_requires_reconcile_on_partial_axp_failure() {
             proposal,
             Duration::from_millis(200),
             basic_policy_input(
-                ExecutionMode::Confirm,
+                ExecutionMode::Live,
                 &trust,
                 &mut copy_win,
                 &mut cursor,
@@ -475,7 +475,10 @@ async fn axp_native_discovery_hierarchy_policy_and_unregistered_fallback() {
             operation: "list_events".into(),
             params: json!({}),
         },
-        &guide_ctx,
+        &SafetyContext {
+            axp_effect_class: Some(gliderun_types::EffectClass::ReadOnly),
+            ..guide_ctx.clone()
+        },
     );
     assert_eq!(read_only.risk, RiskLevel::Safe);
     let mutating = evaluate_action_with_context(
@@ -485,7 +488,10 @@ async fn axp_native_discovery_hierarchy_policy_and_unregistered_fallback() {
             operation: "create_event".into(),
             params: json!({}),
         },
-        &guide_ctx,
+        &SafetyContext {
+            axp_effect_class: Some(gliderun_types::EffectClass::Mutating),
+            ..guide_ctx
+        },
     );
     assert_eq!(mutating.risk, RiskLevel::Blocked);
     assert_eq!(
@@ -502,10 +508,10 @@ async fn axp_native_discovery_hierarchy_policy_and_unregistered_fallback() {
     let approve_all = AtomicBool::new(false);
     let takeover = AtomicBool::new(false);
     let cancel = CancelSignal::new();
-    let res = executor
+    let unverified_res = executor
         .execute(
             ActionProposal {
-                id: "axp-missing".into(),
+                id: "axp-missing-confirm".into(),
                 task_id: 2,
                 action: Action::AxpInvoke {
                     app_id: "unknown-app".into(),
@@ -521,6 +527,48 @@ async fn axp_native_discovery_hierarchy_policy_and_unregistered_fallback() {
             Duration::from_millis(200),
             basic_policy_input(
                 ExecutionMode::Confirm,
+                &trust,
+                &mut copy_win,
+                &mut cursor,
+                &mut editable,
+                &approve_all,
+                &takeover,
+                &cancel,
+            ),
+        )
+        .await
+        .expect("executor returns ExecutionResult");
+    assert!(
+        matches!(
+            unverified_res.outcome,
+            ActionOutcome::Rejected {
+                risk: RiskLevel::Confirm,
+                ..
+            }
+        ),
+        "unverified AXP op must require Confirm under P0-2, got {:?}",
+        unverified_res.outcome
+    );
+
+    let res = executor
+        .execute(
+            ActionProposal {
+                id: "axp-missing".into(),
+                task_id: 3,
+                action: Action::AxpInvoke {
+                    app_id: "unknown-app".into(),
+                    capability: "events".into(),
+                    operation: "list_events".into(),
+                    params: json!({}),
+                },
+                target: None,
+                preconditions: Preconditions::default(),
+                expected_effect: None,
+                origin: ProposalOrigin::Planner,
+            },
+            Duration::from_millis(200),
+            basic_policy_input(
+                ExecutionMode::Live,
                 &trust,
                 &mut copy_win,
                 &mut cursor,
@@ -729,7 +777,41 @@ impl AxpNativeClient for BarrierAxpClient {
     }
 
     fn discover_capabilities(&self) -> BoxFuture<'_, GlideResult<Vec<AxpCapabilityDescriptor>>> {
-        Box::pin(async move { Ok(Vec::new()) })
+        let app_id = self.app_id.clone();
+        Box::pin(async move {
+            Ok(vec![
+                AxpCapabilityDescriptor {
+                    app_id: app_id.clone(),
+                    capability: "items".into(),
+                    operation: "list_items".into(),
+                    description: "List items".into(),
+                    read_only: true,
+                    destructive: false,
+                    idempotent: true,
+                    input_schema: None,
+                },
+                AxpCapabilityDescriptor {
+                    app_id: app_id.clone(),
+                    capability: "items".into(),
+                    operation: "get_sync_a".into(),
+                    description: "Read sync A".into(),
+                    read_only: true,
+                    destructive: false,
+                    idempotent: true,
+                    input_schema: None,
+                },
+                AxpCapabilityDescriptor {
+                    app_id,
+                    capability: "items".into(),
+                    operation: "get_sync_b".into(),
+                    description: "Read sync B".into(),
+                    read_only: true,
+                    destructive: false,
+                    idempotent: true,
+                    input_schema: None,
+                },
+            ])
+        })
     }
 
     fn invoke(
@@ -1119,6 +1201,8 @@ async fn t8_two_independent_axp_apps_execute_concurrently_while_desktop_leased()
         barrier: Arc::clone(&barrier),
         calls: Arc::clone(&calls_b),
     }));
+    let _ = axp_reg.refresh_app("app-a").await.expect("warm app-a");
+    let _ = axp_reg.refresh_app("app-b").await.expect("warm app-b");
     let executor = ActionExecutor::new(Arc::new(DesktopBackend::Demo), lease)
         .with_axp_native(Arc::new(axp_reg));
 
@@ -1200,7 +1284,8 @@ async fn t9_unavailable_axp_operation_falls_back_safely_in_runner() {
         ProviderSpec::demo(),
         ExecutionMode::Confirm,
     )
-    .with_axp_native(Arc::new(AxpNativeRegistry::new()));
+    .with_axp_native(Arc::new(AxpNativeRegistry::new()))
+    .with_confirm_handler(Arc::new(AutoApproveConfirm));
 
     let out = runner
         .run("fetch doc with fallback")
@@ -1689,6 +1774,8 @@ async fn t16_two_independent_supervisor_tasks_complete_concurrently_without_canc
         barrier: Arc::clone(&barrier),
         calls: Arc::clone(&calls_b),
     }));
+    let _ = axp_reg.refresh_app("app-a").await.expect("warm app-a");
+    let _ = axp_reg.refresh_app("app-b").await.expect("warm app-b");
     let axp_reg = Arc::new(axp_reg);
     let session = Arc::new(std::sync::Mutex::new(ConversationSession::new_in_memory()));
     let sup = TaskSupervisor::new(session, Some(Arc::new(DesktopBackend::Demo)))

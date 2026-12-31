@@ -16,7 +16,7 @@ use axp_cu::{
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock};
 
 use crate::action::Action;
-use crate::axp_native::AxpNativeRegistry;
+use crate::axp_native::{AxpNativeRegistry, GenerationInvokeError};
 use crate::backend::DesktopBackend;
 use crate::config::ActionSpeed;
 use crate::error::{GlideError, GlideResult};
@@ -48,7 +48,7 @@ pub const DEFAULT_SPECULATIVE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_LIVE_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub use gliderun_types::{
-    ActionOutcome, ActionProposal, ExecutionPhase, Preconditions, ProposalOrigin,
+    ActionOutcome, ActionProposal, EffectClass, ExecutionPhase, Preconditions, ProposalOrigin,
     ResourceRequirement,
 };
 
@@ -276,6 +276,7 @@ pub struct ExecutionPolicyInput<'a> {
 enum DispatchError {
     InvalidOrUnsupported(String),
     Blocked(String),
+    PreconditionChanged(String),
     UnknownEffect(String),
 }
 
@@ -286,6 +287,7 @@ struct PreparedExecution {
     target: Option<TargetInfo>,
     target_editable: Option<bool>,
     did_confirm: bool,
+    axp_generation: Option<u64>,
 }
 
 enum PrepareOutcome {
@@ -803,6 +805,33 @@ impl ActionExecutor {
         .or_else(|| proposal.target.clone());
         let target_editable = target.as_ref().and_then(|t| t.editable);
 
+        let axp_effect_class = match &action {
+            Action::AxpInvoke {
+                app_id,
+                capability,
+                operation,
+                ..
+            } => Some(
+                self.axp_native
+                    .as_ref()
+                    .map(|r| r.effect_class_for_axp(app_id, capability, operation))
+                    .unwrap_or(EffectClass::Unknown),
+            ),
+            _ => None,
+        };
+        let axp_generation = match &action {
+            Action::AxpInvoke { app_id, .. } => proposal
+                .preconditions
+                .observation
+                .as_ref()
+                .and_then(|o| o.app_generation)
+                .or_else(|| {
+                    self.axp_native
+                        .as_ref()
+                        .and_then(|r| r.app_generation(app_id))
+                }),
+            _ => None,
+        };
         let safety_ctx = SafetyContext {
             prompt_context: input.prompt_context,
             target: target.as_ref(),
@@ -814,6 +843,7 @@ impl ActionExecutor {
             user_clarifications: input.user_clarifications,
             trust_policy: input.trust_policy.clone(),
             execution_mode: input.mode,
+            axp_effect_class,
         };
         let mut safety = evaluate_action_with_context(&action, &safety_ctx);
         if safety.risk == RiskLevel::Safe
@@ -1034,6 +1064,7 @@ impl ActionExecutor {
             target,
             target_editable,
             did_confirm,
+            axp_generation,
         })))
     }
 
@@ -1175,6 +1206,7 @@ impl ActionExecutor {
                 user_clarifications: input.user_clarifications,
                 trust_policy: input.trust_policy.clone(),
                 execution_mode: input.mode,
+                axp_effect_class: None,
             };
             let new_safety = evaluate_action_with_context(&prepared.action, &reeval_ctx);
             if risk_rank(new_safety.risk) > risk_rank(prepared.safety.risk) {
@@ -1220,6 +1252,7 @@ impl ActionExecutor {
             target,
             target_editable,
             did_confirm: _,
+            axp_generation,
         } = prepared;
 
         if let Some(reason) = reval_reason {
@@ -1354,7 +1387,8 @@ impl ActionExecutor {
             params,
         } = &action
         {
-            let inv_fut = self.dispatch_axp_invoke(app_id, capability, operation, params);
+            let inv_fut =
+                self.dispatch_axp_invoke(app_id, axp_generation, capability, operation, params);
             let res = match input.dispatch_timeout {
                 Some(timeout) => {
                     tokio::select! {
@@ -1492,6 +1526,32 @@ impl ActionExecutor {
                     },
                     safety,
                     target: None,
+                    target_editable: None,
+                    post_frame: None,
+                });
+            }
+            Err(DispatchError::PreconditionChanged(reason)) => {
+                let pre_safety = SafetyDecision {
+                    risk: RiskLevel::Blocked,
+                    reason: reason.clone(),
+                    block_kind: None,
+                };
+                let outcome = ActionOutcome::PreconditionChanged {
+                    reason: reason.clone(),
+                };
+                return Ok(ExecutionResult {
+                    outcome: outcome.clone(),
+                    step_report: StepReport {
+                        turn: input.turn,
+                        action,
+                        description,
+                        safety: pre_safety.clone(),
+                        executed: false,
+                        output: format!("precondition changed: {reason}"),
+                        outcome: Some(outcome),
+                    },
+                    safety: pre_safety,
+                    target,
                     target_editable: None,
                     post_frame: None,
                 });
@@ -2017,6 +2077,7 @@ impl ActionExecutor {
     async fn dispatch_axp_invoke(
         &self,
         app_id: &str,
+        expected_generation: Option<u64>,
         capability: &str,
         operation: &str,
         params: &serde_json::Value,
@@ -2026,13 +2087,14 @@ impl ActionExecutor {
                 "no AXP Native registry configured for `{app_id}`; fall back to computer use"
             )));
         };
-        if !registry.has_app(app_id) {
+        let Some(expected_gen) = expected_generation.or_else(|| registry.app_generation(app_id))
+        else {
             return Err(DispatchError::InvalidOrUnsupported(format!(
                 "AXP Native app `{app_id}` is not registered; fall back to computer use"
             )));
-        }
+        };
         match registry
-            .invoke(app_id, capability, operation, params.clone())
+            .invoke_for_generation(app_id, expected_gen, capability, operation, params.clone())
             .await
         {
             Ok(res) if res.ok => Ok((
@@ -2054,7 +2116,22 @@ impl ActionExecutor {
                     )
                 },
             ))),
-            Err(err) => Err(DispatchError::UnknownEffect(err.to_string())),
+            Err(GenerationInvokeError::GenerationMismatch {
+                app_id,
+                expected,
+                actual,
+            }) => Err(DispatchError::PreconditionChanged(format!(
+                "AXP app `{app_id}` generation changed during dispatch (expected {expected}, got {})",
+                actual
+                    .map(|g| g.to_string())
+                    .unwrap_or_else(|| "none".to_string())
+            ))),
+            Err(GenerationInvokeError::NotRegistered(msg)) => Err(
+                DispatchError::InvalidOrUnsupported(format!("{msg}; fall back to computer use")),
+            ),
+            Err(GenerationInvokeError::Transport(err)) => {
+                Err(DispatchError::UnknownEffect(err.to_string()))
+            }
         }
     }
 }

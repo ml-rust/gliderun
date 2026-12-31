@@ -163,13 +163,31 @@ impl GlideRunner {
                 | ExecutionScope::Monitors { .. } => None,
             };
 
+            let hub_frame_seq = self
+                .screen_hub
+                .as_ref()
+                .map(|h| h.latest().frame_seq)
+                .unwrap_or(0);
+            let mut batch_obs = self.snapshot_turn_observation(
+                hub_frame_seq,
+                active_window.as_ref(),
+                None,
+                raw_a11y.as_ref(),
+                modal_detected,
+            );
+            if let Action::AxpInvoke { app_id, .. } = &action {
+                batch_obs.app_generation = self
+                    .axp_native
+                    .as_ref()
+                    .and_then(|r| r.app_generation(app_id));
+            }
             let preconditions = Preconditions {
                 expected_frame_seq: if idx == 0 { expected_frame_seq } else { None },
                 expected_window_id: initial_window_id.clone(),
                 pinned_window_id,
                 execution_scope: batch_scope.clone(),
                 require_no_modal: !initial_modal_detected,
-                observation: None,
+                observation: Some(batch_obs),
             };
 
             let (exec, outcome) = self

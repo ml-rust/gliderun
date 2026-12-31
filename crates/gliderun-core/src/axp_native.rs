@@ -9,8 +9,8 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use gliderun_types::{
-    AxpCapabilityDescriptor, AxpInvokeResult, ExecutionMechanism, GlideError, GlideResult,
-    ResourceRequirement, select_best_mechanism,
+    AxpCapabilityDescriptor, AxpInvokeResult, EffectClass, ExecutionMechanism, GlideError,
+    GlideResult, ResourceRequirement, select_best_mechanism,
 };
 
 /// Default maximum concurrent outbound discovery RPCs.
@@ -23,6 +23,42 @@ pub const DEFAULT_CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(30);
 pub const DEFAULT_NEGATIVE_BACKOFF_BASE: Duration = Duration::from_secs(1);
 /// Maximum delay for negative-cache exponential backoff.
 pub const DEFAULT_NEGATIVE_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// Error returned by [`AxpNativeRegistry::invoke_for_generation`].
+#[derive(Debug)]
+pub enum GenerationInvokeError {
+    GenerationMismatch {
+        app_id: String,
+        expected: u64,
+        actual: Option<u64>,
+    },
+    NotRegistered(String),
+    Transport(GlideError),
+}
+
+impl std::fmt::Display for GenerationInvokeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GenerationMismatch {
+                app_id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "AXP app `{app_id}` generation mismatch: expected {expected}, actual {}",
+                actual
+                    .map(|g| g.to_string())
+                    .unwrap_or_else(|| "none".to_string())
+            ),
+            Self::NotRegistered(app_id) => {
+                write!(f, "AXP Native app `{app_id}` is not registered")
+            }
+            Self::Transport(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for GenerationInvokeError {}
 
 /// Aggregate result of a concurrent capability discovery sweep across registered apps.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -197,6 +233,16 @@ impl AxpNativeRegistry {
         let key = app_id.trim().to_ascii_lowercase();
         let clients = self.clients.read().unwrap_or_else(|e| e.into_inner());
         clients.get(&key).map(|r| r.generation)
+    }
+
+    /// Snapshots `(normalized_app_id -> registration_gen)` for all registered apps.
+    #[must_use]
+    pub fn snapshot_generations(&self) -> HashMap<String, u64> {
+        let clients = self.clients.read().unwrap_or_else(|e| e.into_inner());
+        clients
+            .iter()
+            .map(|(k, r)| (k.clone(), r.generation))
+            .collect()
     }
 
     /// Returns cached **fresh** (non-expired) capabilities for the current registration
@@ -540,19 +586,52 @@ impl AxpNativeRegistry {
         client.invoke(capability, operation, params).await
     }
 
-    /// Classifies the lock requirement for an outbound AXP Native operation.
+    /// Invokes an operation strictly on the client instance bound to `expected_generation`.
     ///
-    /// Returns [`ResourceRequirement::AppShared`] **only** when a fresh (non-expired)
-    /// cached descriptor for the current registration generation explicitly marks the
-    /// operation `read_only && !destructive`. Unknown, missing, or expired operations
-    /// conservatively return [`ResourceRequirement::AppExclusive`].
+    /// Verifies registration and generation under a single `clients.read()` acquisition
+    /// and clones that exact `Arc<dyn AxpNativeClient>` before dropping the lock, so a
+    /// replacement app registered concurrently never receives the call.
+    pub async fn invoke_for_generation(
+        &self,
+        app_id: &str,
+        expected_generation: u64,
+        capability: &str,
+        operation: &str,
+        params: serde_json::Value,
+    ) -> Result<AxpInvokeResult, GenerationInvokeError> {
+        let key = app_id.trim().to_ascii_lowercase();
+        let client = {
+            let guard = self.clients.read().unwrap_or_else(|e| e.into_inner());
+            let Some(reg) = guard.get(&key) else {
+                return Err(GenerationInvokeError::NotRegistered(app_id.to_string()));
+            };
+            if reg.generation != expected_generation {
+                return Err(GenerationInvokeError::GenerationMismatch {
+                    app_id: app_id.to_string(),
+                    expected: expected_generation,
+                    actual: Some(reg.generation),
+                });
+            }
+            Arc::clone(&reg.client)
+        };
+        client
+            .invoke(capability, operation, params)
+            .await
+            .map_err(GenerationInvokeError::Transport)
+    }
+
+    /// Classifies the [`EffectClass`] for an outbound AXP Native operation.
+    ///
+    /// Returns [`EffectClass::from_descriptor`] **only** when a fresh (non-expired)
+    /// cached descriptor matches `(capability, operation)` for the current registration
+    /// generation. Missing, expired, or unregistered operations return [`EffectClass::Unknown`].
     #[must_use]
-    pub fn resource_requirement_for_axp(
+    pub fn effect_class_for_axp(
         &self,
         app_id: &str,
         capability: &str,
         operation: &str,
-    ) -> ResourceRequirement {
+    ) -> EffectClass {
         let norm_app = app_id.trim().to_ascii_lowercase();
         let norm_cap = capability.trim().to_ascii_lowercase();
         let norm_op = operation.trim().to_ascii_lowercase();
@@ -562,13 +641,29 @@ impl AxpNativeRegistry {
                 c.capability.trim().eq_ignore_ascii_case(&norm_cap)
                     && c.operation.trim().eq_ignore_ascii_case(&norm_op)
             })
-            && desc.read_only
-            && !desc.destructive
         {
-            return ResourceRequirement::AppShared(norm_app);
+            return EffectClass::from_descriptor(desc);
         }
 
-        ResourceRequirement::AppExclusive(norm_app)
+        EffectClass::Unknown
+    }
+
+    /// Classifies the lock requirement for an outbound AXP Native operation using
+    /// [`Self::effect_class_for_axp`] as the single source of truth.
+    #[must_use]
+    pub fn resource_requirement_for_axp(
+        &self,
+        app_id: &str,
+        capability: &str,
+        operation: &str,
+    ) -> ResourceRequirement {
+        let norm_app = app_id.trim().to_ascii_lowercase();
+        match self.effect_class_for_axp(&norm_app, capability, operation) {
+            EffectClass::ReadOnly => ResourceRequirement::AppShared(norm_app),
+            EffectClass::Mutating | EffectClass::Destructive | EffectClass::Unknown => {
+                ResourceRequirement::AppExclusive(norm_app)
+            }
+        }
     }
 
     /// Selects the highest-priority [`ExecutionMechanism`] available for the current target.
@@ -971,5 +1066,141 @@ mod tests {
             reg.select_mechanism(None, false, false, false, false, false),
             ExecutionMechanism::VisualCoordinate
         );
+    }
+
+    #[tokio::test]
+    async fn effect_class_and_resource_requirement_agree_strictly() {
+        let reg = AxpNativeRegistry::new().with_discovery_config(
+            4,
+            Duration::from_secs(1),
+            Duration::from_millis(50),
+        );
+        assert_eq!(
+            reg.effect_class_for_axp("notes", "files", "get_note"),
+            EffectClass::Unknown
+        );
+        assert_eq!(
+            reg.resource_requirement_for_axp("notes", "files", "get_note"),
+            ResourceRequirement::AppExclusive("notes".into())
+        );
+
+        let reg_gen = reg.register(Arc::new(MockAxpClient::new(
+            "Notes",
+            vec![
+                sample_cap("notes", "get_note", true, false),
+                sample_cap("notes", "update_note", false, false),
+                sample_cap("notes", "wipe_notes", true, true),
+            ],
+            ok_result(),
+        )));
+        let gens = reg.snapshot_generations();
+        assert_eq!(gens.get("notes"), Some(&reg_gen));
+
+        let _ = reg.discover_all().await;
+        assert_eq!(
+            reg.effect_class_for_axp("notes", "files", "get_note"),
+            EffectClass::ReadOnly
+        );
+        assert_eq!(
+            reg.resource_requirement_for_axp("notes", "files", "get_note"),
+            ResourceRequirement::AppShared("notes".into())
+        );
+        assert_eq!(
+            reg.effect_class_for_axp("notes", "files", "update_note"),
+            EffectClass::Mutating
+        );
+        assert_eq!(
+            reg.resource_requirement_for_axp("notes", "files", "update_note"),
+            ResourceRequirement::AppExclusive("notes".into())
+        );
+        assert_eq!(
+            reg.effect_class_for_axp("notes", "files", "wipe_notes"),
+            EffectClass::Destructive
+        );
+        assert_eq!(
+            reg.resource_requirement_for_axp("notes", "files", "wipe_notes"),
+            ResourceRequirement::AppExclusive("notes".into())
+        );
+
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(
+            reg.effect_class_for_axp("notes", "files", "get_note"),
+            EffectClass::Unknown
+        );
+        assert_eq!(
+            reg.resource_requirement_for_axp("notes", "files", "get_note"),
+            ResourceRequirement::AppExclusive("notes".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn invoke_for_generation_rejects_replacement_with_zero_calls() {
+        struct CountingAxpClient {
+            id: String,
+            calls: Arc<AtomicUsize>,
+        }
+        impl AxpNativeClient for CountingAxpClient {
+            fn app_id(&self) -> &str {
+                &self.id
+            }
+            fn discover_capabilities(
+                &self,
+            ) -> axp_cu::BoxFuture<'_, GlideResult<Vec<AxpCapabilityDescriptor>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn invoke(
+                &self,
+                _capability: &str,
+                _operation: &str,
+                _params: serde_json::Value,
+            ) -> axp_cu::BoxFuture<'_, GlideResult<AxpInvokeResult>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(ok_result()) })
+            }
+        }
+
+        let reg = AxpNativeRegistry::new();
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let calls_b = Arc::new(AtomicUsize::new(0));
+        let gen_a = reg.register(Arc::new(CountingAxpClient {
+            id: "notes".into(),
+            calls: Arc::clone(&calls_a),
+        }));
+        let gen_b = reg.register(Arc::new(CountingAxpClient {
+            id: "notes".into(),
+            calls: Arc::clone(&calls_b),
+        }));
+        assert!(gen_b > gen_a);
+
+        // Stale gen_a call must fail with GenerationMismatch and ZERO calls to instance B.
+        let err = reg
+            .invoke_for_generation("notes", gen_a, "files", "list_dir", serde_json::json!({}))
+            .await
+            .expect_err("stale generation must fail");
+        assert!(matches!(
+            err,
+            GenerationInvokeError::GenerationMismatch {
+                expected,
+                actual: Some(actual),
+                ..
+            } if expected == gen_a && actual == gen_b
+        ));
+        assert_eq!(calls_a.load(Ordering::SeqCst), 0);
+        assert_eq!(calls_b.load(Ordering::SeqCst), 0);
+
+        // Current gen_b succeeds.
+        let ok = reg
+            .invoke_for_generation("notes", gen_b, "files", "list_dir", serde_json::json!({}))
+            .await
+            .expect("current generation succeeds");
+        assert!(ok.ok);
+        assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+
+        // Unregistered app returns NotRegistered.
+        let missing = reg
+            .invoke_for_generation("missing", 1, "files", "list_dir", serde_json::json!({}))
+            .await
+            .expect_err("missing app must fail");
+        assert!(matches!(missing, GenerationInvokeError::NotRegistered(_)));
     }
 }

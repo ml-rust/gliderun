@@ -4,9 +4,9 @@ use std::path::Path;
 
 #[cfg(feature = "plugin-voice")]
 use gliderun_providers::axp_cu_plugin_voice;
-pub use gliderun_providers::vad_install::{
-    default_vad_model_dir, default_vad_model_path, parse_wav_pcm16_16k_mono,
-};
+#[cfg(any(feature = "plugin-voice-vad", test))]
+pub use gliderun_providers::vad_install::parse_wav_pcm16_16k_mono;
+pub use gliderun_providers::vad_install::{default_vad_model_dir, default_vad_model_path};
 
 #[cfg(feature = "plugin-voice-vad")]
 fn encode_f32_to_pcm16_le(samples: &[f32], out: &mut Vec<u8>) {
