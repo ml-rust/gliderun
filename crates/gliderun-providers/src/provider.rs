@@ -12,8 +12,8 @@ use axp_cu::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use gliderun_types::{
-    Action, GlideError, GlideResult, InputSource, TurnOutcome, fence_untrusted_text,
-    sanitize_untrusted_text,
+    Action, AxpCapabilityDescriptor, GlideError, GlideResult, InputSource, TurnOutcome,
+    fence_untrusted_text, sanitize_untrusted_text,
 };
 pub use gliderun_types::{
     ConversationTurn, Observation, ObservationFrame, ProviderSpec, ProviderStatus, ThinkingLevel,
@@ -38,6 +38,8 @@ pub struct PlanContext {
     pub preferred_languages: Vec<String>,
     #[serde(default)]
     pub response_language_policy: crate::config::ResponseLanguagePolicy,
+    #[serde(default)]
+    pub axp_capabilities: Vec<AxpCapabilityDescriptor>,
 }
 
 impl PlanContext {
@@ -55,6 +57,7 @@ impl PlanContext {
             session_id: None,
             preferred_languages: Vec::new(),
             response_language_policy: crate::config::ResponseLanguagePolicy::default(),
+            axp_capabilities: Vec::new(),
         }
     }
 
@@ -175,6 +178,27 @@ pub fn build_planner_user_prompt_with_topology(
         out.push_str(&fence_untrusted_text(scene));
         out.push('\n');
     }
+    if !ctx.axp_capabilities.is_empty() {
+        out.push_str(
+            "\n\nAvailable AXP Native capabilities (prefer axp_invoke over a11y/click when matching):\n",
+        );
+        for cap in &ctx.axp_capabilities {
+            let mode_tag = if cap.destructive {
+                "destructive"
+            } else if cap.read_only {
+                "read-only"
+            } else {
+                "mutating"
+            };
+            let app_id = sanitize_untrusted_text(cap.app_id.trim(), 64);
+            let capability = sanitize_untrusted_text(cap.capability.trim(), 64);
+            let operation = sanitize_untrusted_text(cap.operation.trim(), 64);
+            let desc = sanitize_untrusted_text(cap.description.trim(), 160);
+            out.push_str(&format!(
+                "- {app_id}.{capability}.{operation} [{mode_tag}]: {desc}\n"
+            ));
+        }
+    }
     if let Some(a11y) = &ctx.observation.a11y_json
         && !a11y.trim().is_empty()
     {
@@ -218,18 +242,21 @@ pub trait Planner: Send + Sync {
         ctx: &'a PlanContext,
     ) -> BoxFuture<'a, GlideResult<Vec<Action>>>;
 
-    /// Streams [`Action`]s incrementally as chunks arrive, invoking `on_action` as soon
-    /// as each complete action object is parsed. Defaults to batch [`Planner::plan`].
+    /// Streams [`Action`]s incrementally as chunks arrive, delivering each complete action
+    /// object over `action_tx` with async backpressure (stopping cleanly if the receiver closes).
+    /// Defaults to batch [`Planner::plan`].
     fn plan_stream<'a>(
         &'a self,
         model: &'a str,
         ctx: &'a PlanContext,
-        on_action: &'a mut (dyn FnMut(Action) + Send),
+        action_tx: tokio::sync::mpsc::Sender<Action>,
     ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
         Box::pin(async move {
             let actions = self.plan(model, ctx).await?;
             for act in &actions {
-                on_action(act.clone());
+                if action_tx.send(act.clone()).await.is_err() {
+                    break;
+                }
             }
             Ok(actions)
         })
@@ -636,7 +663,7 @@ impl Planner for OpenAiCompatiblePlanner {
         &'a self,
         model: &'a str,
         ctx: &'a PlanContext,
-        on_action: &'a mut (dyn FnMut(Action) + Send),
+        action_tx: tokio::sync::mpsc::Sender<Action>,
     ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
         let url = self.endpoint_url.clone();
         let api_key_env = self.api_key_env.clone();
@@ -693,27 +720,7 @@ impl Planner for OpenAiCompatiblePlanner {
             let mut parser = StreamingActionParser::new();
             let mut all_actions = Vec::new();
             let mut raw_text = String::new();
-            let mut handle_openai_line = |line: &str| {
-                let line = line.trim();
-                let Some(data) = line.strip_prefix("data:") else {
-                    return;
-                };
-                let data = data.trim();
-                if data.is_empty() || data == "[DONE]" {
-                    return;
-                }
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
-                    && let Some(delta) = val
-                        .pointer("/choices/0/delta/content")
-                        .and_then(|v| v.as_str())
-                {
-                    raw_text.push_str(delta);
-                    for act in parser.push(delta) {
-                        on_action(act.clone());
-                        all_actions.push(act);
-                    }
-                }
-            };
+            let mut receiver_closed = false;
 
             while let Some(chunk) = resp
                 .chunk()
@@ -721,17 +728,65 @@ impl Planner for OpenAiCompatiblePlanner {
                 .map_err(|err| GlideError::Provider(format!("stream read failed: {err}")))?
             {
                 for line in sse_buf.push(&chunk) {
-                    handle_openai_line(&line);
+                    let line = line.trim();
+                    let Some(data) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let data = data.trim();
+                    if data.is_empty() || data == "[DONE]" {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
+                        && let Some(delta) = val
+                            .pointer("/choices/0/delta/content")
+                            .and_then(|v| v.as_str())
+                    {
+                        raw_text.push_str(delta);
+                        for act in parser.push(delta) {
+                            if action_tx.send(act.clone()).await.is_err() {
+                                receiver_closed = true;
+                                break;
+                            }
+                            all_actions.push(act);
+                        }
+                        if receiver_closed {
+                            break;
+                        }
+                    }
+                }
+                if receiver_closed {
+                    break;
                 }
             }
-            if let Some(line) = sse_buf.finish() {
-                handle_openai_line(&line);
+            if !receiver_closed
+                && let Some(line) = sse_buf.finish()
+                && let Some(data) = line.trim().strip_prefix("data:")
+            {
+                let data = data.trim();
+                if !data.is_empty()
+                    && data != "[DONE]"
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
+                    && let Some(delta) = val
+                        .pointer("/choices/0/delta/content")
+                        .and_then(|v| v.as_str())
+                {
+                    raw_text.push_str(delta);
+                    for act in parser.push(delta) {
+                        if action_tx.send(act.clone()).await.is_err() {
+                            receiver_closed = true;
+                            break;
+                        }
+                        all_actions.push(act);
+                    }
+                }
             }
 
-            if all_actions.is_empty() && !raw_text.trim().is_empty() {
+            if !receiver_closed && all_actions.is_empty() && !raw_text.trim().is_empty() {
                 let fallback_actions = parse_action_plan(&raw_text)?;
                 for act in &fallback_actions {
-                    on_action(act.clone());
+                    if action_tx.send(act.clone()).await.is_err() {
+                        break;
+                    }
                 }
                 return Ok(fallback_actions);
             }
@@ -957,7 +1012,7 @@ impl Planner for GeminiPlanner {
         &'a self,
         model: &'a str,
         ctx: &'a PlanContext,
-        on_action: &'a mut (dyn FnMut(Action) + Send),
+        action_tx: tokio::sync::mpsc::Sender<Action>,
     ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
         let url = format!(
             "{}/{}:streamGenerateContent?alt=sse",
@@ -1033,16 +1088,56 @@ impl Planner for GeminiPlanner {
             let mut parser = StreamingActionParser::new();
             let mut all_actions = Vec::new();
             let mut raw_text = String::new();
-            let mut handle_gemini_line = |line: &str| {
-                let line = line.trim();
-                let Some(data) = line.strip_prefix("data:") else {
-                    return;
-                };
-                let data = data.trim();
-                if data.is_empty() || data == "[DONE]" {
-                    return;
+            let mut receiver_closed = false;
+
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|err| GlideError::Provider(format!("stream read failed: {err}")))?
+            {
+                for line in sse_buf.push(&chunk) {
+                    let line = line.trim();
+                    let Some(data) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let data = data.trim();
+                    if data.is_empty() || data == "[DONE]" {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                        let delta = extract_gemini_non_thought_text(&val);
+                        if !delta.is_empty() {
+                            raw_text.push_str(&delta);
+                            for mut act in parser.push(&delta) {
+                                rescale_normalized_actions_for_observation(
+                                    std::slice::from_mut(&mut act),
+                                    &rescale_obs,
+                                );
+                                if action_tx.send(act.clone()).await.is_err() {
+                                    receiver_closed = true;
+                                    break;
+                                }
+                                all_actions.push(act);
+                            }
+                            if receiver_closed {
+                                break;
+                            }
+                        }
+                    }
                 }
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                if receiver_closed {
+                    break;
+                }
+            }
+            if !receiver_closed
+                && let Some(line) = sse_buf.finish()
+                && let Some(data) = line.trim().strip_prefix("data:")
+            {
+                let data = data.trim();
+                if !data.is_empty()
+                    && data != "[DONE]"
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
+                {
                     let delta = extract_gemini_non_thought_text(&val);
                     if !delta.is_empty() {
                         raw_text.push_str(&delta);
@@ -1051,31 +1146,23 @@ impl Planner for GeminiPlanner {
                                 std::slice::from_mut(&mut act),
                                 &rescale_obs,
                             );
-                            on_action(act.clone());
+                            if action_tx.send(act.clone()).await.is_err() {
+                                receiver_closed = true;
+                                break;
+                            }
                             all_actions.push(act);
                         }
                     }
                 }
-            };
-
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|err| GlideError::Provider(format!("stream read failed: {err}")))?
-            {
-                for line in sse_buf.push(&chunk) {
-                    handle_gemini_line(&line);
-                }
-            }
-            if let Some(line) = sse_buf.finish() {
-                handle_gemini_line(&line);
             }
 
-            if all_actions.is_empty() && !raw_text.trim().is_empty() {
+            if !receiver_closed && all_actions.is_empty() && !raw_text.trim().is_empty() {
                 let mut fallback_actions = parse_action_plan(&raw_text)?;
                 rescale_normalized_actions_for_observation(&mut fallback_actions, &rescale_obs);
                 for act in &fallback_actions {
-                    on_action(act.clone());
+                    if action_tx.send(act.clone()).await.is_err() {
+                        break;
+                    }
                 }
                 return Ok(fallback_actions);
             }
@@ -1430,14 +1517,20 @@ impl Planner for AnthropicPlanner {
         model: &'a str,
         ctx: &'a PlanContext,
     ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
-        Box::pin(async move { self.plan_stream(model, ctx, &mut |_| {}).await })
+        Box::pin(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+            let (res, ()) = tokio::join!(self.plan_stream(model, ctx, tx), async {
+                while rx.recv().await.is_some() {}
+            });
+            res
+        })
     }
 
     fn plan_stream<'a>(
         &'a self,
         model: &'a str,
         ctx: &'a PlanContext,
-        on_action: &'a mut (dyn FnMut(Action) + Send),
+        action_tx: tokio::sync::mpsc::Sender<Action>,
     ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
         let url = self.endpoint_url.clone();
         let api_key_env = self.api_key_env.clone();
@@ -1503,6 +1596,7 @@ impl Planner for AnthropicPlanner {
             let mut parser = StreamingActionParser::new();
             let mut all_actions = Vec::new();
             let mut raw_text = String::new();
+            let mut receiver_closed = false;
 
             while let Some(chunk) = resp
                 .chunk()
@@ -1513,26 +1607,41 @@ impl Planner for AnthropicPlanner {
                     if let Some(delta) = parse_anthropic_sse_line(line.trim_end_matches('\r'))? {
                         raw_text.push_str(&delta);
                         for act in parser.push(&delta) {
-                            on_action(act.clone());
+                            if action_tx.send(act.clone()).await.is_err() {
+                                receiver_closed = true;
+                                break;
+                            }
                             all_actions.push(act);
+                        }
+                        if receiver_closed {
+                            break;
                         }
                     }
                 }
+                if receiver_closed {
+                    break;
+                }
             }
-            if let Some(line) = line_buf.finish()
+            if !receiver_closed
+                && let Some(line) = line_buf.finish()
                 && !line.trim().is_empty()
                 && let Some(delta) = parse_anthropic_sse_line(line.trim())?
             {
                 raw_text.push_str(&delta);
                 for act in parser.push(&delta) {
-                    on_action(act.clone());
+                    if action_tx.send(act.clone()).await.is_err() {
+                        receiver_closed = true;
+                        break;
+                    }
                     all_actions.push(act);
                 }
             }
-            if all_actions.is_empty() && !raw_text.trim().is_empty() {
+            if !receiver_closed && all_actions.is_empty() && !raw_text.trim().is_empty() {
                 let fallback_actions = parse_action_plan(&raw_text)?;
                 for act in &fallback_actions {
-                    on_action(act.clone());
+                    if action_tx.send(act.clone()).await.is_err() {
+                        break;
+                    }
                 }
                 return Ok(fallback_actions);
             }
@@ -1980,14 +2089,20 @@ impl Planner for CodexPlanner {
         model: &'a str,
         ctx: &'a PlanContext,
     ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
-        Box::pin(async move { self.plan_stream(model, ctx, &mut |_| {}).await })
+        Box::pin(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+            let (res, ()) = tokio::join!(self.plan_stream(model, ctx, tx), async {
+                while rx.recv().await.is_some() {}
+            });
+            res
+        })
     }
 
     fn plan_stream<'a>(
         &'a self,
         model: &'a str,
         ctx: &'a PlanContext,
-        on_action: &'a mut (dyn FnMut(Action) + Send),
+        action_tx: tokio::sync::mpsc::Sender<Action>,
     ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
         let model_str = model.to_string();
         let mut user_prompt = ctx.render_user_text();
@@ -2047,6 +2162,7 @@ impl Planner for CodexPlanner {
                 let mut raw_text = String::new();
                 let mut emitted = false;
                 let mut stream_err = None;
+                let mut receiver_closed = false;
 
                 while let Some(chunk) = delta_rx.recv().await {
                     match chunk {
@@ -2054,8 +2170,14 @@ impl Planner for CodexPlanner {
                             raw_text.push_str(&delta);
                             for act in parser.push(&delta) {
                                 emitted = true;
-                                on_action(act.clone());
+                                if action_tx.send(act.clone()).await.is_err() {
+                                    receiver_closed = true;
+                                    break;
+                                }
                                 all_actions.push(act);
+                            }
+                            if receiver_closed {
+                                break;
                             }
                         }
                         Err(err) => {
@@ -2065,6 +2187,9 @@ impl Planner for CodexPlanner {
                     }
                 }
 
+                if receiver_closed {
+                    return Ok(all_actions);
+                }
                 if stream_err.is_none() {
                     guard.mark_completed();
                     if all_actions.is_empty()
@@ -2072,7 +2197,9 @@ impl Planner for CodexPlanner {
                         && let Ok(fallback_actions) = parse_action_plan(&raw_text)
                     {
                         for act in &fallback_actions {
-                            on_action(act.clone());
+                            if action_tx.send(act.clone()).await.is_err() {
+                                break;
+                            }
                         }
                         all_actions = fallback_actions;
                     }
@@ -2089,7 +2216,9 @@ impl Planner for CodexPlanner {
             // Fallback to one-shot `codex exec` if app-server is unsupported or failed before emitting.
             let actions = self.plan_via_exec(&model_str, ctx).await?;
             for act in &actions {
-                on_action(act.clone());
+                if action_tx.send(act.clone()).await.is_err() {
+                    break;
+                }
             }
             Ok(actions)
         })
@@ -2825,6 +2954,7 @@ mod tests {
             session_id: None,
             preferred_languages: Vec::new(),
             response_language_policy: crate::config::ResponseLanguagePolicy::default(),
+            axp_capabilities: Vec::new(),
         };
         let med =
             build_anthropic_payload_with_thinking("claude-sonnet-4-5", &ctx, ThinkingLevel::Medium);
@@ -2985,6 +3115,7 @@ mod tests {
             session_id: None,
             preferred_languages: Vec::new(),
             response_language_policy: crate::config::ResponseLanguagePolicy::default(),
+            axp_capabilities: Vec::new(),
         };
 
         let openai = build_openai_payload("gpt-5-mini", &ctx);
@@ -3259,6 +3390,7 @@ mod tests {
             session_id: None,
             preferred_languages: Vec::new(),
             response_language_policy: crate::config::ResponseLanguagePolicy::default(),
+            axp_capabilities: Vec::new(),
         };
 
         let prompt = build_planner_user_prompt(&ctx);
@@ -3291,6 +3423,7 @@ mod tests {
             session_id: None,
             preferred_languages: Vec::new(),
             response_language_policy: crate::config::ResponseLanguagePolicy::default(),
+            axp_capabilities: Vec::new(),
         };
 
         let prompt = build_planner_user_prompt(&ctx);
@@ -3456,6 +3589,7 @@ mod tests {
             session_id: None,
             preferred_languages: Vec::new(),
             response_language_policy: crate::config::ResponseLanguagePolicy::default(),
+            axp_capabilities: Vec::new(),
         }
     }
 
@@ -3625,5 +3759,88 @@ mod tests {
         let pol_idx = prompt.find("Language policy:\n").unwrap();
         let goal_idx = prompt.find("Goal: open notes").unwrap();
         assert!(pol_idx < goal_idx);
+    }
+
+    #[test]
+    fn build_planner_user_prompt_includes_axp_capabilities() {
+        let mut ctx = PlanContext::text_only("find my Q4 note");
+        ctx.axp_capabilities.push(AxpCapabilityDescriptor {
+            app_id: "notes".into(),
+            capability: "docs".into(),
+            operation: "search_notes".into(),
+            description: "Search notes by query".into(),
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            input_schema: None,
+        });
+        let prompt = build_planner_user_prompt(&ctx);
+        assert!(prompt.contains("Available AXP Native capabilities"));
+        assert!(prompt.contains("notes.docs.search_notes [read-only]: Search notes by query"));
+    }
+
+    #[tokio::test]
+    async fn plan_stream_delivers_over_100_actions_with_backpressure_and_stops_on_close() {
+        struct BurstPlanner(usize);
+        impl Planner for BurstPlanner {
+            fn id(&self) -> &str {
+                "burst"
+            }
+            fn default_model(&self) -> &str {
+                "burst-v1"
+            }
+            fn status(&self) -> ProviderStatus {
+                ProviderStatus {
+                    id: "burst".into(),
+                    aliases: vec![],
+                    default_model: "burst-v1".into(),
+                    kind: "test".into(),
+                    available: true,
+                    source: "test".into(),
+                    detail_hint: None,
+                }
+            }
+            fn plan<'a>(
+                &'a self,
+                _model: &'a str,
+                _ctx: &'a PlanContext,
+            ) -> BoxFuture<'a, GlideResult<Vec<Action>>> {
+                let count = self.0;
+                Box::pin(async move {
+                    Ok((0..count)
+                        .map(|i| Action::Label {
+                            text: format!("step-{i}"),
+                        })
+                        .collect())
+                })
+            }
+        }
+
+        let planner = BurstPlanner(120);
+        let ctx = PlanContext::text_only("burst");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let consumer = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while let Some(act) = rx.recv().await {
+                got.push(act);
+            }
+            got
+        });
+        let returned = planner
+            .plan_stream("burst-v1", &ctx, tx)
+            .await
+            .expect("plan_stream burst");
+        let received = consumer.await.expect("consumer");
+        assert_eq!(returned.len(), 120);
+        assert_eq!(received.len(), 120);
+        assert_eq!(received, returned);
+
+        // Receiver closes early -> plan_stream exits cleanly without error.
+        let (tx2, rx2) = tokio::sync::mpsc::channel(1);
+        drop(rx2);
+        let _ = planner
+            .plan_stream("burst-v1", &ctx, tx2)
+            .await
+            .expect("early close returns Ok");
     }
 }
