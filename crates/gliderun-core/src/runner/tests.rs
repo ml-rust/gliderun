@@ -523,6 +523,10 @@ struct ScriptedMockBackend {
     cursors: std::sync::Mutex<std::collections::VecDeque<Option<(i32, i32)>>>,
     frames: std::sync::Mutex<std::collections::VecDeque<Option<axp_cu::RawFrame>>>,
     default_frame: Option<axp_cu::RawFrame>,
+    focused: std::sync::Mutex<Option<axp_cu::A11yNode>>,
+    focus_on_click: Option<axp_cu::A11yNode>,
+    focus_lost_to: Option<axp_cu::A11yNode>,
+    focus_unreadable: bool,
 }
 
 impl ScriptedMockBackend {
@@ -535,6 +539,10 @@ impl ScriptedMockBackend {
             cursors: std::sync::Mutex::new(cursors.into()),
             frames: std::sync::Mutex::new(frames.into()),
             default_frame,
+            focused: std::sync::Mutex::new(None),
+            focus_on_click: None,
+            focus_lost_to: None,
+            focus_unreadable: false,
         }
     }
 }
@@ -596,6 +604,9 @@ impl axp_cu::InputInjector for ScriptedMockBackend {
         _button: axp_cu::ClickButton,
         _double: bool,
     ) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::ExecResult>> {
+        if let Some(node) = &self.focus_on_click {
+            *self.focused.lock().unwrap() = Some(node.clone());
+        }
         Box::pin(async move {
             Ok(axp_cu::ExecResult {
                 status: "ok".to_string(),
@@ -654,12 +665,26 @@ impl axp_cu::InputInjector for ScriptedMockBackend {
 
 impl axp_cu::A11yReader for ScriptedMockBackend {
     fn read_a11y(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<axp_cu::A11ySnapshot>> {
-        Box::pin(async {
+        let nodes = self.focused.lock().unwrap().iter().cloned().collect();
+        Box::pin(async move {
             Ok(axp_cu::A11ySnapshot {
-                nodes: Vec::new(),
+                nodes,
                 truncated: false,
             })
         })
+    }
+
+    fn focused_node(&self) -> axp_cu::BoxFuture<'_, axp_cu::CuResult<Option<axp_cu::A11yNode>>> {
+        if self.focus_unreadable {
+            return Box::pin(async { Ok(None) });
+        }
+        let mut focused = self.focused.lock().unwrap();
+        let node = focused.clone();
+        // Another control takes the focus right after the clicked one was seen with it.
+        if node.is_some() && node == self.focus_on_click && self.focus_lost_to.is_some() {
+            *focused = self.focus_lost_to.clone();
+        }
+        Box::pin(async move { Ok(node) })
     }
 }
 
@@ -6565,4 +6590,79 @@ async fn t23_axp_app_generation_change_during_inference_rejects_old_proposal() {
         outcome.done_summary.as_deref(),
         Some("replanned after app restart")
     );
+}
+
+fn focused_field(name: &str, y: i32) -> axp_cu::A11yNode {
+    axp_cu::A11yNode {
+        role: "textfield".into(),
+        name: name.into(),
+        text: String::new(),
+        x: 10,
+        y,
+        w: 180,
+        h: 30,
+        editable: true,
+        focused: true,
+    }
+}
+
+/// Email has the focus, a click moves it to Search, and the same turn then types.
+async fn type_after_click(change: impl FnOnce(&mut ScriptedMockBackend)) -> StepReport {
+    let mut backend = ScriptedMockBackend::new(vec![], vec![], None);
+    backend.focused = std::sync::Mutex::new(Some(focused_field("Email", 20)));
+    backend.focus_on_click = Some(focused_field("Search", 80));
+    change(&mut backend);
+    let runner = runner_with_scripted(
+        backend,
+        vec![
+            vec![
+                Action::Click {
+                    x: 100,
+                    y: 95,
+                    button: "left".to_string(),
+                    double: false,
+                    surface: None,
+                },
+                Action::TypeText {
+                    text: "weather".into(),
+                    press_enter: false,
+                },
+            ],
+            vec![Action::Done {
+                summary: "done".into(),
+            }],
+        ],
+    )
+    .with_config(RunConfig {
+        observe_screen: false,
+        observe_a11y: true,
+        ..RunConfig::default()
+    });
+    let outcome = runner
+        .run("search the weather")
+        .await
+        .expect("run succeeds");
+    outcome
+        .steps
+        .into_iter()
+        .find(|s| matches!(s.action, Action::TypeText { .. }))
+        .expect("the text step is reported")
+}
+
+#[tokio::test]
+async fn typing_after_a_click_that_moved_the_focus_is_not_refused() {
+    let typed = type_after_click(|_| {}).await;
+    assert!(typed.executed, "got {:?}", typed.outcome);
+}
+
+#[tokio::test]
+async fn typing_after_a_click_is_refused_if_the_focus_moves_on() {
+    let typed = type_after_click(|b| b.focus_lost_to = Some(focused_field("Chat", 140))).await;
+    assert!(!typed.executed, "got {:?}", typed.outcome);
+}
+
+#[tokio::test]
+async fn typing_after_a_click_is_refused_if_the_new_focus_cannot_be_read() {
+    let typed = type_after_click(|b| b.focus_unreadable = true).await;
+    assert!(!typed.executed, "got {:?}", typed.outcome);
 }

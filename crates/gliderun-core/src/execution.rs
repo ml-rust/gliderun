@@ -2149,7 +2149,7 @@ fn map_recoverable_cu_err(err: axp_cu::CuError) -> DispatchError {
     }
 }
 
-fn format_focused_node_id(node: &axp_cu::A11yNode) -> String {
+pub(crate) fn format_focused_node_id(node: &axp_cu::A11yNode) -> String {
     format!(
         "{}:{}:{},{},{}x{}",
         node.role, node.name, node.x, node.y, node.w, node.h
