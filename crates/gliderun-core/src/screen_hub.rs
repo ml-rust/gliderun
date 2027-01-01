@@ -329,6 +329,20 @@ impl WarmScreenHub {
             .current()
     }
 
+    /// Records the control that has the focus now and returns the updated identity.
+    pub(crate) fn observe_focus(
+        &self,
+        active_window: Option<&axp_cu::WindowInfo>,
+        focused_node_id: &str,
+        focused_role_or_name: &str,
+    ) -> gliderun_types::ObservationIdentity {
+        self.inner
+            .revision_tracker
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe_focus(active_window, focused_node_id, focused_role_or_name)
+    }
+
     /// Requests a single on-demand capture refresh without switching out of [`HubCadence::Idle`].
     pub fn request_refresh(&self) {
         self.inner.refresh_requested.store(true, Ordering::Release);

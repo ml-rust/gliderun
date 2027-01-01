@@ -2504,6 +2504,30 @@ impl ObservationRevisionTracker {
         )
     }
 
+    /// Records the control that has the focus now, without a full accessibility read.
+    ///
+    /// A later full read that finds the same control leaves the focus revision as it is.
+    pub fn observe_focus(
+        &mut self,
+        active_window: Option<&WindowInfo>,
+        focused_node_id: &str,
+        focused_role_or_name: &str,
+    ) -> ObservationIdentity {
+        let win_id = active_window.and_then(|w| w.window_id.as_deref());
+        if !self.initialized || win_id != self.last_window_id.as_deref() {
+            let surface_id = self.last_surface_id.clone();
+            self.update_frame_and_window(self.last_frame_seq, active_window, surface_id.as_deref());
+        }
+        let focus_fp = hash_focus(win_id, Some(focused_node_id), Some(focused_role_or_name));
+        if focus_fp != self.last_focus_fp {
+            self.last_focus_fp = focus_fp;
+            self.identity.focus_revision = self.identity.focus_revision.saturating_add(1);
+            self.identity.revision = self.identity.revision.saturating_add(1);
+            self.identity.focused_node_id = Some(focused_node_id.to_string());
+        }
+        self.identity.clone()
+    }
+
     /// Updates all observation fingerprints and increments only the revisions that changed.
     #[allow(clippy::too_many_arguments)]
     pub fn update(
@@ -2620,6 +2644,33 @@ mod observation_revision_tests {
             pid: Some(1),
             process_start_time_ms: None,
         }
+    }
+
+    #[test]
+    fn a_focus_seen_between_full_reads_is_counted_once() {
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let w = win("w1", "Form", bounds);
+        let mut tracker = ObservationRevisionTracker::default();
+        let full_read = |t: &mut ObservationRevisionTracker, id: &str, name: &str| {
+            t.update(1, Some(&w), None, &[], Some(id), Some(name), &[], false)
+                .focus_revision
+        };
+        let before = full_read(&mut tracker, "email", "field:Email");
+
+        let seen = tracker.observe_focus(Some(&w), "search", "field:Search");
+        assert_eq!(seen.focus_revision, before + 1);
+        assert_eq!(seen.focused_node_id.as_deref(), Some("search"));
+
+        // A full read that finds the same control must not look like another focus move.
+        let same = full_read(&mut tracker, "search", "field:Search");
+        assert_eq!(same, seen.focus_revision);
+        let moved = full_read(&mut tracker, "chat", "field:Chat");
+        assert_eq!(moved, seen.focus_revision + 1);
     }
 
     #[test]

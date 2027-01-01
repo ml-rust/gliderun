@@ -17,7 +17,7 @@ use base64::Engine;
 
 use crate::action::Action;
 use crate::error::{GlideError, GlideResult};
-use crate::execution::{ActionOutcome, Preconditions, ProposalOrigin};
+use crate::execution::{ActionOutcome, Preconditions, ProposalOrigin, format_focused_node_id};
 use crate::memory::candidate_to_actions_for_display;
 use crate::perception::{
     CoordTransform, SurfaceKind, compute_structural_hash, resolve_target_info_with_ocr_and_focused,
@@ -1383,7 +1383,7 @@ impl GlideRunner {
 
             turns_completed = turn;
             let mut finished = false;
-            let frozen_turn_obs = self.snapshot_turn_observation(
+            let mut frozen_turn_obs = self.snapshot_turn_observation(
                 observed_watch.1,
                 active_win.as_ref(),
                 last_acted_surface_id.as_deref(),
@@ -1708,6 +1708,10 @@ impl GlideRunner {
                     if let Some(pw) = post_win.as_ref() {
                         prev_window_info = Some(pw.clone());
                         active_win = Some(pw.clone());
+                    }
+                    if step_executed && may_move_focus(&step_action) {
+                        self.observe_focus_again(active_win.as_ref(), &mut frozen_turn_obs)
+                            .await;
                     }
                     last_structural_hash = post_struct_hash;
                     last_mutation_at = Some(Instant::now());
@@ -2446,6 +2450,10 @@ impl GlideRunner {
                             if let Some(pw) = post_win.as_ref() {
                                 prev_window_info = Some(pw.clone());
                                 active_win = Some(pw.clone());
+                            }
+                            if step_executed && may_move_focus(&step_action) {
+                                self.observe_focus_again(active_win.as_ref(), &mut frozen_turn_obs)
+                                    .await;
                             }
                             last_structural_hash = post_struct_hash;
                             last_mutation_at = Some(Instant::now());
@@ -3313,6 +3321,31 @@ impl GlideRunner {
             )
     }
 
+    /// Ties the rest of the turn to the control that has the focus now. If it cannot be read, the
+    /// turn stays tied to the control seen before, so text is refused rather than typed blindly.
+    async fn observe_focus_again(
+        &self,
+        active_win: Option<&WindowInfo>,
+        turn_obs: &mut ObservationIdentity,
+    ) {
+        let focused = tokio::time::timeout(FOCUSED_NODE_TIMEOUT, self.backend.focused_node()).await;
+        let Ok(Ok(Some(node))) = focused else {
+            return;
+        };
+        let node_id = format_focused_node_id(&node);
+        let role_or_name = format!("{}:{}", node.role, node.name);
+        let now = match self.screen_hub.as_ref() {
+            Some(hub) => hub.observe_focus(active_win, &node_id, &role_or_name),
+            None => self
+                .obs_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe_focus(active_win, &node_id, &role_or_name),
+        };
+        turn_obs.focus_revision = now.focus_revision;
+        turn_obs.focused_node_id = now.focused_node_id;
+    }
+
     fn maybe_init_takeover_monitor(&self, scope: &ExecutionScope) -> Option<UserTakeoverMonitor> {
         let allow_focus_fallback = Self::background_scope_for(scope)
             .map(|(_, _, _, allow)| allow)
@@ -3324,6 +3357,21 @@ impl GlideRunner {
         } else {
             None
         }
+    }
+}
+
+/// Steps after which another control may have the focus. Plain typing is not one of them.
+fn may_move_focus(action: &Action) -> bool {
+    match action {
+        Action::TypeText { text, press_enter } => *press_enter || text.contains(['\t', '\n']),
+        Action::Click { .. }
+        | Action::Drag { .. }
+        | Action::Hotkey { .. }
+        | Action::A11yInvoke { .. }
+        | Action::A11ySetValue { .. }
+        | Action::AxpInvoke { .. }
+        | Action::OpenTarget { .. } => true,
+        _ => false,
     }
 }
 
