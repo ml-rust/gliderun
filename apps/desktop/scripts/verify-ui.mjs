@@ -97,7 +97,8 @@ function extractRegisteredCommands(libRsSource) {
   for (const rawLine of blockMatch[1].split("\n")) {
     const cleaned = rawLine.replace(/\/\/.*$/, "").trim().replace(/,$/, "").trim();
     if (cleaned) {
-      commands.add(cleaned);
+      // Commands are registered by path (`state::doctor`) but invoked by name (`doctor`).
+      commands.add(cleaned.split("::").pop());
     }
   }
   assert.ok(commands.size > 0, "Parsed empty tauri::generate_handler! command list");
